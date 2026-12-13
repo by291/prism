@@ -1,6 +1,6 @@
 # RISC-V ISA, Frontend Decoder Codegen, CSRs, PMP, Triggers & MMU
 
-This document specifies `prism-rv`'s supported RV64 extensions, declarative instruction decoder code generation, static CSR bank, hardware PMP and `Sdtrig` engines, Sv39/Sv48/Sv57 MMU with `Svnapot` and `Svpbmt`, and the 4-bank `SoftTLB` / `AddressSpace` memory model.
+This document specifies `prism`'s supported RV64 extensions, declarative instruction decoder code generation, static CSR bank, hardware PMP and `Sdtrig` engines, Sv39/Sv48/Sv57 MMU with `Svnapot` and `Svpbmt`, and the 4-bank `SoftTLB` / `AddressSpace` memory model.
 
 ---
 

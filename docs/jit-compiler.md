@@ -1,6 +1,6 @@
 # Flat SSA IR, Shared JIT Scaffolding & Native ARM64 / `x86_64` Backends
 
-This document describes the `prism-rv` dynamic binary translation compiler pipeline: the table-driven flat SSA IR (`src/jit/ir/`), optimizer and verifier, target-agnostic folding, register allocator, trampoline ABI, and the native ARM64 (AAPCS64) and SysV `x86_64` lowering backends (`src/jit/`).
+This document describes the `prism` dynamic binary translation compiler pipeline: the table-driven flat SSA IR (`src/jit/ir/`), optimizer and verifier, target-agnostic folding, register allocator, trampoline ABI, and the native ARM64 (AAPCS64) and SysV `x86_64` lowering backends (`src/jit/`).
 
 ---
 

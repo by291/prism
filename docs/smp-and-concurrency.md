@@ -1,6 +1,6 @@
 # TB Caching, SMP Execution, Memory Ordering & Global Lock Hierarchy
 
-This document describes `prism-rv`'s unified translation-block (TB) caching architecture, single-hart and multi-hart execution engine policies, wait-free Dekker self-modifying-code (SMC) coherence, global safepoint barrier, unified WFI scheduling, and the emulator-wide lock-ordering invariants.
+This document describes `prism`'s unified translation-block (TB) caching architecture, single-hart and multi-hart execution engine policies, wait-free Dekker self-modifying-code (SMC) coherence, global safepoint barrier, unified WFI scheduling, and the emulator-wide lock-ordering invariants.
 
 ---
 
@@ -96,7 +96,7 @@ Both `--smp 1` and `--smp N` share `wake_mu_` + `wake_cv_` + per-hart `hart_next
 
 ## 5. Global Lock-Ordering & Concurrency Reference
 
-Every mutex in `prism-rv` obeys a strict partial order verified under ThreadSanitizer (`--preset tsan`):
+Every mutex in `prism` obeys a strict partial order verified under ThreadSanitizer (`--preset tsan`):
 
 | Subsystem | Strict Lock Order (Outer → Inner) | Key Invariants |
 |---|---|---|

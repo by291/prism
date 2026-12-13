@@ -1,6 +1,6 @@
-# `prism-rv`
+# `prism`
 
-`prism-rv` is a C++20 full-system RISC-V 64-bit (RV64) JIT emulator supporting multiple hardware boards (`--machine virt` and `--machine sifive_u`) on macOS ARM64, Linux ARM64, and Linux `x86_64`. It boots upstream OpenSBI + Linux 6.12 LTS (Alpine `linux-lts` + BusyBox / persistent Alpine ext4 rootfs & X11 desktop on `virt`, plus an on-demand Debian 6.12 kernel for `sifive_u`) and MIT `xv6-riscv` across homogeneous or heterogeneous SMP harts, with an interactive TTY console, rootless user-mode networking, sandboxed VirtIO-fs host directory sharing, and a multi-hart GDB remote stub.
+`prism` is a C++20 full-system multi-architecture JIT emulator (currently implementing RV64 boards `--machine virt` and `--machine sifive_u`) on macOS ARM64, Linux ARM64, and Linux `x86_64`. It boots upstream OpenSBI + Linux 6.12 LTS (Alpine `linux-lts` + BusyBox / persistent Alpine ext4 rootfs & X11 desktop on `virt`, plus an on-demand Debian 6.12 kernel for `sifive_u`) and MIT `xv6-riscv` across homogeneous or heterogeneous SMP harts, with an interactive TTY console, rootless user-mode networking, sandboxed VirtIO-fs host directory sharing, and a multi-hart GDB remote stub.
 
 ## Supported Architecture & Platform
 
@@ -17,7 +17,7 @@
 
 ## Repository Architecture
 
-Source code under `src/` is organized into **6 cohesive domain modules** (6 CMake static libraries across 4 library layers + thin CLI entrypoint), enforced in CI by `scripts/check_include_dag.py`:
+Source code under `src/` is organized into **6 cohesive domain modules** (6 CMake static libraries across 4 library layers + thin CLI entrypoint), enforced by `scripts/check_include_dag.py`:
 
 | Layer | Module / Library | Responsibility |
 |---|---|---|
@@ -27,7 +27,7 @@ Source code under `src/` is organized into **6 cohesive domain modules** (6 CMak
 | **1** | `debug` (`prism_debug`) | Capstone RV64 & host disassembler, GDB RSP stub, and static-CSR Target XML |
 | **2** | `hw` (`prism_hw`) | Emulated hardware peripherals & buses grouped by domain: `intc/` (CLINT, PLIC, APLIC, IMSIC, AIA), `pci/` (PCIe ECAM host bridge & MSI-X), `virtio/` (unified PCI/MMIO transport, async I/O pool, 8 VirtIO backends), `sifive/` (FU540 SoC peripherals, SPI NOR/SD, Cadence GEM), and `misc/` (`ConsoleDevice`, NS16550A UART, Goldfish RTC) |
 | **3** | `machine` (`prism_machine`) | `Machine`, `PlatformBoard`, `BoardFactory`, `HartContext`, `ExecutionEngine`, `SmpCoordinator`, `HostConsole`, `GdbSessionController`, `boot/` (ELF64/OpenSBI loader & generic `libfdt` builder), and self-contained `boards/virt/` & `boards/sifive_u/` (`*_map`, `*_fdt`, `*_board`) |
-| **4** | `main.cpp` (`prism-rv`) | Thin CLI11 entrypoint |
+| **4** | `main.cpp` (`prism`) | Thin CLI11 entrypoint |
 
 ## Building & Testing
 
@@ -52,7 +52,7 @@ Available presets in `CMakePresets.json`:
 - `asan-ubsan` (`build-asan/`, ASan + UBSan)
 - `tsan` (`build-tsan/`, ThreadSanitizer)
 
-CI static checks (run locally from repo root):
+Local static checks (run from repo root):
 
 ```bash
 python3 scripts/check_include_dag.py --verbose
@@ -97,10 +97,10 @@ Inside interactive TTY mode: `Ctrl-A x` exits immediately, `Ctrl-A a` sends lite
 
 ```bash
 # Run a bare-metal / riscv-tests ELF with HTIF exit detection
-./build/prism-rv --kernel path/to/rv64ui-p-add --htif --stats
+./build/prism --kernel path/to/rv64ui-p-add --htif --stats
 
 # Attach GDB on TCP port 1234 (pauses at entry; pass --gdb-nowait to run immediately)
-./build/prism-rv --bios fw_dynamic.bin --kernel Image --initrd initramfs.cpio.gz --smp 3 --gdb 1234
+./build/prism --bios fw_dynamic.bin --kernel Image --initrd initramfs.cpio.gz --smp 3 --gdb 1234
 # In another terminal:
 riscv64-elf-gdb -ex "target remote :1234"
 ```
@@ -113,7 +113,7 @@ Detailed architectural and subsystem design references live under `docs/`:
 
 | Document | Scope |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | 6-module / 4-layer include DAG & intra-module hygiene, `Machine`/`PlatformBoard`/`HartContext` lifecycle, warm reboot & teardown order, `libuv` `IoEventLoop` & `HostConsole`, `libfdt` & OpenSBI boot ABI, modular CMake & CI matrix |
+| [docs/architecture.md](docs/architecture.md) | 6-module / 4-layer include DAG & intra-module hygiene, `Machine`/`PlatformBoard`/`HartContext` lifecycle, warm reboot & teardown order, `libuv` `IoEventLoop` & `HostConsole`, `libfdt` & OpenSBI boot ABI, modular CMake & presets |
 | [docs/isa-and-mmu.md](docs/isa-and-mmu.md) | RV64 extension matrix, `rv64_isa.def` declarative decoder codegen, static `CsrBank`/`PmpUnit`/`TriggerUnit`, `Sv39`/`Sv48`/`Sv57` + `Svnapot` + `Svpbmt` + CMO, 4-bank `SoftTLB` & `AddressSpace` |
 | [docs/jit-compiler.md](docs/jit-compiler.md) | `ir_ops.def` flat SSA IR, 4-pass optimizer & verifier, shared folding / linear-scan `RegAlloc` / trampoline ABI, native ARM64 & SysV `x86_64` lowering, W^X `CodeCache` |
 | [docs/smp-and-concurrency.md](docs/smp-and-concurrency.md) | Unified `TbKey` & `JitExecutionEngine<StorePolicy>`, `SharedTbStore`, wait-free Dekker SMC shootdown, `SmpCoordinator` safepoint barrier, unified WFI scheduling, and global lock-ordering table |

@@ -1,6 +1,6 @@
 # QEMU `virt` Platform Devices, PCIe ECAM, VirtIO 1.2 (PCI & MMIO), Async I/O & Networking
 
-This document details the `prism-rv` virtual hardware memory map, platform MMIO peripherals, Layer 1 PCIe ECAM host bridge, unified `VirtioTransport` core with thin `VirtioPciDevice` / `VirtioMmioDevice` adapters, shared asynchronous I/O worker pool, per-device backends, and rootless user-mode networking.
+This document details the `prism` virtual hardware memory map, platform MMIO peripherals, Layer 1 PCIe ECAM host bridge, unified `VirtioTransport` core with thin `VirtioPciDevice` / `VirtioMmioDevice` adapters, shared asynchronous I/O worker pool, per-device backends, and rootless user-mode networking.
 
 ---
 
@@ -192,12 +192,12 @@ Non-template asynchronous queue dispatcher (`kMaxQueues = 4`) shared by `VirtioB
   - Handles the full 2D command lifecycle (`GET_DISPLAY_INFO`, `RESOURCE_CREATE_2D`, `RESOURCE_UNREF`, `SET_SCANOUT`, `RESOURCE_FLUSH`, `TRANSFER_TO_HOST_2D`, `RESOURCE_ATTACH_BACKING`, `RESOURCE_DETACH_BACKING`, plus `UPDATE_CURSOR`/`MOVE_CURSOR` acknowledgements), echoing `VIRTIO_GPU_FLAG_FENCE` + `fence_id` on every response.
   - Supports all 8 VirtIO-GPU 32-bpp pixel formats with a zero-conversion fast path for `B8G8R8X8_UNORM` / `B8G8R8A8_UNORM`, scatter-gather guest backing DMA, and host OOM guards (`256` resources, `4096×4096` max surface, `128 MiB` total VRAM, `16,384` backing entries).
 - **`VirtioInputBackend` (VirtIO 1.2 §5.8, DeviceID `18`, PCI `0x1AF4:0x1052`):**
-  - Instantiated twice when `--vnc` is active: `VirtioInputKind::KEYBOARD` (`"prism-rv VirtIO Keyboard"`, `EV_KEY` keys `1..127`) and `VirtioInputKind::TABLET` (`"prism-rv VirtIO Tablet"`, `EV_ABS` `ABS_X`/`ABS_Y` in `0..32767`, `BTN_LEFT`/`MIDDLE`/`RIGHT`, `EV_REL` `REL_WHEEL`).
+  - Instantiated twice when `--vnc` is active: `VirtioInputKind::KEYBOARD` (`"prism VirtIO Keyboard"`, `EV_KEY` keys `1..127`) and `VirtioInputKind::TABLET` (`"prism VirtIO Tablet"`, `EV_ABS` `ABS_X`/`ABS_Y` in `0..32767`, `BTN_LEFT`/`MIDDLE`/`RIGHT`, `EV_REL` `REL_WHEEL`).
   - Serves the 136-byte `select`/`subsel` config space (`ID_NAME`, `ID_SERIAL`, `ID_DEVIDS`, `PROP_BITS`, `EV_BITS`, `ABS_INFO`) and delivers 8-byte `virtio_input_event` structs over `eventq` (bounded 512-event FIFO, plus `statusq` LED acks).
 - **`VncServer` (`src/host/display/vnc_{auth,config,keymap,server}.{hpp,cpp}`):**
   - Pure C++20 RFC 6143 (RFB 3.3 / 3.7 / 3.8) server with **zero new external dependencies**, driven strictly by `IoEventLoop` non-blocking POSIX TCP watches (`--vnc <port|host:port>[,password=<pwd>]`, `--display <WxH>` default `1024x768`, even dimensions `320x200..3840x2160`).
   - Supports both `SecurityType::None (1)` (default) and standard RFC 6143 §7.2.2 `VncAuth (2)` DES challenge-response authentication (`password=<pwd>`, compatible with macOS built-in Screen Sharing.app), **RFC 6143 §7.7.4 Hextile (`encoding = 5`)** tile compression alongside `Raw (0)` native 32-bpp little-endian BGRX zero-conversion updates, generic `SetPixelFormat` translation (8/16/32-bpp LE/BE), `DesktopSize (-223)` dynamic resize, dirty-rectangle coalescing under `fb_mu_`, bounded 32 MiB TX queue, X11 keysym → Linux `KEY_*` translation, absolute tablet coordinate scaling + wheel events, and warm-reboot `Reset()` preserving the bound listening socket.
-  - **Standalone Graphical Desktop RootFS (`scripts/linux.py fetch/run --desktop`):** Builds a dedicated `tmp/linux/desktop.ext4` (512 MiB Alpine `riscv64` Xorg DRM KMS `modesetting` + `xf86-input-evdev` + `jwm` + `xterm` + `pcmanfm` + `xclock`/`xeyes`/`xcalc` + `alsa-utils`, isolated from minimal CLI `rootfs.ext4`) provisioned natively via `apk` inside `prism-rv`.
+  - **Standalone Graphical Desktop RootFS (`scripts/linux.py fetch/run --desktop`):** Builds a dedicated `tmp/linux/desktop.ext4` (512 MiB Alpine `riscv64` Xorg DRM KMS `modesetting` + `xf86-input-evdev` + `jwm` + `xterm` + `pcmanfm` + `xclock`/`xeyes`/`xcalc` + `alsa-utils`, isolated from minimal CLI `rootfs.ext4`) provisioned natively via `apk` inside `prism`.
   - **Lock ordering:** `VirtioTransport::mu_ → VncServer::fb_mu_ → IoEventLoop::task_mu_`; input callbacks copy under leaf lock `cb_mu_` and execute strictly on the `IoEventLoop` thread outside `fb_mu_`/`cb_mu_`, while a dedicated loop-thread `loop_on_thread_` pointer keeps `RemoveFd` / `::close` strictly race-free across `DetachFromEventLoop()`.
 
 ### `VirtioSndBackend` & Zero-Dependency `HostAudioBackend` (`src/hw/virtio/virtio_snd.{hpp,cpp}`, `src/host/audio/`)

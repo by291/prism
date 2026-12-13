@@ -1,16 +1,16 @@
-# `prism-rv` System Architecture, Lifecycle & Build Infrastructure
+# `prism` System Architecture, Lifecycle & Build Infrastructure
 
-This document describes the module layering, machine lifecycle, host I/O integration, firmware boot ABI, warm reboot flow, and build/CI architecture of `prism-rv`.
+This document describes the module layering, machine lifecycle, host I/O integration, firmware boot ABI, warm reboot flow, and build infrastructure of `prism`.
 
 ---
 
 ## 1. Strict 6-Module / 4-Layer Architecture & Header Hygiene
 
-`prism-rv` organizes `src/` into **6 cohesive domain modules** (mapped 1:1 to 6 CMake static libraries across 4 library layers + the thin CLI entrypoint) so lower layers remain independently testable, fast to compile, easy to navigate, and free of circular dependencies or leaking third-party headers.
+`prism` organizes `src/` into **6 cohesive domain modules** (mapped 1:1 to 6 CMake static libraries across 4 library layers + the thin CLI entrypoint) so lower layers remain independently testable, fast to compile, easy to navigate, and free of circular dependencies or leaking third-party headers.
 
 ```mermaid
 flowchart TD
-    L4["Layer 4 (CLI): src/main.cpp -> prism-rv"]
+    L4["Layer 4 (CLI): src/main.cpp -> prism"]
     L3["Layer 3: machine -> prism_machine<br/>(Machine, PlatformBoard, BoardFactory, HartContext, ExecutionEngine, SmpCoordinator, HostConsole, GdbSessionController, boot/, boards/virt/, boards/sifive_u/)"]
     L2["Layer 2: hw -> prism_hw<br/>(intc/, pci/, virtio/, sifive/, misc/)"]
     L1J["Layer 1: jit -> prism_jit<br/>(ir/, frontend/, backend/{arm64,x86_64}/)"]
@@ -34,7 +34,7 @@ flowchart TD
 
 ### Automated Enforcement (`scripts/check_include_dag.py`)
 
-CI runs `python3 scripts/check_include_dag.py --verbose` on every commit. The script strips comments and raw string literals, resolves both `"<dir>/..."` and relative `"../<dir>/..."` includes, and enforces four invariants:
+Run `python3 scripts/check_include_dag.py --verbose` locally to verify architectural invariants. The script strips comments and raw string literals, resolves both `"<dir>/..."` and relative `"../<dir>/..."` includes, and enforces four invariants:
 
 1. **Explicit Top-Level Module Allowlist (`ALLOWED_EDGES`):** Every top-level directory under `src/` must be registered; unregistered directories fail the gate.
    - **Layer 0:** `core -> {}` (root base contracts `types.hpp`, `status.hpp`, `mmio_device.hpp`, `host_entropy`, `stats.hpp`; `cpu/` architectural state; `mmu/` `AddressSpace`/`SoftTlb`/`PageTableWalker`; `runtime/` C-ABI & SoftFloat helpers).
@@ -149,7 +149,7 @@ A cross-platform `libuv`-backed (`kqueue` on macOS, `epoll` on Linux) background
 
 ---
 
-## 4. Build System, Dependencies, Testing & CI
+## 4. Build System, Dependencies & Testing
 
 ### Pinned Dependencies (`vcpkg.json`)
 
@@ -170,11 +170,7 @@ The build system is decomposed into a concise root `CMakeLists.txt`, `src/CMakeL
 | `prism_machine_tests` | `test_fdt_boot`, `test_gdb_stub`, `test_machine_components`, `test_machine_elf`, `test_smp` | Layer 3: Boot/FDT, GDB RSP & watchpoints, `Machine`, `VirtBoard`, `SifiveUBoard`, SMP |
 | `prism_diff_tests` | `tests/diff/test_ir_vs_jit.cpp` | Differential IR interpreter vs native JIT parity |
 
-### Presets & CI (`.github/workflows/ci.yml`)
+### Presets & Local Verification
 
 - **4 CMake presets (`CMakePresets.json`):** `default` (`RelWithDebInfo`), `debug` (`Debug`), `asan-ubsan` (ASan + UBSan with `-D__SANITIZER_DISABLE_CONTAINER_OVERFLOW__`), `tsan` (ThreadSanitizer).
-- **4 GitHub Actions jobs** (sharing `.github/actions/setup-vcpkg` with baseline-pinned binary cache):
-  1. `format`: `clang-format --dry-run --Werror`, `scripts/check_include_dag.py --verbose`, `scripts/gen_decoder.py --validate-only`, and `tests/scripts` unit tests.
-  2. `macos-arm64`: Apple Clang across all 4 presets (`default`, `debug`, `asan-ubsan`, `tsan`).
-  3. `linux-arm64`: GCC `default` + `debug`, Clang `asan-ubsan`.
-  4. `linux-x86_64`: GCC `default` + `debug`, Clang `asan-ubsan` + Clang `tsan`.
+- **Static & format checks:** `clang-format --dry-run --Werror`, `scripts/check_include_dag.py --verbose`, `scripts/gen_decoder.py --input src/jit/frontend/rv64_isa.def --validate-only`, and `tests/scripts` unit tests.

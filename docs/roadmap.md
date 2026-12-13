@@ -1,8 +1,8 @@
-# `prism-rv` Engineering Roadmap
+# `prism` Engineering Roadmap
 
-> **Current Architecture Baseline ✅:** `prism-rv` ships an `RV64GC + Zicsr + Zifencei + Zicntr + Zba/Zbb/Zbc/Zbs + Zicond + Zicboz + Zicbom + Sstc + Svnapot + Svpbmt` multi-hart SMP emulator (`--smp 1..8`) with native ARM64 and SysV `x86_64` JIT backends (macOS & Linux CI), `Sv39`/`Sv48`/`Sv57` MMU + 16-region `PMP` + `Sdtrig` hardware triggers + 4-bank `SoftTLB` + page-granular SMC invalidation, all-stop multi-hart GDB stub with hardware watchpoints, and upstream `OpenSBI + Linux 6.12 LTS + BusyBox / Alpine ext4` boot. The codebase enforces a strict 6-layer include DAG (`scripts/check_include_dag.py`), table-driven ISA/IR/CSR codegen (`src/frontend/rv64_isa.def`, `src/ir/ir_ops.def`), industrial-grade host libraries (`libuv`, `libslirp`, `libfdt`, `unordered-dense`), and 7 layered unit/differential test binaries across `default`, `debug`, `asan-ubsan`, and `tsan`.
+> **Current Architecture Baseline ✅:** `prism` ships an `RV64GC + Zicsr + Zifencei + Zicntr + Zba/Zbb/Zbc/Zbs + Zicond + Zicboz + Zicbom + Sstc + Svnapot + Svpbmt` multi-hart SMP emulator (`--smp 1..8`) with native ARM64 and SysV `x86_64` JIT backends (macOS & Linux CI), `Sv39`/`Sv48`/`Sv57` MMU + 16-region `PMP` + `Sdtrig` hardware triggers + 4-bank `SoftTLB` + page-granular SMC invalidation, all-stop multi-hart GDB stub with hardware watchpoints, and upstream `OpenSBI + Linux 6.12 LTS + BusyBox / Alpine ext4` boot. The codebase enforces a strict 6-layer include DAG (`scripts/check_include_dag.py`), table-driven ISA/IR/CSR codegen (`src/frontend/rv64_isa.def`, `src/ir/ir_ops.def`), industrial-grade host libraries (`libuv`, `libslirp`, `libfdt`, `unordered-dense`), and 7 layered unit/differential test binaries across `default`, `debug`, `asan-ubsan`, and `tsan`.
 
-This roadmap covers the next evolution of `prism-rv`: upgrading the device and host I/O architecture in-place (zero parallel legacy paths) and turning the booted Linux guest into a practical, connected, headless RISC-V virtual machine.
+This roadmap covers the next evolution of `prism`: upgrading the device and host I/O architecture in-place (zero parallel legacy paths) and turning the booted Linux guest into a practical, connected, headless RISC-V virtual machine.
 
 ```mermaid
 flowchart LR
@@ -65,7 +65,7 @@ flowchart LR
 
 ## Phase 9 — User-Mode Networking & Port Forwarding (`VirtIO-net`) *(Completed ✅)*
 
-**Why here:** Turned `prism-rv` into a connected headless Linux VM capable of outbound IPv4 TCP/UDP/DNS/ICMP and exposing guest TCP services to the host with zero `sudo`/root privileges on macOS and Linux.
+**Why here:** Turned `prism` into a connected headless Linux VM capable of outbound IPv4 TCP/UDP/DNS/ICMP and exposing guest TCP services to the host with zero `sudo`/root privileges on macOS and Linux.
 
 - **Delivered:**
   1. **`IoEventLoop::Post`, `NetBackend` Interface & `VirtioNetBackend` (`src/io/io_event_loop.{hpp,cpp}`, `src/devices/net_backend.hpp`, `src/devices/virtio_net.{hpp,cpp}`)**
@@ -74,7 +74,7 @@ flowchart LR
   2. **Rootless `libslirp` `UserNetBackend` (`src/net/{net_config,user_net_backend}.{hpp,cpp}`)**
      - Implemented `prism_net` on upstream `libslirp` (replacing the initial vendored `lwIP` overlay): QEMU-compatible `--net user[,hostfwd=...]` and repeatable `--hostfwd tcp:[hostaddr]:<hostport>-[guestaddr]:<guestport>` parser (`net_config`), IPv4 DHCP (`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`), ARP/ICMP/UDP/TCP NAT, and eager `hostfwd` listeners preserved across warm reboot.
   3. **Machine Integration, CLI & Linux Guest Bring-Up (`src/machine/virt_board.{hpp,cpp}`, `src/machine/machine.{hpp,cpp}`, `src/main.cpp`, `scripts/linux.py`)**
-     - Wired `VirtioNetBackend` into Slot 3, `--net <none|user[,hostfwd=...]>` / `--hostfwd <spec>` CLI options (default `--net none` for `prism-rv`, default `--net user` for `scripts/linux.py run` with `--no-net` and `--hostfwd`), and warm-reboot `user_net_->Reset()` teardown.
+     - Wired `VirtioNetBackend` into Slot 3, `--net <none|user[,hostfwd=...]>` / `--hostfwd <spec>` CLI options (default `--net none` for `prism`, default `--net user` for `scripts/linux.py run` with `--no-net` and `--hostfwd`), and warm-reboot `user_net_->Reset()` teardown.
      - Bundled Alpine `af_packet.ko`, `failover.ko`, `net_failover.ko`, and `virtio_net.ko`, `/tmp`, and `/etc/udhcpc.script` in `initramfs.cpio.gz` so Linux guests automatically bring up `eth0` via DHCP at boot.
 - **Verified Results (Apple Silicon ARM64):**
   - `clang-format --dry-run --Werror` clean across entire repo; zero compiler warnings.
@@ -98,7 +98,7 @@ flowchart LR
      - Backed asynchronously by the shared `AsyncIoPool` + `VirtioAsyncDispatcher` (also shared by `VirtioBlkBackend`) with two-phase `ResetAndDrain` teardown.
   3. **Linux `virtiofs` Bring-Up & Persistent Alpine Rootfs Mode (`scripts/linux.py`, `scripts/linux_tools/`, `scripts/linux_assets/`)**
      - Bundled Alpine `fuse.ko` and `virtiofs.ko` into `initramfs.cpio.gz` and added `root=<dev>` → `switch_root` support in `/init` while preserving fast ephemeral initramfs boot by default.
-     - Added `scripts/linux.py fetch --rootfs` (official `alpine-minirootfs` + `apk-tools` + kernel modules -> `tmp/linux/rootfs.ext4`, with zero-host-dependency `prism-rv` + `VirtIO-fs` self-bootstrap fallback when host `mke2fs` is absent) and `scripts/linux.py run --rootfs` / `--share`.
+     - Added `scripts/linux.py fetch --rootfs` (official `alpine-minirootfs` + `apk-tools` + kernel modules -> `tmp/linux/rootfs.ext4`, with zero-host-dependency `prism` + `VirtIO-fs` self-bootstrap fallback when host `mke2fs` is absent) and `scripts/linux.py run --rootfs` / `--share`.
 - **Verified Results (Apple Silicon ARM64):**
   - `clang-format --dry-run --Werror` clean across entire repo; zero compiler warnings.
   - CTest (`prism_unit_tests` + `prism_diff_tests`): **251 / 251 pass** across **Release** (`1.66 s`), **Debug** (`5.73 s`), and **ASan/UBSan** (`5.07 s`, zero leaks/UAF/UB).

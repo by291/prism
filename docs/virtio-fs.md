@@ -1,6 +1,6 @@
 # VirtIO-fs & Sandboxed FUSE v7.31 Server (`prism_host` (`src/host/fs/`))
 
-`prism-rv` provides native host-to-guest directory sharing compatible with upstream Linux `virtiofs` (`CONFIG_VIRTIO_FS=m`) via an embedded, zero-external-dependency C++20 FUSE v7.31 server (`src/host/fs/`) paired with `VirtioFsBackend` (`src/hw/virtio/virtio_fs.{hpp,cpp}`). No host `libfuse`, `macFUSE`, or external `virtiofsd` daemon is required.
+`prism` provides native host-to-guest directory sharing compatible with upstream Linux `virtiofs` (`CONFIG_VIRTIO_FS=m`) via an embedded, zero-external-dependency C++20 FUSE v7.31 server (`src/host/fs/`) paired with `VirtioFsBackend` (`src/hw/virtio/virtio_fs.{hpp,cpp}`). No host `libfuse`, `macFUSE`, or external `virtiofsd` daemon is required.
 
 ---
 
@@ -115,5 +115,5 @@ Directory enumeration (`fdopendir` / `readdir` / `fstatat`) never holds `inode_m
 
 `scripts/linux.py fetch` and `scripts/linux.py run` support both fast ephemeral initramfs boot (default) and persistent ext4 rootfs boot:
 
-- `scripts/linux.py fetch --rootfs` builds `tmp/linux/rootfs.ext4` (256 MiB) from official `alpine-minirootfs` + indexed `modprobe`/`modalias` kernel modules (`fuse.ko`, `virtiofs.ko`, `virtio_net.ko`, etc.). When host `mke2fs` is unavailable (e.g. stock macOS), it self-bootstraps `rootfs.ext4` inside `prism-rv` itself via `VirtIO-fs` + guest BusyBox `mkfs.ext4`.
+- `scripts/linux.py fetch --rootfs` builds `tmp/linux/rootfs.ext4` (256 MiB) from official `alpine-minirootfs` + indexed `modprobe`/`modalias` kernel modules (`fuse.ko`, `virtiofs.ko`, `virtio_net.ko`, etc.). When host `mke2fs` is unavailable (e.g. stock macOS), it self-bootstraps `rootfs.ext4` inside `prism` itself via `VirtIO-fs` + guest BusyBox `mkfs.ext4`.
 - `scripts/linux.py run --rootfs` passes `root=/dev/vda` on the kernel command line; `/init` mounts `/dev/vda` and performs `switch_root` into persistent Alpine while keeping `--share` available for live host directory mounts (`mount -t virtiofs <tag> /mnt/host`).

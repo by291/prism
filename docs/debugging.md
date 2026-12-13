@@ -1,6 +1,6 @@
 # Debugging: Multi-Hart GDB Remote Stub, Target XML, Watchpoints & Disassembly
 
-This document describes `prism-rv`'s all-stop multi-hart GDB Remote Serial Protocol (RSP) server, static-CSR-driven Target XML generation, software/hardware breakpoints, pre-access hardware watchpoints, interaction with architectural `Sdtrig` triggers, and Capstone-based diagnostics.
+This document describes `prism`'s all-stop multi-hart GDB Remote Serial Protocol (RSP) server, static-CSR-driven Target XML generation, software/hardware breakpoints, pre-access hardware watchpoints, interaction with architectural `Sdtrig` triggers, and Capstone-based diagnostics.
 
 ---
 
