@@ -3,20 +3,42 @@
 # Prefer real e2fsprogs binaries in `/sbin` over BusyBox's ext2-only applets.
 rm -f /bin/mke2fs /bin/mkfs.ext2 /bin/e2fsck /bin/fsck
 ln -sf /bin/busybox /sbin/init
+ln -sf /bin/busybox /sbin/modprobe
 ln -sf /bin/busybox /sbin/poweroff
 ln -sf /bin/busybox /sbin/reboot
 ln -sf /bin/busybox /sbin/halt
 
 mount -t proc none /proc
 mount -t sysfs none /sys
-mount -t devtmpfs none /dev 2>/dev/null || mdev -s
-
-if [ -f /lib/modules/load.list ]; then
-  while read -r mod; do
-    [ -n "$mod" ] && insmod "/lib/modules/$mod" 2>/dev/null || true
-  done < /lib/modules/load.list
+HAS_DEVTMPFS=0
+if mount -t devtmpfs none /dev 2>/dev/null; then
+  HAS_DEVTMPFS=1
+else
+  mdev -s
 fi
-mdev -s
+
+# Standard Alpine-style hardware-driven coldplug: load only kernel modules
+# matching devices discovered on active buses (`pci`, `virtio`, `platform`)
+# and `input` class devices (`evdev`). Run a second pass only when pass 1
+# loaded modules that may expose child devices (`virtio_mmio -> virtio_*` or
+# `virtio_input -> evdev`). Filesystems (`ext4`) load on demand via
+# `/sbin/modprobe`.
+coldplug() {
+  local aliases
+  aliases=$(cat /sys/bus/*/devices/*/modalias /sys/class/input/input*/modalias 2>/dev/null | sort -u)
+  if [ -n "$aliases" ]; then
+    /sbin/modprobe -a -q $aliases 2>/dev/null || true
+  fi
+}
+BEFORE_MODS=$(cat /proc/modules 2>/dev/null)
+coldplug
+AFTER_MODS=$(cat /proc/modules 2>/dev/null)
+if [ "$BEFORE_MODS" != "$AFTER_MODS" ]; then
+  coldplug
+fi
+if [ "$HAS_DEVTMPFS" -eq 0 ]; then
+  mdev -s
+fi
 
 CONSOLE_DEV="ttyS0"
 if [ -c /dev/hvc0 ]; then

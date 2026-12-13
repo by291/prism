@@ -505,6 +505,95 @@ def resolve_kernel_modules(
     return ordered
 
 
+def write_modprobe_index(
+    target_mod_dir: Path,
+    ordered_modules: list[Path],
+) -> int:
+    """Decompress `ordered_modules` into `target_mod_dir` and generate
+    standard `modules.dep` and `modules.alias` indexes for BusyBox `modprobe`.
+
+    Because BusyBox `modprobe` parses `modules.dep` and `modules.alias` (not
+    `modules.softdep`), `softdep pre:` prerequisites such as `crypto-crc32c` ->
+    `crc32c_generic` are folded directly into each module's `modules.dep`
+    dependency list in standard `depmod` reverse-topological order (leaf
+    dependencies last).
+    """
+    target_mod_dir.mkdir(parents=True, exist_ok=True)
+
+    ko_files: dict[str, Path] = {}
+    raw_modinfo: dict[str, list[str]] = {}
+    alias_to_norm: dict[str, list[str]] = {}
+
+    for src in ordered_modules:
+        stem = _module_stem(src.name)
+        norm = normalize_mod_name(stem)
+        ko_name = f"{stem}.ko"
+        dst = target_mod_dir / ko_name
+        _decompress_module(src, dst)
+        ko_files[norm] = dst
+        entries = _read_elf64_modinfo(dst.read_bytes())
+        raw_modinfo[norm] = entries
+        for entry in entries:
+            if entry.startswith("alias="):
+                alias_key = entry[6:]
+                if not any(ch in alias_key for ch in "*?["):
+                    alias_to_norm.setdefault(normalize_mod_name(alias_key), []).append(norm)
+
+    # Resolve direct hard + `softdep pre:` dependencies for each staged module.
+    direct_deps: dict[str, list[str]] = {}
+    for norm, entries in raw_modinfo.items():
+        deps: list[str] = []
+        for entry in entries:
+            if entry.startswith("depends="):
+                for tok in entry[8:].split(","):
+                    dep_norm = normalize_mod_name(tok)
+                    if dep_norm and dep_norm in ko_files and dep_norm not in deps:
+                        deps.append(dep_norm)
+            elif entry.startswith("softdep="):
+                for pre_norm in _parse_softdep_pre(entry[8:]):
+                    targets = [pre_norm] if pre_norm in ko_files else alias_to_norm.get(pre_norm, [])
+                    for target in targets:
+                        if target in ko_files and target not in deps:
+                            deps.append(target)
+        direct_deps[norm] = deps
+
+    # Standard `depmod` order: `mod.ko: <deps in reverse load order>` so
+    # BusyBox `modprobe` loads deepest leaf dependencies first.
+    dep_lines: list[str] = []
+    alias_lines: list[str] = []
+    for norm, dst in ko_files.items():
+        closure: list[str] = []
+        seen: set[str] = set()
+
+        def _collect(cur: str) -> None:
+            for dep in direct_deps.get(cur, ()):
+                if dep in seen or dep == norm:
+                    continue
+                seen.add(dep)
+                _collect(dep)
+                closure.append(dep)
+
+        _collect(norm)
+        # `closure` is in DFS post-order (leaves first); reverse so deepest
+        # leaves appear last on the `modules.dep` line (matching `depmod`).
+        dep_names = " ".join(ko_files[d].name for d in reversed(closure))
+        dep_lines.append(f"{dst.name}: {dep_names}" if dep_names else f"{dst.name}:")
+
+        for entry in raw_modinfo[norm]:
+            if entry.startswith("alias="):
+                alias_lines.append(f"alias {entry[6:]} {norm}")
+
+    (target_mod_dir / "modules.dep").write_text(
+        "\n".join(dep_lines) + ("\n" if dep_lines else ""),
+        encoding="utf-8",
+    )
+    (target_mod_dir / "modules.alias").write_text(
+        "\n".join(alias_lines) + ("\n" if alias_lines else ""),
+        encoding="utf-8",
+    )
+    return len(ko_files)
+
+
 def _extract_deb(deb: Path, dest_dir: Path, scratch_dir: Path) -> None:
     """Extract a Debian `.deb` archive via POSIX `ar x` and `tar -xf`."""
     ar_stage = scratch_dir / f"deb_{deb.stem}"
@@ -654,16 +743,14 @@ def _assemble_kernel_and_initramfs(
     modules_dir = mod_version_dirs[0]
 
     ordered_modules = resolve_kernel_modules(modules_dir, ROOT_KERNEL_MODULES)
-    load_list: list[str] = []
-    for mod_src in ordered_modules:
-        ko_name = f"{_module_stem(mod_src.name)}.ko"
-        _decompress_module(mod_src, initramfs_root / "lib" / "modules" / ko_name)
-        load_list.append(ko_name)
-    (initramfs_root / "lib" / "modules" / "load.list").write_text(
-        "\n".join(load_list) + ("\n" if load_list else ""),
-        encoding="utf-8",
+    kver = modules_dir.name
+    mod_count = write_modprobe_index(
+        initramfs_root / "lib" / "modules" / kver, ordered_modules
     )
-    print(f"  -> Resolved {len(load_list)} loadable kernel modules via modules.dep/softdep")
+    print(
+        f"  -> Indexed {mod_count} loadable kernel modules for modprobe/modalias "
+        f"under /lib/modules/{kver}"
+    )
 
     print("==> Assembling initramfs.cpio.gz")
     bb_stage = work_dir / "busybox"
@@ -865,8 +952,10 @@ def _stage_and_format_alpine_image(
         (stage / sub).mkdir(parents=True, exist_ok=True)
     (stage / "tmp").chmod(0o1777)
 
-    for ko in (initramfs_root / "lib" / "modules").glob("*.ko"):
-        shutil.copyfile(ko, stage / "lib" / "modules" / ko.name)
+    src_mods = initramfs_root / "lib" / "modules"
+    dst_mods = stage / "lib" / "modules"
+    if src_mods.is_dir():
+        shutil.copytree(src_mods, dst_mods, dirs_exist_ok=True)
     udhcpc_dst = stage / "etc" / "udhcpc.script"
     shutil.copyfile(initramfs_root / "etc" / "udhcpc.script", udhcpc_dst)
     udhcpc_dst.chmod(0o755)

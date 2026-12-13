@@ -163,6 +163,56 @@ class TestFetchParsers(unittest.TestCase):
                 ],
             )
 
+    def test_write_modprobe_index_emits_modules_dep_and_alias(self) -> None:
+        import struct
+
+        def make_fake_elf_ko(modinfo_entries: list[str]) -> bytes:
+            shstr = b"\x00.shstrtab\x00.modinfo\x00"
+            modinfo = b"\x00".join(s.encode("utf-8") for s in modinfo_entries) + b"\x00"
+            ehdr_sz = 64
+            shdr_sz = 64
+            shstr_off = ehdr_sz
+            modinfo_off = shstr_off + len(shstr)
+            shoff = modinfo_off + len(modinfo)
+            ehdr = bytearray(ehdr_sz)
+            ehdr[0:4] = b"\x7fELF"
+            ehdr[4] = 2  # ELFCLASS64
+            ehdr[5] = 1  # ELFDATA2LSB
+            struct.pack_into("<Q", ehdr, 40, shoff)
+            struct.pack_into("<HHH", ehdr, 58, shdr_sz, 3, 1)
+            sh0 = bytes(shdr_sz)
+            sh1 = struct.pack(
+                "<IIQQQQIIQQ", 1, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0
+            )
+            sh2 = struct.pack(
+                "<IIQQQQIIQQ", 11, 1, 0, 0, modinfo_off, len(modinfo), 0, 0, 1, 0
+            )
+            return bytes(ehdr) + shstr + modinfo + sh0 + sh1 + sh2
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src"
+            dst_dir = Path(td) / "dst"
+            src_dir.mkdir()
+            crc = src_dir / "crc32c_generic.ko"
+            jbd2 = src_dir / "jbd2.ko"
+            ext4 = src_dir / "ext4.ko"
+            crc.write_bytes(make_fake_elf_ko(["alias=crypto-crc32c", "depends="]))
+            jbd2.write_bytes(make_fake_elf_ko(["softdep=pre: crypto-crc32c", "depends="]))
+            ext4.write_bytes(
+                make_fake_elf_ko(
+                    ["alias=fs-ext4", "softdep=pre: crypto-crc32c", "depends=jbd2"]
+                )
+            )
+
+            count = fetch.write_modprobe_index(dst_dir, [crc, jbd2, ext4])
+            self.assertEqual(count, 3)
+            dep_text = (dst_dir / "modules.dep").read_text(encoding="utf-8")
+            alias_text = (dst_dir / "modules.alias").read_text(encoding="utf-8")
+            self.assertIn("ext4.ko: jbd2.ko crc32c_generic.ko", dep_text)
+            self.assertIn("jbd2.ko: crc32c_generic.ko", dep_text)
+            self.assertIn("alias fs-ext4 ext4", alias_text)
+            self.assertIn("alias crypto-crc32c crc32c_generic", alias_text)
+
 
 class TestEnvAndCommandBuilders(unittest.TestCase):
     """Verify OpenSBI resolution and prism-rv / QEMU command assembly."""
