@@ -39,15 +39,6 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
         return Status::Error(ErrorCode::INVALID_ARGUMENT,
                              "sifive_u: --aia is not supported (FU540 uses a 53-source PLIC)");
       }
-      if (!cfg.boot.disk_path.empty()) {
-        return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                             "sifive_u: --disk (VirtIO-blk) is not supported on this board");
-      }
-      if (cfg.platform.net_mode != MachineConfig::NetMode::NONE ||
-          !cfg.platform.hostfwd_rules.empty()) {
-        return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                             "sifive_u: --net user (VirtIO-net) is not supported on this board");
-      }
       if (!cfg.platform.vnc_listen.empty()) {
         return Status::Error(ErrorCode::INVALID_ARGUMENT,
                              "sifive_u: --vnc (VirtIO-GPU/Input) is not supported on this board");

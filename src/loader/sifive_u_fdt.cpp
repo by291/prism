@@ -28,9 +28,6 @@ constexpr uint32_t kIrqMExt = 11U;
 // Standard Devicetree GPIO flag (`GPIO_ACTIVE_LOW = 1`).
 constexpr uint32_t kGpioActiveLow = 1U;
 
-// PRCI clock index for `TLCLK` (peripherals bus clock driving UART & GPIO).
-constexpr uint32_t kPrciClkTlclk = 3U;
-
 // Deterministic phandle assignments across FU540 Devicetree nodes.
 constexpr uint32_t CpuPhandle(uint32_t hart_id) noexcept {
   return 1U + (hart_id * 2U);
@@ -44,6 +41,7 @@ constexpr uint32_t kPrciPhandle = 102U;
 constexpr uint32_t kPlicPhandle = 103U;
 constexpr uint32_t kGpioPhandle = 104U;
 constexpr uint32_t kCCachePhandle = 105U;
+constexpr uint32_t kEthPhyPhandle = 106U;
 
 }  // namespace
 
@@ -74,8 +72,10 @@ Result<std::vector<uint8_t>> BuildSifiveUFdt(const SifiveUFdtConfig& cfg) {
 
   const std::string uart0_node = fmt::format("serial@{:x}", sm::kUart0Base);
   const std::string uart1_node = fmt::format("serial@{:x}", sm::kUart1Base);
+  const std::string gem_node = fmt::format("ethernet@{:x}", sm::kGemBase);
   const std::string uart0_path = fmt::format("/soc/{}", uart0_node);
   const std::string uart1_path = fmt::format("/soc/{}", uart1_node);
+  const std::string gem_path = fmt::format("/soc/{}", gem_node);
 
   FdtBuilder fdt;
   fdt.BeginNode("");
@@ -104,6 +104,7 @@ Result<std::vector<uint8_t>> BuildSifiveUFdt(const SifiveUFdtConfig& cfg) {
   fdt.BeginNode("aliases");
   fdt.PropString("serial0", uart0_path);
   fdt.PropString("serial1", uart1_path);
+  fdt.PropString("ethernet0", gem_path);
   fdt.EndNode();
 
   // GPIO-driven warm reboot (pin 10 active-low, exact QEMU `sifive_u` wiring)
@@ -247,6 +248,22 @@ Result<std::vector<uint8_t>> BuildSifiveUFdt(const SifiveUFdtConfig& cfg) {
     fdt.EndNode();
   }
 
+  // SiFive FU540 Platform DMA engine (`0x0300_0000`, 1 MiB, IRQs 23..30).
+  {
+    fdt.BeginNode(fmt::format("dma@{:x}", sm::kPdmaBase));
+    fdt.PropString("compatible", "sifive,fu540-c000-pdma");
+    const std::array<uint64_t, 2> reg{sm::kPdmaBase, sm::kPdmaSize};
+    fdt.PropU64Array("reg", reg);
+    fdt.PropU32("interrupt-parent", kPlicPhandle);
+    std::array<uint32_t, sm::kPdmaNumChannels * 2U> pdma_irqs{};
+    for (uint32_t i = 0U; i < pdma_irqs.size(); ++i) {
+      pdma_irqs[i] = sm::kPdmaIrqBase + i;
+    }
+    fdt.PropU32Array("interrupts", pdma_irqs);
+    fdt.PropU32("#dma-cells", 1U);
+    fdt.EndNode();
+  }
+
   // Asymmetric 53-source PLIC (`0x0C00_0000`, 64 MiB):
   // Context 0 = Hart 0 (E51) M-mode only; Contexts `2*h-1` & `2*h` = Hart `h` (U54) M & S.
   {
@@ -291,7 +308,7 @@ Result<std::vector<uint8_t>> BuildSifiveUFdt(const SifiveUFdtConfig& cfg) {
   }
 
   // SiFive UART0 (`0x1001_0000`, IRQ 4) and UART1 (`0x1001_1000`, IRQ 5).
-  const std::array<uint32_t, 2> tlclk_spec{kPrciPhandle, kPrciClkTlclk};
+  const std::array<uint32_t, 2> tlclk_spec{kPrciPhandle, sm::kPrciClkTlclk};
   const std::array<std::string_view, 2> uart_compat{"sifive,fu540-c000-uart", "sifive,uart0"};
   {
     fdt.BeginNode(uart0_node);
@@ -311,6 +328,68 @@ Result<std::vector<uint8_t>> BuildSifiveUFdt(const SifiveUFdtConfig& cfg) {
     fdt.PropU32Array("clocks", tlclk_spec);
     fdt.PropU32("interrupt-parent", kPlicPhandle);
     fdt.PropU32("interrupts", sm::kUart1Irq);
+    fdt.EndNode();
+  }
+
+  // SiFive PWM0 (`0x1002_0000`, IRQs 42..45) and PWM1 (`0x1002_1000`, IRQs 46..49).
+  auto emit_pwm = [&](uint64_t base, uint64_t size, uint32_t irq_base) {
+    fdt.BeginNode(fmt::format("pwm@{:x}", base));
+    fdt.PropString("compatible", "sifive,pwm0");
+    const std::array<uint64_t, 2> reg{base, size};
+    fdt.PropU64Array("reg", reg);
+    fdt.PropU32("interrupt-parent", kPlicPhandle);
+    const std::array<uint32_t, 4> irqs{irq_base, irq_base + 1U, irq_base + 2U, irq_base + 3U};
+    fdt.PropU32Array("interrupts", irqs);
+    fdt.PropU32Array("clocks", tlclk_spec);
+    fdt.PropU32("#pwm-cells", 3U);
+    fdt.EndNode();
+  };
+  emit_pwm(sm::kPwm0Base, sm::kPwm0Size, sm::kPwm0IrqBase);
+  emit_pwm(sm::kPwm1Base, sm::kPwm1Size, sm::kPwm1IrqBase);
+
+  // SiFive QSPI0 (`0x1004_0000`, IRQ 51) + 32 MiB IS25WP256 JEDEC SPI NOR Flash.
+  {
+    fdt.BeginNode(fmt::format("spi@{:x}", sm::kQspi0Base));
+    fdt.PropString("compatible", "sifive,spi0");
+    const std::array<uint64_t, 2> reg{sm::kQspi0Base, sm::kQspi0Size};
+    fdt.PropU64Array("reg", reg);
+    fdt.PropU32("interrupt-parent", kPlicPhandle);
+    fdt.PropU32("interrupts", sm::kQspi0Irq);
+    fdt.PropU32Array("clocks", tlclk_spec);
+    fdt.PropU32("#address-cells", 1U);
+    fdt.PropU32("#size-cells", 0U);
+
+    fdt.BeginNode("flash@0");
+    fdt.PropString("compatible", "jedec,spi-nor");
+    fdt.PropU32("reg", 0U);
+    fdt.PropU32("spi-max-frequency", 50'000'000U);
+    fdt.PropEmpty("m25p,fast-read");
+    fdt.EndNode();
+
+    fdt.EndNode();
+  }
+
+  // SiFive QSPI2 (`0x1005_0000`, IRQ 6) + SPI SD card slot (`mmc-spi-slot`).
+  {
+    fdt.BeginNode(fmt::format("spi@{:x}", sm::kQspi2Base));
+    fdt.PropString("compatible", "sifive,spi0");
+    const std::array<uint64_t, 2> reg{sm::kQspi2Base, sm::kQspi2Size};
+    fdt.PropU64Array("reg", reg);
+    fdt.PropU32("interrupt-parent", kPlicPhandle);
+    fdt.PropU32("interrupts", sm::kQspi2Irq);
+    fdt.PropU32Array("clocks", tlclk_spec);
+    fdt.PropU32("#address-cells", 1U);
+    fdt.PropU32("#size-cells", 0U);
+
+    fdt.BeginNode("mmc@0");
+    fdt.PropString("compatible", "mmc-spi-slot");
+    fdt.PropU32("reg", 0U);
+    fdt.PropU32("spi-max-frequency", 20'000'000U);
+    const std::array<uint32_t, 2> voltages{3300U, 3300U};
+    fdt.PropU32Array("voltage-ranges", voltages);
+    fdt.PropEmpty("disable-wp");
+    fdt.EndNode();
+
     fdt.EndNode();
   }
 
@@ -344,6 +423,35 @@ Result<std::vector<uint8_t>> BuildSifiveUFdt(const SifiveUFdtConfig& cfg) {
     const std::array<uint64_t, 2> reg{sm::kOtpBase, sm::kOtpSize};
     fdt.PropU64Array("reg", reg);
     fdt.PropU32("fuse-count", sm::kOtpNumFuses * 4U);
+    fdt.EndNode();
+  }
+
+  // Cadence GEM Gigabit Ethernet (`0x1009_0000` + GEMGXL `0x100A_0000`, IRQ 53).
+  {
+    fdt.BeginNode(gem_node);
+    fdt.PropString("compatible", "sifive,fu540-c000-gem");
+    const std::array<uint64_t, 4> gem_reg{sm::kGemBase, sm::kGemSize, sm::kGemGxlBase,
+                                          sm::kGemGxlSize};
+    fdt.PropU64Array("reg", gem_reg);
+    fdt.PropString("reg-names", "control");
+    fdt.PropString("phy-mode", "gmii");
+    fdt.PropU32("phy-handle", kEthPhyPhandle);
+    fdt.PropU32("interrupt-parent", kPlicPhandle);
+    fdt.PropU32("interrupts", sm::kGemIrq);
+    const std::array<uint32_t, 4> gem_clks{kPrciPhandle, sm::kPrciClkGemgxlPll, kPrciPhandle,
+                                           sm::kPrciClkGemgxlPll};
+    fdt.PropU32Array("clocks", gem_clks);
+    const std::array<std::string_view, 2> clk_names{"pclk", "hclk"};
+    fdt.PropStringList("clock-names", clk_names);
+    fdt.PropBytes("local-mac-address", cfg.eth_mac);
+    fdt.PropU32("#address-cells", 1U);
+    fdt.PropU32("#size-cells", 0U);
+
+    fdt.BeginNode("ethernet-phy@0");
+    fdt.PropU32("reg", 0U);
+    fdt.PropU32("phandle", kEthPhyPhandle);
+    fdt.EndNode();
+
     fdt.EndNode();
   }
 

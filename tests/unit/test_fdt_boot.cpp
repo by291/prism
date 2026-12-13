@@ -979,6 +979,13 @@ TEST(FdtBootTest, SifiveUFdtEmitsFu540HeterogeneousTopology) {
     EXPECT_NE(dts.find("compatible = \"sifive,hifive-unleashed-a00\", \"sifive,fu540-c000\""),
               std::string::npos);
     EXPECT_NE(dts.find("stdout-path = \"/soc/serial@10010000\""), std::string::npos);
+    EXPECT_NE(dts.find("ethernet0 = \"/soc/ethernet@10090000\""), std::string::npos);
+    EXPECT_NE(dts.find("compatible = \"sifive,fu540-c000-gem\""), std::string::npos);
+    EXPECT_NE(dts.find("compatible = \"sifive,spi0\""), std::string::npos);
+    EXPECT_NE(dts.find("compatible = \"jedec,spi-nor\""), std::string::npos);
+    EXPECT_NE(dts.find("compatible = \"mmc-spi-slot\""), std::string::npos);
+    EXPECT_NE(dts.find("compatible = \"sifive,pwm0\""), std::string::npos);
+    EXPECT_NE(dts.find("compatible = \"sifive,fu540-c000-pdma\""), std::string::npos);
     EXPECT_NE(dts.find("console=ttySIF0 earlycon=sbi"), std::string::npos);
     EXPECT_NE(dts.find("linux,initrd-start"), std::string::npos);
     EXPECT_NE(dts.find("linux,initrd-end"), std::string::npos);

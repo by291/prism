@@ -13,12 +13,16 @@
 //   - `/cpus` (`timebase-frequency = 1 MHz`):
 //       * `cpu@0` (E51 M-only monitor, no `mmu-type`, `next-level-cache = <&ccache>`)
 //       * `cpu@1..N-1` (U54 Sv39 application cores, `mmu-type = "riscv,sv39"`)
-//   - `/soc`: `clint@2000000`, `cache-controller@2010000`, `interrupt-controller@c000000`
-//     (53-source asymmetric PLIC), `clock-controller@10000000` (PRCI),
-//     `serial@10010000` / `serial@10011000` (SiFive UART0/1), `gpio@10060000`,
-//     and `otp@10070000`.
+//   - `/soc`: `clint@2000000`, `cache-controller@2010000`, `dma@3000000` (PDMA),
+//     `interrupt-controller@c000000` (53-source asymmetric PLIC),
+//     `clock-controller@10000000` (PRCI), `serial@10010000` / `serial@10011000`
+//     (SiFive UART0/1), `pwm@10020000` / `pwm@10021000`, `spi@10040000`
+//     (QSPI0 + `jedec,spi-nor`), `spi@10050000` (QSPI2 + `mmc-spi-slot`),
+//     `gpio@10060000`, `otp@10070000`, and `ethernet@10090000` (Cadence GEM +
+//     GEMGXL + GMII PHY 0).
 // =============================================================================
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -40,6 +44,7 @@ struct SifiveUFdtConfig {
   IsaConfig u54_isa;
   std::string bootargs;
   std::optional<std::pair<uint64_t, uint64_t>> initrd_range;  // `[start, end)` physical range.
+  std::array<uint8_t, 6> eth_mac = {0x52U, 0x54U, 0x00U, 0x12U, 0x34U, 0x56U};
 };
 
 // Generates a SiFive HiFive Unleashed (`sifive_u`) DTB v17 binary image.

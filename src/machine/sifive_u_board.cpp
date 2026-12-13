@@ -16,6 +16,7 @@
 #include "loader/elf_loader.hpp"
 #include "loader/sifive_u_fdt.hpp"
 #include "machine/host_console.hpp"
+#include "net/user_net_backend.hpp"
 
 namespace prism {
 namespace {
@@ -65,15 +66,23 @@ IsaConfig BuildU54Isa(const IsaConfig& base_isa) {
 }  // namespace
 
 SifiveUBoard::SifiveUBoard(AddressSpace bus, const PlatformBoardConfig& cfg, IsaConfig e51_isa,
-                           IsaConfig u54_isa)
+                           IsaConfig u54_isa, std::unique_ptr<SdSpiCard> sd_card)
     : bus_(std::move(bus)),
       clint_(cfg.num_harts, {}, sifive_u_map::kClintSize),
       plic_(cfg.num_harts, {}, sifive_u_map::kPlicNumSources, sifive_u_map::kPlicBase,
             sifive_u_map::kPlicSize, PlicContextLayout::HART0_M_ONLY),
+      lim_sram_(sifive_u_map::kL2LimSize),
+      pdma_(bus_, plic_, sifive_u_map::kPdmaIrqBase, cfg.on_dma_code_page_write),
       uart0_(plic_, sifive_u_map::kUart0Irq),
       uart1_(plic_, sifive_u_map::kUart1Irq),
+      pwm0_(plic_, sifive_u_map::kPwm0IrqBase),
+      pwm1_(plic_, sifive_u_map::kPwm1IrqBase),
+      sd_card_(std::move(sd_card)),
+      qspi0_(plic_, sifive_u_map::kQspi0Irq, &nor_flash_),
+      qspi2_(plic_, sifive_u_map::kQspi2Irq, sd_card_.get()),
       gpio_(plic_, sifive_u_map::kGpioIrqBase, kFu540GpioPullupMask),
       otp_(SifiveOtp::kDefaultSerial),
+      gem_(bus_, plic_, sifive_u_map::kGemIrq, cfg.net_backend, cfg.on_dma_code_page_write),
       num_harts_(cfg.num_harts),
       e51_isa_(std::move(e51_isa)),
       u54_isa_(std::move(u54_isa)),
@@ -90,8 +99,23 @@ void SifiveUBoard::SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexc
   csrs.SetIrqBits(csr::kIrqSeip, plic_.SeipPending(hart_id));
 }
 
+void SifiveUBoard::BindHostBackends(UserNetBackend* user_net, VncServer* /*vnc_server*/) {
+  if (user_net != nullptr) {
+    user_net->SetRxCallback(
+        [gem = &gem_](std::span<const uint8_t> frame) { gem->ReceiveFrame(frame); });
+  }
+}
+
 void SifiveUBoard::ResetDevices() {
   // Lower peripheral IRQ lines cleanly before resetting the PLIC and CLINT.
+  gem_gxl_.Reset();
+  gem_.Reset();
+  qspi2_.Reset();
+  qspi0_.Reset();
+  pwm1_.Reset();
+  pwm0_.Reset();
+  pdma_.Reset();
+  lim_sram_.Reset();
   uart1_.Reset();
   uart0_.Reset();
   gpio_.Reset();
@@ -144,6 +168,7 @@ Status SifiveUBoard::LoadConfiguredBootImages() {
     fdt_cfg.u54_isa = u54_isa_;
     fdt_cfg.bootargs = effective_cmdline;
     fdt_cfg.initrd_range = initrd_range;
+    fdt_cfg.eth_mac = gem_.Mac();
     return BuildSifiveUFdt(fdt_cfg);
   };
 
@@ -186,11 +211,20 @@ Result<std::unique_ptr<SifiveUBoard>> SifiveUBoard::Create(const PlatformBoardCo
     return bus_res.GetStatus();
   }
 
+  std::unique_ptr<SdSpiCard> sd_card;
+  if (!cfg.disk_path.empty()) {
+    auto sd_res = SdSpiCard::OpenFile(cfg.disk_path);
+    if (!sd_res.IsOk()) {
+      return sd_res.GetStatus();
+    }
+    sd_card = std::move(sd_res).Value();
+  }
+
   IsaConfig e51_isa = BuildE51Isa();
   IsaConfig u54_isa = BuildU54Isa(cfg.isa);
 
-  std::unique_ptr<SifiveUBoard> board(
-      new SifiveUBoard(std::move(bus_res).Value(), cfg, std::move(e51_isa), std::move(u54_isa)));
+  std::unique_ptr<SifiveUBoard> board(new SifiveUBoard(
+      std::move(bus_res).Value(), cfg, std::move(e51_isa), std::move(u54_isa), std::move(sd_card)));
 
   // Wire multi-hart WFI wakeup callbacks on CLINT IPIs and PLIC external IRQs.
   if (cfg.on_irq_wake) {
@@ -224,6 +258,12 @@ Result<std::unique_ptr<SifiveUBoard>> SifiveUBoard::Create(const PlatformBoardCo
   if (const Status st = reg(sm::kCCacheBase, sm::kCCacheSize, &board->ccache_); !st.IsOk()) {
     return st;
   }
+  if (const Status st = reg(sm::kPdmaBase, sm::kPdmaSize, &board->pdma_); !st.IsOk()) {
+    return st;
+  }
+  if (const Status st = reg(sm::kL2LimBase, sm::kL2LimSize, &board->lim_sram_); !st.IsOk()) {
+    return st;
+  }
   if (const Status st = board->plic_.RegisterMmio(board->bus_); !st.IsOk()) {
     return st;
   }
@@ -236,10 +276,28 @@ Result<std::unique_ptr<SifiveUBoard>> SifiveUBoard::Create(const PlatformBoardCo
   if (const Status st = reg(sm::kUart1Base, sm::kUart1Size, &board->uart1_); !st.IsOk()) {
     return st;
   }
+  if (const Status st = reg(sm::kPwm0Base, sm::kPwm0Size, &board->pwm0_); !st.IsOk()) {
+    return st;
+  }
+  if (const Status st = reg(sm::kPwm1Base, sm::kPwm1Size, &board->pwm1_); !st.IsOk()) {
+    return st;
+  }
+  if (const Status st = reg(sm::kQspi0Base, sm::kQspi0Size, &board->qspi0_); !st.IsOk()) {
+    return st;
+  }
+  if (const Status st = reg(sm::kQspi2Base, sm::kQspi2Size, &board->qspi2_); !st.IsOk()) {
+    return st;
+  }
   if (const Status st = reg(sm::kGpioBase, sm::kGpioSize, &board->gpio_); !st.IsOk()) {
     return st;
   }
   if (const Status st = reg(sm::kOtpBase, sm::kOtpSize, &board->otp_); !st.IsOk()) {
+    return st;
+  }
+  if (const Status st = reg(sm::kGemBase, sm::kGemSize, &board->gem_); !st.IsOk()) {
+    return st;
+  }
+  if (const Status st = reg(sm::kGemGxlBase, sm::kGemGxlSize, &board->gem_gxl_); !st.IsOk()) {
     return st;
   }
 

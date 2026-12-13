@@ -2278,14 +2278,20 @@ TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
         gdb_adapter.WriteReg(/*hart_id=*/0U, prism::kGdbRegCsrBase + prism::csr::kSatp, reg_bytes));
   }
 
-  // 3. `ValidateBoardConfig` rejects invalid `sifive_u` hart counts and
-  //    `virt`-only flags (`--aia`, `--drive`, `--net`, `--vnc`, `--share`,
-  //    `--audio`, `--console virtio`, explicit `--virtio-transport`).
+  // 3. `ValidateBoardConfig` accepts `--drive`/`--net` on `sifive_u` (wired to
+  //    QSPI2 SD card and Cadence GEM), while rejecting invalid hart counts and
+  //    `virt`-only flags (`--aia`, `--vnc`, `--share`, `--audio`,
+  //    `--console virtio`, explicit `--virtio-transport`).
   {
     prism::MachineConfig base{};
     base.platform.board_kind = prism::BoardKind::SIFIVE_U;
     base.platform.num_harts = 2U;
     EXPECT_TRUE(prism::ValidateBoardConfig(base).IsOk());
+
+    auto with_disk_and_net = base;
+    with_disk_and_net.boot.disk_path = "disk.img";
+    with_disk_and_net.platform.net_mode = prism::MachineConfig::NetMode::USER;
+    EXPECT_TRUE(prism::ValidateBoardConfig(with_disk_and_net).IsOk());
 
     auto expect_invalid = [](const prism::MachineConfig& bad) {
       const prism::Status st = prism::ValidateBoardConfig(bad);
@@ -2304,14 +2310,6 @@ TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
     auto bad_aia = base;
     bad_aia.platform.aia_mode = prism::AiaMode::APLIC;
     expect_invalid(bad_aia);
-
-    auto bad_disk = base;
-    bad_disk.boot.disk_path = "disk.img";
-    expect_invalid(bad_disk);
-
-    auto bad_net = base;
-    bad_net.platform.net_mode = prism::MachineConfig::NetMode::USER;
-    expect_invalid(bad_net);
 
     auto bad_vnc = base;
     bad_vnc.platform.vnc_listen = "5900";

@@ -12,16 +12,21 @@
 //       * Harts 1..N-1: U54 application cores (`rv64gc*`, `HasSupervisor`,
 //                      `MaxSatpMode = 8` / Sv39 ceiling, `isa_profile = 1`)
 //   - Physical memory map (`prism::sifive_u_map`):
-//       * CLINT:  `0x0200_0000` (64 KiB, 1 MHz timebase)
-//       * CCache: `0x0201_0000` (4 KiB, L2 composable cache controller)
-//       * PLIC:   `0x0C00_0000` (64 MiB, 53 sources, `HART0_M_ONLY` layout)
-//       * PRCI:   `0x1000_0000` (4 KiB, oscillator & PLL clocks)
-//       * UART0:  `0x1001_0000` (4 KiB, PLIC IRQ 4, primary `/dev/ttySIF0`)
-//       * UART1:  `0x1001_1000` (4 KiB, PLIC IRQ 5, secondary `/dev/ttySIF1`)
-//       * GPIO:   `0x1006_0000` (4 KiB, PLIC IRQs 7..22; pin 10 active-low
-//                 warm reset, pin 11 active-low poweroff with external pull-ups)
-//       * OTP:    `0x1007_0000` (4 KiB, board serial eFuse)
-//       * DRAM:   `0x8000_0000` (`ram_mb` MiB)
+//       * CLINT:   `0x0200_0000` (64 KiB, 1 MHz timebase)
+//       * CCache:  `0x0201_0000` (4 KiB, L2 composable cache controller)
+//       * PDMA:    `0x0300_0000` (1 MiB, 4-channel memcpy DMA, IRQs 23..30)
+//       * L2 LIM:  `0x0800_0000` (1.875 MiB lazy-allocated SRAM)
+//       * PLIC:    `0x0C00_0000` (64 MiB, 53 sources, `HART0_M_ONLY` layout)
+//       * PRCI:    `0x1000_0000` (4 KiB, oscillator & PLL clocks)
+//       * UART0/1: `0x1001_0000` / `0x1001_1000` (IRQs 4 & 5, `/dev/ttySIF0..1`)
+//       * PWM0/1:  `0x1002_0000` / `0x1002_1000` (IRQs 42..49)
+//       * QSPI0:   `0x1004_0000` (IRQ 51, 32 MiB IS25WP256 SPI NOR Flash)
+//       * QSPI2:   `0x1005_0000` (IRQ 6, `mmc-spi-slot` SD card for `--drive`)
+//       * GPIO:    `0x1006_0000` (4 KiB, PLIC IRQs 7..22; pin 10 reset, pin 11 poweroff)
+//       * OTP:     `0x1007_0000` (4 KiB, board serial eFuse)
+//       * GEM:     `0x1009_0000` (8 KiB, IRQ 53, Cadence GEM + MDIO PHY)
+//       * GEMGXL:  `0x100A_0000` (4 KiB, TX clock selector)
+//       * DRAM:    `0x8000_0000` (`ram_mb` MiB)
 //   - Firmware boot pins OpenSBI `FwDynamicInfo::boot_hart = 1ULL` so Hart 0
 //     (E51) never enters S-mode, and emits a FU540 DTB via `BuildSifiveUFdt`.
 // =============================================================================
@@ -34,13 +39,20 @@
 #include "core/isa_config.hpp"
 #include "core/sifive_u_map.hpp"
 #include "core/status.hpp"
+#include "devices/cadence_gem.hpp"
 #include "devices/clint.hpp"
 #include "devices/plic.hpp"
+#include "devices/sd_spi_card.hpp"
 #include "devices/sifive_ccache.hpp"
 #include "devices/sifive_gpio.hpp"
+#include "devices/sifive_lim_sram.hpp"
 #include "devices/sifive_otp.hpp"
+#include "devices/sifive_pdma.hpp"
 #include "devices/sifive_prci.hpp"
+#include "devices/sifive_pwm.hpp"
+#include "devices/sifive_qspi.hpp"
 #include "devices/sifive_uart.hpp"
+#include "devices/spi_nor_flash.hpp"
 #include "machine/platform_board.hpp"
 #include "mmu/address_space.hpp"
 
@@ -87,6 +99,7 @@ class SifiveUBoard final : public PlatformBoard {
   const ConsoleDevice* PrimaryConsole() const noexcept override { return &uart0_; }
 
   void SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept override;
+  void BindHostBackends(UserNetBackend* user_net, VncServer* vnc_server) override;
 
   void ResetDevices() override;
   Status ReloadBootImages() override;
@@ -99,24 +112,43 @@ class SifiveUBoard final : public PlatformBoard {
   SifivePrci& Prci() noexcept { return prci_; }
   SifiveOtp& Otp() noexcept { return otp_; }
   SifiveCCache& CCache() noexcept { return ccache_; }
+  SifiveLimSram& LimSram() noexcept { return lim_sram_; }
+  SifivePdma& Pdma() noexcept { return pdma_; }
+  SifivePwm& Pwm0() noexcept { return pwm0_; }
+  SifivePwm& Pwm1() noexcept { return pwm1_; }
+  SifiveQspi& Qspi0() noexcept { return qspi0_; }
+  SifiveQspi& Qspi2() noexcept { return qspi2_; }
+  CadenceGem& Gem() noexcept { return gem_; }
+  SifiveGemGxl& GemGxl() noexcept { return gem_gxl_; }
   Plic& PlicDev() noexcept { return plic_; }
 
  private:
   SifiveUBoard(AddressSpace bus, const PlatformBoardConfig& cfg, IsaConfig e51_isa,
-               IsaConfig u54_isa);
+               IsaConfig u54_isa, std::unique_ptr<SdSpiCard> sd_card);
   Status LoadConfiguredBootImages();
 
   AddressSpace bus_;
   Clint clint_;
-  // Declared BEFORE `uart0_`, `uart1_`, and `gpio_` so every peripheral holds
-  // a valid `PlatformIrqController&` throughout its lifetime.
+  // Declared BEFORE all IRQ-raising and SPI peripherals so every device holds
+  // valid `AddressSpace&`, `PlatformIrqController&`, and `SpiSlave*` references
+  // throughout its full lifetime.
   Plic plic_;
   SifiveCCache ccache_;
+  SifiveLimSram lim_sram_;
+  SifivePdma pdma_;
   SifivePrci prci_;
   SifiveUart uart0_;
   SifiveUart uart1_;
+  SifivePwm pwm0_;
+  SifivePwm pwm1_;
+  SpiNorFlash nor_flash_;
+  std::unique_ptr<SdSpiCard> sd_card_;
+  SifiveQspi qspi0_;
+  SifiveQspi qspi2_;
   SifiveGpio gpio_;
   SifiveOtp otp_;
+  CadenceGem gem_;
+  SifiveGemGxl gem_gxl_;
 
   uint32_t num_harts_ = sifive_u_map::kDefaultHarts;
   IsaConfig e51_isa_;
