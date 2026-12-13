@@ -5,12 +5,22 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "audio/audio_config.hpp"
+#include "audio/host_audio_backend.hpp"
 #include "common/wait_helpers.hpp"
 #include "core/virt_map.hpp"
 #include "devices/audio_backend.hpp"
@@ -18,21 +28,32 @@
 #include "devices/virtio_mmio.hpp"
 #include "devices/virtio_pci.hpp"
 #include "devices/virtio_snd.hpp"
+#include "io/io_event_loop.hpp"
 #include "mmu/address_space.hpp"
 
 namespace {
 
 using prism::AddressSpace;
+using prism::AudioBackendKind;
+using prism::AudioBackendKindName;
+using prism::AudioConfig;
 using prism::AudioControlCompleteCallback;
 using prism::AudioPcmCompleteCallback;
 using prism::AudioSampleFormat;
 using prism::AudioSink;
 using prism::AudioStreamParams;
+using prism::HostAudioBackend;
+using prism::IoEventLoop;
+using prism::ParseAudioOption;
 using prism::Plic;
 using prism::VirtioMmioDevice;
 using prism::VirtioPciDevice;
 using prism::VirtioSndBackend;
 using prism::VirtqDesc;
+
+uint16_t ReadLe16(const uint8_t* p) noexcept {
+  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8U);
+}
 
 uint32_t ReadLe32(const uint8_t* p) noexcept {
   return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
@@ -411,6 +432,443 @@ TEST(VirtioSndTest, ConfigQueriesLifecycleAsyncTxDrainRxNotSuppAndReset) {
   EXPECT_EQ(sink.reset_calls, 0);
   dev.Reset();
   EXPECT_EQ(sink.reset_calls, 1);
+}
+
+// -----------------------------------------------------------------------------
+// AudioConfig Parsing Tests
+// -----------------------------------------------------------------------------
+
+TEST(AudioConfigTest, ParsesValidOptionsAndRejectsInvalidSpecs) {
+  {
+    const auto res = ParseAudioOption("none");
+    ASSERT_TRUE(res.IsOk());
+    EXPECT_EQ(res.Value().kind, AudioBackendKind::NONE);
+    EXPECT_TRUE(res.Value().wav_path.empty());
+    EXPECT_STREQ(AudioBackendKindName(res.Value().kind), "none");
+  }
+  {
+    const auto res = ParseAudioOption("auto");
+    ASSERT_TRUE(res.IsOk());
+    EXPECT_EQ(res.Value().kind, AudioBackendKind::AUTO);
+    EXPECT_STREQ(AudioBackendKindName(res.Value().kind), "auto");
+  }
+  {
+    const auto res = ParseAudioOption("coreaudio");
+    ASSERT_TRUE(res.IsOk());
+    EXPECT_EQ(res.Value().kind, AudioBackendKind::COREAUDIO);
+    EXPECT_STREQ(AudioBackendKindName(res.Value().kind), "coreaudio");
+  }
+  {
+    const auto res = ParseAudioOption("null");
+    ASSERT_TRUE(res.IsOk());
+    EXPECT_EQ(res.Value().kind, AudioBackendKind::NULL_SINK);
+    EXPECT_STREQ(AudioBackendKindName(res.Value().kind), "null");
+  }
+  {
+    const auto res = ParseAudioOption("wav:/tmp/prism_capture.wav");
+    ASSERT_TRUE(res.IsOk());
+    EXPECT_EQ(res.Value().kind, AudioBackendKind::WAV);
+    EXPECT_EQ(res.Value().wav_path, "/tmp/prism_capture.wav");
+    EXPECT_STREQ(AudioBackendKindName(res.Value().kind), "wav");
+  }
+
+  EXPECT_FALSE(ParseAudioOption("").IsOk());
+  EXPECT_FALSE(ParseAudioOption("alsa").IsOk());
+  EXPECT_FALSE(ParseAudioOption("wav:").IsOk());
+  EXPECT_FALSE(ParseAudioOption("coreaudio:0").IsOk());
+
+  // `HostAudioBackend::Create` rejects `NONE` and unopenable WAV paths.
+  AudioConfig none_cfg;
+  none_cfg.kind = AudioBackendKind::NONE;
+  EXPECT_FALSE(HostAudioBackend::Create(none_cfg).IsOk());
+
+  AudioConfig bad_wav;
+  bad_wav.kind = AudioBackendKind::WAV;
+  bad_wav.wav_path = "/nonexistent_prism_audio_dir_42/out.wav";
+  EXPECT_FALSE(HostAudioBackend::Create(bad_wav).IsOk());
+}
+
+// -----------------------------------------------------------------------------
+// HostAudioBackend Tests (`null`, `wav:<path>`, and Concurrency Stress)
+// -----------------------------------------------------------------------------
+
+namespace {
+
+struct RecordedEvent {
+  bool is_ctrl = false;
+  uint64_t token = 0ULL;
+  bool ok = false;
+  uint32_t latency = 0U;
+};
+
+class SyncEventRecorder {
+ public:
+  void OnCtrl(uint64_t token, bool ok) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      events_.push_back(RecordedEvent{.is_ctrl = true, .token = token, .ok = ok, .latency = 0U});
+    }
+    cv_.notify_all();
+  }
+
+  void OnPcm(uint64_t token, bool ok, uint32_t latency) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      events_.push_back(
+          RecordedEvent{.is_ctrl = false, .token = token, .ok = ok, .latency = latency});
+    }
+    cv_.notify_all();
+  }
+
+  bool WaitForCtrl(uint64_t token, std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+    std::unique_lock<std::mutex> lock(mu_);
+    return cv_.wait_for(lock, timeout, [&] {
+      for (const auto& ev : events_) {
+        if (ev.is_ctrl && ev.token == token) {
+          return true;
+        }
+      }
+      return false;
+    });
+  }
+
+  bool WaitForPcmCount(size_t count, std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+    std::unique_lock<std::mutex> lock(mu_);
+    return cv_.wait_for(lock, timeout, [&] { return CountPcmLocked() >= count; });
+  }
+
+  size_t PcmCount() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return CountPcmLocked();
+  }
+
+  std::vector<RecordedEvent> Snapshot() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return events_;
+  }
+
+  void Clear() {
+    std::lock_guard<std::mutex> lock(mu_);
+    events_.clear();
+  }
+
+ private:
+  size_t CountPcmLocked() const {
+    size_t n = 0U;
+    for (const auto& ev : events_) {
+      if (!ev.is_ctrl) {
+        ++n;
+      }
+    }
+    return n;
+  }
+
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::vector<RecordedEvent> events_;
+};
+
+}  // namespace
+
+TEST(HostAudioBackendTest, NullSinkRealTimePacingAndStopDrainOrdering) {
+  auto loop_res = IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk());
+  auto loop = std::move(loop_res.Value());
+
+  AudioConfig cfg;
+  cfg.kind = AudioBackendKind::NULL_SINK;
+  auto backend_res = HostAudioBackend::Create(cfg);
+  ASSERT_TRUE(backend_res.IsOk());
+  auto backend = std::move(backend_res.Value());
+
+  SyncEventRecorder rec;
+  backend->SetControlCompleteCallback([&](uint64_t tok, bool ok) { rec.OnCtrl(tok, ok); });
+  backend->SetPcmCompleteCallback(
+      [&](uint64_t tok, bool ok, uint32_t lat) { rec.OnPcm(tok, ok, lat); });
+
+  backend->AttachToEventLoop(*loop);
+  ASSERT_TRUE(loop->Start().IsOk());
+
+  // 48 kHz stereo S16_LE => 192,000 bytes/sec => 1920 bytes = 10 ms period.
+  AudioStreamParams params{
+      .sample_rate = 48000U,
+      .channels = 2U,
+      .format = AudioSampleFormat::S16_LE,
+      .buffer_bytes = 7680U,
+      .period_bytes = 1920U,
+  };
+
+  backend->Prepare(0U, 100U, params);
+  ASSERT_TRUE(rec.WaitForCtrl(100U));
+
+  // Pre-fill 2 periods while PREPARED: neither must complete until Start.
+  backend->SubmitPcm(0U, 1001U, std::vector<uint8_t>(1920U, 0x11U));
+  backend->SubmitPcm(0U, 1002U, std::vector<uint8_t>(1920U, 0x22U));
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  EXPECT_EQ(rec.PcmCount(), 0U);
+
+  const auto start_t = std::chrono::steady_clock::now();
+  backend->Start(0U, 101U);
+  ASSERT_TRUE(rec.WaitForCtrl(101U));
+  EXPECT_TRUE(backend->HasActiveStream());
+
+  ASSERT_TRUE(rec.WaitForPcmCount(2U));
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start_t)
+                              .count();
+  // Two 10 ms periods paced monotonically should take ~20 ms (allow modest scheduling jitter).
+  EXPECT_GE(elapsed_ms, 12);
+
+  // Queue two long 100 ms periods and immediately Stop: both PCM tokens MUST
+  // drain strictly BEFORE Stop's control completion arrives.
+  rec.Clear();
+  backend->SubmitPcm(0U, 2001U, std::vector<uint8_t>(19200U, 0x33U));
+  backend->SubmitPcm(0U, 2002U, std::vector<uint8_t>(19200U, 0x44U));
+  backend->Stop(0U, 102U);
+  ASSERT_TRUE(rec.WaitForCtrl(102U));
+
+  const auto events = rec.Snapshot();
+  ASSERT_EQ(events.size(), 3U);
+  EXPECT_FALSE(events[0].is_ctrl);
+  EXPECT_EQ(events[0].token, 2001U);
+  EXPECT_TRUE(events[0].ok);
+  EXPECT_FALSE(events[1].is_ctrl);
+  EXPECT_EQ(events[1].token, 2002U);
+  EXPECT_TRUE(events[1].ok);
+  EXPECT_TRUE(events[2].is_ctrl);
+  EXPECT_EQ(events[2].token, 102U);
+  EXPECT_TRUE(events[2].ok);
+
+  backend->Release(0U, 103U);
+  ASSERT_TRUE(rec.WaitForCtrl(103U));
+  EXPECT_TRUE(
+      prism::test::WaitUntil([&] { return !backend->HasActiveStream(); }, std::chrono::seconds(1)));
+
+  backend->DetachFromEventLoop();
+  loop->Stop();
+}
+
+TEST(HostAudioBackendTest, WavSinkCapturesValidRiffAndRewritesOnFormatChange) {
+  const auto uniq = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto wav_path = std::filesystem::temp_directory_path() /
+                        ("prism_audio_test_" + std::to_string(uniq) + ".wav");
+
+  auto read_file_bytes = [&]() -> std::vector<uint8_t> {
+    std::ifstream in(wav_path, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+  };
+
+  auto loop_res = IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk());
+  auto loop = std::move(loop_res.Value());
+
+  AudioConfig cfg;
+  cfg.kind = AudioBackendKind::WAV;
+  cfg.wav_path = wav_path.string();
+  auto backend_res = HostAudioBackend::Create(cfg);
+  ASSERT_TRUE(backend_res.IsOk());
+  auto backend = std::move(backend_res.Value());
+
+  SyncEventRecorder rec;
+  backend->SetControlCompleteCallback([&](uint64_t tok, bool ok) { rec.OnCtrl(tok, ok); });
+  backend->SetPcmCompleteCallback(
+      [&](uint64_t tok, bool ok, uint32_t lat) { rec.OnPcm(tok, ok, lat); });
+
+  backend->AttachToEventLoop(*loop);
+  ASSERT_TRUE(loop->Start().IsOk());
+
+  // 1. Capture two 5 ms S16_LE periods at 48 kHz stereo (960 bytes each).
+  AudioStreamParams s16_params{
+      .sample_rate = 48000U,
+      .channels = 2U,
+      .format = AudioSampleFormat::S16_LE,
+      .buffer_bytes = 3840U,
+      .period_bytes = 960U,
+  };
+
+  std::vector<uint8_t> p0(960U, 0x5AU);
+  std::vector<uint8_t> p1(960U, 0xA5U);
+
+  backend->Prepare(0U, 1U, s16_params);
+  ASSERT_TRUE(rec.WaitForCtrl(1U));
+  backend->SubmitPcm(0U, 10U, p0);
+  backend->SubmitPcm(0U, 11U, p1);
+  backend->Start(0U, 2U);
+  ASSERT_TRUE(rec.WaitForCtrl(2U));
+  ASSERT_TRUE(rec.WaitForPcmCount(2U));
+  backend->Stop(0U, 3U);
+  ASSERT_TRUE(rec.WaitForCtrl(3U));
+
+  {
+    const auto raw = read_file_bytes();
+    ASSERT_EQ(raw.size(), 44U + 1920U);
+    EXPECT_EQ(std::memcmp(raw.data() + 0U, "RIFF", 4U), 0);
+    EXPECT_EQ(ReadLe32(raw.data() + 4U), 36U + 1920U);
+    EXPECT_EQ(std::memcmp(raw.data() + 8U, "WAVE", 4U), 0);
+    EXPECT_EQ(std::memcmp(raw.data() + 12U, "fmt ", 4U), 0);
+    EXPECT_EQ(ReadLe32(raw.data() + 16U), 16U);
+    EXPECT_EQ(ReadLe16(raw.data() + 20U), 1U);  // WAVE_FORMAT_PCM
+    EXPECT_EQ(ReadLe16(raw.data() + 22U), 2U);
+    EXPECT_EQ(ReadLe32(raw.data() + 24U), 48000U);
+    EXPECT_EQ(ReadLe32(raw.data() + 28U), 192000U);
+    EXPECT_EQ(ReadLe16(raw.data() + 32U), 4U);
+    EXPECT_EQ(ReadLe16(raw.data() + 34U), 16U);
+    EXPECT_EQ(std::memcmp(raw.data() + 36U, "data", 4U), 0);
+    EXPECT_EQ(ReadLe32(raw.data() + 40U), 1920U);
+    EXPECT_EQ(std::memcmp(raw.data() + 44U, p0.data(), p0.size()), 0);
+    EXPECT_EQ(std::memcmp(raw.data() + 44U + p0.size(), p1.data(), p1.size()), 0);
+  }
+
+  // 2. Re-prepare with FLOAT_LE at 44.1 kHz stereo and verify clean header rewrite.
+  rec.Clear();
+  AudioStreamParams flt_params{
+      .sample_rate = 44100U,
+      .channels = 2U,
+      .format = AudioSampleFormat::FLOAT_LE,
+      .buffer_bytes = 3528U,
+      .period_bytes = 1764U,  // ~5 ms
+  };
+  // 220 frames * 8 bytes/frame = 1760 bytes.
+  std::vector<uint8_t> pf(1760U, 0x3CU);
+
+  backend->Prepare(0U, 4U, flt_params);
+  ASSERT_TRUE(rec.WaitForCtrl(4U));
+  backend->SubmitPcm(0U, 20U, pf);
+  backend->Start(0U, 5U);
+  ASSERT_TRUE(rec.WaitForCtrl(5U));
+  ASSERT_TRUE(rec.WaitForPcmCount(1U));
+  backend->Stop(0U, 6U);
+  ASSERT_TRUE(rec.WaitForCtrl(6U));
+
+  {
+    const auto raw = read_file_bytes();
+    ASSERT_EQ(raw.size(), 44U + 1760U);
+    EXPECT_EQ(ReadLe16(raw.data() + 20U), 3U);  // WAVE_FORMAT_IEEE_FLOAT
+    EXPECT_EQ(ReadLe16(raw.data() + 22U), 2U);
+    EXPECT_EQ(ReadLe32(raw.data() + 24U), 44100U);
+    EXPECT_EQ(ReadLe32(raw.data() + 28U), 44100U * 8U);
+    EXPECT_EQ(ReadLe16(raw.data() + 32U), 8U);
+    EXPECT_EQ(ReadLe16(raw.data() + 34U), 32U);
+    EXPECT_EQ(ReadLe32(raw.data() + 40U), 1760U);
+    EXPECT_EQ(std::memcmp(raw.data() + 44U, pf.data(), pf.size()), 0);
+  }
+
+  backend->DetachFromEventLoop();
+  loop->Stop();
+  std::error_code ec;
+  std::filesystem::remove(wav_path, ec);
+}
+
+TEST(HostAudioBackendTest, ConcurrentSubmitStopResetAndDetachStress) {
+  auto loop_res = IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk());
+  auto loop = std::move(loop_res.Value());
+
+  AudioConfig cfg;
+  cfg.kind = AudioBackendKind::NULL_SINK;
+  auto backend_res = HostAudioBackend::Create(cfg);
+  ASSERT_TRUE(backend_res.IsOk());
+  auto backend = std::move(backend_res.Value());
+
+  SyncEventRecorder rec;
+  backend->SetControlCompleteCallback([&](uint64_t tok, bool ok) { rec.OnCtrl(tok, ok); });
+  backend->SetPcmCompleteCallback(
+      [&](uint64_t tok, bool ok, uint32_t lat) { rec.OnPcm(tok, ok, lat); });
+
+  backend->AttachToEventLoop(*loop);
+  ASSERT_TRUE(loop->Start().IsOk());
+
+  AudioStreamParams params{
+      .sample_rate = 48000U,
+      .channels = 2U,
+      .format = AudioSampleFormat::S16_LE,
+      .buffer_bytes = 3840U,
+      .period_bytes = 384U,  // 2 ms
+  };
+
+  // Hammer concurrent SubmitPcm + Stop + Reset across two threads to exercise
+  // token invalidation, timer cancellation, and `RunOnLoopSync` barriers.
+  std::atomic<bool> stop_worker{false};
+  std::thread submitter([&]() {
+    uint64_t tok = 1ULL;
+    while (!stop_worker.load(std::memory_order_acquire)) {
+      backend->Prepare(0U, tok++, params);
+      backend->Start(0U, tok++);
+      for (int i = 0; i < 4; ++i) {
+        backend->SubmitPcm(0U, tok++, std::vector<uint8_t>(384U, 0x7FU));
+      }
+      backend->Stop(0U, tok++);
+    }
+  });
+
+  for (int i = 0; i < 6; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    backend->Reset();
+  }
+
+  stop_worker.store(true, std::memory_order_release);
+  submitter.join();
+
+  // Final Reset preserves event-loop attachment: a fresh stream must play cleanly.
+  backend->Reset();
+  rec.Clear();
+  backend->Prepare(0U, 9001U, params);
+  ASSERT_TRUE(rec.WaitForCtrl(9001U));
+  backend->SubmitPcm(0U, 9002U, std::vector<uint8_t>(384U, 0x2AU));
+  backend->Start(0U, 9003U);
+  ASSERT_TRUE(rec.WaitForCtrl(9003U));
+  ASSERT_TRUE(rec.WaitForPcmCount(1U));
+  backend->Stop(0U, 9004U);
+  ASSERT_TRUE(rec.WaitForCtrl(9004U));
+
+  backend->DetachFromEventLoop();
+  loop->Stop();
+}
+
+TEST(HostAudioBackendTest, AutoModePreparesStartsAndStopsCleanly) {
+  auto loop_res = IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk());
+  auto loop = std::move(loop_res.Value());
+
+  AudioConfig cfg;
+  cfg.kind = AudioBackendKind::AUTO;
+  auto backend_res = HostAudioBackend::Create(cfg);
+  ASSERT_TRUE(backend_res.IsOk());
+  auto backend = std::move(backend_res.Value());
+
+  SyncEventRecorder rec;
+  backend->SetControlCompleteCallback([&](uint64_t tok, bool ok) { rec.OnCtrl(tok, ok); });
+  backend->SetPcmCompleteCallback(
+      [&](uint64_t tok, bool ok, uint32_t lat) { rec.OnPcm(tok, ok, lat); });
+
+  backend->AttachToEventLoop(*loop);
+  ASSERT_TRUE(loop->Start().IsOk());
+
+  AudioStreamParams params{
+      .sample_rate = 48000U,
+      .channels = 2U,
+      .format = AudioSampleFormat::S16_LE,
+      .buffer_bytes = 15360U,
+      .period_bytes = 3840U,  // 20 ms silence
+  };
+
+  backend->Prepare(0U, 501U, params);
+  ASSERT_TRUE(rec.WaitForCtrl(501U));
+
+  // Submit 20 ms of silence so macOS AudioQueue / fallback null executes end-to-end.
+  backend->SubmitPcm(0U, 601U, std::vector<uint8_t>(3840U, 0U));
+  backend->Start(0U, 502U);
+  ASSERT_TRUE(rec.WaitForCtrl(502U));
+  ASSERT_TRUE(rec.WaitForPcmCount(1U, std::chrono::seconds(3)));
+
+  backend->Stop(0U, 503U);
+  ASSERT_TRUE(rec.WaitForCtrl(503U));
+  backend->Release(0U, 504U);
+  ASSERT_TRUE(rec.WaitForCtrl(504U));
+
+  backend->DetachFromEventLoop();
+  loop->Stop();
 }
 
 }  // namespace

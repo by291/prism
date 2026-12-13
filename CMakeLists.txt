@@ -405,6 +405,26 @@ target_link_libraries(prism_net
     prism_warnings
 )
 
+# Zero-external-dependency host audio backend (macOS CoreAudio, paced null, WAV capture).
+add_library(prism_audio STATIC
+  src/audio/audio_config.cpp
+  src/audio/host_audio_backend.cpp
+)
+set(PRISM_AUDIO_EXTRA_LIBS)
+if(APPLE)
+  find_library(PRISM_AUDIOTOOLBOX_FRAMEWORK AudioToolbox REQUIRED)
+  list(APPEND PRISM_AUDIO_EXTRA_LIBS ${PRISM_AUDIOTOOLBOX_FRAMEWORK})
+endif()
+target_link_libraries(prism_audio
+  PUBLIC
+    prism_core
+    prism_devices
+    prism_io
+  PRIVATE
+    prism_warnings
+    ${PRISM_AUDIO_EXTRA_LIBS}
+)
+
 # Zero-external-dependency RFB 3.8 (VNC) display server running on `IoEventLoop`.
 add_library(prism_display STATIC
   src/display/vnc_auth.cpp
@@ -434,6 +454,7 @@ add_library(prism_machine STATIC
 )
 target_link_libraries(prism_machine
   PUBLIC
+    prism_audio
     prism_core
     prism_display
     prism_fs
@@ -543,9 +564,9 @@ prism_add_unit_test_target(prism_jit_tests
     asmjit::asmjit
 )
 
-# Layer 2/3 peripheral, display/VNC, VirtIO-FS, and networking tests (`prism_net` and
-# `prism_display` transitively expose `prism_core`, `prism_devices`, `prism_fs`, `prism_mmu`,
-# and `prism_io`).
+# Layer 2/3 peripheral, audio, display/VNC, VirtIO-FS, and networking tests (`prism_audio`,
+# `prism_net`, and `prism_display` transitively expose `prism_core`, `prism_devices`,
+# `prism_fs`, `prism_mmu`, and `prism_io`).
 prism_add_unit_test_target(prism_devices_fs_net_tests
   NO_STRICT_ALIASING
   SOURCES
@@ -556,6 +577,7 @@ prism_add_unit_test_target(prism_devices_fs_net_tests
     tests/unit/test_virtio_fs.cpp
     tests/unit/test_net.cpp
   LIBS
+    prism_audio
     prism_display
     prism_net
 )

@@ -34,11 +34,13 @@ ALLOWED_EDGES: dict[str, set[str]] = {
     "frontend": {"core", "ir", "mmu"},
     "jit": {"core", "ir", "mmu"},
     "devices": {"core", "fs", "mmu", "pci"},
-    # Layer 3: Host networking and display backends bridging `devices` and `io`.
+    # Layer 3: Host networking, display, and audio backends bridging `devices` and `io`.
+    "audio": {"core", "devices", "io"},
     "net": {"core", "devices", "io"},
     "display": {"core", "devices", "io"},
     # Layer 4: Full virtual machine composition and hart orchestration.
     "machine": {
+        "audio",
         "core",
         "debug",
         "devices",
@@ -54,14 +56,14 @@ ALLOWED_EDGES: dict[str, set[str]] = {
         "pci",
     },
     # Layer 5: CLI entrypoint (`src/main.cpp`).
-    ".": {"core", "display", "fs", "machine", "net"},
+    ".": {"audio", "core", "display", "fs", "machine", "net"},
 }
 
 # External C/logging headers forbidden in any `.hpp` under `src/`.
 FORBIDDEN_PUBLIC_HEADERS = frozenset(
     {"uv.h", "libslirp.h", "slirp/libslirp.h", "glib.h", "libfdt.h"}
 )
-FORBIDDEN_PUBLIC_PREFIXES = ("spdlog/",)
+FORBIDDEN_PUBLIC_PREFIXES = ("spdlog/", "AudioToolbox/")
 
 # Only these internal JIT headers (plus `.cpp` files in `src/jit/`) may pull in
 # `asmjit/`; all public JIT headers and non-JIT modules stay asmjit-free.
