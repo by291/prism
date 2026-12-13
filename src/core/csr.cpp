@@ -567,9 +567,15 @@ struct CsrStaticTable {
 
   static uint8_t WriteSatp(CsrBank& bank, CpuState&, uint16_t, uint64_t val) noexcept {
     const uint64_t mode = val >> csr::kSatpModeShift;
-    // RISC-V Privileged Spec §4.1.11: unsupported `satp.MODE` writes are ignored cleanly.
-    if (mode == csr::kSatpModeBare || mode == csr::kSatpModeSv39 || mode == csr::kSatpModeSv48 ||
-        mode == csr::kSatpModeSv57) {
+    const uint64_t max_mode = static_cast<uint64_t>(bank.isa_.MaxSatpMode());
+    // RISC-V Privileged Spec §4.1.11: unsupported `satp.MODE` writes (including
+    // modes above the hart's architectural paging ceiling, e.g. Sv48/Sv57 on an
+    // Sv39-only U54 core) are ignored cleanly.
+    const bool valid_mode =
+        (mode == csr::kSatpModeBare) ||
+        ((mode == csr::kSatpModeSv39 || mode == csr::kSatpModeSv48 || mode == csr::kSatpModeSv57) &&
+         mode <= max_mode);
+    if (valid_mode) {
       bank.satp_ = val;
     }
     return csr_change::kNone;

@@ -38,18 +38,18 @@
 
 #include "core/aia_interface.hpp"
 #include "core/mmio_device.hpp"
-#include "core/virt_map.hpp"
+#include "core/platform_config.hpp"
 
 namespace prism {
 
 // Multi-hart M/S-mode RISC-V AIA IMSIC interrupt files.
 class Imsic final {
  public:
-  static constexpr uint64_t kMBaseAddr = virt_map::kImsicMBase;
-  static constexpr uint64_t kSBaseAddr = virt_map::kImsicSBase;
-  static constexpr uint64_t kHartStride = virt_map::kImsicHartStride;
-  static constexpr uint32_t kNumIds = virt_map::kImsicNumIds;
-  static constexpr uint32_t kMaxHarts = virt_map::kMaxHarts;
+  static constexpr uint64_t kMBaseAddr = 0x2400'0000ULL;
+  static constexpr uint64_t kSBaseAddr = 0x2800'0000ULL;
+  static constexpr uint64_t kHartStride = 0x1000ULL;
+  static constexpr uint32_t kNumIds = 255U;
+  static constexpr uint32_t kMaxHarts = prism::kMaxHarts;
   static constexpr uint32_t kNumWords = 4U;  // 4 * 64 = 256 bits (`0..255`).
 
   static constexpr uint64_t kRegSetEipNumLe = 0x00ULL;
@@ -63,12 +63,15 @@ class Imsic final {
   static constexpr uint32_t kSelEieBase = 0xC0U;
   static constexpr uint32_t kSelEieEnd = 0xFEU;
 
-  explicit Imsic(uint32_t num_harts = 1U, std::function<void()> on_irq_wake = {});
+  explicit Imsic(uint32_t num_harts = 1U, std::function<void()> on_irq_wake = {},
+                 uint64_t m_base_addr = kMBaseAddr, uint64_t s_base_addr = kSBaseAddr);
 
   Imsic(const Imsic&) = delete;
   Imsic& operator=(const Imsic&) = delete;
 
   uint32_t NumHarts() const noexcept { return num_harts_; }
+  uint64_t MBaseAddr() const noexcept { return m_base_addr_; }
+  uint64_t SBaseAddr() const noexcept { return s_base_addr_; }
   uint64_t ApertureSize() const noexcept { return static_cast<uint64_t>(num_harts_) * kHartStride; }
 
   // Static MMIO views registered into `AddressSpace` at `kMBaseAddr` & `kSBaseAddr`.
@@ -153,6 +156,8 @@ class Imsic final {
   void NotifyWake();
 
   uint32_t num_harts_ = 1U;
+  uint64_t m_base_addr_ = kMBaseAddr;
+  uint64_t s_base_addr_ = kSBaseAddr;
   mutable std::mutex wake_mu_;
   std::function<void()> on_irq_wake_;
 

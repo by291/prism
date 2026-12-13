@@ -36,31 +36,33 @@
 #include <mutex>
 
 #include "core/mmio_device.hpp"
-#include "core/virt_map.hpp"
+#include "core/platform_config.hpp"
 
 namespace prism {
 
 // QEMU `virt` multi-hart Core Local Interruptor driving `MSIP` and `MTIP`.
 class Clint final : public Device {
  public:
-  static constexpr uint64_t kBaseAddr = virt_map::kClintBase;
-  static constexpr uint64_t kSize = virt_map::kClintSize;
-  static constexpr uint32_t kMaxHarts = virt_map::kMaxHarts;
+  static constexpr uint64_t kBaseAddr = 0x0200'0000ULL;
+  static constexpr uint64_t kSize = 0x10000ULL;
+  static constexpr uint32_t kMaxHarts = prism::kMaxHarts;
+  static constexpr uint64_t kDefaultTimebaseHz = 10'000'000ULL;
 
   static constexpr uint64_t kMsipOffset = 0x0000ULL;
   static constexpr uint64_t kMtimecmpOffset = 0x4000ULL;
   static constexpr uint64_t kMtimeOffset = 0xBFF8ULL;
 
-  explicit Clint(uint32_t num_harts = 1U, std::function<void(uint32_t hart_id)> on_ipi_wake = {});
+  explicit Clint(uint32_t num_harts = 1U, std::function<void(uint32_t hart_id)> on_ipi_wake = {},
+                 uint64_t size = kSize);
 
   // Installs or replaces the callback invoked when `msip[h]` is asserted (`1`).
   void SetIpiWakeCallback(std::function<void(uint32_t hart_id)> cb);
 
   // Switches `mtime` from instruction-driven ticks to a host monotonic wall
-  // clock running at `freq_hz` (matching DTB `timebase-frequency = 10 MHz` so
-  // Linux `HZ`, `udelay`, and RCU grace periods see accurate wall time).
+  // clock running at `freq_hz` (matching the board's DTB `timebase-frequency`
+  // so Linux `HZ`, `udelay`, and RCU grace periods see accurate wall time).
   // Must be called during machine setup before worker threads start.
-  void EnableWallClock(uint64_t freq_hz = virt_map::kTimebaseHz) noexcept;
+  void EnableWallClock(uint64_t freq_hz = kDefaultTimebaseHz) noexcept;
   bool WallClockEnabled() const noexcept {
     return wall_clock_enabled_.load(std::memory_order_acquire);
   }
@@ -98,6 +100,7 @@ class Clint final : public Device {
 
  private:
   uint32_t num_harts_ = 1U;
+  uint64_t size_ = kSize;
   mutable std::mutex mu_;
   std::function<void(uint32_t hart_id)> on_ipi_wake_;
   std::array<std::atomic<uint32_t>, kMaxHarts> msip_{};

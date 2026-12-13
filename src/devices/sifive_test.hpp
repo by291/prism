@@ -22,19 +22,18 @@
 #include <functional>
 
 #include "core/mmio_device.hpp"
-#include "core/virt_map.hpp"
 
 namespace prism {
 
-// QEMU `virt`-compatible SiFive Test Finisher (`0x0010_0000`, 4 KiB).
+// SiFive Test Finisher (`sifive,test1`, default `0x0010_0000`, 4 KiB).
 class SifiveTest final : public Device {
  public:
-  static constexpr uint64_t kBaseAddr = virt_map::kSifiveTestBase;
-  static constexpr uint64_t kSize = virt_map::kSifiveTestSize;
+  static constexpr uint64_t kBaseAddr = 0x0010'0000ULL;
+  static constexpr uint64_t kSize = 0x1000ULL;
 
-  static constexpr uint32_t kFinisherFail = virt_map::kSifiveFinisherFail;
-  static constexpr uint32_t kFinisherPass = virt_map::kSifiveFinisherPass;
-  static constexpr uint32_t kFinisherReset = virt_map::kSifiveFinisherReset;
+  static constexpr uint32_t kFinisherFail = 0x3333U;
+  static constexpr uint32_t kFinisherPass = 0x5555U;
+  static constexpr uint32_t kFinisherReset = 0x7777U;
 
   using PoweroffCallback = std::function<void(int exit_code)>;
   using ResetCallback = std::function<void()>;

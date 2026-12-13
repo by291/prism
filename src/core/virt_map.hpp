@@ -19,10 +19,15 @@
 
 #include <cstdint>
 
+#include "core/platform_config.hpp"
+
 namespace prism::virt_map {
 
-// Maximum supported SMP harts on the QEMU `virt` board.
-inline constexpr uint32_t kMaxHarts = 8U;
+// Re-export global platform limit and mode enums under `virt_map` for existing
+// `virt`-specific board, loader, and test callers.
+using ::prism::AiaMode;
+using ::prism::kMaxHarts;
+using ::prism::VirtioTransportMode;
 
 // Main DRAM physical base address (`0x8000_0000`, matching OpenSBI & QEMU `virt`).
 inline constexpr uint64_t kDramBase = 0x8000'0000ULL;
@@ -52,14 +57,6 @@ inline constexpr uint64_t kClintSize = 0x10000ULL;
 inline constexpr uint64_t kPlicBase = 0x0C00'0000ULL;
 inline constexpr uint64_t kPlicSize = 0x0060'0000ULL;
 inline constexpr uint32_t kPlicNumSources = 95U;
-
-// RISC-V AIA interrupt controller mode (`--aia none|aplic|aplic-imsic`),
-// matching QEMU `-machine virt,aia=...`.
-enum class AiaMode : uint8_t {
-  NONE,         // Traditional PLIC (`0x0C00_0000`)
-  APLIC,        // Dual-domain M/S APLIC in Direct Delivery mode (replaces PLIC)
-  APLIC_IMSIC,  // Dual-domain M/S APLIC (MSI mode) + per-hart M/S IMSIC + MSI-X
-};
 
 // QEMU `virt`-compatible RISC-V AIA APLIC & IMSIC physical map (verified
 // against upstream `qemu-system-riscv64 -M virt,aia=aplic` / `aplic-imsic`):
@@ -98,12 +95,6 @@ inline constexpr uint32_t kVirtioFsMaxShares =
     4U;  // Matches `kVirtioSlotCount - kVirtioFsSlotBase`.
 inline constexpr uint32_t kVirtioFsMaxSharesMmio = kVirtioFsMaxShares;
 inline constexpr uint32_t kVirtioFsMaxSharesPci = 16U;
-
-// VirtIO transport bus selection (`--virtio-transport pci|mmio`).
-enum class VirtioTransportMode : uint8_t {
-  PCI,
-  MMIO,
-};
 
 // QEMU `virt`-compatible PCIe ECAM host bridge physical map:
 //   - ECAM config space: `0x3000_0000` (256 MiB covering buses `0..255`).

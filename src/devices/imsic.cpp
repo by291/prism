@@ -202,8 +202,11 @@ bool Imsic::HartTarget::SeipPending() const noexcept {
 // `Imsic` Public API
 // -----------------------------------------------------------------------------
 
-Imsic::Imsic(uint32_t num_harts, std::function<void()> on_irq_wake)
+Imsic::Imsic(uint32_t num_harts, std::function<void()> on_irq_wake, uint64_t m_base_addr,
+             uint64_t s_base_addr)
     : num_harts_(std::clamp(num_harts, 1U, kMaxHarts)),
+      m_base_addr_(m_base_addr),
+      s_base_addr_(s_base_addr),
       on_irq_wake_(std::move(on_irq_wake)),
       m_mmio_view_(*this, /*is_machine=*/true),
       s_mmio_view_(*this, /*is_machine=*/false) {
@@ -278,13 +281,13 @@ void Imsic::HandleMmioWrite(bool is_machine, uint64_t offset, uint8_t size, uint
 void Imsic::WriteMsi(uint64_t addr, uint32_t data) {
   const uint64_t window_bytes = ApertureSize();
 
-  if (addr >= kSBaseAddr && addr - kSBaseAddr < window_bytes) {
-    HandleMmioWrite(/*is_machine=*/false, addr - kSBaseAddr, 4U, data);
+  if (addr >= s_base_addr_ && addr - s_base_addr_ < window_bytes) {
+    HandleMmioWrite(/*is_machine=*/false, addr - s_base_addr_, 4U, data);
     return;
   }
 
-  if (addr >= kMBaseAddr && addr - kMBaseAddr < window_bytes) {
-    HandleMmioWrite(/*is_machine=*/true, addr - kMBaseAddr, 4U, data);
+  if (addr >= m_base_addr_ && addr - m_base_addr_ < window_bytes) {
+    HandleMmioWrite(/*is_machine=*/true, addr - m_base_addr_, 4U, data);
     return;
   }
 

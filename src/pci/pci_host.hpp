@@ -37,7 +37,6 @@
 
 #include "core/mmio_device.hpp"
 #include "core/status.hpp"
-#include "core/virt_map.hpp"
 #include "pci/pci_device.hpp"
 
 namespace prism {
@@ -47,7 +46,9 @@ class PciHostBridge final {
  public:
   static constexpr uint8_t kMaxSlots = 32U;
   static constexpr uint8_t kFirstEndpointSlot = 1U;
-  static constexpr uint32_t kNumIntxLines = virt_map::kPcieIrqCount;
+  static constexpr uint32_t kNumIntxLines = 4U;
+  static constexpr uint64_t kDefaultEcamSize = 0x1000'0000ULL;
+  static constexpr uint32_t kDefaultIrqBase = 32U;
 
   // QEMU `gpex-root` PCIe Host Bridge identity at `00:00.0`.
   static constexpr uint16_t kRootBridgeVendorId = 0x1B36U;
@@ -56,8 +57,9 @@ class PciHostBridge final {
 
   PciHostBridge(uint64_t mmio32_base, uint64_t mmio32_size, uint64_t mmio64_base,
                 uint64_t mmio64_size, std::function<void(uint32_t irq, bool level)> irq_sink,
-                uint32_t irq_base = virt_map::kPcieIrqBase,
-                std::function<void(uint64_t addr, uint32_t data)> msi_write_sink = {});
+                uint32_t irq_base = kDefaultIrqBase,
+                std::function<void(uint64_t addr, uint32_t data)> msi_write_sink = {},
+                uint64_t ecam_size = kDefaultEcamSize);
   ~PciHostBridge();
 
   PciHostBridge(const PciHostBridge&) = delete;
@@ -81,6 +83,7 @@ class PciHostBridge final {
   Device* Mmio32Device() noexcept { return &mmio32_view_; }
   Device* Mmio64Device() noexcept { return &mmio64_view_; }
 
+  uint64_t EcamSize() const noexcept { return ecam_size_; }
   uint64_t Mmio32Base() const noexcept { return mmio32_base_; }
   uint64_t Mmio32Size() const noexcept { return mmio32_size_; }
   uint64_t Mmio64Base() const noexcept { return mmio64_base_; }
@@ -138,11 +141,12 @@ class PciHostBridge final {
   bool IsInsideMmioWindows(uint64_t base, uint64_t size) const noexcept;
   void UpdateSlotIntx(uint8_t slot, uint8_t pin, bool raw_asserted, bool intx_disabled);
 
-  uint64_t mmio32_base_ = virt_map::kPcieMmio32Base;
-  uint64_t mmio32_size_ = virt_map::kPcieMmio32Size;
-  uint64_t mmio64_base_ = virt_map::kPcieMmio64DefaultBase;
-  uint64_t mmio64_size_ = virt_map::kPcieMmio64Size;
-  uint32_t irq_base_ = virt_map::kPcieIrqBase;
+  uint64_t ecam_size_ = kDefaultEcamSize;
+  uint64_t mmio32_base_ = 0x4000'0000ULL;
+  uint64_t mmio32_size_ = 0x4000'0000ULL;
+  uint64_t mmio64_base_ = 0x4'0000'0000ULL;
+  uint64_t mmio64_size_ = 0x4'0000'0000ULL;
+  uint32_t irq_base_ = kDefaultIrqBase;
   std::function<void(uint32_t irq, bool level)> irq_sink_;
   std::function<void(uint64_t addr, uint32_t data)> msi_write_sink_;
 

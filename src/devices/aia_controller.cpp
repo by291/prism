@@ -10,16 +10,18 @@
 
 namespace prism {
 
-AiaController::AiaController(virt_map::AiaMode mode, uint32_t num_harts,
-                             std::function<void()> on_irq_wake)
+AiaController::AiaController(AiaMode mode, uint32_t num_harts, std::function<void()> on_irq_wake,
+                             AiaControllerConfig cfg)
     : mode_(mode),
-      imsic_((mode == virt_map::AiaMode::APLIC_IMSIC)
-                 ? std::make_unique<Imsic>(num_harts, on_irq_wake)
-                 : nullptr),
-      s_aplic_(/*is_root=*/false, /*msi_supported=*/mode == virt_map::AiaMode::APLIC_IMSIC,
-               num_harts),
-      m_aplic_(/*is_root=*/true, /*msi_supported=*/mode == virt_map::AiaMode::APLIC_IMSIC,
-               num_harts) {
+      cfg_(cfg),
+      imsic_(
+          (mode == AiaMode::APLIC_IMSIC)
+              ? std::make_unique<Imsic>(num_harts, on_irq_wake, cfg.imsic_m_base, cfg.imsic_s_base)
+              : nullptr),
+      s_aplic_(/*is_root=*/false, /*msi_supported=*/mode == AiaMode::APLIC_IMSIC, num_harts,
+               cfg.num_sources, cfg.imsic_m_base, cfg.imsic_s_base),
+      m_aplic_(/*is_root=*/true, /*msi_supported=*/mode == AiaMode::APLIC_IMSIC, num_harts,
+               cfg.num_sources, cfg.imsic_m_base, cfg.imsic_s_base) {
   m_aplic_.SetChildDomain(&s_aplic_);
   s_aplic_.SetParentDomain(&m_aplic_);
 
@@ -38,25 +40,23 @@ AiaController::AiaController(virt_map::AiaMode mode, uint32_t num_harts,
 }
 
 Status AiaController::RegisterMmio(AddressSpace& bus) {
-  if (const Status st = bus.RegisterMmio(virt_map::kAplicMBase, virt_map::kAplicSize, &m_aplic_);
+  if (const Status st = bus.RegisterMmio(cfg_.aplic_m_base, cfg_.aplic_size, &m_aplic_);
       !st.IsOk()) {
     return st;
   }
 
-  if (const Status st = bus.RegisterMmio(virt_map::kAplicSBase, virt_map::kAplicSize, &s_aplic_);
+  if (const Status st = bus.RegisterMmio(cfg_.aplic_s_base, cfg_.aplic_size, &s_aplic_);
       !st.IsOk()) {
     return st;
   }
 
   if (imsic_ != nullptr) {
     const uint64_t imsic_size = imsic_->ApertureSize();
-    if (const Status st =
-            bus.RegisterMmio(virt_map::kImsicMBase, imsic_size, imsic_->MFileDevice());
+    if (const Status st = bus.RegisterMmio(cfg_.imsic_m_base, imsic_size, imsic_->MFileDevice());
         !st.IsOk()) {
       return st;
     }
-    if (const Status st =
-            bus.RegisterMmio(virt_map::kImsicSBase, imsic_size, imsic_->SFileDevice());
+    if (const Status st = bus.RegisterMmio(cfg_.imsic_s_base, imsic_size, imsic_->SFileDevice());
         !st.IsOk()) {
       return st;
     }

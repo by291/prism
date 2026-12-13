@@ -40,17 +40,16 @@
 #include <mutex>
 
 #include "core/mmio_device.hpp"
-#include "core/virt_map.hpp"
 #include "devices/irq_controller.hpp"
 
 namespace prism {
 
-// QEMU `virt`-compatible Goldfish Real-Time Clock (`0x0010_1000`, PLIC IRQ 11).
+// Goldfish Real-Time Clock (`google,goldfish-rtc`, default QEMU `virt` `0x0010_1000`, IRQ 11).
 class GoldfishRtc final : public Device {
  public:
-  static constexpr uint64_t kBaseAddr = virt_map::kGoldfishRtcBase;
-  static constexpr uint64_t kSize = virt_map::kGoldfishRtcSize;
-  static constexpr uint32_t kDefaultIrq = virt_map::kGoldfishRtcIrq;
+  static constexpr uint64_t kBaseAddr = 0x0010'1000ULL;
+  static constexpr uint64_t kSize = 0x1000ULL;
+  static constexpr uint32_t kDefaultIrq = 11U;
 
   // Goldfish RTC 32-bit register offsets (Linux `drivers/rtc/rtc-goldfish.c`).
   static constexpr uint64_t kRegTimeLow = 0x00ULL;

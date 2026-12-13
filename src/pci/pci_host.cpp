@@ -88,8 +88,10 @@ PciHostBridge::PciHostBridge(uint64_t mmio32_base, uint64_t mmio32_size, uint64_
                              uint64_t mmio64_size,
                              std::function<void(uint32_t irq, bool level)> irq_sink,
                              uint32_t irq_base,
-                             std::function<void(uint64_t addr, uint32_t data)> msi_write_sink)
-    : mmio32_base_(mmio32_base),
+                             std::function<void(uint64_t addr, uint32_t data)> msi_write_sink,
+                             uint64_t ecam_size)
+    : ecam_size_(ecam_size),
+      mmio32_base_(mmio32_base),
       mmio32_size_(mmio32_size),
       mmio64_base_(mmio64_base),
       mmio64_size_(mmio64_size),
@@ -241,7 +243,7 @@ void PciHostBridge::UpdateSlotIntx(uint8_t slot, uint8_t pin, bool raw_asserted,
 }
 
 uint64_t PciHostBridge::ReadEcam(uint64_t offset, uint8_t size, bool peek) {
-  if (!IsValidAccessSize(size) || offset >= virt_map::kPcieEcamSize) {
+  if (!IsValidAccessSize(size) || offset >= ecam_size_) {
     return WidthMask(size);
   }
 
@@ -269,7 +271,7 @@ uint64_t PciHostBridge::ReadEcam(uint64_t offset, uint8_t size, bool peek) {
 }
 
 void PciHostBridge::WriteEcam(uint64_t offset, uint8_t size, uint64_t value) {
-  if (!IsValidAccessSize(size) || offset >= virt_map::kPcieEcamSize) {
+  if (!IsValidAccessSize(size) || offset >= ecam_size_) {
     return;
   }
 

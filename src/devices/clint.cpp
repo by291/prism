@@ -43,8 +43,9 @@ void WriteRegSlice(uint64_t& reg, uint64_t reg_offset, uint8_t size, uint64_t va
 
 }  // namespace
 
-Clint::Clint(uint32_t num_harts, std::function<void(uint32_t hart_id)> on_ipi_wake)
+Clint::Clint(uint32_t num_harts, std::function<void(uint32_t hart_id)> on_ipi_wake, uint64_t size)
     : num_harts_(std::clamp<uint32_t>(num_harts, 1U, kMaxHarts)),
+      size_(size > 0ULL ? size : kSize),
       on_ipi_wake_(std::move(on_ipi_wake)) {
   for (uint32_t h = 0U; h < kMaxHarts; ++h) {
     msip_[h].store(0U, std::memory_order_relaxed);
@@ -124,7 +125,7 @@ void Clint::AdvanceTo(uint64_t target_mtime) noexcept {
 }
 
 uint64_t Clint::Read(uint64_t offset, uint8_t size) {
-  if (!IsValidAccessSize(size) || offset >= kSize) {
+  if (!IsValidAccessSize(size) || offset >= size_) {
     return 0ULL;
   }
 
@@ -153,7 +154,7 @@ uint64_t Clint::Read(uint64_t offset, uint8_t size) {
 }
 
 void Clint::Write(uint64_t offset, uint8_t size, uint64_t value) {
-  if (!IsValidAccessSize(size) || offset >= kSize) {
+  if (!IsValidAccessSize(size) || offset >= size_) {
     return;
   }
 

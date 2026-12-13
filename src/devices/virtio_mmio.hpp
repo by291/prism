@@ -20,7 +20,6 @@
 #include <memory>
 
 #include "core/mmio_device.hpp"
-#include "core/virt_map.hpp"
 #include "devices/irq_controller.hpp"
 #include "devices/virtio_transport.hpp"
 #include "mmu/address_space.hpp"
@@ -30,7 +29,7 @@ namespace prism {
 // Thin VirtIO-MMIO v2 peripheral hosting one `VirtioDeviceBackend` via `VirtioTransport`.
 class VirtioMmioDevice final : public Device {
  public:
-  static constexpr uint64_t kSize = virt_map::kVirtioMmioStride;
+  static constexpr uint64_t kSize = 0x1000ULL;
 
   // VirtIO-MMIO v2 register offsets (VirtIO 1.2 §4.2.2).
   static constexpr uint64_t kRegMagicValue = 0x000ULL;
@@ -102,7 +101,7 @@ class VirtioMmioDevice final : public Device {
   void Reset() override;
 
  private:
-  uint32_t irq_ = virt_map::kVirtioIrqBase;
+  uint32_t irq_ = 1U;
   VirtioTransport transport_;
 };
 

@@ -17,24 +17,35 @@
 #include <functional>
 #include <memory>
 
+#include "core/platform_config.hpp"
 #include "core/status.hpp"
-#include "core/virt_map.hpp"
 #include "devices/aplic.hpp"
 #include "devices/imsic.hpp"
 #include "devices/irq_controller.hpp"
 
 namespace prism {
 
+// Memory-map parameters for `AiaController` (defaults match QEMU `virt`).
+struct AiaControllerConfig {
+  uint64_t aplic_m_base = 0x0C00'0000ULL;
+  uint64_t aplic_s_base = 0x0D00'0000ULL;
+  uint64_t aplic_size = Aplic::kSize;
+  uint32_t num_sources = Aplic::kDefaultNumSources;
+  uint64_t imsic_m_base = Imsic::kMBaseAddr;
+  uint64_t imsic_s_base = Imsic::kSBaseAddr;
+};
+
 // Composite dual-domain APLIC + optional IMSIC controller implementing `PlatformIrqController`.
 class AiaController final : public PlatformIrqController {
  public:
-  AiaController(virt_map::AiaMode mode, uint32_t num_harts, std::function<void()> on_irq_wake = {});
+  AiaController(AiaMode mode, uint32_t num_harts, std::function<void()> on_irq_wake = {},
+                AiaControllerConfig cfg = {});
   ~AiaController() override = default;
 
   AiaController(const AiaController&) = delete;
   AiaController& operator=(const AiaController&) = delete;
 
-  virt_map::AiaMode Mode() const noexcept { return mode_; }
+  AiaMode Mode() const noexcept { return mode_; }
   Aplic& MAplic() noexcept { return m_aplic_; }
   Aplic& SAplic() noexcept { return s_aplic_; }
   Imsic* ImsicDev() noexcept { return imsic_.get(); }
@@ -49,7 +60,8 @@ class AiaController final : public PlatformIrqController {
   void Reset() override;
 
  private:
-  virt_map::AiaMode mode_ = virt_map::AiaMode::APLIC;
+  AiaMode mode_ = AiaMode::APLIC;
+  AiaControllerConfig cfg_{};
   std::unique_ptr<Imsic> imsic_;
   Aplic s_aplic_;
   Aplic m_aplic_;

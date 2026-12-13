@@ -86,6 +86,14 @@ class IsaConfig {
   bool HasUser() const noexcept { return has_user_; }
   void SetSupervisor(bool enabled) noexcept { has_supervisor_ = enabled; }
   void SetUser(bool enabled) noexcept { has_user_ = enabled; }
+
+  // Maximum legal `satp.MODE` encoding (`0 = Bare`, `8 = Sv39`, `9 = Sv48`,
+  // `10 = Sv57`). Defaults to `Sv57` on S-mode harts (`0` when `!HasSupervisor()`).
+  // Boards such as `sifive_u` cap U54 harts at `8` (`Sv39`) to match hardware
+  // and Devicetree `mmu-type = "riscv,sv39"`.
+  uint8_t MaxSatpMode() const noexcept { return has_supervisor_ ? max_satp_mode_ : 0U; }
+  void SetMaxSatpMode(uint8_t mode) noexcept { max_satp_mode_ = mode; }
+
   uint64_t ExtensionMask() const noexcept { return ext_mask_; }
 
   // Architectural instruction-address alignment mask (`IALIGN = 16` with `C`,
@@ -137,6 +145,7 @@ class IsaConfig {
   uint64_t ext_mask_ = 0;
   bool has_supervisor_ = true;
   bool has_user_ = true;
+  uint8_t max_satp_mode_ = 10U;  // Default `Sv57` (mode encoding 10).
 };
 
 }  // namespace prism

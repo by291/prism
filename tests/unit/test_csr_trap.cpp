@@ -16,6 +16,7 @@
 #include "core/isa_config.hpp"
 #include "core/pmp_unit.hpp"
 #include "core/runtime_helpers.hpp"
+#include "core/tb_spec_flags.hpp"
 #include "core/trap.hpp"
 #include "core/trigger_unit.hpp"
 #include "core/types.hpp"
@@ -2060,6 +2061,43 @@ TEST(CsrTrapTest, SmaiaSsaiaIndirectCsrsMvienMvipTopiAndAtomicTopei) {
   EXPECT_EQ(cpu.priv, PrivMode::SUPERVISOR);
   EXPECT_EQ(cpu.pc, 0x8000'2000ULL);
   EXPECT_EQ(csrs.Read(prism::csr::kScause, cpu).value, (uint64_t{1} << 63U) | 1ULL);
+}
+
+TEST(CsrTrapTest, MaxSatpModeCeilingAndTbSpecFlagsIsaProfile) {
+  // FU540 U54 cores cap `satp.MODE` at Sv39 (`8`), ignoring Sv48/Sv57 writes.
+  IsaConfig sv39_isa = IsaConfig::Parse("rv64gc_zicntr").Value();
+  sv39_isa.SetMaxSatpMode(static_cast<uint8_t>(prism::csr::kSatpModeSv39));
+  EXPECT_EQ(sv39_isa.MaxSatpMode(), prism::csr::kSatpModeSv39);
+
+  CsrBank csrs(sv39_isa);
+  CpuState cpu{};
+  cpu.priv = PrivMode::SUPERVISOR;
+  bool ctx_changed = false;
+
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu,
+                         (prism::csr::kSatpModeSv57 << prism::csr::kSatpModeShift) | 0x80000ULL,
+                         ctx_changed));
+  EXPECT_EQ(csrs.Satp(), 0ULL);
+
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu,
+                         (prism::csr::kSatpModeSv48 << prism::csr::kSatpModeShift) | 0x80000ULL,
+                         ctx_changed));
+  EXPECT_EQ(csrs.Satp(), 0ULL);
+
+  const uint64_t sv39_val = (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) | 0x80000ULL;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, sv39_val, ctx_changed));
+  EXPECT_EQ(csrs.Satp(), sv39_val);
+
+  // `TbSpecFlags::isa_profile` round-trips cleanly through `ToRaw()` / `FromRaw()`.
+  const prism::TbSpecFlags e51_flags =
+      prism::TbSpecFlags::Capture(csrs, cpu, 0x8000'0000ULL, /*allow_pcrel=*/true,
+                                  /*isa_profile=*/0U);
+  const prism::TbSpecFlags u54_flags =
+      prism::TbSpecFlags::Capture(csrs, cpu, 0x8000'0000ULL, /*allow_pcrel=*/true,
+                                  /*isa_profile=*/1U);
+  EXPECT_NE(e51_flags.ToRaw(), u54_flags.ToRaw());
+  EXPECT_EQ(prism::TbSpecFlags::FromRaw(u54_flags.ToRaw()), u54_flags);
+  EXPECT_EQ(prism::TbSpecFlags::FromRaw(u54_flags.ToRaw()).isa_profile, 1U);
 }
 
 }  // namespace

@@ -39,18 +39,20 @@
 #include <vector>
 
 #include "core/mmio_device.hpp"
-#include "core/virt_map.hpp"
+#include "core/platform_config.hpp"
 
 namespace prism {
 
 // Single RISC-V AIA APLIC interrupt domain (root M-mode or child S-mode).
 class Aplic final : public Device {
  public:
-  static constexpr uint64_t kSize = virt_map::kAplicSize;
+  static constexpr uint64_t kSize = 0x8000ULL;
   static constexpr uint32_t kMaxSources = 128U;  // Supports up to 127 sources (default 96).
-  static constexpr uint32_t kDefaultNumSources = virt_map::kAplicNumSources;
+  static constexpr uint32_t kDefaultNumSources = 96U;
   static constexpr uint32_t kNumWords = kMaxSources / 32U;
-  static constexpr uint32_t kMaxHarts = virt_map::kMaxHarts;
+  static constexpr uint32_t kMaxHarts = prism::kMaxHarts;
+  static constexpr uint64_t kDefaultImsicMBase = 0x2400'0000ULL;
+  static constexpr uint64_t kDefaultImsicSBase = 0x2800'0000ULL;
 
   // Register offsets (RISC-V AIA Spec §4.5).
   static constexpr uint64_t kRegDomainCfg = 0x0000ULL;
@@ -110,7 +112,9 @@ class Aplic final : public Device {
   };
 
   Aplic(bool is_root, bool msi_supported, uint32_t num_harts,
-        uint32_t num_sources = kDefaultNumSources);
+        uint32_t num_sources = kDefaultNumSources,
+        uint64_t default_imsic_m_base = kDefaultImsicMBase,
+        uint64_t default_imsic_s_base = kDefaultImsicSBase);
 
   Aplic(const Aplic&) = delete;
   Aplic& operator=(const Aplic&) = delete;
@@ -175,6 +179,8 @@ class Aplic final : public Device {
   bool msi_supported_ = false;
   uint32_t num_harts_ = 1U;
   uint32_t num_sources_ = kDefaultNumSources;
+  uint64_t default_imsic_m_base_ = kDefaultImsicMBase;
+  uint64_t default_imsic_s_base_ = kDefaultImsicSBase;
 
   Aplic* child_ = nullptr;
   const Aplic* parent_ = nullptr;

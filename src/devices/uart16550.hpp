@@ -33,17 +33,17 @@
 #include <mutex>
 
 #include "core/mmio_device.hpp"
-#include "core/virt_map.hpp"
+#include "devices/console_device.hpp"
 #include "devices/irq_controller.hpp"
 
 namespace prism {
 
-// QEMU `virt` NS16550A-compatible serial controller attached to a platform IRQ line.
-class Uart16550 final : public Device {
+// NS16550A-compatible serial controller attached to a platform IRQ line.
+class Uart16550 final : public Device, public ConsoleDevice {
  public:
-  static constexpr uint64_t kBaseAddr = virt_map::kUartBase;
-  static constexpr uint64_t kSize = virt_map::kUartSize;
-  static constexpr uint32_t kDefaultIrq = virt_map::kUartIrq;
+  static constexpr uint64_t kBaseAddr = 0x1000'0000ULL;
+  static constexpr uint64_t kSize = 0x100ULL;
+  static constexpr uint32_t kDefaultIrq = 10U;
 
   // Bounded RX FIFO capacity preventing an unread guest (via `PushRxByte` or
   // `MCR_LOOP` loopback writes) from growing `rx_fifo_` without limit.
@@ -81,10 +81,10 @@ class Uart16550 final : public Device {
   explicit Uart16550(PlatformIrqController& irq_ctrl, uint32_t irq = kDefaultIrq);
 
   // Registers the host output callback invoked synchronously on every `THR` write.
-  void SetTxCallback(std::function<void(uint8_t)> cb);
+  void SetTxCallback(std::function<void(uint8_t)> cb) override;
 
-  // Enqueues an incoming host/keyboard byte and raises the PLIC IRQ if RX is enabled.
-  void PushRxByte(uint8_t byte);
+  // Enqueues an incoming host/keyboard byte and raises the IRQ if RX is enabled.
+  void PushRxByte(uint8_t byte) override;
 
   uint64_t Read(uint64_t offset, uint8_t size) override;
   uint64_t Peek(uint64_t offset, uint8_t size) override;

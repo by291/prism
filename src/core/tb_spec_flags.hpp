@@ -13,6 +13,9 @@
 //   - Bit 4     (`frm_invalid`):  `fcsr.frm >= 5` (reserved dynamic rounding mode).
 //   - Bit 5     (`pcrel`):        VA-page-independent PC-relative TB (`cpu.pc_page_base`).
 //   - Bit 6     (`cboz_enabled`): `cbo.zero` permitted at current `(priv, menvcfg, senvcfg)`.
+//   - Bits 15:8 (`isa_profile`):  Board-assigned per-hart ISA profile ID (`0` on
+//                                 homogeneous boards; distinguishes heterogeneous
+//                                 cores such as FU540 E51 vs. U54 in `SharedTbStore`).
 //
 // Sharing this typed struct across `ExecutionEngine`, `TbCache`, `Translator`, and
 // `runtime_helpers.cpp` guarantees compile-time agreement between what the
@@ -38,6 +41,7 @@ struct TbSpecFlags {
   bool frm_invalid = false;
   bool pcrel = false;
   bool cboz_enabled = false;
+  uint8_t isa_profile = 0U;
 
   constexpr bool operator==(const TbSpecFlags&) const noexcept = default;
 
@@ -53,7 +57,7 @@ struct TbSpecFlags {
   // Never enables `pcrel` on `0x...FFE` straddle starts whose upper parcel
   // depends on the adjacent virtual page.
   static TbSpecFlags Capture(const CsrBank& csrs, const CpuState& cpu, Addr pc,
-                             bool allow_pcrel = false) noexcept {
+                             bool allow_pcrel = false, uint8_t isa_profile = 0U) noexcept {
     const bool is_straddle = IsStraddlePc(pc);
     return TbSpecFlags{
         .satp_active = (csrs.Satp() >> csr::kSatpModeShift) != 0ULL,
@@ -62,6 +66,7 @@ struct TbSpecFlags {
         .frm_invalid = IsFrmInvalid(cpu.fcsr),
         .pcrel = allow_pcrel && !is_straddle,
         .cboz_enabled = csrs.CanExecuteCboZero(cpu.priv),
+        .isa_profile = isa_profile,
     };
   }
 
@@ -73,7 +78,8 @@ struct TbSpecFlags {
     const uint32_t b_frm = frm_invalid ? (1U << 4) : 0U;
     const uint32_t b_pcrel = pcrel ? (1U << 5) : 0U;
     const uint32_t b_cboz = cboz_enabled ? (1U << 6) : 0U;
-    return b_satp | b_straddle | b_fs | b_frm | b_pcrel | b_cboz;
+    const uint32_t b_profile = static_cast<uint32_t>(isa_profile) << 8;
+    return b_satp | b_straddle | b_fs | b_frm | b_pcrel | b_cboz | b_profile;
   }
 
   // Decodes a raw `TbKey::flags` bitfield back into typed `TbSpecFlags`.
@@ -85,6 +91,7 @@ struct TbSpecFlags {
         .frm_invalid = (raw & (1U << 4)) != 0U,
         .pcrel = (raw & (1U << 5)) != 0U,
         .cboz_enabled = (raw & (1U << 6)) != 0U,
+        .isa_profile = static_cast<uint8_t>((raw >> 8) & 0xFFU),
     };
   }
 };

@@ -67,11 +67,14 @@ constexpr uint8_t LegalizeSourceMode(uint32_t raw_sm) noexcept {
 
 }  // namespace
 
-Aplic::Aplic(bool is_root, bool msi_supported, uint32_t num_harts, uint32_t num_sources)
+Aplic::Aplic(bool is_root, bool msi_supported, uint32_t num_harts, uint32_t num_sources,
+             uint64_t default_imsic_m_base, uint64_t default_imsic_s_base)
     : is_root_(is_root),
       msi_supported_(msi_supported),
       num_harts_(std::clamp(num_harts, 1U, kMaxHarts)),
-      num_sources_(std::clamp(num_sources, 1U, kMaxSources - 1U)) {
+      num_sources_(std::clamp(num_sources, 1U, kMaxSources - 1U)),
+      default_imsic_m_base_(default_imsic_m_base),
+      default_imsic_s_base_(default_imsic_s_base) {
   Reset();
 }
 
@@ -801,14 +804,14 @@ void Aplic::Reset() {
 
   const uint8_t lhxw = DefaultLhxwForHarts(num_harts_);
   m_msi_cfg_ = MsiAddrCfg{
-      .base_ppn = virt_map::kImsicMBase >> 12U,
+      .base_ppn = default_imsic_m_base_ >> 12U,
       .lhxw = lhxw,
       .hhxw = 0U,
       .lhxs = 0U,
       .hhxs = 0U,
   };
   s_msi_cfg_ = MsiAddrCfg{
-      .base_ppn = virt_map::kImsicSBase >> 12U,
+      .base_ppn = default_imsic_s_base_ >> 12U,
       .lhxw = lhxw,
       .hhxw = 0U,
       .lhxs = 0U,

@@ -34,22 +34,22 @@
 #include <mutex>
 
 #include "core/mmio_device.hpp"
-#include "core/virt_map.hpp"
+#include "core/platform_config.hpp"
 #include "devices/irq_controller.hpp"
 #include "mmu/address_space.hpp"
 
 namespace prism {
 
-// QEMU `virt` multi-hart PLIC driving `MEIP`/`SEIP` for up to 8 harts.
+// Multi-hart PLIC driving `MEIP`/`SEIP` for up to `kMaxHarts` harts.
 class Plic final : public Device, public PlatformIrqController {
  public:
-  static constexpr uint64_t kBaseAddr = virt_map::kPlicBase;
-  static constexpr uint64_t kSize = virt_map::kPlicSize;
+  static constexpr uint64_t kBaseAddr = 0x0C00'0000ULL;
+  static constexpr uint64_t kSize = 0x0060'0000ULL;
 
   static constexpr uint32_t kMaxIrqs = 1024U;
-  static constexpr uint32_t kDefaultNumSources = virt_map::kPlicNumSources;
+  static constexpr uint32_t kDefaultNumSources = 95U;
   static constexpr uint32_t kNumWords = kMaxIrqs / 32U;
-  static constexpr uint32_t kMaxHarts = virt_map::kMaxHarts;
+  static constexpr uint32_t kMaxHarts = prism::kMaxHarts;
   static constexpr uint32_t kMaxContexts = kMaxHarts * 2U;
 
   static constexpr uint32_t kContextMMode = 0U;

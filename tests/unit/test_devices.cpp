@@ -21,6 +21,7 @@
 
 #include "common/wait_helpers.hpp"
 #include "core/types.hpp"
+#include "core/virt_map.hpp"
 #include "devices/async_io_pool.hpp"
 #include "devices/clint.hpp"
 #include "devices/goldfish_rtc.hpp"
