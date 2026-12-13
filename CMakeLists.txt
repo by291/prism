@@ -172,6 +172,7 @@ add_library(prism_devices STATIC
   src/devices/goldfish_rtc.cpp
   src/devices/imsic.cpp
   src/devices/plic.cpp
+  src/devices/sd_spi_card.cpp
   src/devices/sifive_ccache.cpp
   src/devices/sifive_gpio.cpp
   src/devices/sifive_lim_sram.cpp
@@ -179,8 +180,10 @@ add_library(prism_devices STATIC
   src/devices/sifive_pdma.cpp
   src/devices/sifive_prci.cpp
   src/devices/sifive_pwm.cpp
+  src/devices/sifive_qspi.cpp
   src/devices/sifive_test.cpp
   src/devices/sifive_uart.cpp
+  src/devices/spi_nor_flash.cpp
   src/devices/uart16550.cpp
   src/devices/virtio_async_dispatcher.cpp
   src/devices/virtio_blk.cpp

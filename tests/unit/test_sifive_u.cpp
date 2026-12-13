@@ -10,6 +10,7 @@
 
 #include "core/sifive_u_map.hpp"
 #include "devices/plic.hpp"
+#include "devices/sd_spi_card.hpp"
 #include "devices/sifive_ccache.hpp"
 #include "devices/sifive_gpio.hpp"
 #include "devices/sifive_lim_sram.hpp"
@@ -17,7 +18,9 @@
 #include "devices/sifive_pdma.hpp"
 #include "devices/sifive_prci.hpp"
 #include "devices/sifive_pwm.hpp"
+#include "devices/sifive_qspi.hpp"
 #include "devices/sifive_uart.hpp"
+#include "devices/spi_nor_flash.hpp"
 #include "mmu/address_space.hpp"
 
 namespace {
@@ -25,6 +28,7 @@ namespace {
 using prism::AddressSpace;
 using prism::Plic;
 using prism::PlicContextLayout;
+using prism::SdSpiCard;
 using prism::SifiveCCache;
 using prism::SifiveGpio;
 using prism::SifiveLimSram;
@@ -32,7 +36,9 @@ using prism::SifiveOtp;
 using prism::SifivePdma;
 using prism::SifivePrci;
 using prism::SifivePwm;
+using prism::SifiveQspi;
 using prism::SifiveUart;
+using prism::SpiNorFlash;
 
 TEST(SifiveUDevicesTest, AsymmetricPlicMapsHart0MOnlyAndU54MSContexts) {
   namespace sm = prism::sifive_u_map;
@@ -343,6 +349,170 @@ TEST(SifiveUDevicesTest, SifivePdmaCopyIrqsSmcBroadcastAndFault) {
 
   pdma.Reset();
   EXPECT_FALSE(plic.SeipPending(1U));
+}
+
+TEST(SifiveUDevicesTest, SifiveQspiAndSpiNorFlashJedecProgramReadErase) {
+  namespace sm = prism::sifive_u_map;
+
+  Plic plic(2U, {}, sm::kPlicNumSources, sm::kPlicBase, sm::kPlicSize,
+            PlicContextLayout::HART0_M_ONLY);
+  SpiNorFlash flash;
+  SifiveQspi qspi(plic, sm::kQspi0Irq, &flash);
+
+  auto xfer = [&](const std::vector<uint8_t>& tx) -> std::vector<uint8_t> {
+    std::vector<uint8_t> rx;
+    rx.reserve(tx.size());
+    qspi.Write(SifiveQspi::kRegCsMode, 4U, SifiveQspi::kCsModeHold);
+    for (uint8_t b : tx) {
+      qspi.Write(SifiveQspi::kRegTxData, 4U, b);
+      const uint64_t r = qspi.Read(SifiveQspi::kRegRxData, 4U);
+      EXPECT_EQ(r & SifiveQspi::kRxDataEmpty, 0ULL);
+      rx.push_back(static_cast<uint8_t>(r & 0xFFU));
+    }
+    qspi.Write(SifiveQspi::kRegCsMode, 4U, SifiveQspi::kCsModeAuto);
+    return rx;
+  };
+
+  // Unwritten flash stays sparsely unallocated and returns JEDEC ID `9D 70 19`.
+  EXPECT_EQ(flash.AllocatedPageCount(), 0U);
+  const auto id = xfer({0x9FU, 0x00U, 0x00U, 0x00U});
+  ASSERT_EQ(id.size(), 4U);
+  EXPECT_EQ(id[1], 0x9DU);
+  EXPECT_EQ(id[2], 0x70U);
+  EXPECT_EQ(id[3], 0x19U);
+
+  // Unprogrammed bytes read `0xFF`.
+  const auto blank = xfer({0x03U, 0x00U, 0x10U, 0x00U, 0x00U, 0x00U});
+  EXPECT_EQ(blank[4], 0xFFU);
+  EXPECT_EQ(blank[5], 0xFFU);
+
+  // WREN + Page Program at `0x001000` -> NOR AND-mask programming.
+  (void)xfer({0x06U});
+  EXPECT_NE(xfer({0x05U, 0x00U})[1] & SpiNorFlash::kSrWel, 0U);
+  (void)xfer({0x02U, 0x00U, 0x10U, 0x00U, 0xAAU, 0x55U});
+  EXPECT_EQ(flash.AllocatedPageCount(), 1U);
+  EXPECT_EQ(xfer({0x05U, 0x00U})[1] & SpiNorFlash::kSrWel, 0U);
+
+  // FAST_READ (1 dummy byte) reads back `0xAA, 0x55`.
+  const auto fast = xfer({0x0BU, 0x00U, 0x10U, 0x00U, 0x00U, 0x00U, 0x00U});
+  EXPECT_EQ(fast[5], 0xAAU);
+  EXPECT_EQ(fast[6], 0x55U);
+
+  // Second program without erase only clears bits (`0xAA & 0x0F == 0x0A`).
+  (void)xfer({0x06U});
+  (void)xfer({0x02U, 0x00U, 0x10U, 0x00U, 0x0FU});
+  EXPECT_EQ(xfer({0x03U, 0x00U, 0x10U, 0x00U, 0x00U})[4], 0x0AU);
+
+  // 4 KiB sector erase releases the page back to `0xFF`.
+  (void)xfer({0x06U});
+  (void)xfer({0x20U, 0x00U, 0x10U, 0x00U});
+  EXPECT_EQ(flash.AllocatedPageCount(), 0U);
+  EXPECT_EQ(xfer({0x03U, 0x00U, 0x10U, 0x00U, 0x00U})[4], 0xFFU);
+}
+
+TEST(SifiveUDevicesTest, SifiveQspiAndSdSpiCardInitSingleAndMultiBlockReadWrite) {
+  namespace sm = prism::sifive_u_map;
+
+  Plic plic(2U, {}, sm::kPlicNumSources, sm::kPlicBase, sm::kPlicSize,
+            PlicContextLayout::HART0_M_ONLY);
+
+  // 1 MiB SDHC in-memory image (2 * 512 KiB -> SDHC CSD v2.0).
+  std::vector<uint8_t> img(1024U * 1024U, 0U);
+  for (size_t i = 0; i < 512U; ++i) {
+    img[512U + i] = static_cast<uint8_t>((i * 7U + 3U) & 0xFFU);
+  }
+  auto sd = SdSpiCard::CreateInMemory(std::move(img));
+  ASSERT_TRUE(sd->IsSdhc());
+  SifiveQspi qspi(plic, sm::kQspi2Irq, sd.get());
+
+  auto shift = [&](uint8_t tx) -> uint8_t {
+    qspi.Write(SifiveQspi::kRegTxData, 4U, tx);
+    const uint64_t r = qspi.Read(SifiveQspi::kRegRxData, 4U);
+    EXPECT_EQ(r & SifiveQspi::kRxDataEmpty, 0ULL);
+    return static_cast<uint8_t>(r & 0xFFU);
+  };
+
+  auto send_cmd = [&](uint8_t cmd, uint32_t arg) -> uint8_t {
+    (void)shift(0xFFU);
+    (void)shift(static_cast<uint8_t>(0x40U | cmd));
+    (void)shift(static_cast<uint8_t>((arg >> 24U) & 0xFFU));
+    (void)shift(static_cast<uint8_t>((arg >> 16U) & 0xFFU));
+    (void)shift(static_cast<uint8_t>((arg >> 8U) & 0xFFU));
+    (void)shift(static_cast<uint8_t>(arg & 0xFFU));
+    (void)shift(0x95U);
+    for (int i = 0; i < 16; ++i) {
+      const uint8_t r = shift(0xFFU);
+      if ((r & 0x80U) == 0U) {
+        return r;
+      }
+    }
+    return 0xFFU;
+  };
+
+  qspi.Write(SifiveQspi::kRegCsMode, 4U, SifiveQspi::kCsModeHold);
+
+  // SD v2.0 init sequence: CMD0 -> CMD8 -> CMD55 + ACMD41 -> CMD58 (SDHC CCS=1).
+  EXPECT_EQ(send_cmd(0U, 0U), 0x01U);
+  EXPECT_EQ(send_cmd(8U, 0x0000'01AAU), 0x01U);
+  EXPECT_EQ(shift(0xFFU), 0x00U);
+  EXPECT_EQ(shift(0xFFU), 0x00U);
+  EXPECT_EQ(shift(0xFFU), 0x01U);
+  EXPECT_EQ(shift(0xFFU), 0xAAU);
+  EXPECT_EQ(send_cmd(55U, 0U), 0x01U);
+  EXPECT_EQ(send_cmd(41U, 0x4000'0000U), 0x00U);
+  EXPECT_EQ(send_cmd(58U, 0U), 0x00U);
+  const uint8_t ocr0 = shift(0xFFU);
+  (void)shift(0xFFU);
+  (void)shift(0xFFU);
+  (void)shift(0xFFU);
+  EXPECT_EQ(ocr0 & 0xC0U, 0xC0U);  // Power-up ready + SDHC CCS=1.
+
+  // Single-block read (CMD17) of sector 1.
+  EXPECT_EQ(send_cmd(17U, 1U), 0x00U);
+  EXPECT_EQ(shift(0xFFU), 0xFEU);
+  for (size_t i = 0; i < 512U; ++i) {
+    EXPECT_EQ(shift(0xFFU), static_cast<uint8_t>((i * 7U + 3U) & 0xFFU));
+  }
+  (void)shift(0xFFU);  // CRC16 hi
+  (void)shift(0xFFU);  // CRC16 lo
+
+  // Single-block write (CMD24) to sector 2, then multi-block read (CMD18 + CMD12) of sectors 1..2.
+  EXPECT_EQ(send_cmd(24U, 2U), 0x00U);
+  (void)shift(0xFEU);
+  for (size_t i = 0; i < 512U; ++i) {
+    (void)shift(static_cast<uint8_t>((i ^ 0x5AU) & 0xFFU));
+  }
+  (void)shift(0x00U);
+  (void)shift(0x00U);
+  EXPECT_EQ(shift(0xFFU) & 0x1FU, 0x05U);  // Data accepted token.
+
+  EXPECT_EQ(send_cmd(18U, 1U), 0x00U);
+  // Sector 1
+  EXPECT_EQ(shift(0xFFU), 0xFEU);
+  for (size_t i = 0; i < 512U; ++i) {
+    EXPECT_EQ(shift(0xFFU), static_cast<uint8_t>((i * 7U + 3U) & 0xFFU));
+  }
+  (void)shift(0xFFU);
+  (void)shift(0xFFU);
+  // Sector 2
+  EXPECT_EQ(shift(0xFFU), 0xFEU);
+  for (size_t i = 0; i < 512U; ++i) {
+    EXPECT_EQ(shift(0xFFU), static_cast<uint8_t>((i ^ 0x5AU) & 0xFFU));
+  }
+  (void)shift(0xFFU);
+  (void)shift(0xFFU);
+  // CMD12 STOP_TRANSMISSION emits 1 stuff byte `0xFF` followed by R1 `0x00`.
+  (void)shift(0x4CU);
+  (void)shift(0x00U);
+  (void)shift(0x00U);
+  (void)shift(0x00U);
+  (void)shift(0x00U);
+  (void)shift(0x61U);
+  EXPECT_EQ(shift(0xFFU), 0xFFU);
+  EXPECT_EQ(shift(0xFFU), 0x00U);
+
+  qspi.Write(SifiveQspi::kRegCsMode, 4U, SifiveQspi::kCsModeAuto);
+  EXPECT_EQ(sd->InMemoryImage()[2U * 512U + 13U], static_cast<uint8_t>((13U ^ 0x5AU) & 0xFFU));
 }
 
 }  // namespace
