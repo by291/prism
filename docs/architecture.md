@@ -23,6 +23,7 @@ flowchart TD
     L1IO["Layer 1: io"]
     L1IR["Layer 1: ir"]
     L1MMU["Layer 1: mmu"]
+    L1PCI["Layer 1: pci (PciDevice, PciHostBridge)"]
     L0["Layer 0: core (CpuState, CsrBank, PmpUnit, TriggerUnit, IsaConfig, MmioDevice, virt_map, Status)"]
 
     L5 --> L4
@@ -38,10 +39,12 @@ flowchart TD
     L4 --> L1IO
     L4 --> L1IR
     L4 --> L1MMU
+    L4 --> L1PCI
     L3 --> L2D
     L3 --> L1IO
     L2D --> L1FS
     L2D --> L1MMU
+    L2D --> L1PCI
     L2F --> L1IR
     L2F --> L1MMU
     L2J --> L1IR
@@ -53,6 +56,7 @@ flowchart TD
     L1IO --> L0
     L1IR --> L0
     L1MMU --> L0
+    L1PCI --> L0
 ```
 
 ### Automated Enforcement (`scripts/check_include_dag.py`)
@@ -61,10 +65,10 @@ CI runs `python3 scripts/check_include_dag.py --verbose` on every commit. The sc
 
 1. **Explicit Module Allowlist (`ALLOWED_EDGES`):** Every top-level directory under `src/` must be registered; unregistered directories fail the gate.
    - **Layer 0:** `core -> {}` (pure architectural state and cross-layer contracts: `cpu_state.hpp`, `csr.{hpp,cpp}`, `pmp_unit`, `trigger_unit`, `isa_config`, `mmio_device.hpp`, `virt_map.hpp`, `runtime_helpers.hpp`, `types.hpp`, `host_entropy`).
-   - **Layer 1:** `debug -> {core}`, `fs -> {core}`, `io -> {core}`, `ir -> {core}`, `mmu -> {core}`.
-   - **Layer 2:** `devices -> {core, fs, mmu}`, `frontend -> {core, ir, mmu}`, `jit -> {core, ir, mmu}`, `loader -> {core, mmu}`, `runtime -> {core, mmu}`.
+   - **Layer 1:** `debug -> {core}`, `fs -> {core}`, `io -> {core}`, `ir -> {core}`, `mmu -> {core}`, `pci -> {core}`.
+   - **Layer 2:** `devices -> {core, fs, mmu, pci}`, `frontend -> {core, ir, mmu}`, `jit -> {core, ir, mmu}`, `loader -> {core, mmu}`, `runtime -> {core, mmu}`.
    - **Layer 3:** `net -> {core, devices, io}`.
-   - **Layer 4:** `machine -> {core, debug, devices, frontend, fs, io, ir, jit, loader, mmu, net}` (`machine` consumes `core/runtime_helpers.hpp` and links `PRIVATE prism_runtime` without including `src/runtime/`).
+   - **Layer 4:** `machine -> {core, debug, devices, frontend, fs, io, ir, jit, loader, mmu, net, pci}` (`machine` consumes `core/runtime_helpers.hpp` and links `PRIVATE prism_runtime` without including `src/runtime/`).
    - **Layer 5:** `. (src/main.cpp) -> {core, fs, machine, net}`.
 2. **Kahn's Topological Sort Acyclicity Gate:** Verifies both the declared policy and the live include graph are strictly acyclic.
 3. **Third-Party Header Hygiene:**
@@ -86,7 +90,7 @@ CI runs `python3 scripts/check_include_dag.py --verbose` on every commit. The sc
 
 `Machine` (`src/machine/machine.{hpp,cpp}`) is a thin top-level orchestrator (`kDramBase = 0x8000'0000`, `kMaxHarts = 8`, `kSmpCodeCacheBytes = 64 MiB`) that forward-declares all internal subsystems in `machine.hpp` so `src/main.cpp` incurs zero transitive header dependencies on peripherals or JIT backends. It composes:
 
-- **`VirtBoard`** (`virt_board.{hpp,cpp}`): Owns `AddressSpace`, the five fixed QEMU `virt` peripherals (`Clint`, `Plic`, `SifiveTest`, `GoldfishRtc`, `Uart16550`), `std::unique_ptr<AsyncIoPool>`, and 8 `std::unique_ptr<VirtioMmioDevice>` slots (out-of-line `~VirtBoard()` keeps VirtIO headers out of `virt_board.hpp`).
+- **`VirtBoard`** (`virt_board.{hpp,cpp}`): Owns `AddressSpace`, the five fixed QEMU `virt` peripherals (`Clint`, `Plic`, `SifiveTest`, `GoldfishRtc`, `Uart16550`), `std::unique_ptr<AsyncIoPool>`, `std::unique_ptr<PciHostBridge>`, optional `VirtioMmioDevice` slots, and a unified non-owning `VirtioTransport*` registry (out-of-line `~VirtBoard()` keeps VirtIO/PCI headers out of `virt_board.hpp`).
 - **`HartContext`** (`hart_context.{hpp,cpp}`): One individually heap-allocated, cache-line-aligned (`alignas(64) CpuState cpu`) execution context per hart owning private `SoftTlb`, `CsrBank`, `ExecStats`, `RuntimeEnv`, `Translator`, `Mmu`, `ExecutionEngine`, and cross-hart `pending_smc_pages` queue.
 - **`ExecutionEngine`** (`execution_engine.{hpp,cpp}`): Pluggable per-hart `JitExecutionEngine<StorePolicy>` or `IrInterpExecutionEngine`.
 - **`SmpCoordinator`** (`smp_coordinator.{hpp,cpp}`): Cross-hart SMC broadcast, unified WFI idle wakeup, safepoint barriers, and shutdown/reboot coordination.
@@ -101,7 +105,7 @@ CI runs `python3 scripts/check_include_dag.py --verbose` on every commit. The sc
 | Sub-Struct | Key Fields & Defaults |
 |---|---|
 | `boot` (`BootConfig`) | `bios_path`, `kernel_path`, `initrd_path`, `cmdline` (default `"console=ttyS0 earlycon=sbi"` in firmware mode), `dtb_dump_path`, `disk_path` |
-| `platform` (`PlatformConfig`) | `isa_str` (`rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt`), `ram_mb = 128`, `num_harts = 1` (`1..8`), `exec_mode = JIT`, `console_mode = AUTO`, `net_mode = NONE`, `hostfwd_rules`, `shares` (max 4), `enable_virtio_rng = true`, `no_reboot = false` |
+| `platform` (`PlatformConfig`) | `isa_str` (`rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt`), `ram_mb = 128`, `num_harts = 1` (`1..8`), `exec_mode = JIT`, `virtio_transport = PCI` (`--virtio-transport pci\|mmio`), `console_mode = AUTO`, `net_mode = NONE`, `hostfwd_rules`, `shares` (max 16 PCI / 4 MMIO), `enable_virtio_rng = true`, `no_reboot = false` |
 | `debug` (`DebugConfig`) | `gdb_listen`, `gdb_wait = true`, `dump_ir`, `dump_asm`, `print_stats`, `enable_inline_stats`, `trace_channels` (strictly validated comma-separated `tb,trap,irq,all`) |
 | `runtime` (`RuntimeConfig`) | `enable_htif`, `max_insns = 0`, `enable_stdin = true`, `insns_per_tick = 1`, `shared_code_cache_bytes = 0` (`0` → `64 MiB`), `uart_tx_callback` |
 
@@ -128,7 +132,7 @@ Both `~Machine()` and `Machine`'s member declaration order are explicitly engine
   3. `io_loop_->Stop()` (joins the background `libuv` thread).
 - **Reverse member destruction order (`machine.hpp`):**
   `gdb_` → `smp_` → `harts_` → `shared_tb_store_` → `board_` → `user_net_` → `console_` → **`io_loop_` (destroyed last)**.
-- Inside `VirtBoard`, `virtio_slots_` is declared *after* `io_pool_` so all VirtIO backends detach and drain before `AsyncIoPool` joins workers, and strictly before `plic_` and `bus_` destroy.
+- Inside `VirtBoard`, `pci_host_` and `virtio_mmio_slots_` are declared *after* `io_pool_` so all VirtIO backends (PCI and MMIO) detach and drain before `AsyncIoPool` joins workers, and strictly before `plic_` and `bus_` destroy.
 
 ---
 
@@ -158,7 +162,7 @@ A cross-platform `libuv`-backed (`kqueue` on macOS, `epoll` on Linux) background
 ### `FdtBuilder` (`libfdt`) & `BootLoader` (`src/loader/`)
 
 - **`FdtBuilder` (`src/loader/fdt_builder.{hpp,cpp}`):** Wraps `libfdt`'s O(N) Sequential Write API (`fdt_create` → `fdt_begin_node`/`fdt_property`/`fdt_end_node` → `fdt_finish` → `fdt_check_full`), starting at `4 KiB` and doubling up to `16 MiB` via `fdt_resize`. Tracks node nesting depth and root uniqueness explicitly, uses a non-null sentinel for 0-length properties (UBSan-clean), and finalizes idempotently on a buffer copy in `Finish() const`.
-- **Generated QEMU `virt` DTB v17 (`BuildVirtFdt`):** Emits `/` (`riscv-virtio,qemu`), `/poweroff` (`0x5555`), `/reboot` (`0x7777`), `/memory@80000000`, `/cpus` (`10 MHz`, `cpu@0..N-1` with `riscv,sv57`, canonical `riscv,isa` & `riscv,isa-extensions`, 64 B `cboz`/`cbom` block sizes, `riscv,cpu-intc`, `cpu-map`), `/aliases`, `/chosen` (`stdout-path`, `bootargs`, `linux,initrd-start`/`end`, 32 B `rng-seed`), and `/soc` (`clint`, `plic`, `uart0`, `sifive_test`, `goldfish-rtc`, and active `virtio_mmio` slots).
+- **Generated QEMU `virt` DTB v17 (`BuildVirtFdt`):** Emits `/` (`riscv-virtio,qemu`), `/poweroff` (`0x5555`), `/reboot` (`0x7777`), `/memory@80000000`, `/cpus` (`10 MHz`, `cpu@0..N-1` with `riscv,sv57`, canonical `riscv,isa` & `riscv,isa-extensions`, 64 B `cboz`/`cbom` block sizes, `riscv,cpu-intc`, `cpu-map`), `/aliases`, `/chosen` (`stdout-path`, `bootargs`, `linux,initrd-start`/`end`, 32 B `rng-seed`), and `/soc` (`clint`, `plic`, `uart0`, `sifive_test`, `goldfish-rtc`, `pci@30000000` `pci-host-ecam-generic`, and any active `virtio_mmio` slots).
 - **Two Boot Modes (`src/loader/boot_loader.{hpp,cpp}`):**
   1. **Bare-metal ELF64 (no `--bios`):** `LoadElf64` (`elfio`) loads `PT_LOAD` segments + `.bss` zero-fill into DRAM and extracts `entry_pc` + optional `.symtab` `tohost`. Harts enter M-mode with `a0 = hart_id`, `a1 = 0`, `a2 = 0`; CLINT uses retired-instruction ticks.
   2. **OpenSBI + Linux firmware mode (`--bios` provided):** Auto-detects ELF64 (`\x7fELF`) vs flat binary for both `--bios` (default `0x8000_0000`, `<= 2 MiB`) and `--kernel` (default `0x8020_0000`, verified non-overlapping). Performs two-pass DTB placement near top of DRAM (`2 MiB`-aligned when `ram >= 4 MiB` for Linux early fixmap), places optional `--initrd` immediately below the DTB (`4 KiB`-aligned), writes the 48-byte OpenSBI v2 `FwDynamicInfo` (`magic = "OSBI"`, `version = 2`, `next_addr = kernel_entry`, `next_mode = S`, `boot_hart = ~0ULL`) immediately above the DTB, hands off `a0 = hart_id`, `a1 = dtb_addr`, `a2 = fw_dynamic_info_addr`, and activates CLINT 10 MHz wall-clock timing.
@@ -175,7 +179,7 @@ All 12 dependencies are pinned via `vcpkg.json`'s `builtin-baseline`:
 
 ### Layered CMake Targets & Test Matrix (`CMakeLists.txt`)
 
-`CMakeLists.txt` builds 13 static libraries (`C++20`, `-Wall -Wextra -Wpedantic`, optional `-Werror` via `-DPRISM_WARNINGS_AS_ERRORS=ON`; `-fno-strict-aliasing` scoped strictly to libraries/tests using `std::atomic_ref` over byte-backed DRAM/JIT buffers) and 7 layered test executables linking only their minimal library slice:
+`CMakeLists.txt` builds 14 static libraries (`C++20`, `-Wall -Wextra -Wpedantic`, optional `-Werror` via `-DPRISM_WARNINGS_AS_ERRORS=ON`; `-fno-strict-aliasing` scoped strictly to libraries/tests using `std::atomic_ref` over byte-backed DRAM/JIT buffers) and 7 layered test executables linking only their minimal library slice:
 
 | Test Executable | Test Files | Architectural Layer Scope |
 |---|---|---|
@@ -183,7 +187,7 @@ All 12 dependencies are pinned via `vcpkg.json`'s `builtin-baseline`:
 | `prism_frontend_ir_tests` | `test_ir`, `test_decoder`, `test_translators`, `test_translator_tb` | Layer 1–2: Flat SSA IR, generated decoder, instruction translators |
 | `prism_mmu_tests` | `test_mmu_tlb` | Layer 1–2: Sv39/48/57 walker, Svnapot, Svpbmt, SoftTLB, debug inspector |
 | `prism_jit_tests` | `test_reg_alloc`, `test_jit_runtime`, `test_chaining`, `test_shared_tb_store` | Layer 2: Linear-scan RegAlloc, ARM64/`x86_64` backends, TB chaining, SMP store |
-| `prism_devices_fs_net_tests` | `test_devices`, `test_virtio_fs`, `test_net` | Layer 2–3: Platform/VirtIO devices, `AsyncIoPool`, `VirtioAsyncDispatcher`, `FuseServer`, `libslirp` |
+| `prism_devices_fs_net_tests` | `test_devices`, `test_pci`, `test_virtio_fs`, `test_net` | Layer 1–3: PCIe ECAM/VirtIO-PCI, platform/VirtIO-MMIO devices, `AsyncIoPool`, `VirtioAsyncDispatcher`, `FuseServer`, `libslirp` |
 | `prism_machine_gdb_tests` | `test_fdt_boot`, `test_gdb_stub`, `test_machine_components`, `test_machine_elf`, `test_smp` | Layer 4: Boot/FDT, GDB RSP & watchpoints, `Machine`, `VirtBoard`, SMP |
 | `prism_diff_tests` | `tests/diff/test_ir_vs_jit.cpp` | Differential IR interpreter vs native JIT parity |
 

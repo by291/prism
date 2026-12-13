@@ -1,6 +1,6 @@
-# QEMU `virt` Platform Devices, VirtIO-MMIO v2, Async I/O & Networking
+# QEMU `virt` Platform Devices, PCIe ECAM, VirtIO 1.2 (PCI & MMIO), Async I/O & Networking
 
-This document details the `prism-rv` virtual hardware memory map, platform MMIO peripherals, generic VirtIO-MMIO v2 transport, shared asynchronous I/O worker pool, per-device backends, and rootless user-mode networking.
+This document details the `prism-rv` virtual hardware memory map, platform MMIO peripherals, Layer 1 PCIe ECAM host bridge, unified `VirtioTransport` core with thin `VirtioPciDevice` / `VirtioMmioDevice` adapters, shared asynchronous I/O worker pool, per-device backends, and rootless user-mode networking.
 
 ---
 
@@ -27,20 +27,25 @@ All physical base addresses, aperture sizes, clock frequencies, and PLIC IRQ ass
 | `Clint` | `0x0200_0000` | `64 KiB` | Local `MSIP`/`MTIP` | Per-hart IPIs & 64-bit timer |
 | `Plic` | `0x0C00_0000` | `6 MiB` | `MEIP`/`SEIP` | 95 sources, `2 * num_harts` contexts |
 | `Uart16550` | `0x1000_0000` | `256 B` | `10` | NS16550A serial console |
-| VirtIO-MMIO Slots `0..7` | `0x1000_1000..0x1000_8FFF` | `4 KiB` stride | `1..8` (`1 + slot`) | Modern v2 split-virtqueue bus |
+| VirtIO-MMIO Slots `0..7` | `0x1000_1000..0x1000_8FFF` | `4 KiB` stride | `1..8` (`1 + slot`) | Modern v2 split-virtqueue bus (`--virtio-transport mmio`) |
+| PCIe ECAM Config Space | `0x3000_0000` | `256 MiB` | — | `pci-host-ecam-generic` buses `0..255` (`00:00.0` Root Bridge, `00:01.0..00:1F.0` endpoints) |
+| PCIe 32-bit MMIO Window | `0x4000_0000` | `1 GiB` | Shared INTx `32..35` | Dynamic 32-bit BAR routing inside `PciHostBridge` |
 | Main DRAM | `0x8000_0000` | Configurable | — | 4 KiB host-page-aligned buffer |
+| PCIe 64-bit MMIO Window | `0x4_0000_0000` (default) | `16 GiB` | Shared INTx `32..35` | Dynamic 64-bit BAR routing (slides 1 GiB-aligned above DRAM when RAM > 14 GiB) |
 
-### 8-Slot VirtIO-MMIO Registry (`VirtBoard`)
+### VirtIO Transport Mounting Policy (`VirtBoard`)
 
-| Slot | Base Address | PLIC IRQ | DeviceID | Backend & Mounting Policy |
-|---|---|---|---|---|
-| `0` | `0x1000_1000` | `1` | `2` (`0` if empty) | `VirtioBlkBackend` (always mapped for `xv6` `VIRTIO0`; emitted to DTB only when attached) |
-| `1` | `0x1000_2000` | `2` | `4` | `VirtioRngBackend` (enabled by default) |
-| `2` | `0x1000_3000` | `3` | `3` | `VirtioConsoleBackend` (`/dev/hvc0`; mounted unless `--console uart`) |
-| `3` | `0x1000_4000` | `4` | `1` | `VirtioNetBackend` (mounted when `--net user` or `--hostfwd`) |
-| `4..7` | `0x1000_5000..0x1000_8000` | `5..8` | `26` | Up to 4 `VirtioFsBackend` mounts (`--share <dir>[:<tag>][:ro|:rw]`) |
+Matching upstream `qemu-system-riscv64 -M virt`, `--virtio-transport` defaults to **`pci`** (and accepts **`mmio`** for bare-metal `xv6` or minimal MMIO-only kernels). Regardless of transport, `VirtioBlkBackend` is mounted only when `--drive` is provided:
 
-`VirtBoard::ResetDevices()` resets leaf devices first (`virtio_slots_[0..7]` → `rtc_` → `uart_` → `sifive_test_`) so they deassert their PLIC lines before `plic_.Reset()` and `clint_.Reset()`.
+| Peripheral | DeviceID | PCI Identity (`0x1AF4`) | MMIO Slot / IRQ | Backend & Mounting Policy |
+|---|---:|---|---|---|
+| Block | `2` | `0x1042` (`0x010000`) | Slot `0` / IRQ `1` | `VirtioBlkBackend` (mounted only when `--drive` is specified) |
+| RNG | `4` | `0x1044` (`0x00FF00`) | Slot `1` / IRQ `2` | `VirtioRngBackend` (enabled by default) |
+| Console | `3` | `0x1043` (`0x078000`) | Slot `2` / IRQ `3` | `VirtioConsoleBackend` (`/dev/hvc0`; mounted unless `--console uart`) |
+| Network | `1` | `0x1041` (`0x020000`) | Slot `3` / IRQ `4` | `VirtioNetBackend` (mounted when `--net user` or `--hostfwd`) |
+| Filesystem | `26` | `0x105A` (`0x018000`) | Slots `4..7` / IRQs `5..8` | `VirtioFsBackend` (`--share <dir>[:<tag>][:ro\|:rw]`, up to **16** PCI / **4** MMIO) |
+
+`VirtBoard::ResetDevices()` resets `pci_host_` and any MMIO VirtIO slots first (`pci_host_` / `virtio_mmio_slots_` → `rtc_` → `uart_` → `sifive_test_`) so every peripheral deasserts its PLIC lines before `plic_.Reset()` and `clint_.Reset()`.
 
 ---
 
@@ -76,21 +81,23 @@ All physical base addresses, aperture sizes, clock frequencies, and PLIC IRQ ass
 
 ---
 
-## 3. Generic `VirtioMmioDevice` v2 Transport & `VirtqChain`
+## 3. PCIe ECAM Host Bridge (`src/pci/`), Unified `VirtioTransport`, & Thin Transport Adapters
 
-`VirtioMmioDevice` (`src/devices/virtio_mmio.{hpp,cpp}`) implements VirtIO 1.2 §4.2 modern MMIO transport shared by all five VirtIO backends:
+### Layer 1 PCIe ECAM Bus (`src/pci/pci_device.{hpp,cpp}`, `src/pci/pci_host.{hpp,cpp}`)
 
-- **Identity & features:** `MagicValue = 0x74726976`, `Version = 2`, `VendorID = 0x554D4551`; automatically advertises `VIRTIO_F_VERSION_1` (bit 32) and `VIRTIO_F_INDIRECT_DESC` (bit 28) on top of `backend_->DeviceFeatures()`. Enforces VirtIO 1.2 §2.6 power-of-two `QueueNum` (`<= 32768` and `<= max_size`).
-- **Split virtqueues & indirect descriptors:** Loads `avail->idx` with `acquire` and publishes `used->idx` with `release` (`std::atomic_ref<uint16_t>` with unaligned fallback). Validates all ring/descriptor address additions with `CheckedAddU64` against 64-bit wraparound. Expands `VIRTQ_DESC_F_INDIRECT` tables (up to `kMaxIndirectDescriptors = 1024`, rejecting non-multiple-of-16 lengths, nested indirect flags, out-of-range indices, and cycles) into a flat `VirtqChain`.
-- **Bounded `VirtqChain` scatter/gather helpers:**
-  - `Partition(max_readable, max_writable, out)`: enforces VirtIO 1.2 §2.7.5 readable-before-writable order, rejects readable totals `> max_readable`, and saturates `out.total_writable` at `max_writable`.
-  - `SumBytes`, `TotalWritableBytes`, `GatherReadable` (two-pass bounded copy), `StreamReadable` (4 KiB stack-chunk streaming, zero heap allocation), `ScatterWritable`, `ScatterWritableSpans`, and static `ScatterToDescs`.
-- **DMA SMC coherence:** `DmaWriteLocked`, `PushUsedLocked`, and explicit `NotifyCodePages` (on zero-copy `DramHostPtr` paths) inspect every touched 4 KiB page and invoke `on_code_page_write_(page)` whenever `bus_.IsCodePage(page)` is true.
-- **Lock hierarchy:** `VirtioMmioDevice::mu_` serializes MMIO access, `Reset()`, and `WithLockedAccess()`. Strictly ordered before leaf locks (`Plic::mu_`, `HartContext::smc_mu`, `AsyncIoPool::mu_`, `VirtioAsyncDispatcher::mu_`, `VirtioBlkBackend::flush_mu_`, `UserNetBackend::tx_mu_ → IoEventLoop::task_mu_`). Blocking host syscalls never run under `VirtioMmioDevice::mu_`.
-- **Two-phase `ResetAndDrain` gate (VirtIO 1.2 §4.2.2.1):**
-  1. Under `mu_`: waits on `reset_cv_` if another reset is active, sets `resetting_ = true`, runs `ResetLocked()` (clears registers/queues, calls non-blocking `backend_->OnReset()`, lowers IRQ).
-  2. **Releases `mu_`** and calls `backend_->DrainAsync()`, then re-acquires `mu_`, sets `resetting_ = false`, and broadcasts `reset_cv_`.
-  - While `resetting_ == true`, guest `Read(kRegStatus)` returns `1` (so drivers polling `Status == 0` wait cleanly) and non-reset writes are ignored, while `WithLockedAccess()` stays open so in-flight async workers observe the incremented `reset_gen_` and exit without deadlock.
+- **`PciDevice`:** Reusable Type 0 PCIe function base implementing standard 256-byte (4 KiB ECAM-padded) config space, 32-bit/64-bit MMIO BAR registration and sizing protocol, `Command` (`MSE`/`BME`/`INTX_DISABLE`), live `Status.INTX_STATUS` + `CAP_LIST`, and a 4-byte-aligned Capability list builder starting at `0x40`.
+- **`PciHostBridge`:** Built-in QEMU `gpex-root` Host Bridge (`0x1B36:0x0008`, class `0x060000`) at `00:00.0` plus 31 Bus 0 endpoint slots (`00:01.0..00:1F.0`). Registers three static `Device` views (`EcamDevice`, `Mmio32Device`, `Mmio64Device`) into `AddressSpace` so `AddressSpace::mmio_regions_` stays static and lock-free while BAR remapping runs dynamically inside `PciHostBridge`.
+- **Shared INTx swizzle & lock hierarchy:** Swizzles `(slot, pin)` onto PLIC IRQs `32..35` (`32 + ((slot + pin - 1) & 3)`) using per-line 32-bit slot bitmasks (`irq_mu_ → Plic::mu_`). `bar_mu_` is a pure leaf lock released *before* invoking `PciDevice::BarRead/Peek/Write`, keeping the global lock graph strictly acyclic (`config_mu_ → bar_mu_`, `config_mu_ → irq_mu_ → Plic::mu_`, `VirtioTransport::mu_ → irq_mu_ → Plic::mu_`).
+
+### Unified `VirtioTransport` Core & Thin Adapters (`src/devices/virtio_{transport,pci,mmio}.{hpp,cpp}`)
+
+- **`VirtioTransport` (`src/devices/virtio_transport.{hpp,cpp}`):** Single transport-independent VirtIO 1.2 modern core shared by both transports and all five backends:
+  - **Features & split virtqueues:** Automatically advertises `VIRTIO_F_VERSION_1` (bit 32) and `VIRTIO_F_INDIRECT_DESC` (bit 28). Enforces VirtIO 1.2 §2.6 power-of-two `QueueNum` (`<= 32768` and `<= max_size`), loads `avail->idx` (`acquire`) / publishes `used->idx` (`release`) via `std::atomic_ref<uint16_t>` with unaligned fallback, guards all ring/descriptor additions with `CheckedAddU64`, and expands `VIRTQ_DESC_F_INDIRECT` tables (up to `1024` entries, cycle/nesting checked) into flat `VirtqChain`s.
+  - **Bounded `VirtqChain` scatter/gather helpers:** `Partition`, `SumBytes`, `TotalWritableBytes`, `GatherReadable`, `StreamReadable` (4 KiB stack chunks), `ScatterWritable`, `ScatterWritableSpans`, and static `ScatterToDescs`.
+  - **DMA SMC coherence:** `DmaWriteLocked`, `PushUsedLocked`, and `NotifyCodePages` notify `on_code_page_write_(page)` for every modified compiled code page.
+  - **Two-phase `ResetAndDrain` gate:** Under `mu_`, waits on `reset_cv_`, sets `resetting_ = true`, runs `ResetLocked()` (clears registers/queues, invokes non-blocking `backend_->OnReset()`, lowers IRQ), releases `mu_` for `backend_->DrainAsync()`, then re-acquires `mu_` and clears `resetting_`. While `resetting_ == true`, guest status reads return `1` and non-reset writes are ignored while `WithLockedAccess()` stays open for exiting workers.
+- **`VirtioPciDevice` (`src/devices/virtio_pci.{hpp,cpp}`):** Thin VirtIO 1.2 §4.1 Modern non-transitional `PciDevice` (`Vendor 0x1AF4`, `Device 0x1040 + dev_id`, `Revision 0x01`, `INTA`) exposing a single 16 KiB 64-bit MMIO BAR0 partitioned into `COMMON_CFG` (`0x0000`, `queue_size` resets to `max_size`), `NOTIFY_CFG` (`0x1000`, `notify_off_multiplier = 4`), `ISR_CFG` (`0x2000`, read-to-clear on `BarRead` and side-effect-free on `BarPeek`), and `DEVICE_CFG` (`0x3000`), advertised via four Vendor-Specific PCI Capabilities (`cap_id = 0x09`).
+- **`VirtioMmioDevice` (`src/devices/virtio_mmio.{hpp,cpp}`):** Thin VirtIO 1.2 §4.2 MMIO v2 `Device` (`MagicValue = 0x74726976`, `Version = 2`, `VendorID = 0x554D4551`) wiring `VirtioTransport` directly to a dedicated PLIC IRQ line.
 
 ---
 
