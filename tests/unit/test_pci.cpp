@@ -5,11 +5,19 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "core/virt_map.hpp"
+#include "devices/async_io_pool.hpp"
+#include "devices/plic.hpp"
+#include "devices/virtio_blk.hpp"
+#include "devices/virtio_pci.hpp"
+#include "devices/virtio_rng.hpp"
 #include "mmu/address_space.hpp"
 #include "pci/pci_device.hpp"
 #include "pci/pci_host.hpp"
@@ -356,6 +364,285 @@ TEST(PciHostTest, SharedIntxSwizzleBitmaskAggregationAndIntxDisable) {
   EXPECT_FALSE(plic_lines[1]);
   EXPECT_FALSE(plic_lines[2]);
   EXPECT_FALSE(plic_lines[3]);
+}
+
+TEST(VirtioPciTest, CapabilityDiscoveryCommonCfgDoorbellIsrReadToClearAndPeek) {
+  namespace vm = prism::virt_map;
+  using prism::Plic;
+  using prism::VirtioPciDevice;
+  using prism::VirtioRngBackend;
+  using prism::VirtioTransport;
+  using prism::VirtqDesc;
+
+  AddressSpace bus(vm::kDramBase, 4ULL * 1024ULL * 1024ULL);
+  Plic plic(/*num_harts=*/1U, {}, vm::kPlicNumSources);
+  PciHostBridge host(vm::kPcieMmio32Base, vm::kPcieMmio32Size, vm::kPcieMmio64DefaultBase,
+                     vm::kPcieMmio64Size,
+                     [&plic](uint32_t irq, bool level) { plic.SetIrq(irq, level); });
+
+  ASSERT_TRUE(bus.RegisterMmio(vm::kPcieEcamBase, vm::kPcieEcamSize, host.EcamDevice()).IsOk());
+  ASSERT_TRUE(
+      bus.RegisterMmio(vm::kPcieMmio32Base, vm::kPcieMmio32Size, host.Mmio32Device()).IsOk());
+  ASSERT_TRUE(bus.RegisterMmio(vm::kPcieMmio64DefaultBase, vm::kPcieMmio64Size, host.Mmio64Device())
+                  .IsOk());
+
+  std::vector<uint64_t> smc_pages;
+  auto rng_pci =
+      std::make_unique<VirtioPciDevice>(bus, std::make_unique<VirtioRngBackend>(),
+                                        [&smc_pages](uint64_t page) { smc_pages.push_back(page); });
+  auto slot_res = host.AttachDevice(std::move(rng_pci));
+  ASSERT_TRUE(slot_res.IsOk());
+  const uint8_t slot = slot_res.Value();
+  const uint32_t expected_irq = vm::PcieSwizzleIrq(slot, 1U);  // Slot 1, INTA -> IRQ 33.
+
+  // Enable S-mode PLIC delivery for `expected_irq`.
+  plic.Write(static_cast<uint64_t>(expected_irq) * 4ULL, 4U, 1ULL);
+  plic.Write(Plic::kEnableBase + Plic::kEnableStride + (expected_irq / 32U) * 4ULL, 4U,
+             1ULL << (expected_irq % 32U));
+  plic.Write(Plic::kContextBase + Plic::kContextStride, 4U, 0ULL);
+
+  // 1. Verify PCI identity (`0x1AF4:0x1044`) and traverse all 4 VirtIO capabilities.
+  uint64_t val = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgVendorId), 4U, val));
+  EXPECT_EQ(val & 0xFFFFU, VirtioPciDevice::kVendorIdVirtio);
+  EXPECT_EQ(val >> 16, VirtioPciDevice::kModernDeviceIdBase + VirtioRngBackend::kDeviceIdRng);
+
+  uint64_t cap_off = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgCapPtr), 1U, cap_off));
+  std::array<uint32_t, 5> cap_offsets{};
+  uint32_t notify_mult = 0U;
+  int cap_count = 0;
+  while (cap_off != 0ULL) {
+    uint64_t hdr = 0ULL;
+    ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, static_cast<uint16_t>(cap_off)), 4U, hdr));
+    EXPECT_EQ(hdr & 0xFFU, VirtioPciDevice::kPciCapIdVendor);
+    const uint8_t cfg_type = static_cast<uint8_t>((hdr >> 24) & 0xFFU);
+    ASSERT_GE(cfg_type, 1U);
+    ASSERT_LE(cfg_type, 4U);
+
+    uint64_t region_off = 0ULL;
+    ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, static_cast<uint16_t>(cap_off + 8ULL)), 4U,
+                             region_off));
+    cap_offsets[cfg_type] = static_cast<uint32_t>(region_off);
+
+    if (cfg_type == VirtioPciDevice::kCapTypeNotifyCfg) {
+      uint64_t mult = 0ULL;
+      ASSERT_TRUE(
+          bus.ReadPhys(EcamAddr(0U, slot, 0U, static_cast<uint16_t>(cap_off + 16ULL)), 4U, mult));
+      notify_mult = static_cast<uint32_t>(mult);
+    }
+
+    cap_off = (hdr >> 8) & 0xFFU;
+    ++cap_count;
+  }
+  EXPECT_EQ(cap_count, 4);
+  EXPECT_EQ(notify_mult, VirtioPciDevice::kNotifyOffMultiplier);
+
+  // 2. Assign BAR0 inside 64-bit MMIO window and enable `Command.MSE | BME`.
+  constexpr uint64_t kBar0Base = vm::kPcieMmio64DefaultBase + 0x40000ULL;
+  ASSERT_TRUE(
+      bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgBar0), 4U, kBar0Base & 0xFFFF'FFFFULL));
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgBar0 + 4U), 4U, kBar0Base >> 32));
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgCommand), 2U,
+                            PciDevice::kCmdMemorySpace | PciDevice::kCmdBusMaster));
+
+  const uint64_t common = kBar0Base + cap_offsets[VirtioPciDevice::kCapTypeCommonCfg];
+  const uint64_t notify = kBar0Base + cap_offsets[VirtioPciDevice::kCapTypeNotifyCfg];
+  const uint64_t isr = kBar0Base + cap_offsets[VirtioPciDevice::kCapTypeIsrCfg];
+
+  // 3. Verify `COMMON_CFG` defaults: MSI-X no-vector, `num_queues`, `queue_size == max_size`.
+  ASSERT_TRUE(bus.ReadPhys(common + VirtioPciDevice::kCommonConfigMsixVector, 2U, val));
+  EXPECT_EQ(val, VirtioPciDevice::kMsixNoVector);
+  ASSERT_TRUE(bus.ReadPhys(common + VirtioPciDevice::kCommonNumQueues, 2U, val));
+  EXPECT_EQ(val, 1ULL);
+
+  ASSERT_TRUE(bus.WritePhys(common + VirtioPciDevice::kCommonQueueSelect, 2U, 0ULL));
+  ASSERT_TRUE(bus.ReadPhys(common + VirtioPciDevice::kCommonQueueSize, 2U, val));
+  EXPECT_EQ(val, VirtioRngBackend::kQueueNumMax);
+
+  // Check feature bits (`VERSION_1` in word 1, `INDIRECT_DESC` in word 0).
+  ASSERT_TRUE(bus.WritePhys(common + VirtioPciDevice::kCommonDeviceFeatureSel, 4U, 1ULL));
+  ASSERT_TRUE(bus.ReadPhys(common + VirtioPciDevice::kCommonDeviceFeature, 4U, val));
+  EXPECT_EQ(val & 1ULL, 1ULL);  // Bit 32 = `VIRTIO_F_VERSION_1`.
+
+  // Configure split virtqueue 0 using 8-byte writes for ring addresses.
+  constexpr uint64_t kDescPa = vm::kDramBase + 0x1000ULL;
+  constexpr uint64_t kAvailPa = vm::kDramBase + 0x2000ULL;
+  constexpr uint64_t kUsedPa = vm::kDramBase + 0x3000ULL;
+  constexpr uint64_t kBufPa = vm::kDramBase + 0x4000ULL;
+  bus.MarkCodePage(kBufPa, /*hart_id=*/0U);
+
+  ASSERT_TRUE(bus.WritePhys(common + VirtioPciDevice::kCommonQueueSize, 2U, 8ULL));
+  ASSERT_TRUE(bus.WritePhys(common + VirtioPciDevice::kCommonQueueDescLow, 8U, kDescPa));
+  ASSERT_TRUE(bus.WritePhys(common + VirtioPciDevice::kCommonQueueDriverLow, 8U, kAvailPa));
+  ASSERT_TRUE(bus.WritePhys(common + VirtioPciDevice::kCommonQueueDeviceLow, 8U, kUsedPa));
+  ASSERT_TRUE(bus.WritePhys(common + VirtioPciDevice::kCommonQueueEnable, 2U, 1ULL));
+  ASSERT_TRUE(bus.WritePhys(common + VirtioPciDevice::kCommonDeviceStatus, 1U,
+                            VirtioTransport::kStatusDriverOk));
+
+  // Post a 32-byte writable entropy descriptor and ring the PCI doorbell.
+  const VirtqDesc desc{kBufPa, 32U, VirtqDesc::kFlagWrite, 0U};
+  std::memcpy(bus.DramHostPtr(kDescPa, sizeof(desc)), &desc, sizeof(desc));
+  const uint16_t head = 0U;
+  const uint16_t avail_idx = 1U;
+  std::memcpy(bus.DramHostPtr(kAvailPa + 4ULL, sizeof(head)), &head, sizeof(head));
+  std::memcpy(bus.DramHostPtr(kAvailPa + 2ULL, sizeof(avail_idx)), &avail_idx, sizeof(avail_idx));
+
+  ASSERT_TRUE(bus.WritePhys(notify, 2U, 0ULL));
+
+  // Verify used ring advanced, SMC page notified, and PLIC IRQ asserted.
+  uint16_t used_idx = 0U;
+  std::memcpy(&used_idx, bus.DramHostPtr(kUsedPa + 2ULL, sizeof(used_idx)), sizeof(used_idx));
+  EXPECT_EQ(used_idx, 1U);
+  ASSERT_FALSE(smc_pages.empty());
+  EXPECT_EQ(smc_pages[0], kBufPa);
+  EXPECT_TRUE(plic.SeipPending(0U));
+
+  // 4. `PeekPhys` on `ISR_CFG` MUST NOT clear ISR or deassert PLIC IRQ.
+  ASSERT_TRUE(bus.PeekPhys(isr, 1U, val));
+  EXPECT_EQ(val, VirtioTransport::kIrqUsedRing);
+  EXPECT_TRUE(plic.SeipPending(0U));
+
+  // Real guest IRQ flow: claim on PLIC -> read `ISR_CFG` (read-to-clear,
+  // deasserting INTx) -> complete on PLIC (level stays low, no re-latch).
+  const uint64_t claim_off = Plic::kContextBase + Plic::kContextStride + 4ULL;
+  EXPECT_EQ(plic.Read(claim_off, 4U), expected_irq);
+
+  ASSERT_TRUE(bus.ReadPhys(isr, 1U, val));
+  EXPECT_EQ(val, VirtioTransport::kIrqUsedRing);
+  ASSERT_TRUE(bus.ReadPhys(isr, 1U, val));
+  EXPECT_EQ(val, 0ULL);
+
+  plic.Write(claim_off, 4U, expected_irq);
+  EXPECT_FALSE(plic.SeipPending(0U));
+}
+
+TEST(VirtioPciTest, AsyncVirtioBlkRoundTripAndStatusZeroReset) {
+  namespace vm = prism::virt_map;
+  using prism::AsyncIoPool;
+  using prism::Plic;
+  using prism::VirtioBlkBackend;
+  using prism::VirtioPciDevice;
+  using prism::VirtioTransport;
+  using prism::VirtqDesc;
+
+  AddressSpace bus(vm::kDramBase, 4ULL * 1024ULL * 1024ULL);
+  Plic plic(/*num_harts=*/1U, {}, vm::kPlicNumSources);
+  PciHostBridge host(vm::kPcieMmio32Base, vm::kPcieMmio32Size, vm::kPcieMmio64DefaultBase,
+                     vm::kPcieMmio64Size,
+                     [&plic](uint32_t irq, bool level) { plic.SetIrq(irq, level); });
+
+  ASSERT_TRUE(bus.RegisterMmio(vm::kPcieEcamBase, vm::kPcieEcamSize, host.EcamDevice()).IsOk());
+  ASSERT_TRUE(
+      bus.RegisterMmio(vm::kPcieMmio32Base, vm::kPcieMmio32Size, host.Mmio32Device()).IsOk());
+
+  auto blk_backend = std::make_unique<VirtioBlkBackend>();
+  blk_backend->AttachMemoryImage(std::vector<uint8_t>(4096U, 0x11U));
+  VirtioBlkBackend* blk_raw = blk_backend.get();
+
+  auto blk_pci = std::make_unique<VirtioPciDevice>(bus, std::move(blk_backend));
+  VirtioPciDevice* blk_pci_raw = blk_pci.get();
+  auto slot_res = host.AttachDevice(std::move(blk_pci));
+  ASSERT_TRUE(slot_res.IsOk());
+  const uint8_t slot = slot_res.Value();
+
+  AsyncIoPool pool(/*num_workers=*/2U);
+  blk_raw->AttachAsyncIo(&pool, &blk_pci_raw->Transport());
+
+  // Assign BAR0 into 32-bit PCI MMIO window and enable MSE + BME.
+  constexpr uint64_t kBar0 = vm::kPcieMmio32Base + 0x10000ULL;
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgBar0), 4U, kBar0));
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgBar0 + 4U), 4U, 0ULL));
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgCommand), 2U,
+                            PciDevice::kCmdMemorySpace | PciDevice::kCmdBusMaster));
+
+  // Verify `DEVICE_CFG` reports 8 sectors (4096 B / 512 B).
+  uint64_t sectors = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(kBar0 + VirtioPciDevice::kDeviceCfgOffset, 8U, sectors));
+  EXPECT_EQ(sectors, 8ULL);
+
+  // Set up queue 0 and submit an async `VIRTIO_BLK_T_OUT` + `VIRTIO_BLK_T_IN`.
+  constexpr uint64_t kDescPa = vm::kDramBase + 0x10000ULL;
+  constexpr uint64_t kAvailPa = vm::kDramBase + 0x11000ULL;
+  constexpr uint64_t kUsedPa = vm::kDramBase + 0x12000ULL;
+  constexpr uint64_t kReqPa = vm::kDramBase + 0x13000ULL;
+  constexpr uint64_t kWriteBufPa = vm::kDramBase + 0x14000ULL;
+  constexpr uint64_t kReadBufPa = vm::kDramBase + 0x15000ULL;
+  constexpr uint64_t kStatusPa = vm::kDramBase + 0x16000ULL;
+
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueSelect, 2U, 0ULL));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueSize, 2U, 16ULL));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueDescLow, 8U, kDescPa));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueDriverLow, 8U, kAvailPa));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueDeviceLow, 8U, kUsedPa));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueEnable, 2U, 1ULL));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonDeviceStatus, 1U,
+                            VirtioTransport::kStatusDriverOk));
+
+  struct BlkReq {
+    uint32_t type;
+    uint32_t reserved;
+    uint64_t sector;
+  };
+  const BlkReq write_req{VirtioBlkBackend::kReqOut, 0U, 3ULL};
+  const BlkReq read_req{VirtioBlkBackend::kReqIn, 0U, 3ULL};
+  std::memcpy(bus.DramHostPtr(kReqPa, sizeof(write_req)), &write_req, sizeof(write_req));
+  std::memcpy(bus.DramHostPtr(kReqPa + 32ULL, sizeof(read_req)), &read_req, sizeof(read_req));
+  std::memset(bus.DramHostPtr(kWriteBufPa, 512U), 0xA5, 512U);
+  std::memset(bus.DramHostPtr(kReadBufPa, 512U), 0x00, 512U);
+  std::memset(bus.DramHostPtr(kStatusPa, 16U), 0xFF, 16U);
+
+  const std::array<VirtqDesc, 6> descs = {{
+      {kReqPa, 16U, VirtqDesc::kFlagNext, 1U},
+      {kWriteBufPa, 512U, VirtqDesc::kFlagNext, 2U},
+      {kStatusPa, 1U, VirtqDesc::kFlagWrite, 0U},
+      {kReqPa + 32ULL, 16U, VirtqDesc::kFlagNext, 4U},
+      {kReadBufPa, 512U, VirtqDesc::kFlagWrite | VirtqDesc::kFlagNext, 5U},
+      {kStatusPa + 8ULL, 1U, VirtqDesc::kFlagWrite, 0U},
+  }};
+  std::memcpy(bus.DramHostPtr(kDescPa, sizeof(descs)), descs.data(), sizeof(descs));
+
+  // Submit write first, wait for completion, then submit read back.
+  uint16_t ring0 = 0U;
+  uint16_t avail_idx = 1U;
+  std::memcpy(bus.DramHostPtr(kAvailPa + 4ULL, sizeof(ring0)), &ring0, sizeof(ring0));
+  std::memcpy(bus.DramHostPtr(kAvailPa + 2ULL, sizeof(avail_idx)), &avail_idx, sizeof(avail_idx));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kNotifyCfgOffset, 2U, 0ULL));
+
+  auto wait_used = [&](uint16_t target) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      uint16_t cur = 0U;
+      std::memcpy(&cur, bus.DramHostPtr(kUsedPa + 2ULL, sizeof(cur)), sizeof(cur));
+      if (cur >= target) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  };
+  ASSERT_TRUE(wait_used(1U));
+
+  uint16_t ring1 = 3U;
+  avail_idx = 2U;
+  std::memcpy(bus.DramHostPtr(kAvailPa + 6ULL, sizeof(ring1)), &ring1, sizeof(ring1));
+  std::memcpy(bus.DramHostPtr(kAvailPa + 2ULL, sizeof(avail_idx)), &avail_idx, sizeof(avail_idx));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kNotifyCfgOffset, 2U, 0ULL));
+  ASSERT_TRUE(wait_used(2U));
+
+  EXPECT_EQ(*bus.DramHostPtr(kStatusPa, 1U), VirtioBlkBackend::kStatusOk);
+  EXPECT_EQ(*bus.DramHostPtr(kStatusPa + 8ULL, 1U), VirtioBlkBackend::kStatusOk);
+  EXPECT_EQ(*bus.DramHostPtr(kReadBufPa, 1U), 0xA5U);
+  EXPECT_EQ(*bus.DramHostPtr(kReadBufPa + 511ULL, 1U), 0xA5U);
+
+  // Writing `device_status = 0` resets and drains cleanly, restoring `queue_size` to `max_size`.
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonDeviceStatus, 1U, 0ULL));
+  uint64_t qsize = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(kBar0 + VirtioPciDevice::kCommonQueueSize, 2U, qsize));
+  EXPECT_EQ(qsize, VirtioBlkBackend::kQueueNumMax);
+
+  blk_raw->AttachAsyncIo(nullptr, nullptr);
+  pool.Shutdown();
 }
 
 }  // namespace

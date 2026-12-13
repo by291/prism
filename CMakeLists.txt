@@ -177,6 +177,7 @@ add_library(prism_devices STATIC
   src/devices/virtio_fs.cpp
   src/devices/virtio_mmio.cpp
   src/devices/virtio_net.cpp
+  src/devices/virtio_pci.cpp
   src/devices/virtio_rng.cpp
   src/devices/virtio_transport.cpp
 )
