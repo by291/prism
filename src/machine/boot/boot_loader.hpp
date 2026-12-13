@@ -101,4 +101,25 @@ Result<size_t> LoadRawBinary(const std::string& path, AddressSpace& bus, Addr pa
 // `bus` with strict non-overlap validation.
 Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, AddressSpace& bus);
 
+// Direct ARM64 Linux `Image` (64-byte `ARM\x64` header) or bare-metal
+// `EM_AARCH64` ELF64 boot request (no external firmware required).
+struct Arm64BootLoadRequest {
+  std::string kernel_path;
+  std::string initrd_path;
+  std::string dtb_dump_path;
+  BuildFdtFn build_fdt;
+};
+
+struct Arm64BootLoadResult {
+  Addr entry_pc = 0ULL;
+  Addr dtb_addr = 0ULL;
+  bool is_linux_image = false;
+  std::optional<std::pair<Addr, Addr>> initrd_range;
+};
+
+// Loads an ARM64 Linux `Image` (validating the `ARM\x64` magic and honoring
+// `text_offset` / `image_size` `.bss` zero-fill) or an `EM_AARCH64` ELF64
+// binary along with optional initrd and generated FDT v17 into `bus`.
+Result<Arm64BootLoadResult> LoadArm64BootImages(const Arm64BootLoadRequest& req, AddressSpace& bus);
+
 }  // namespace prism

@@ -314,4 +314,222 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
   };
 }
 
+Result<Arm64BootLoadResult> LoadArm64BootImages(const Arm64BootLoadRequest& req,
+                                                AddressSpace& bus) {
+  if (req.kernel_path.empty()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "LoadArm64BootImages: kernel_path must not be empty");
+  }
+
+  const Addr dram_base = bus.DramBase();
+  const Addr dram_end = dram_base + bus.DramSize();
+
+  auto is_elf_res = IsElfFile(req.kernel_path);
+  if (!is_elf_res.IsOk()) {
+    return is_elf_res.GetStatus();
+  }
+
+  Arm64BootLoadResult out{};
+  Addr kernel_start = dram_base;
+  Addr kernel_end = dram_base;
+
+  if (is_elf_res.Value()) {
+    // Bare-metal `EM_AARCH64` ELF64 image.
+    auto elf_res = LoadElf64(req.kernel_path, bus, GuestArch::AARCH64);
+    if (!elf_res.IsOk()) {
+      return elf_res.GetStatus();
+    }
+    out.entry_pc = elf_res.Value().entry_pc;
+    out.is_linux_image = false;
+    kernel_start = elf_res.Value().min_paddr;
+    kernel_end = elf_res.Value().max_paddr;
+  } else {
+    // Standard ARM64 Linux `Image` binary (`Documentation/arch/arm64/booting.rst`).
+    auto size_res = GetFileSizeBytes(req.kernel_path);
+    if (!size_res.IsOk()) {
+      return size_res.GetStatus();
+    }
+    const size_t file_size = size_res.Value();
+    if (file_size < 64U) {
+      return Status::Errorf(ErrorCode::ELF_ERROR,
+                            "LoadArm64BootImages: '{}' ({} bytes) is too small for an ARM64 "
+                            "Linux Image header",
+                            req.kernel_path, file_size);
+    }
+
+    std::ifstream file(req.kernel_path, std::ios::binary);
+    if (!file.is_open()) {
+      return Status::Errorf(ErrorCode::IO_ERROR, "LoadArm64BootImages: failed to open '{}'",
+                            req.kernel_path);
+    }
+    std::array<uint8_t, 64> hdr{};
+    file.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    if (!file.good() || file.gcount() != 64) {
+      return Status::Errorf(ErrorCode::IO_ERROR,
+                            "LoadArm64BootImages: failed to read 64-byte header from '{}'",
+                            req.kernel_path);
+    }
+
+    auto read_le32 = [&](size_t off) -> uint32_t {
+      uint32_t v = 0U;
+      std::memcpy(&v, hdr.data() + off, sizeof(v));
+      return v;
+    };
+    auto read_le64 = [&](size_t off) -> uint64_t {
+      uint64_t v = 0ULL;
+      std::memcpy(&v, hdr.data() + off, sizeof(v));
+      return v;
+    };
+
+    constexpr uint32_t kArm64ImageMagic = 0x644D'5241U;  // "ARM\x64" LE
+    const uint32_t magic = read_le32(0x38U);
+    if (magic != kArm64ImageMagic) {
+      return Status::Errorf(
+          ErrorCode::ELF_ERROR,
+          "LoadArm64BootImages: '{}' is neither an EM_AARCH64 ELF64 nor an ARM64 Linux Image "
+          "(header magic=0x{:08x}, expected 0x{:08x})",
+          req.kernel_path, magic, kArm64ImageMagic);
+    }
+
+    uint64_t text_offset = read_le64(0x08U);
+    const uint64_t header_image_size = read_le64(0x10U);
+    if (header_image_size == 0ULL) {
+      text_offset = 0x0008'0000ULL;
+    }
+    const uint64_t effective_size =
+        std::max<uint64_t>(static_cast<uint64_t>(file_size), header_image_size);
+
+    kernel_start = dram_base + text_offset;
+    kernel_end = kernel_start + effective_size;
+    if (kernel_end < kernel_start || kernel_end > dram_end) {
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "LoadArm64BootImages: kernel '{}' [0x{:x}, 0x{:x}) exceeds DRAM "
+                            "[0x{:x}, 0x{:x})",
+                            req.kernel_path, kernel_start, kernel_end, dram_base, dram_end);
+    }
+
+    auto load_res = LoadRawBinary(req.kernel_path, bus, kernel_start);
+    if (!load_res.IsOk()) {
+      return load_res.GetStatus();
+    }
+
+    // Zero-fill `.bss` tail between `file_size` and `effective_size`.
+    if (effective_size > file_size) {
+      const size_t bss_bytes = static_cast<size_t>(effective_size - file_size);
+      uint8_t* const bss_ptr = bus.DramHostPtr(kernel_start + file_size, bss_bytes);
+      if (bss_ptr == nullptr) {
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "LoadArm64BootImages: kernel .bss tail falls outside DRAM");
+      }
+      std::memset(bss_ptr, 0, bss_bytes);
+    }
+
+    out.entry_pc = kernel_start;
+    out.is_linux_image = true;
+  }
+
+  // Synthesize and place FDT v17 + optional initrd if a DTB builder was supplied.
+  if (req.build_fdt) {
+    std::optional<std::pair<uint64_t, uint64_t>> dummy_initrd;
+    size_t initrd_size = 0U;
+    if (!req.initrd_path.empty()) {
+      auto sz_res = GetFileSizeBytes(req.initrd_path);
+      if (!sz_res.IsOk()) {
+        return sz_res.GetStatus();
+      }
+      initrd_size = sz_res.Value();
+      if (initrd_size == 0U) {
+        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                              "LoadArm64BootImages: initrd '{}' is empty", req.initrd_path);
+      }
+      dummy_initrd = std::make_pair(dram_base, dram_base + initrd_size);
+    }
+
+    auto est_dtb_res = req.build_fdt(dram_base, bus.DramSize(), dummy_initrd);
+    if (!est_dtb_res.IsOk()) {
+      return est_dtb_res.GetStatus();
+    }
+    const uint64_t dtb_reserve = AlignUp(est_dtb_res.Value().size() + 256U, kPageSize);
+
+    // Place DTB at a 2 MiB-aligned address within the first 512 MiB of DRAM
+    // (Linux `arch/arm64/kernel/head.S` initial fixmap constraint), falling back
+    // to 64 KiB alignment on small test RAM (< 4 MiB).
+    const Addr max_dtb_ceiling = std::min(dram_end, dram_base + (512ULL * 1024ULL * 1024ULL));
+    const uint64_t dtb_align =
+        (bus.DramSize() >= 4ULL * 1024ULL * 1024ULL) ? kDtbMegaAlign : (64ULL * 1024ULL);
+    if (max_dtb_ceiling < dram_base + dtb_reserve) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "LoadArm64BootImages: DRAM too small to hold DTB");
+    }
+
+    const Addr dtb_addr = AlignDown(max_dtb_ceiling - dtb_reserve, dtb_align);
+    const Addr aligned_kernel_end = AlignUp(kernel_end, kPageSize);
+    if (dtb_addr < aligned_kernel_end) {
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "LoadArm64BootImages: DTB at 0x{:x} overlaps kernel end 0x{:x}",
+                            dtb_addr, aligned_kernel_end);
+    }
+
+    // Place optional initrd 4 KiB-aligned immediately below the DTB.
+    std::optional<std::pair<uint64_t, uint64_t>> final_initrd;
+    if (initrd_size > 0U) {
+      const uint64_t initrd_span = AlignUp(initrd_size, kPageSize);
+      if (dtb_addr < dram_base + initrd_span) {
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "LoadArm64BootImages: initrd does not fit below DTB");
+      }
+      const Addr initrd_start = AlignDown(dtb_addr - initrd_span, kPageSize);
+      if (initrd_start < aligned_kernel_end) {
+        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                              "LoadArm64BootImages: initrd [0x{:x}, 0x{:x}) overlaps kernel "
+                              "end 0x{:x} (increase --ram)",
+                              initrd_start, initrd_start + initrd_size, aligned_kernel_end);
+      }
+      auto rd_res = LoadRawBinary(req.initrd_path, bus, initrd_start);
+      if (!rd_res.IsOk()) {
+        return rd_res.GetStatus();
+      }
+      final_initrd = std::make_pair(initrd_start, initrd_start + initrd_size);
+      out.initrd_range = final_initrd;
+    }
+
+    // Pass 2: build final DTB with exact `[initrd_start, initrd_end)` bounds.
+    auto final_dtb_res = req.build_fdt(dram_base, bus.DramSize(), final_initrd);
+    if (!final_dtb_res.IsOk()) {
+      return final_dtb_res.GetStatus();
+    }
+    const std::vector<uint8_t>& dtb_bytes = final_dtb_res.Value();
+    if (dtb_bytes.size() > dtb_reserve) {
+      return Status::Error(ErrorCode::INTERNAL_ERROR,
+                           "LoadArm64BootImages: final DTB exceeded reserved DRAM slot");
+    }
+
+    uint8_t* const dtb_dst = bus.DramHostPtr(dtb_addr, dtb_bytes.size());
+    if (dtb_dst == nullptr) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "LoadArm64BootImages: DTB placement falls outside DRAM");
+    }
+    std::memcpy(dtb_dst, dtb_bytes.data(), dtb_bytes.size());
+    out.dtb_addr = dtb_addr;
+
+    if (!req.dtb_dump_path.empty()) {
+      std::ofstream dump(req.dtb_dump_path, std::ios::binary | std::ios::trunc);
+      if (!dump.is_open()) {
+        return Status::Errorf(ErrorCode::IO_ERROR,
+                              "LoadArm64BootImages: failed to open --dtb-dump '{}'",
+                              req.dtb_dump_path);
+      }
+      dump.write(reinterpret_cast<const char*>(dtb_bytes.data()),
+                 static_cast<std::streamsize>(dtb_bytes.size()));
+      if (!dump.good()) {
+        return Status::Errorf(ErrorCode::IO_ERROR,
+                              "LoadArm64BootImages: failed to write --dtb-dump '{}'",
+                              req.dtb_dump_path);
+      }
+    }
+  }
+
+  return out;
+}
+
 }  // namespace prism
