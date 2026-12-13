@@ -25,9 +25,11 @@ All physical base addresses, aperture sizes, clock frequencies, and PLIC IRQ ass
 | `SifiveTest` | `0x0010_0000` | `4 KiB` | — | Poweroff / warm-reboot syscon |
 | `GoldfishRtc` | `0x0010_1000` | `4 KiB` | `11` | `google,goldfish-rtc` UTC clock + alarm |
 | `Clint` | `0x0200_0000` | `64 KiB` | Local `MSIP`/`MTIP` | Per-hart IPIs & 64-bit timer |
-| `Plic` | `0x0C00_0000` | `6 MiB` | `MEIP`/`SEIP` | 95 sources, `2 * num_harts` contexts |
+| `Plic` (`--aia none`) | `0x0C00_0000` | `6 MiB` | `MEIP`/`SEIP` | 95 sources, `2 * num_harts` contexts (default) |
+| `Aplic` M / S (`--aia aplic*`) | `0x0C00_0000` / `0x0D00_0000` | `32 KiB` each | `MEIP`/`SEIP` or MSI | Dual-domain M/S APLIC (96 sources, Direct or MSI mode) |
 | `Uart16550` | `0x1000_0000` | `256 B` | `10` | NS16550A serial console |
 | VirtIO-MMIO Slots `0..7` | `0x1000_1000..0x1000_8FFF` | `4 KiB` stride | `1..8` (`1 + slot`) | Modern v2 split-virtqueue bus (`--virtio-transport mmio`) |
+| `Imsic` M / S (`--aia aplic-imsic`) | `0x2400_0000` / `0x2800_0000` | `num_harts * 4 KiB` | `MEIP`/`SEIP` | Per-hart M/S interrupt files (255 EIIDs, MSI-X target) |
 | PCIe ECAM Config Space | `0x3000_0000` | `256 MiB` | — | `pci-host-ecam-generic` buses `0..255` (`00:00.0` Root Bridge, `00:01.0..00:1F.0` endpoints) |
 | PCIe 32-bit MMIO Window | `0x4000_0000` | `1 GiB` | Shared INTx `32..35` | Dynamic 32-bit BAR routing inside `PciHostBridge` |
 | Main DRAM | `0x8000_0000` | Configurable | — | 4 KiB host-page-aligned buffer |
@@ -62,11 +64,20 @@ Matching upstream `qemu-system-riscv64 -M virt`, `--virtio-transport` defaults t
   - *Wall-clock* (OpenSBI / Linux, `10 MHz`): `Mtime()` returns `mtime_.load(acquire) + WallClockTicks()` using overflow-safe 64-bit arithmetic without `__int128`.
 - **Lock-free hot getters & atomic reset:** `Mtime`, `Mtimecmp`, `MtipPending`, and `MsipPending` are lock-free `acquire` loads. `wall_clock_epoch_ns_` is immutable once configured; `Clint::Reset()` and guest `mtime` writes rebase wall-clock time via a single atomic `mtime_.store(target - WallClockTicks(), release)` — eliminating two-field torn reads and TSan races. `on_ipi_wake_(h)` is invoked strictly outside `Clint::mu_`.
 
-### `Plic` (`src/devices/plic.{hpp,cpp}`)
+### `PlatformIrqController`, `Plic`, & RISC-V AIA (`Aplic`, `Imsic`, `AiaController`)
 
-- **Registers (`32-bit` aligned):** Priority (`+0x000000`), pending bitmap (`+0x001000`), per-context enable (`+0x002000 + ctx*0x80`), priority threshold (`+0x200000 + ctx*0x1000`), and claim/complete (`+0x200004 + ctx*0x1000`). Context `2*h` drives `MEIP` and `2*h + 1` drives `SEIP`.
-- **Level-triggered gateway:** `SetIrq(irq, true)` sets `level_words_` and latches `pending_words_` iff unclaimed; `Claim` picks highest priority (`> threshold`, lowest ID tie-break), clears pending, and sets claimed; `Complete` (ignored if disabled for `ctx` per PLIC Spec §8) clears claimed and re-latches pending if `level_words_` remains asserted. `Peek()` returns the highest pending IRQ without mutating state.
-- **Concurrency:** `Plic::mu_` is a leaf lock; `MeipPending`/`SeipPending` read lock-free atomic flags; `on_irq_wake_` fires strictly outside `Plic::mu_` on `false → true` transitions.
+`VirtBoard` and all platform peripherals (`Uart16550`, `GoldfishRtc`, `VirtioMmioDevice`, `PciHostBridge`, `SmpCoordinator`) talk exclusively to the abstract Layer 2 `PlatformIrqController` contract (`src/devices/irq_controller.hpp`), which is backed by either `Plic` (`--aia none`, default) or `AiaController` (`--aia aplic` / `--aia aplic-imsic`):
+
+- **`Plic` (`src/devices/plic.{hpp,cpp}`):**
+  - **Registers (`32-bit` aligned):** Priority (`+0x000000`), pending bitmap (`+0x001000`), per-context enable (`+0x002000 + ctx*0x80`), priority threshold (`+0x200000 + ctx*0x1000`), and claim/complete (`+0x200004 + ctx*0x1000`). Context `2*h` drives `MEIP` and `2*h + 1` drives `SEIP`.
+  - **Level-triggered gateway:** `SetIrq(irq, true)` sets `level_words_` and latches `pending_words_` iff unclaimed; `Claim` picks highest priority (`> threshold`, lowest ID tie-break), clears pending, and sets claimed; `Complete` (ignored if disabled for `ctx` per PLIC Spec §8) clears claimed and re-latches pending if `level_words_` remains asserted. `Peek()` returns the highest pending IRQ without mutating state.
+  - **Concurrency:** `Plic::mu_` is a leaf lock; `MeipPending`/`SeipPending` read lock-free atomic flags; `on_irq_wake_` fires strictly outside `Plic::mu_` on `false → true` transitions.
+- **`Imsic` (`src/devices/imsic.{hpp,cpp}`):**
+  - Per-hart M-mode (`0x2400_0000`) and S-mode (`0x2800_0000`) 4 KiB interrupt files supporting 255 interrupt identities (`1..255`), `seteipnum_le` (`+0x00`) and `seteipnum_be` (`+0x04`) MMIO doorbells, and a dedicated aperture-checked `WriteMsi(addr, data)` sink that silently drops non-IMSIC addresses.
+  - Exposes per-hart `ImsicCsrTarget` bridges for `miselect`/`mireg` and `siselect`/`sireg` (`eidelivery` `0x70`, `eithreshold` `0x72`, `eip0/2/4/6`, `eie0/2/4/6`, RO-0 even `eip8..62`/`eie8..62`) and atomic lowest-ID `ClaimTopei()`.
+- **`Aplic` & `AiaController` (`src/devices/aplic.{hpp,cpp}`, `src/devices/aia_controller.{hpp,cpp}`):**
+  - Dual-domain M-APLIC (`0x0C00_0000`, root) and S-APLIC (`0x0D00_0000`, child) with strict one-way delegation lock order (`M-Aplic::mu_ → S-Aplic::mu_`, never nested with `Imsic::mu_`).
+  - Supports both **Direct Delivery mode** (`--aia aplic`: per-hart IDC `idelivery`/`iforce`/`ithreshold`/`topi`/`claimi` with side-effect-free `Peek()`) and **MSI Delivery mode** (`--aia aplic-imsic`: AIA §4.5.4/§4.9.1 `mmsiaddrcfg/h` & `smsiaddrcfg/h` with lock bit `L=1`, tear-free atomic S-mode config propagation, level-triggered EOI re-delivery via `setipnum_le`, and `genmsi`).
 
 ### `Uart16550` (`src/devices/uart16550.{hpp,cpp}`)
 
@@ -88,9 +99,9 @@ Matching upstream `qemu-system-riscv64 -M virt`, `--virtio-transport` defaults t
 
 ### Layer 1 PCIe ECAM Bus (`src/pci/pci_device.{hpp,cpp}`, `src/pci/pci_host.{hpp,cpp}`)
 
-- **`PciDevice`:** Reusable Type 0 PCIe function base implementing standard 256-byte (4 KiB ECAM-padded) config space, 32-bit/64-bit MMIO BAR registration and sizing protocol, `Command` (`MSE`/`BME`/`INTX_DISABLE`), live `Status.INTX_STATUS` + `CAP_LIST`, and a 4-byte-aligned Capability list builder starting at `0x40`.
-- **`PciHostBridge`:** Built-in QEMU `gpex-root` Host Bridge (`0x1B36:0x0008`, class `0x060000`) at `00:00.0` plus 31 Bus 0 endpoint slots (`00:01.0..00:1F.0`). Registers three static `Device` views (`EcamDevice`, `Mmio32Device`, `Mmio64Device`) into `AddressSpace` so `AddressSpace::mmio_regions_` stays static and lock-free while BAR remapping runs dynamically inside `PciHostBridge`.
-- **Shared INTx swizzle & lock hierarchy:** Swizzles `(slot, pin)` onto PLIC IRQs `32..35` (`32 + ((slot + pin - 1) & 3)`) using per-line 32-bit slot bitmasks (`irq_mu_ → Plic::mu_`). `bar_mu_` is a pure leaf lock released *before* invoking `PciDevice::BarRead/Peek/Write`, keeping the global lock graph strictly acyclic (`config_mu_ → bar_mu_`, `config_mu_ → irq_mu_ → Plic::mu_`, `VirtioTransport::mu_ → irq_mu_ → Plic::mu_`).
+- **`PciDevice`:** Reusable Type 0 PCIe function base implementing standard 256-byte (4 KiB ECAM-padded) config space, 32-bit/64-bit MMIO BAR registration and sizing protocol, `Command` (`MSE`/`BME`/`INTX_DISABLE`), live `Status.INTX_STATUS` + `CAP_LIST`, a 4-byte-aligned Capability list builder starting at `0x40`, and generic **PCIe MSI-X (`cap_id = 0x11`)** support (12-byte capability, 4B/8B Table & PBA accessors, Function Mask & per-vector Mask PBA latching with out-of-lock unmask delivery, and PCIe §6.8.3.3 INTx suppression whenever MSI-X is enabled).
+- **`PciHostBridge`:** Built-in QEMU `gpex-root` Host Bridge (`0x1B36:0x0008`, class `0x060000`) at `00:00.0` plus 31 Bus 0 endpoint slots (`00:01.0..00:1F.0`). Registers three static `Device` views (`EcamDevice`, `Mmio32Device`, `Mmio64Device`) into `AddressSpace` so `AddressSpace::mmio_regions_` stays static and lock-free while BAR remapping runs dynamically inside `PciHostBridge`, and binds a dedicated `MsiWriteSink` (`PlatformIrqController::WriteMsi`) into every attached `PciDevice`.
+- **Shared INTx swizzle & lock hierarchy:** Swizzles `(slot, pin)` onto IRQs `32..35` (`32 + ((slot + pin - 1) & 3)`) using per-line 32-bit slot bitmasks (`irq_mu_ → PlatformIrqController`). `bar_mu_` is a pure leaf lock released *before* invoking `PciDevice::BarRead/Peek/Write`, and `msix_mu_` is released *before* invoking `MsiWriteSink` (`Imsic::WriteMsi`), keeping the global lock graph strictly acyclic.
 
 ### Unified `VirtioTransport` Core & Thin Adapters (`src/devices/virtio_{transport,pci,mmio}.{hpp,cpp}`)
 
@@ -99,7 +110,7 @@ Matching upstream `qemu-system-riscv64 -M virt`, `--virtio-transport` defaults t
   - **Bounded `VirtqChain` scatter/gather helpers:** `Partition`, `SumBytes`, `TotalWritableBytes`, `GatherReadable`, `StreamReadable` (4 KiB stack chunks), `ScatterWritable`, `ScatterWritableSpans`, and static `ScatterToDescs`.
   - **DMA SMC coherence:** `DmaWriteLocked`, `PushUsedLocked`, and `NotifyCodePages` notify `on_code_page_write_(page)` for every modified compiled code page.
   - **Two-phase `ResetAndDrain` gate:** Under `mu_`, waits on `reset_cv_`, sets `resetting_ = true`, runs `ResetLocked()` (clears registers/queues, invokes non-blocking `backend_->OnReset()`, lowers IRQ), releases `mu_` for `backend_->DrainAsync()`, then re-acquires `mu_` and clears `resetting_`. While `resetting_ == true`, guest status reads return `1` and non-reset writes are ignored while `WithLockedAccess()` stays open for exiting workers.
-- **`VirtioPciDevice` (`src/devices/virtio_pci.{hpp,cpp}`):** Thin VirtIO 1.2 §4.1 Modern non-transitional `PciDevice` (`Vendor 0x1AF4`, `Device 0x1040 + dev_id`, `Revision 0x01`, `INTA`) exposing a single 16 KiB 64-bit MMIO BAR0 partitioned into `COMMON_CFG` (`0x0000`, `queue_size` resets to `max_size`), `NOTIFY_CFG` (`0x1000`, `notify_off_multiplier = 4`), `ISR_CFG` (`0x2000`, read-to-clear on `BarRead` and side-effect-free on `BarPeek`), and `DEVICE_CFG` (`0x3000`), advertised via four Vendor-Specific PCI Capabilities (`cap_id = 0x09`).
+- **`VirtioPciDevice` (`src/devices/virtio_pci.{hpp,cpp}`):** Thin VirtIO 1.2 §4.1 Modern non-transitional `PciDevice` (`Vendor 0x1AF4`, `Device 0x1040 + dev_id`, `Revision 0x01`, `INTA`) exposing a 16 KiB 64-bit MMIO BAR0 (`COMMON_CFG` `0x0000`, `NOTIFY_CFG` `0x1000`, `ISR_CFG` `0x2000`, `DEVICE_CFG` `0x3000`, advertised via four Vendor-Specific PCI Capabilities `cap_id = 0x09`) plus an 8 KiB 64-bit MMIO BAR2 hosting the **PCIe MSI-X Table (`0x0000..0x0FFF`) and PBA (`0x1000..0x1FFF`)** with `1 + num_queues` vectors (`config_msix_vector` + per-queue `queue_msix_vector`). When MSI-X is enabled, `VirtioTransport` delivers per-queue and config-change vectors directly through `PciDevice::RaiseMsix()` without touching legacy `ISR_CFG` or INTx.
 - **`VirtioMmioDevice` (`src/devices/virtio_mmio.{hpp,cpp}`):** Thin VirtIO 1.2 §4.2 MMIO v2 `Device` (`MagicValue = 0x74726976`, `Version = 2`, `VendorID = 0x554D4551`) wiring `VirtioTransport` directly to a dedicated PLIC IRQ line.
 
 ---

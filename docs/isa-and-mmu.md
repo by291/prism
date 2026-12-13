@@ -8,14 +8,14 @@ This document specifies `prism-rv`'s supported RV64 extensions, declarative inst
 
 ### Implemented Extensions (`src/core/isa_config.{hpp,cpp}`)
 
-`IsaConfig` defines 19 implemented `IsaExt` bits (`0..18`) plus one reserved unimplemented slot (`V = 19`, parsed so `Machine::Create` rejects it explicitly via `UnimplementedMask()`):
+`IsaConfig` defines 21 implemented `IsaExt` bits (`0..18`, `20..21`) plus one reserved unimplemented slot (`V = 19`, parsed so `Machine::Create` rejects it explicitly via `UnimplementedMask()`):
 
 - **Single-letter standard:** `I`, `M`, `A`, `F`, `D`, `C` (`G` expands to `IMAFD + Zicsr + Zifencei`; `B` expands to `Zba + Zbb + Zbs` per ratified B v1.0, excluding `Zbc`).
 - **Multi-letter `Z*`:** `Zicsr`, `Zifencei`, `Zicntr`, `Zba`, `Zbb`, `Zbc`, `Zbs`, `Zicond`, `Zicboz`, `Zicbom`.
-- **Multi-letter `S*`:** `Sstc`, `Svnapot`, `Svpbmt`.
+- **Multi-letter `S*`:** `Smaia`, `Ssaia` (auto-enabled by `--aia aplic-imsic`), `Sstc`, `Svnapot`, `Svpbmt`.
 - **Default `--isa` profile:** `rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt`.
 - **Validation & `misa`:** Requires `rv64` + `I` (or `G`); `D` requires `F` (Unprivileged Spec §12.1). `IalignMask()` returns `~1ULL` when `C` is enabled and `~3ULL` otherwise. `misa` reports `MXL = 2` (bits `[63:62]`), single-letter bits, `B` (bit 1) iff `Zba && Zbb && Zbs`, and privilege bits `S` (18) / `U` (20).
-- **Single-source Devicetree formatting (`IsaConfig::FormatFdtIsa`):** Projects `kIsaExtTable[20]` in canonical RISC-V order into `/cpus/cpu@h` (`mmu-type = "riscv,sv57"`, `riscv,isa-base = "rv64i"`, `riscv,isa`, `riscv,isa-extensions` with `"b"` appended whenever `Zba && Zbb && Zbs`, and 64-byte `riscv,cboz-block-size` / `riscv,cbom-block-size`).
+- **Single-source Devicetree formatting (`IsaConfig::FormatFdtIsa`):** Projects `kIsaExtTable[22]` in canonical RISC-V order into `/cpus/cpu@h` (`mmu-type = "riscv,sv57"`, `riscv,isa-base = "rv64i"`, `riscv,isa`, `riscv,isa-extensions` with `"b"` appended whenever `Zba && Zbb && Zbs`, and 64-byte `riscv,cboz-block-size` / `riscv,cbom-block-size`).
 
 ### RV64FD Floating-Point (`src/frontend/trans_{rvf,rvd}.cpp`, `src/runtime/fp_helpers.cpp`)
 
@@ -66,9 +66,10 @@ Using atomic `write_if_changed`, it generates three headers under `${CMAKE_CURRE
 
 ### Static `.rodata` `CsrBank` (`src/core/csr.{hpp,cpp}`)
 
-- All **62 built-in RV64 CSRs** (6 U, 12 S, 44 M) reside in one process-wide `constexpr std::array<StaticCsrEntry, 62> kBuiltinCsrTable` using plain function pointers, indexed by a `consteval`-validated 4 KiB `.rodata` `std::array<int8_t, 4096> kBuiltinCsrIndex`.
+- All **72 built-in RV64 CSRs** (6 U, 16 S, 50 M) reside in one process-wide `constexpr std::array<StaticCsrEntry, 72> kBuiltinCsrTable` using plain function pointers, indexed by a `consteval`-validated 4 KiB `.rodata` `std::array<int8_t, 4096> kBuiltinCsrIndex`.
 - Achieves **zero per-hart heap allocations** in production (`static_assert(sizeof(CsrBank) < 2048U)`). An optional `RegisterCsr(CsrDescriptor)` dynamic overlay (`custom_descriptors_`, empty by default) takes precedence at the same 12-bit address.
-- `sstatus`, `sie`, and `sip` are live masked views over `mstatus`, `mie`, and `EffectiveMip() & mideleg`. `EffectiveMip()` dynamically ORs `STIP` (bit 5) when `Sstc && menvcfg.STCE && mtime >= stimecmp`, while `SoftwareMip()` exposes only the software latch so `CSRRS`/`CSRRC` RMW never latches external PLIC `SEIP` lines (Priv Spec §3.1.9).
+- **RISC-V AIA (`Smaia` / `Ssaia`):** Implements `mvien` (`0x308`), `mvip` (`0x309`), `miselect` (`0x350`), `mireg` (`0x351`), `mtopei` (`0x35C`), `mtopi` (`0xFB0`), `siselect` (`0x150`), `sireg` (`0x151`), `stopei` (`0x15C`), and `stopi` (`0xDB0`). Even `iprio` selectors `0x30..0x3E` return RO-0; IMSIC selectors `0x70..0xFE` delegate to Layer 0 `ImsicCsrTarget` (trapping illegal instruction when no IMSIC is attached); `mtopei`/`stopei` execute single-operation atomic `AccessTopei` (`csrrw` claims highest pending EIID atomically while `csrrs`/`csrrc` with `rs1 == x0` reads without claiming, and `DebugRead` is strictly side-effect-free).
+- `sstatus`, `sie`, and `sip` are live masked views over `mstatus`, `mie`/`mvien`, and `EffectiveMip() & mideleg` plus `mvien`-enabled virtual S-mode interrupts (`mvip`). `EffectiveMip()` dynamically ORs `STIP` (bit 5) when `Sstc && menvcfg.STCE && mtime >= stimecmp` and live IMSIC `MEIP`/`SEIP` lines when an `ImsicCsrTarget` is bound, while `SoftwareMip()` / `SoftwareSip()` expose only software latches so `CSRRS`/`CSRRC` RMW never latches hardware external IRQ lines (Priv Spec §3.1.9).
 - Architectural reads/writes enforce dynamic gates (`CanAccessFpCsr`, `CanAccessCounterCsr`, `CanAccessStimecmp`, `CanAccessSatp`); `DebugRead`/`DebugWriteWithChanges` bypass privilege/dynamic gates while still enforcing `IsImplementedForIsa()` and `read_only`.
 
 ### Pure Architectural `csr_change::*` & `ApplyCsrChanges`

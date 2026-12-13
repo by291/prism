@@ -4,12 +4,12 @@
 
 ## Supported Architecture & Platform
 
-- **ISA (`--isa`):** `RV64GC` (`I`, `M`, `A`, `F`, `D`, `C`), `Zicsr`, `Zifencei`, `Zicntr`, `Zba`, `Zbb`, `Zbc`, `Zbs`, `Zicond`, `Zicboz`, `Zicbom`, `Sstc`, `Sv39`/`Sv48`/`Sv57`, `Svnapot`, `Svpbmt`, 16-region hardware `PMP`, and `Sdtrig` (`mcontrol6` triggers).
+- **ISA (`--isa`):** `RV64GC` (`I`, `M`, `A`, `F`, `D`, `C`), `Zicsr`, `Zifencei`, `Zicntr`, `Zba`, `Zbb`, `Zbc`, `Zbs`, `Zicond`, `Zicboz`, `Zicbom`, `Smaia`, `Ssaia`, `Sstc`, `Sv39`/`Sv48`/`Sv57`, `Svnapot`, `Svpbmt`, 16-region hardware `PMP`, and `Sdtrig` (`mcontrol6` triggers).
 - **Execution Engines (`--exec`):**
   - `jit` (default): Flat SSA IR -> optimizer -> linear-scan register allocator -> native **ARM64** / **SysV `x86_64`** JIT (`AsmJit`) with 4-bank inline `SoftTLB`, direct/indirect block chaining, page-granular SMC invalidation, and shared SMP `CodeCache` (`--smp 1..8`).
   - `ir-interp`: Direct flat-IR interpreter used for differential verification (`prism_diff_tests`) and debugging.
 - **QEMU `virt` Peripherals & Host I/O:**
-  - `CLINT`, `PLIC`, `NS16550A` UART, `Goldfish RTC`, `SiFive Test` finisher (poweroff & true warm reboot / `--no-reboot`), and PCIe ECAM Host Bridge (`--virtio-transport pci|mmio`, default `pci`).
+  - `CLINT`, `PLIC` or **RISC-V AIA** (`--aia none|aplic|aplic-imsic`: dual-domain M/S `APLIC` Direct/MSI modes + per-hart M/S `IMSIC`), `NS16550A` UART, `Goldfish RTC`, `SiFive Test` finisher (poweroff & true warm reboot / `--no-reboot`), and PCIe ECAM Host Bridge with **MSI-X** (`--virtio-transport pci|mmio`, default `pci`).
   - VirtIO 1.2 Modern devices over PCI or MMIO: `VirtIO-blk` (async worker pool), `VirtIO-rng`, `VirtIO-console` (`hvc0` + `SIGWINCH` live resize), `VirtIO-net` (rootless `libslirp` NAT/DHCP/DNS + `--hostfwd`), `VirtIO-fs` (`--share`, embedded sandboxed FUSE v7.31 server, up to 16 PCI / 4 MMIO mounts), `VirtIO-GPU` 2D + `VirtIO-Input` (zero-dependency RFB 3.8 VNC server with `VncAuth` + Hextile, `--vnc`/`--display`), and `VirtIO-snd` (macOS CoreAudio `AudioQueue`, paced `null`, and `wav:<path>` capture, `--audio`).
   - `libuv`-backed host `IoEventLoop` and `libfdt`-generated Devicetree (DTB).
   - All-stop multi-hart GDB RSP stub (`--gdb <port>`, `--gdb-nowait`) with software breakpoints and hardware watchpoints (`Z2`/`Z3`/`Z4`).
@@ -40,7 +40,7 @@ Source code under `src/` follows a strict 6-layer acyclic dependency graph enfor
 cmake --preset default
 cmake --build --preset default --parallel
 
-# Run all 7 layered CTest binaries (387 unit & IR-vs-JIT differential tests)
+# Run all 7 layered CTest binaries (395 unit & IR-vs-JIT differential tests)
 ctest --preset default --output-on-failure -j 8
 ```
 
@@ -69,6 +69,10 @@ find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 c
 
 # Boot 3-hart SMP Linux with user-mode networking, host directory share, and exit stats
 ./scripts/linux.py run --smp 3 --share ./src:src:ro --hostfwd tcp::8080-:80 --stats
+
+# Boot 2-hart SMP Linux with RISC-V AIA (APLIC + IMSIC) and per-queue VirtIO-PCI MSI-X
+./scripts/linux.py run --smp 2 --aia aplic-imsic
+# Inspect MSI-X & APLIC-MSI interrupts inside Linux: cat /proc/interrupts
 
 # Optional: build and boot a persistent CLI Alpine ext4 rootfs
 ./scripts/linux.py fetch --rootfs
