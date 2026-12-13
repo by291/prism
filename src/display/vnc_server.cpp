@@ -20,7 +20,6 @@
 #include <utility>
 
 #include "core/host_entropy.hpp"
-#include "devices/virtio_input.hpp"
 #include "display/vnc_auth.hpp"
 #include "display/vnc_keymap.hpp"
 
@@ -1146,9 +1145,8 @@ void VncServer::DispatchKeyEventOnLoop(bool down, uint32_t keysym) {
   }
 
   const std::array<InputEvent, 2> events = {{
-      InputEvent{.type = VirtioInputBackend::kEvKey, .code = keycode, .value = down ? 1U : 0U},
-      InputEvent{
-          .type = VirtioInputBackend::kEvSyn, .code = VirtioInputBackend::kSynReport, .value = 0U},
+      InputEvent{.type = evdev::kEvKey, .code = keycode, .value = down ? 1U : 0U},
+      InputEvent{.type = evdev::kEvSyn, .code = evdev::kSynReport, .value = 0U},
   }};
   cb(events);
 }
@@ -1168,43 +1166,37 @@ void VncServer::DispatchPointerEventOnLoop(uint8_t button_mask, uint16_t x, uint
   const uint32_t denom_y = (client_height_ > 1U) ? (client_height_ - 1U) : 1U;
   const uint32_t clamped_x = std::min<uint32_t>(x, denom_x);
   const uint32_t clamped_y = std::min<uint32_t>(y, denom_y);
-  const uint32_t abs_x = (clamped_x * VirtioInputBackend::kTabletAbsMax) / denom_x;
-  const uint32_t abs_y = (clamped_y * VirtioInputBackend::kTabletAbsMax) / denom_y;
+  const uint32_t abs_x = (clamped_x * evdev::kTabletAbsMax) / denom_x;
+  const uint32_t abs_y = (clamped_y * evdev::kTabletAbsMax) / denom_y;
 
   std::vector<InputEvent> events;
   events.reserve(8U);
-  events.push_back(InputEvent{
-      .type = VirtioInputBackend::kEvAbs, .code = VirtioInputBackend::kAbsX, .value = abs_x});
-  events.push_back(InputEvent{
-      .type = VirtioInputBackend::kEvAbs, .code = VirtioInputBackend::kAbsY, .value = abs_y});
+  events.push_back(InputEvent{.type = evdev::kEvAbs, .code = evdev::kAbsX, .value = abs_x});
+  events.push_back(InputEvent{.type = evdev::kEvAbs, .code = evdev::kAbsY, .value = abs_y});
 
   auto emit_button = [&](uint8_t bit, uint16_t btn_code) {
     const bool was = (prev_button_mask_ & bit) != 0U;
     const bool now = (button_mask & bit) != 0U;
     if (was != now) {
-      events.push_back(
-          InputEvent{.type = VirtioInputBackend::kEvKey, .code = btn_code, .value = now ? 1U : 0U});
+      events.push_back(InputEvent{.type = evdev::kEvKey, .code = btn_code, .value = now ? 1U : 0U});
     }
   };
 
-  emit_button(0x01U, VirtioInputBackend::kBtnLeft);
-  emit_button(0x02U, VirtioInputBackend::kBtnMiddle);
-  emit_button(0x04U, VirtioInputBackend::kBtnRight);
+  emit_button(0x01U, evdev::kBtnLeft);
+  emit_button(0x02U, evdev::kBtnMiddle);
+  emit_button(0x04U, evdev::kBtnRight);
 
   // RFB scroll wheel pulses: bit 3 = wheel up (+1), bit 4 = wheel down (-1).
   if ((button_mask & 0x08U) != 0U && (prev_button_mask_ & 0x08U) == 0U) {
-    events.push_back(InputEvent{
-        .type = VirtioInputBackend::kEvRel, .code = VirtioInputBackend::kRelWheel, .value = 1U});
+    events.push_back(InputEvent{.type = evdev::kEvRel, .code = evdev::kRelWheel, .value = 1U});
   }
   if ((button_mask & 0x10U) != 0U && (prev_button_mask_ & 0x10U) == 0U) {
-    events.push_back(InputEvent{.type = VirtioInputBackend::kEvRel,
-                                .code = VirtioInputBackend::kRelWheel,
-                                .value = static_cast<uint32_t>(-1)});
+    events.push_back(InputEvent{
+        .type = evdev::kEvRel, .code = evdev::kRelWheel, .value = static_cast<uint32_t>(-1)});
   }
 
   prev_button_mask_ = button_mask;
-  events.push_back(InputEvent{
-      .type = VirtioInputBackend::kEvSyn, .code = VirtioInputBackend::kSynReport, .value = 0U});
+  events.push_back(InputEvent{.type = evdev::kEvSyn, .code = evdev::kSynReport, .value = 0U});
   cb(events);
 }
 

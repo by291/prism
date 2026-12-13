@@ -12,11 +12,11 @@
 #include <utility>
 
 #include "core/csr.hpp"
+#include "devices/net_backend.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/elf_loader.hpp"
 #include "loader/sifive_u_fdt.hpp"
 #include "machine/host_console.hpp"
-#include "net/user_net_backend.hpp"
 
 namespace prism {
 namespace {
@@ -99,9 +99,9 @@ void SifiveUBoard::SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexc
   csrs.SetIrqBits(csr::kIrqSeip, plic_.SeipPending(hart_id));
 }
 
-void SifiveUBoard::BindHostBackends(UserNetBackend* user_net, VncServer* /*vnc_server*/) {
-  if (user_net != nullptr) {
-    user_net->SetRxCallback(
+void SifiveUBoard::BindHostBackends(NetBackend* net_backend, DisplaySink* /*display_sink*/) {
+  if (net_backend != nullptr) {
+    net_backend->SetRxCallback(
         [gem = &gem_](std::span<const uint8_t> frame) { gem->ReceiveFrame(frame); });
   }
 }

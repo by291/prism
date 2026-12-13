@@ -47,6 +47,32 @@ struct InputEvent {
   uint32_t value = 0U;
 };
 
+// Standard Linux `evdev` input event types, axis codes, button codes, and
+// tablet coordinate bounds (`include/uapi/linux/input-event-codes.h`). Shared
+// between host presentation backends (e.g. `VncServer`) and `VirtioInputBackend`
+// so host display servers have zero dependency on emulated hardware headers.
+namespace evdev {
+
+inline constexpr uint16_t kEvSyn = 0x00U;
+inline constexpr uint16_t kEvKey = 0x01U;
+inline constexpr uint16_t kEvRel = 0x02U;
+inline constexpr uint16_t kEvAbs = 0x03U;
+inline constexpr uint16_t kEvRep = 0x14U;
+
+inline constexpr uint16_t kSynReport = 0x00U;
+inline constexpr uint16_t kRelHwheel = 0x06U;
+inline constexpr uint16_t kRelWheel = 0x08U;
+inline constexpr uint16_t kAbsX = 0x00U;
+inline constexpr uint16_t kAbsY = 0x01U;
+inline constexpr uint16_t kBtnLeft = 0x110U;
+inline constexpr uint16_t kBtnRight = 0x111U;
+inline constexpr uint16_t kBtnMiddle = 0x112U;
+
+// Absolute tablet axis ceiling (`0..32767`, matching QEMU `virtio-tablet`).
+inline constexpr uint32_t kTabletAbsMax = 32767U;
+
+}  // namespace evdev
+
 // Abstract host display & input frontend plugged into `VirtioGpuBackend` and `Machine`.
 class DisplaySink {
  public:

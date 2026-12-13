@@ -16,19 +16,27 @@
 // =============================================================================
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "core/status.hpp"
-#include "core/virt_map.hpp"
 
 namespace prism {
 
 // Maximum number of concurrent VirtIO-fs shares on VirtIO-MMIO (Slots 4..7)
 // vs. VirtIO-PCI (Bus 0 endpoint slots).
-inline constexpr size_t kMaxVirtioFsShares = virt_map::kVirtioFsMaxSharesMmio;
-inline constexpr size_t kMaxVirtioFsSharesPci = virt_map::kVirtioFsMaxSharesPci;
+inline constexpr size_t kMaxVirtioFsShares = 4U;
+inline constexpr size_t kMaxVirtioFsSharesPci = 16U;
+
+// VirtIO-fs multi-queue and PCI DAX cache window sizing limits shared between
+// `VirtioFsBackend`, host share configuration, board wiring, and CLI parsing.
+inline constexpr uint32_t kVirtioFsMaxRequestQueues = 16U;
+inline constexpr uint32_t kVirtioFsAutoMaxQueues = 4U;
+inline constexpr uint32_t kVirtioFsDefaultDaxMb = 64U;
+inline constexpr uint32_t kVirtioFsMinDaxMb = 2U;
+inline constexpr uint32_t kVirtioFsMaxDaxMb = 1024U;
 
 // Parsed configuration for a single VirtIO-fs host shared directory.
 struct ShareConfig {

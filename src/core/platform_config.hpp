@@ -18,17 +18,10 @@
 #include <optional>
 #include <string_view>
 
+#include "core/aia_interface.hpp"
+#include "core/types.hpp"
+
 namespace prism {
-
-// Maximum supported SMP harts across all boards.
-inline constexpr uint32_t kMaxHarts = 8U;
-
-// VirtIO-fs multi-queue and PCI DAX window sizing limits.
-inline constexpr uint32_t kVirtioFsMaxRequestQueues = 16U;
-inline constexpr uint32_t kVirtioFsAutoMaxQueues = 4U;
-inline constexpr uint32_t kVirtioFsDefaultDaxMb = 64U;
-inline constexpr uint32_t kVirtioFsMinDaxMb = 2U;
-inline constexpr uint32_t kVirtioFsMaxDaxMb = 1024U;
 
 // Target emulated RISC-V hardware platform (`--machine` / `-M`).
 enum class BoardKind : uint8_t {
@@ -40,13 +33,6 @@ enum class BoardKind : uint8_t {
 enum class VirtioTransportMode : uint8_t {
   PCI = 0,
   MMIO = 1,
-};
-
-// RISC-V AIA interrupt controller mode (`--aia none|aplic|aplic-imsic`).
-enum class AiaMode : uint8_t {
-  NONE = 0,         // Traditional SiFive PLIC.
-  APLIC = 1,        // Dual-domain M/S APLIC in Direct Delivery mode.
-  APLIC_IMSIC = 2,  // Dual-domain M/S APLIC (MSI mode) + per-hart M/S IMSIC + MSI-X.
 };
 
 // Canonical CLI name for `kind`.

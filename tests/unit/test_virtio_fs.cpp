@@ -55,6 +55,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
+constexpr uint64_t kTestDramBase = 0x8000'0000ULL;
+constexpr uint32_t kTestFsIrq = 5U;
+
 // RAII temporary directory automatically cleaned up at test teardown.
 class TempDir {
  public:
@@ -671,14 +674,13 @@ TEST(VirtioFsTest, VirtioFsTransportConfigScatterGatherSmcForgetAndReset) {
   auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "myshare", false});
   ASSERT_TRUE(srv_res.IsOk());
 
-  AddressSpace bus(virt_map::kDramBase, 2ULL * 1024ULL * 1024ULL);
+  AddressSpace bus(kTestDramBase, 2ULL * 1024ULL * 1024ULL);
   Plic plic(1U);
   std::vector<uint64_t> smc_pages;
 
   auto backend = std::make_unique<VirtioFsBackend>(std::move(srv_res).Value());
   VirtioFsBackend* const fs_raw = backend.get();
-  VirtioMmioDevice dev(bus, plic, virt_map::VirtioSlotIrq(virt_map::kVirtioFsSlotBase),
-                       std::move(backend),
+  VirtioMmioDevice dev(bus, plic, kTestFsIrq, std::move(backend),
                        [&](uint64_t paddr) { smc_pages.push_back(paddr & ~0xFFFULL); });
 
   // 1. Verify VirtIO identity and 40-byte `virtio_fs_config` (`tag[36]` + `num_request_queues`).
@@ -709,13 +711,13 @@ TEST(VirtioFsTest, VirtioFsTransportConfigScatterGatherSmcForgetAndReset) {
     dev.Write(VirtioMmioDevice::kRegQueueReady, 4U, 1U);
   };
 
-  constexpr uint64_t kQ0Desc = virt_map::kDramBase + 0x10000ULL;
-  constexpr uint64_t kQ0Avail = virt_map::kDramBase + 0x11000ULL;
-  constexpr uint64_t kQ0Used = virt_map::kDramBase + 0x12000ULL;
+  constexpr uint64_t kQ0Desc = kTestDramBase + 0x10000ULL;
+  constexpr uint64_t kQ0Avail = kTestDramBase + 0x11000ULL;
+  constexpr uint64_t kQ0Used = kTestDramBase + 0x12000ULL;
 
-  constexpr uint64_t kQ1Desc = virt_map::kDramBase + 0x20000ULL;
-  constexpr uint64_t kQ1Avail = virt_map::kDramBase + 0x21000ULL;
-  constexpr uint64_t kQ1Used = virt_map::kDramBase + 0x22000ULL;
+  constexpr uint64_t kQ1Desc = kTestDramBase + 0x20000ULL;
+  constexpr uint64_t kQ1Avail = kTestDramBase + 0x21000ULL;
+  constexpr uint64_t kQ1Used = kTestDramBase + 0x22000ULL;
 
   setup_queue(VirtioFsBackend::kQueueHiprio, 16U, kQ0Desc, kQ0Avail, kQ0Used);
   setup_queue(VirtioFsBackend::kQueueRequest, 16U, kQ1Desc, kQ1Avail, kQ1Used);
@@ -728,10 +730,10 @@ TEST(VirtioFsTest, VirtioFsTransportConfigScatterGatherSmcForgetAndReset) {
   const auto submit_q1_sg = [&](const std::vector<uint8_t>& req, size_t split_in, size_t out0_len,
                                 size_t out1_len, std::vector<uint8_t>& out0,
                                 std::vector<uint8_t>& out1) {
-    constexpr uint64_t kIn0 = virt_map::kDramBase + 0x30000ULL;
-    constexpr uint64_t kIn1 = virt_map::kDramBase + 0x31000ULL;
-    constexpr uint64_t kOut0 = virt_map::kDramBase + 0x34000ULL;
-    constexpr uint64_t kOut1 = virt_map::kDramBase + 0x38000ULL;
+    constexpr uint64_t kIn0 = kTestDramBase + 0x30000ULL;
+    constexpr uint64_t kIn1 = kTestDramBase + 0x31000ULL;
+    constexpr uint64_t kOut0 = kTestDramBase + 0x34000ULL;
+    constexpr uint64_t kOut1 = kTestDramBase + 0x38000ULL;
 
     const size_t part0 = std::min(split_in, req.size());
     const size_t part1 = req.size() - part0;
@@ -812,8 +814,8 @@ TEST(VirtioFsTest, VirtioFsTransportConfigScatterGatherSmcForgetAndReset) {
 
   {
     smc_pages.clear();
-    bus.MarkCodePage(virt_map::kDramBase + 0x34000ULL);
-    bus.MarkCodePage(virt_map::kDramBase + 0x38000ULL);
+    bus.MarkCodePage(kTestDramBase + 0x34000ULL);
+    bus.MarkCodePage(kTestDramBase + 0x38000ULL);
     fuse::FuseReadIn ri{};
     ri.fh = fh;
     ri.offset = 0ULL;
@@ -824,9 +826,9 @@ TEST(VirtioFsTest, VirtioFsTransportConfigScatterGatherSmcForgetAndReset) {
                                     sizeof(fuse::FuseOutHeader), 64U, out0, out1);
     EXPECT_EQ(n, sizeof(fuse::FuseOutHeader) + payload.size());
     EXPECT_EQ(std::string(reinterpret_cast<const char*>(out1.data()), payload.size()), payload);
-    EXPECT_NE(std::find(smc_pages.begin(), smc_pages.end(), virt_map::kDramBase + 0x34000ULL),
+    EXPECT_NE(std::find(smc_pages.begin(), smc_pages.end(), kTestDramBase + 0x34000ULL),
               smc_pages.end());
-    EXPECT_NE(std::find(smc_pages.begin(), smc_pages.end(), virt_map::kDramBase + 0x38000ULL),
+    EXPECT_NE(std::find(smc_pages.begin(), smc_pages.end(), kTestDramBase + 0x38000ULL),
               smc_pages.end());
   }
 
@@ -837,7 +839,7 @@ TEST(VirtioFsTest, VirtioFsTransportConfigScatterGatherSmcForgetAndReset) {
     AppendPod(body, fg);
     const std::vector<uint8_t> req = BuildFuseReq(fuse::kOpForget, 4U, nodeid, body);
 
-    constexpr uint64_t kFgIn = virt_map::kDramBase + 0x3C000ULL;
+    constexpr uint64_t kFgIn = kTestDramBase + 0x3C000ULL;
     std::memcpy(bus.DramHostPtr(kFgIn, req.size()), req.data(), req.size());
     VirtqDesc d{kFgIn, static_cast<uint32_t>(req.size()), 0U, 0U};
     std::memcpy(bus.DramHostPtr(kQ0Desc, sizeof(d)), &d, sizeof(d));
@@ -1062,35 +1064,32 @@ TEST(VirtioFsTest, AsyncConcurrentRequestsBackpressureAndResetUnderLoad) {
   auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "asyncfs", false});
   ASSERT_TRUE(srv_res.IsOk());
 
-  AddressSpace bus(virt_map::kDramBase, 2ULL * 1024ULL * 1024ULL);
+  AddressSpace bus(kTestDramBase, 2ULL * 1024ULL * 1024ULL);
   Plic plic(1U);
-  plic.Write(static_cast<uint64_t>(virt_map::VirtioSlotIrq(virt_map::kVirtioFsSlotBase)) * 4ULL, 4U,
-             1ULL);
-  plic.Write(Plic::kEnableBase + 1ULL * Plic::kEnableStride, 4U,
-             1ULL << virt_map::VirtioSlotIrq(virt_map::kVirtioFsSlotBase));
+  plic.Write(static_cast<uint64_t>(kTestFsIrq) * 4ULL, 4U, 1ULL);
+  plic.Write(Plic::kEnableBase + 1ULL * Plic::kEnableStride, 4U, 1ULL << kTestFsIrq);
   plic.Write(Plic::kContextBase + 1ULL * Plic::kContextStride, 4U, 0ULL);
 
   std::mutex smc_mu;
   std::vector<uint64_t> smc_pages;
   auto backend = std::make_unique<VirtioFsBackend>(std::move(srv_res).Value());
   VirtioFsBackend* const fs_raw = backend.get();
-  VirtioMmioDevice dev(bus, plic, virt_map::VirtioSlotIrq(virt_map::kVirtioFsSlotBase),
-                       std::move(backend), [&](uint64_t paddr) {
-                         std::lock_guard<std::mutex> lock(smc_mu);
-                         smc_pages.push_back(paddr & ~0xFFFULL);
-                       });
+  VirtioMmioDevice dev(bus, plic, kTestFsIrq, std::move(backend), [&](uint64_t paddr) {
+    std::lock_guard<std::mutex> lock(smc_mu);
+    smc_pages.push_back(paddr & ~0xFFFULL);
+  });
 
   // Use a tiny bounded queue (`1 worker, max_queue_depth = 1`) first to prove
   // backpressure re-drain works end-to-end across batched FUSE requests.
   AsyncIoPool tiny_pool(/*num_workers=*/1U, /*max_queue_depth=*/1U);
   fs_raw->AttachAsyncIo(&tiny_pool, &dev.Transport());
 
-  constexpr uint64_t kQ0Desc = virt_map::kDramBase + 0x10000ULL;
-  constexpr uint64_t kQ0Avail = virt_map::kDramBase + 0x11000ULL;
-  constexpr uint64_t kQ0Used = virt_map::kDramBase + 0x12000ULL;
-  constexpr uint64_t kQ1Desc = virt_map::kDramBase + 0x20000ULL;
-  constexpr uint64_t kQ1Avail = virt_map::kDramBase + 0x21000ULL;
-  constexpr uint64_t kQ1Used = virt_map::kDramBase + 0x22000ULL;
+  constexpr uint64_t kQ0Desc = kTestDramBase + 0x10000ULL;
+  constexpr uint64_t kQ0Avail = kTestDramBase + 0x11000ULL;
+  constexpr uint64_t kQ0Used = kTestDramBase + 0x12000ULL;
+  constexpr uint64_t kQ1Desc = kTestDramBase + 0x20000ULL;
+  constexpr uint64_t kQ1Avail = kTestDramBase + 0x21000ULL;
+  constexpr uint64_t kQ1Used = kTestDramBase + 0x22000ULL;
 
   const auto setup_queue = [&](uint32_t qidx, uint32_t qnum, uint64_t desc_pa, uint64_t avail_pa,
                                uint64_t used_pa) {
@@ -1118,8 +1117,8 @@ TEST(VirtioFsTest, AsyncConcurrentRequestsBackpressureAndResetUnderLoad) {
 
   // Batch 6 LOOKUP requests in one `QueueNotify` on the 1-slot bounded pool.
   constexpr uint16_t kBatch = 6U;
-  constexpr uint64_t kInBase = virt_map::kDramBase + 0x40000ULL;
-  constexpr uint64_t kOutBase = virt_map::kDramBase + 0x50000ULL;
+  constexpr uint64_t kInBase = kTestDramBase + 0x40000ULL;
+  constexpr uint64_t kOutBase = kTestDramBase + 0x50000ULL;
   for (uint16_t i = 0U; i < kBatch; ++i) {
     std::vector<uint8_t> body;
     AppendCString(body, "async.txt");
@@ -1183,7 +1182,7 @@ TEST(VirtioFsTest, AsyncConcurrentRequestsBackpressureAndResetUnderLoad) {
     std::vector<uint8_t> body;
     AppendPod(body, fg);
     const auto fg_req = BuildFuseReq(fuse::kOpForget, 200U, nodeid, body);
-    const uint64_t fg_pa = virt_map::kDramBase + 0x60000ULL;
+    const uint64_t fg_pa = kTestDramBase + 0x60000ULL;
     std::memcpy(bus.DramHostPtr(fg_pa, fg_req.size()), fg_req.data(), fg_req.size());
     VirtqDesc d{fg_pa, static_cast<uint32_t>(fg_req.size()), 0U, 0U};
     std::memcpy(bus.DramHostPtr(kQ0Desc, sizeof(d)), &d, sizeof(d));
@@ -2251,21 +2250,20 @@ TEST(VirtioFsTest, ClampsHugeGuestReadAndResponseBuffers) {
     auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "host", false});
     ASSERT_TRUE(srv_res.IsOk()) << srv_res.GetStatus().Message();
 
-    AddressSpace bus(virt_map::kDramBase, 1024ULL * 1024ULL);
+    AddressSpace bus(kTestDramBase, 1024ULL * 1024ULL);
     Plic plic;
     auto fs_backend = std::make_unique<VirtioFsBackend>(std::move(srv_res.Value()));
     VirtioFsBackend* fs_raw = fs_backend.get();
     VirtioMmioDevice dev(bus, plic, 5U, std::move(fs_backend));
 
-    constexpr uint64_t kQ0Desc = virt_map::kDramBase + 0x00000ULL;
-    constexpr uint64_t kQ0Avail = virt_map::kDramBase + 0x01000ULL;
-    constexpr uint64_t kQ0Used = virt_map::kDramBase + 0x02000ULL;
-    constexpr uint64_t kQ1Desc = virt_map::kDramBase + 0x03000ULL;
-    constexpr uint64_t kQ1Avail = virt_map::kDramBase + 0x04000ULL;
-    constexpr uint64_t kQ1Used = virt_map::kDramBase + 0x05000ULL;
-    constexpr uint64_t kInPa = virt_map::kDramBase + 0x10000ULL;
-    constexpr uint64_t kOutPa =
-        virt_map::kDramBase + 0x20000ULL;  // >512 KiB headroom in 1 MiB DRAM.
+    constexpr uint64_t kQ0Desc = kTestDramBase + 0x00000ULL;
+    constexpr uint64_t kQ0Avail = kTestDramBase + 0x01000ULL;
+    constexpr uint64_t kQ0Used = kTestDramBase + 0x02000ULL;
+    constexpr uint64_t kQ1Desc = kTestDramBase + 0x03000ULL;
+    constexpr uint64_t kQ1Avail = kTestDramBase + 0x04000ULL;
+    constexpr uint64_t kQ1Used = kTestDramBase + 0x05000ULL;
+    constexpr uint64_t kInPa = kTestDramBase + 0x10000ULL;
+    constexpr uint64_t kOutPa = kTestDramBase + 0x20000ULL;  // >512 KiB headroom in 1 MiB DRAM.
 
     auto setup_queue = [&](uint32_t qidx, uint32_t qnum, uint64_t desc_pa, uint64_t avail_pa,
                            uint64_t used_pa) {

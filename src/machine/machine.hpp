@@ -36,7 +36,6 @@
 #include "core/stats.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
-#include "core/virt_map.hpp"
 #include "fs/share_config.hpp"
 #include "net/net_config.hpp"
 
@@ -108,7 +107,7 @@ struct MachineConfig {
     std::vector<HostFwdRule> hostfwd_rules;
     std::vector<ShareConfig> shares;  // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares (`--share`).
     uint32_t virtio_fs_queues = 0U;   // 0 = auto (`clamp(num_harts, 1, 4)`), else `1..16`.
-    uint32_t virtio_fs_dax_mb = virt_map::kVirtioFsDefaultDaxMb;  // PCI DAX window size in MiB.
+    uint32_t virtio_fs_dax_mb = kVirtioFsDefaultDaxMb;  // PCI DAX window size in MiB.
     std::string vnc_listen;           // Non-empty enables VNC server + VirtIO-GPU + VirtIO-Input.
     uint32_t display_width = 1024U;   // Initial VirtIO-GPU scanout width (`--display`).
     uint32_t display_height = 768U;   // Initial VirtIO-GPU scanout height (`--display`).
@@ -143,10 +142,14 @@ struct MachineConfig {
   } runtime;
 };
 
+// Returns the default SMP hart count for `kind` when `--smp` is omitted
+// (`1` for `virt`, `2` for heterogeneous `sifive_u`).
+uint32_t DefaultHartCountForBoard(BoardKind kind) noexcept;
+
 // Full-system RV64 machine owning 1..kMaxHarts harts, `PlatformBoard`, and runtime orchestration.
 class Machine {
  public:
-  static constexpr uint64_t kDramBase = virt_map::kDramBase;
+  static constexpr uint64_t kDramBase = 0x8000'0000ULL;
   static constexpr uint32_t kMaxHarts = prism::kMaxHarts;
 
   // Default shared JIT code cache in SMP mode (`64 MiB`, matching QEMU's

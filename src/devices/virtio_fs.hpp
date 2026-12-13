@@ -33,12 +33,12 @@
 #include <span>
 #include <vector>
 
-#include "core/virt_map.hpp"
 #include "devices/virtio_async_dispatcher.hpp"
 #include "devices/virtio_transport.hpp"
 #include "fs/dax_window.hpp"
 #include "fs/fuse_protocol.hpp"
 #include "fs/fuse_server.hpp"
+#include "fs/share_config.hpp"
 
 namespace prism {
 
@@ -57,7 +57,7 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
   // VirtIO 1.2 §5.11.4 `struct virtio_fs_config`: `tag[36]` + `num_request_queues`.
   static constexpr size_t kConfigSize = fuse::kMaxTagLength + sizeof(uint32_t);
   static constexpr uint32_t kNumRequestQueues = 1U;
-  static constexpr uint32_t kMaxRequestQueues = virt_map::kVirtioFsMaxRequestQueues;
+  static constexpr uint32_t kMaxRequestQueues = kVirtioFsMaxRequestQueues;
 
   // Defensive upper bound on a single gathered FUSE request buffer (header +
   // 128 KiB max write payload + generous headroom).

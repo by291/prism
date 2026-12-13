@@ -31,6 +31,10 @@ using RegIdx = uint8_t;
 inline constexpr std::size_t kNumGprs = 32;  // Integer registers x0..x31 (`x0` hardwired 0)
 inline constexpr std::size_t kNumFprs = 32;  // Floating-point registers f0..f31 (all R/W)
 
+// Maximum supported simultaneous SMP harts across all boards (bounded by
+// `AddressSpace::kMaxHartBits = 31` per-hart code-page tracking bits).
+inline constexpr uint32_t kMaxHarts = 8U;
+
 // Standard RISC-V Sv39 / Sv48 base page geometry (4 KiB pages).
 inline constexpr uint64_t kPageShift = 12;
 inline constexpr uint64_t kPageSize = 1ULL << kPageShift;

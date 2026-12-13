@@ -73,36 +73,6 @@ class VirtioNetBackend;
 class VirtioSndBackend;
 class VirtioTransport;
 
-// Configuration parameters consumed by `VirtBoard::Create`.
-struct VirtBoardConfig {
-  size_t ram_mb = 128;
-  uint32_t num_harts = 1U;
-  IsaConfig isa;
-  virt_map::VirtioTransportMode virtio_transport = virt_map::VirtioTransportMode::PCI;
-  virt_map::AiaMode aia_mode = virt_map::AiaMode::NONE;
-
-  std::string bios_path;
-  std::string kernel_path;
-  std::string initrd_path;
-  std::string cmdline;
-  std::string dtb_dump_path;
-  std::string disk_path;
-  bool enable_virtio_rng = false;
-  bool enable_virtio_console = false;
-  NetBackend* net_backend = nullptr;    // Non-null mounts `VirtioNetBackend`.
-  DisplaySink* display_sink = nullptr;  // Non-null mounts GPU + Keyboard + Tablet.
-  AudioSink* audio_sink = nullptr;      // Non-null mounts `VirtioSndBackend`.
-  std::vector<ShareConfig> shares;      // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares.
-  uint32_t virtio_fs_queues = 0U;       // 0 = auto (`clamp(num_harts, 1, 4)`), else `1..16`.
-  uint32_t virtio_fs_dax_mb = virt_map::kVirtioFsDefaultDaxMb;  // PCI DAX window size in MiB.
-
-  std::function<void(uint8_t)> uart_tx_callback;
-  std::function<void(int)> on_poweroff;
-  std::function<void()> on_reset;
-  std::function<void(uint64_t paddr)> on_dma_code_page_write;
-  std::function<void()> on_irq_wake;
-};
-
 // Resolved boot entry state alias retained for `VirtBoard` unit tests.
 using VirtBootInfo = PlatformBootInfo;
 
@@ -110,11 +80,9 @@ using VirtBootInfo = PlatformBootInfo;
 // and MMIO devices.
 class VirtBoard final : public PlatformBoard {
  public:
-  // Builds a complete QEMU `virt` board, attaches configured VirtIO devices,
-  // and loads the configured ELF64 or OpenSBI + Linux boot images into DRAM.
-  static Result<std::unique_ptr<VirtBoard>> Create(const VirtBoardConfig& cfg);
-  static Result<std::unique_ptr<VirtBoard>> CreateFromPlatformConfig(
-      const PlatformBoardConfig& cfg);
+  // Builds a complete QEMU `virt` board from `cfg`, attaches configured VirtIO
+  // devices, and loads the configured ELF64 or OpenSBI + Linux boot images.
+  static Result<std::unique_ptr<VirtBoard>> Create(const PlatformBoardConfig& cfg);
 
   // Out-of-line destructor required because `io_pool_`, `pci_host_`, and
   // `virtio_mmio_slots_` hold `std::unique_ptr` to forward-declared types.
@@ -151,7 +119,7 @@ class VirtBoard final : public PlatformBoard {
 
   void AttachEventLoop(IoEventLoop& loop) override;
   void DetachEventLoop() override;
-  void BindHostBackends(UserNetBackend* user_net, VncServer* vnc_server) override;
+  void BindHostBackends(NetBackend* net_backend, DisplaySink* display_sink) override;
 
   // Returns the active `Plic*` when `aia_mode_ == AiaMode::NONE`, or `nullptr`
   // when AIA (`APLIC` / `APLIC_IMSIC`) is selected.
@@ -259,7 +227,7 @@ class VirtBoard final : public PlatformBoard {
   const PlatformBootInfo& BootInfo() const noexcept override { return boot_info_; }
 
  private:
-  VirtBoard(AddressSpace bus, const VirtBoardConfig& cfg);
+  VirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg);
   Result<VirtioTransport*> AttachVirtioMmioSlot(uint32_t slot,
                                                 std::unique_ptr<VirtioDeviceBackend> backend);
   Status LoadConfiguredBootImages();

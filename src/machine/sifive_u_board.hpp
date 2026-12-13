@@ -99,7 +99,7 @@ class SifiveUBoard final : public PlatformBoard {
   const ConsoleDevice* PrimaryConsole() const noexcept override { return &uart0_; }
 
   void SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept override;
-  void BindHostBackends(UserNetBackend* user_net, VncServer* vnc_server) override;
+  void BindHostBackends(NetBackend* net_backend, DisplaySink* display_sink) override;
 
   void ResetDevices() override;
   Status ReloadBootImages() override;

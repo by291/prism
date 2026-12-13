@@ -12,7 +12,6 @@
 
 #include "audio/audio_config.hpp"
 #include "core/platform_config.hpp"
-#include "core/sifive_u_map.hpp"
 #include "display/vnc_config.hpp"
 #include "fs/share_config.hpp"
 #include "machine/machine.hpp"
@@ -92,7 +91,7 @@ int main(int argc, char** argv) {
   app.add_option("--virtio-fs-dax-mb", cfg.platform.virtio_fs_dax_mb,
                  "VirtIO-fs PCI DAX cache window size in MiB per share (0 = disable, power of two "
                  "2..1024)")
-      ->default_val(prism::virt_map::kVirtioFsDefaultDaxMb);
+      ->default_val(prism::kVirtioFsDefaultDaxMb);
   app.add_option("--vnc", cfg.platform.vnc_listen,
                  "Enable VNC (RFB 3.8) display server with VirtIO-GPU & VirtIO-Input on "
                  "<port|host:port>[,password=<pwd>] (0 = ephemeral port)");
@@ -140,10 +139,10 @@ int main(int argc, char** argv) {
   }
   cfg.platform.board_kind = *parsed_board;
 
-  // Match QEMU `sifive_u`'s default 2-hart topology (Hart 0 E51 + Hart 1 U54)
-  // when `--machine sifive_u` is selected without an explicit `--smp`.
-  if (cfg.platform.board_kind == prism::BoardKind::SIFIVE_U && smp_opt->count() == 0U) {
-    cfg.platform.num_harts = prism::sifive_u_map::kDefaultHarts;
+  // Apply the selected board's default SMP hart count (`1` on `virt`, `2` on
+  // heterogeneous `sifive_u`) whenever `--smp` was not passed explicitly.
+  if (smp_opt->count() == 0U) {
+    cfg.platform.num_harts = prism::DefaultHartCountForBoard(cfg.platform.board_kind);
   }
 
   cfg.platform.virtio_transport_explicit = (virtio_transport_opt->count() > 0U);
@@ -151,15 +150,14 @@ int main(int argc, char** argv) {
 
   cfg.platform.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IR_INTERP
                                                       : prism::MachineConfig::ExecMode::JIT;
-  cfg.platform.virtio_transport = (virtio_transport == "mmio")
-                                      ? prism::virt_map::VirtioTransportMode::MMIO
-                                      : prism::virt_map::VirtioTransportMode::PCI;
+  cfg.platform.virtio_transport = (virtio_transport == "mmio") ? prism::VirtioTransportMode::MMIO
+                                                               : prism::VirtioTransportMode::PCI;
   if (aia_mode == "aplic") {
-    cfg.platform.aia_mode = prism::virt_map::AiaMode::APLIC;
+    cfg.platform.aia_mode = prism::AiaMode::APLIC;
   } else if (aia_mode == "aplic-imsic") {
-    cfg.platform.aia_mode = prism::virt_map::AiaMode::APLIC_IMSIC;
+    cfg.platform.aia_mode = prism::AiaMode::APLIC_IMSIC;
   } else {
-    cfg.platform.aia_mode = prism::virt_map::AiaMode::NONE;
+    cfg.platform.aia_mode = prism::AiaMode::NONE;
   }
   if (console_mode == "uart") {
     cfg.platform.console_mode = prism::MachineConfig::ConsoleMode::UART;
@@ -206,10 +204,9 @@ int main(int argc, char** argv) {
   }
 
   if (!cfg.platform.shares.empty()) {
-    const size_t max_shares =
-        (cfg.platform.virtio_transport == prism::virt_map::VirtioTransportMode::PCI)
-            ? prism::kMaxVirtioFsSharesPci
-            : prism::kMaxVirtioFsShares;
+    const size_t max_shares = (cfg.platform.virtio_transport == prism::VirtioTransportMode::PCI)
+                                  ? prism::kMaxVirtioFsSharesPci
+                                  : prism::kMaxVirtioFsShares;
     if (const prism::Status share_st = prism::ValidateShareConfigs(cfg.platform.shares, max_shares);
         !share_st.IsOk()) {
       fmt::print(stderr, "Error: {}\n", share_st.Message());

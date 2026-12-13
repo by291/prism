@@ -49,7 +49,7 @@ class VirtioInputBackend final : public VirtioDeviceBackend {
   static constexpr size_t kMaxPendingEvents = 512U;
 
   // Absolute tablet axis range (`0..32767`, matching QEMU `virtio-tablet`).
-  static constexpr uint32_t kTabletAbsMax = 32767U;
+  static constexpr uint32_t kTabletAbsMax = evdev::kTabletAbsMax;
 
   // VirtIO 1.2 §5.8.2 `virtio_input_config_select` selectors.
   static constexpr uint8_t kCfgUnset = 0x00U;
@@ -60,21 +60,22 @@ class VirtioInputBackend final : public VirtioDeviceBackend {
   static constexpr uint8_t kCfgEvBits = 0x11U;
   static constexpr uint8_t kCfgAbsInfo = 0x12U;
 
-  // Linux input event types (`include/uapi/linux/input-event-codes.h`).
-  static constexpr uint16_t kEvSyn = 0x00U;
-  static constexpr uint16_t kEvKey = 0x01U;
-  static constexpr uint16_t kEvRel = 0x02U;
-  static constexpr uint16_t kEvAbs = 0x03U;
-  static constexpr uint16_t kEvRep = 0x14U;
+  // Linux input event types (`include/uapi/linux/input-event-codes.h`),
+  // aliased from `prism::evdev` for convenience in device code and unit tests.
+  static constexpr uint16_t kEvSyn = evdev::kEvSyn;
+  static constexpr uint16_t kEvKey = evdev::kEvKey;
+  static constexpr uint16_t kEvRel = evdev::kEvRel;
+  static constexpr uint16_t kEvAbs = evdev::kEvAbs;
+  static constexpr uint16_t kEvRep = evdev::kEvRep;
 
-  static constexpr uint16_t kSynReport = 0x00U;
-  static constexpr uint16_t kRelHwheel = 0x06U;
-  static constexpr uint16_t kRelWheel = 0x08U;
-  static constexpr uint16_t kAbsX = 0x00U;
-  static constexpr uint16_t kAbsY = 0x01U;
-  static constexpr uint16_t kBtnLeft = 0x110U;
-  static constexpr uint16_t kBtnRight = 0x111U;
-  static constexpr uint16_t kBtnMiddle = 0x112U;
+  static constexpr uint16_t kSynReport = evdev::kSynReport;
+  static constexpr uint16_t kRelHwheel = evdev::kRelHwheel;
+  static constexpr uint16_t kRelWheel = evdev::kRelWheel;
+  static constexpr uint16_t kAbsX = evdev::kAbsX;
+  static constexpr uint16_t kAbsY = evdev::kAbsY;
+  static constexpr uint16_t kBtnLeft = evdev::kBtnLeft;
+  static constexpr uint16_t kBtnRight = evdev::kBtnRight;
+  static constexpr uint16_t kBtnMiddle = evdev::kBtnMiddle;
 
   // VirtIO 1.2 §5.8.2 config space layout (`select`, `subsel`, `size`, `reserved[5]`, `u[128]`).
   static constexpr size_t kConfigSize = 136U;

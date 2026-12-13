@@ -515,7 +515,7 @@ TEST(MachineComponentsTest, VirtBoardRegistersVirtMapDevicesAndSyncsIrqLines) {
   int exit_code = -1;
   std::string uart_out;
 
-  prism::VirtBoardConfig cfg{};
+  prism::PlatformBoardConfig cfg{};
   cfg.ram_mb = 4;
   cfg.num_harts = 2U;
   cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
@@ -569,7 +569,7 @@ TEST(MachineComponentsTest, SmpCoordinatorSmcQueueAndUnifiedWfiHandling) {
   const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
 
-  prism::VirtBoardConfig bcfg{};
+  prism::PlatformBoardConfig bcfg{};
   bcfg.ram_mb = 4;
   bcfg.num_harts = 2U;
   bcfg.isa = isa;
@@ -635,7 +635,7 @@ TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
   const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
 
-  prism::VirtBoardConfig bcfg{};
+  prism::PlatformBoardConfig bcfg{};
   bcfg.ram_mb = 4;
   bcfg.num_harts = 1U;
   bcfg.isa = isa;
@@ -719,7 +719,7 @@ TEST(MachineComponentsTest, IrInterpRunSliceHonorsSliceBudget) {
   const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
 
-  prism::VirtBoardConfig bcfg{};
+  prism::PlatformBoardConfig bcfg{};
   bcfg.ram_mb = 4;
   bcfg.num_harts = 1U;
   bcfg.isa = isa;
@@ -810,7 +810,7 @@ TEST(MachineComponentsTest, VirtBoardMultiSlotVirtioRegistryAndResetDevices) {
     uint32_t reset_count = 0U;
   };
 
-  prism::VirtBoardConfig cfg{};
+  prism::PlatformBoardConfig cfg{};
   cfg.ram_mb = 4;
   cfg.num_harts = 1U;
   cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
@@ -898,7 +898,7 @@ TEST(MachineComponentsTest, VirtBoardPciDefaultMountingWarmResetAndSixShares) {
 
   // Default transport is PCI: empty `disk_path` mounts no block device.
   {
-    prism::VirtBoardConfig empty_cfg{};
+    prism::PlatformBoardConfig empty_cfg{};
     empty_cfg.ram_mb = 4;
     empty_cfg.num_harts = 1U;
     empty_cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
@@ -910,7 +910,7 @@ TEST(MachineComponentsTest, VirtBoardPciDefaultMountingWarmResetAndSixShares) {
   }
 
   // Mount blk + rng + console + 6 VirtIO-fs shares over PCI (exceeding MMIO's 4-share cap).
-  prism::VirtBoardConfig cfg{};
+  prism::PlatformBoardConfig cfg{};
   cfg.ram_mb = 4;
   cfg.num_harts = 1U;
   cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
@@ -1430,7 +1430,7 @@ TEST(MachineComponentsTest, VirtBoardMountsVirtioNetInSlot3WhenBackendProvided) 
   };
 
   StubNetBackend stub_net;
-  prism::VirtBoardConfig cfg{};
+  prism::PlatformBoardConfig cfg{};
   cfg.ram_mb = 4;
   cfg.num_harts = 1U;
   cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
@@ -1474,7 +1474,7 @@ TEST(MachineComponentsTest, VirtBoardMountsVirtioFsInSlots4To7) {
     }
   } cleanup{tmpl1, tmpl2};
 
-  prism::VirtBoardConfig cfg{};
+  prism::PlatformBoardConfig cfg{};
   cfg.ram_mb = 4;
   cfg.num_harts = 1U;
   cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
@@ -1506,7 +1506,7 @@ TEST(MachineComponentsTest, SmpWfiHonorsShortTimerWhenSiblingActive) {
   const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
 
-  prism::VirtBoardConfig bcfg{};
+  prism::PlatformBoardConfig bcfg{};
   bcfg.ram_mb = 4;
   bcfg.num_harts = 2U;
   bcfg.isa = isa;
@@ -1547,7 +1547,7 @@ TEST(MachineComponentsTest, SafepointUnlocksActionAndWakesSteppedWfiHart) {
   const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
 
-  prism::VirtBoardConfig bcfg{};
+  prism::PlatformBoardConfig bcfg{};
   bcfg.ram_mb = 4;
   bcfg.num_harts = 2U;
   bcfg.isa = isa;
@@ -1637,7 +1637,7 @@ TEST(VirtBoardAsyncIoTest, SharedPoolAttachedAndDrainsCleanlyOnResetAndShutdown)
   }
 
   std::atomic<int> wake_count{0};
-  prism::VirtBoardConfig cfg{};
+  prism::PlatformBoardConfig cfg{};
   cfg.ram_mb = 4;
   cfg.num_harts = 1U;
   cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
@@ -1925,7 +1925,7 @@ TEST(VirtBoardTest, MountsVirtioGpuAndInputOnlyWhenDisplaySinkProvided) {
   };
 
   // 1. Default board with no display sink must mount zero GPU/input devices.
-  prism::VirtBoardConfig headless_cfg{};
+  prism::PlatformBoardConfig headless_cfg{};
   headless_cfg.ram_mb = 16;
   headless_cfg.num_harts = 1U;
   auto headless_res = prism::VirtBoard::Create(headless_cfg);
@@ -1936,7 +1936,7 @@ TEST(VirtBoardTest, MountsVirtioGpuAndInputOnlyWhenDisplaySinkProvided) {
 
   // 2. PCI board with a `DisplaySink` mounts VirtIO-GPU (`0x1050`) + Keyboard + Tablet (`0x1052`).
   StubDisplaySink sink;
-  prism::VirtBoardConfig pci_cfg{};
+  prism::PlatformBoardConfig pci_cfg{};
   pci_cfg.ram_mb = 16;
   pci_cfg.num_harts = 1U;
   pci_cfg.virtio_transport = prism::virt_map::VirtioTransportMode::PCI;
@@ -1981,7 +1981,7 @@ TEST(VirtBoardTest, MountsVirtioGpuAndInputOnlyWhenDisplaySinkProvided) {
   EXPECT_GE(sink.blank_calls, 1);
 
   // 3. MMIO board with a `DisplaySink` also mounts GPU + Keyboard + Tablet uniformly.
-  prism::VirtBoardConfig mmio_cfg{};
+  prism::PlatformBoardConfig mmio_cfg{};
   mmio_cfg.ram_mb = 16;
   mmio_cfg.num_harts = 1U;
   mmio_cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
@@ -2010,7 +2010,7 @@ TEST(VirtBoardTest, MountsVirtioSndOnlyWhenAudioSinkProvided) {
   };
 
   // 1. Headless board with no audio sink omits VirtIO-snd completely.
-  prism::VirtBoardConfig headless_cfg{};
+  prism::PlatformBoardConfig headless_cfg{};
   headless_cfg.ram_mb = 16;
   headless_cfg.num_harts = 1U;
   auto headless_res = prism::VirtBoard::Create(headless_cfg);
@@ -2020,7 +2020,7 @@ TEST(VirtBoardTest, MountsVirtioSndOnlyWhenAudioSinkProvided) {
 
   // 2. PCI board with an `AudioSink` mounts VirtIO-snd (`0x1AF4:0x1059`, class `0x040100`).
   StubAudioSink sink;
-  prism::VirtBoardConfig pci_cfg{};
+  prism::PlatformBoardConfig pci_cfg{};
   pci_cfg.ram_mb = 16;
   pci_cfg.num_harts = 1U;
   pci_cfg.virtio_transport = prism::virt_map::VirtioTransportMode::PCI;
@@ -2064,7 +2064,7 @@ TEST(VirtBoardTest, MountsVirtioSndOnlyWhenAudioSinkProvided) {
   EXPECT_EQ(sink.reset_calls, 1);
 
   // 3. MMIO board with an `AudioSink` also mounts VirtIO-snd uniformly.
-  prism::VirtBoardConfig mmio_cfg{};
+  prism::PlatformBoardConfig mmio_cfg{};
   mmio_cfg.ram_mb = 16;
   mmio_cfg.num_harts = 1U;
   mmio_cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
@@ -2081,7 +2081,7 @@ TEST(VirtBoardTest, MountsPlicAplicAndAplicImsicPerAiaMode) {
 
   // 1. Default `AiaMode::NONE` mounts legacy PLIC and exposes no IMSIC target.
   {
-    prism::VirtBoardConfig cfg{};
+    prism::PlatformBoardConfig cfg{};
     cfg.ram_mb = 16;
     cfg.num_harts = 2U;
     cfg.aia_mode = vm::AiaMode::NONE;
@@ -2094,7 +2094,7 @@ TEST(VirtBoardTest, MountsPlicAplicAndAplicImsicPerAiaMode) {
   // 2. `AiaMode::APLIC` mounts M/S APLIC in Direct Delivery mode and routes
   //    delegated UART IRQ 10 to S-mode `SEIP` on hart 0.
   {
-    prism::VirtBoardConfig cfg{};
+    prism::PlatformBoardConfig cfg{};
     cfg.ram_mb = 16;
     cfg.num_harts = 2U;
     cfg.aia_mode = vm::AiaMode::APLIC;
@@ -2142,7 +2142,7 @@ TEST(VirtBoardTest, MountsPlicAplicAndAplicImsicPerAiaMode) {
   // 3. `AiaMode::APLIC_IMSIC` mounts M/S APLIC + M/S IMSIC and delivers posted
   //    PCIe MSI-X writes directly into the target hart's S-IMSIC file.
   {
-    prism::VirtBoardConfig cfg{};
+    prism::PlatformBoardConfig cfg{};
     cfg.ram_mb = 16;
     cfg.num_harts = 2U;
     cfg.aia_mode = vm::AiaMode::APLIC_IMSIC;

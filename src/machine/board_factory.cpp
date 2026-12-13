@@ -15,6 +15,17 @@
 
 namespace prism {
 
+uint32_t DefaultHartCountForBoard(BoardKind kind) noexcept {
+  switch (kind) {
+    case BoardKind::VIRT:
+      return 1U;
+    case BoardKind::SIFIVE_U:
+      return sifive_u_map::kDefaultHarts;
+  }
+
+  return 1U;
+}
+
 Status ValidateBoardConfig(const MachineConfig& cfg) {
   switch (cfg.platform.board_kind) {
     case BoardKind::VIRT: {
@@ -71,7 +82,7 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
 Result<std::unique_ptr<PlatformBoard>> CreateBoard(const PlatformBoardConfig& cfg) {
   switch (cfg.kind) {
     case BoardKind::VIRT: {
-      auto res = VirtBoard::CreateFromPlatformConfig(cfg);
+      auto res = VirtBoard::Create(cfg);
       if (!res.IsOk()) {
         return res.GetStatus();
       }

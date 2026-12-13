@@ -48,10 +48,8 @@ class DisplaySink;
 class IoEventLoop;
 class NetBackend;
 class PlatformIrqController;
-class UserNetBackend;
 class VirtioConsoleBackend;
 class VirtioTransport;
-class VncServer;
 
 // Resolved boot entry state produced by ELF64 or firmware+Linux image loading.
 struct PlatformBootInfo {
@@ -144,8 +142,9 @@ class PlatformBoard {
   virtual void DetachEventLoop() {}
 
   // Wires host-side networking and display input callbacks onto board-owned
-  // VirtIO devices (no-op on boards without VirtIO-net or VirtIO-input).
-  virtual void BindHostBackends(UserNetBackend* /*user_net*/, VncServer* /*vnc_server*/) {}
+  // devices through abstract `NetBackend` / `DisplaySink` interfaces (no-op on
+  // boards without matching peripherals).
+  virtual void BindHostBackends(NetBackend* /*net_backend*/, DisplaySink* /*display_sink*/) {}
 
   // Optional VirtIO-console (`hvc0`) hooks for interactive stdin multiplexing.
   virtual VirtioTransport* VirtioConsoleDev() noexcept { return nullptr; }
