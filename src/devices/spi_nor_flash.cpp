@@ -32,6 +32,72 @@ constexpr uint8_t kCmdSectorErase64K = 0xD8U;
 constexpr uint8_t kCmdSectorErase64K4B = 0xDCU;
 constexpr uint8_t kCmdEx4B = 0xE9U;
 
+// Minimal JESD216 Rev 1.0 SFDP table for ISSI IS25WP256 (32 MiB, 4 KiB `0x20`
+// & 64 KiB `0xD8` erase, 3-or-4-byte addressing, 1-1-1 fast read) so upstream
+// Linux 6.12 `spi-nor` (`PARSE_SFDP`) probes `is25wp256` cleanly.
+constexpr std::array<uint8_t, 52> kIs25wp256Sfdp = {
+    // SFDP Header (8 bytes @ 0x00): "SFDP", Rev 1.0, NPH=0 (1 table), Access=0xFF.
+    0x53U,
+    0x46U,
+    0x44U,
+    0x50U,
+    0x00U,
+    0x01U,
+    0x00U,
+    0xFFU,
+    // Parameter Header 0 (8 bytes @ 0x08): JEDEC Basic Flash Parameter Table,
+    // Rev 1.0, length = 9 DWORDs, pointer = 0x000010.
+    0x00U,
+    0x00U,
+    0x01U,
+    0x09U,
+    0x10U,
+    0x00U,
+    0x00U,
+    0xFFU,
+    // BFPT DW1 (@ 0x10): 4K erase (`0x20`), 64B+ write granularity, 3-or-4B addr.
+    0xE5U,
+    0x20U,
+    0xF1U,
+    0xFFU,
+    // BFPT DW2 (@ 0x14): Flash density = (32 MiB * 8 bits) - 1 = 0x0FFF_FFFF.
+    0xFFU,
+    0xFFU,
+    0xFFU,
+    0x0FU,
+    // BFPT DW3..DW7 (@ 0x18..0x2B): no dual/quad fast-read overrides.
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+    // BFPT DW8 (@ 0x2C): Erase Type 1 = 4 KiB (`0x20`), Erase Type 2 = 64 KiB (`0xD8`).
+    0x0CU,
+    0x20U,
+    0x10U,
+    0xD8U,
+    // BFPT DW9 (@ 0x30): Erase Types 3 & 4 unused.
+    0x00U,
+    0x00U,
+    0x00U,
+    0x00U,
+};
+
 }  // namespace
 
 uint8_t SpiNorFlash::ReadFlashByte(uint32_t addr) const {
@@ -157,9 +223,11 @@ void SpiNorFlash::BeginCommand(uint8_t cmd) {
       state_ = State::COLLECT_ADDR;
       break;
     case kCmdRdSfdp:
+      addr_bytes_left_ = 3U;
+      dummy_bytes_left_ = 1U;
+      state_ = State::COLLECT_ADDR;
+      break;
     default:
-      // Return `0xFF` for unsupported commands and RDSFDP so Linux `spi-nor`
-      // skips SFDP and uses its built-in `is25wp256` table.
       state_ = State::SINK;
       break;
   }
@@ -173,6 +241,7 @@ void SpiNorFlash::OnAddressComplete() {
       break;
     case kCmdFastRead:
     case kCmdFastRead4B:
+    case kCmdRdSfdp:
       state_ = (dummy_bytes_left_ > 0U) ? State::DUMMY_BYTES : State::DATA_READ;
       break;
     case kCmdPageProg:
@@ -236,13 +305,19 @@ uint8_t SpiNorFlash::TransferByte(uint8_t tx_byte) {
     case State::DUMMY_BYTES:
       --dummy_bytes_left_;
       if (dummy_bytes_left_ == 0U) {
-        state_ = State::DATA_READ;
+        state_ = (cur_cmd_ == kCmdRdSfdp) ? State::DATA_READ_SFDP : State::DATA_READ;
       }
       return 0xFFU;
 
     case State::DATA_READ: {
       const uint8_t out = ReadFlashByte(addr_);
       addr_ = (addr_ + 1U) % kTotalSize;
+      return out;
+    }
+
+    case State::DATA_READ_SFDP: {
+      const uint8_t out = (addr_ < kIs25wp256Sfdp.size()) ? kIs25wp256Sfdp[addr_] : 0xFFU;
+      addr_ = (addr_ + 1U) & 0x00FF'FFFFU;
       return out;
     }
 

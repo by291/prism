@@ -64,6 +64,7 @@ class SpiNorFlash final : public SpiSlave {
     COLLECT_ADDR,
     DUMMY_BYTES,
     DATA_READ,
+    DATA_READ_SFDP,
     DATA_PROGRAM,
     SINK,
   };

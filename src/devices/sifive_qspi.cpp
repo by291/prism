@@ -168,11 +168,13 @@ void SifiveQspi::Write(uint64_t offset, uint8_t size, uint64_t value) {
       sckmode_ = val32 & 0x03U;
       break;
     case kRegCsId:
-      csid_ = val32;
+      csid_ = 0U;  // Single chip-select line (CS0) per FU540 QSPI0/QSPI2.
       SyncChipSelectLocked();
       break;
     case kRegCsDef:
-      csdef_ = val32;
+      // Linux `spi-sifive.c` probes `num_cs` by writing `0xFFFF'FFFF` to
+      // `csdef` and reading back the implemented chip-select bitmask.
+      csdef_ = val32 & 0x01U;
       SyncChipSelectLocked();
       break;
     case kRegCsMode:

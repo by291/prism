@@ -378,6 +378,10 @@ TEST(SifiveUDevicesTest, SifiveQspiAndSpiNorFlashJedecProgramReadErase) {
     return rx;
   };
 
+  // Linux `spi-sifive.c` writes all-ones to `csdef` to probe `num_cs` (must report 1 CS line).
+  qspi.Write(SifiveQspi::kRegCsDef, 4U, 0xFFFF'FFFFU);
+  EXPECT_EQ(qspi.Read(SifiveQspi::kRegCsDef, 4U), 0x1ULL);
+
   // Unwritten flash stays sparsely unallocated and returns JEDEC ID `9D 70 19`.
   EXPECT_EQ(flash.AllocatedPageCount(), 0U);
   const auto id = xfer({0x9FU, 0x00U, 0x00U, 0x00U});
@@ -385,6 +389,14 @@ TEST(SifiveUDevicesTest, SifiveQspiAndSpiNorFlashJedecProgramReadErase) {
   EXPECT_EQ(id[1], 0x9DU);
   EXPECT_EQ(id[2], 0x70U);
   EXPECT_EQ(id[3], 0x19U);
+
+  // JESD216 RDSFDP (`0x5A` + 3-byte addr + 1 dummy byte) returns `"SFDP"` signature.
+  const auto sfdp = xfer({0x5AU, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U});
+  ASSERT_EQ(sfdp.size(), 9U);
+  EXPECT_EQ(sfdp[5], 0x53U);
+  EXPECT_EQ(sfdp[6], 0x46U);
+  EXPECT_EQ(sfdp[7], 0x44U);
+  EXPECT_EQ(sfdp[8], 0x50U);
 
   // Unprogrammed bytes read `0xFF`.
   const auto blank = xfer({0x03U, 0x00U, 0x10U, 0x00U, 0x00U, 0x00U});
@@ -456,13 +468,15 @@ TEST(SifiveUDevicesTest, SifiveQspiAndSdSpiCardInitSingleAndMultiBlockReadWrite)
 
   qspi.Write(SifiveQspi::kRegCsMode, 4U, SifiveQspi::kCsModeHold);
 
-  // SD v2.0 init sequence: CMD0 -> CMD8 -> CMD55 + ACMD41 -> CMD58 (SDHC CCS=1).
+  // SD v2.0 init sequence: CMD0 -> CMD8 -> repeated CMD55 + ACMD41 -> CMD58 (SDHC CCS=1).
   EXPECT_EQ(send_cmd(0U, 0U), 0x01U);
   EXPECT_EQ(send_cmd(8U, 0x0000'01AAU), 0x01U);
   EXPECT_EQ(shift(0xFFU), 0x00U);
   EXPECT_EQ(shift(0xFFU), 0x00U);
   EXPECT_EQ(shift(0xFFU), 0x01U);
   EXPECT_EQ(shift(0xFFU), 0xAAU);
+  // Repeating CMD55 before ACMD41 must re-arm APP_CMD cleanly without illegal-command error.
+  EXPECT_EQ(send_cmd(55U, 0U), 0x01U);
   EXPECT_EQ(send_cmd(55U, 0U), 0x01U);
   EXPECT_EQ(send_cmd(41U, 0x4000'0000U), 0x00U);
   EXPECT_EQ(send_cmd(58U, 0U), 0x00U);
@@ -506,13 +520,14 @@ TEST(SifiveUDevicesTest, SifiveQspiAndSdSpiCardInitSingleAndMultiBlockReadWrite)
   }
   (void)shift(0xFFU);
   (void)shift(0xFFU);
-  // CMD12 STOP_TRANSMISSION emits 1 stuff byte `0xFF` followed by R1 `0x00`.
+  // CMD12 STOP_TRANSMISSION emits Ncr + stuff byte `0xFF` followed by R1 `0x00`.
   (void)shift(0x4CU);
   (void)shift(0x00U);
   (void)shift(0x00U);
   (void)shift(0x00U);
   (void)shift(0x00U);
   (void)shift(0x61U);
+  EXPECT_EQ(shift(0xFFU), 0xFFU);
   EXPECT_EQ(shift(0xFFU), 0xFFU);
   EXPECT_EQ(shift(0xFFU), 0x00U);
 
@@ -572,6 +587,8 @@ TEST(SifiveUDevicesTest, CadenceGemMdioPhyTxRx64BitRingAndGemGxl) {
   EXPECT_EQ(mdio_read(0U, 1U), 0x796DU);
   EXPECT_EQ(mdio_read(0U, 2U), 0x0141U);
   EXPECT_EQ(mdio_read(1U, 1U), 0xFFFFU);
+  // Masked `MGMT` IRQ must not leak into `ISR` (Linux `macb_interrupt()` loops while `ISR != 0`).
+  EXPECT_EQ(gem.Read(CadenceGem::kRegIsr, 4U), 0ULL);
 
   // Configure 64-bit descriptors (`ADDR64 = 1`, `RXBUFSZ = 24 * 64 = 1536`),
   // `RXOFFS = 2`, `FCS_REMOVE = 1`, and enable TXCOMP + RXCOMP IRQs.

@@ -216,7 +216,9 @@ void CadenceGem::HandlePhyMaintLocked(uint32_t val) {
     }
   }
 
-  isr_ |= kIrqMgmt;
+  if ((imr_ & kIrqMgmt) == 0U) {
+    isr_ |= kIrqMgmt;
+  }
   UpdateIrqLocked();
 }
 
@@ -513,7 +515,10 @@ uint64_t CadenceGem::Read(uint64_t offset, uint8_t size) {
     case kRegRsr:
       return static_cast<uint64_t>(rsr_);
     case kRegIsr:
-      return static_cast<uint64_t>(isr_);
+      // Per Cadence GEM spec, `ISR` exposes only unmasked pending interrupt bits
+      // so drivers looping `while ((status = readl(ISR)) != 0)` never spin on
+      // masked events (such as `MGMT` after MDIO polling).
+      return static_cast<uint64_t>(isr_ & ~imr_);
     case kRegImr:
       return static_cast<uint64_t>(imr_);
     case kRegPhyMaint:

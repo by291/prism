@@ -256,9 +256,16 @@ void SdSpiCard::DispatchCommand() {
   const uint8_t base_r1 = in_idle_state_ ? kR1Idle : 0x00U;
 
   resp_queue_.clear();
+  // SD Physical Layer Spec §7.5.1 (SPI Mode): Ncr command response delay is
+  // 1..8 bytes of 0xFF between the command CRC byte and the R1 response byte.
+  // Linux `mmc_spi_command_send()` transmits one trailing 0xFF byte in the
+  // TX-only command transfer before switching to RX to sample R1.
+  resp_queue_.push_back(0xFFU);
   state_ = State::SEND_RESP;
 
-  if (app_cmd_pending_) {
+  // CMD0 always resets the card and CMD55 always re-arms APP_CMD, even if an
+  // earlier APP_CMD was not followed by an ACMD.
+  if (app_cmd_pending_ && cmd != 0U && cmd != 55U) {
     app_cmd_pending_ = false;
     switch (cmd) {
       case 41U:  // ACMD41: SD_SEND_OP_COND
@@ -301,6 +308,7 @@ void SdSpiCard::DispatchCommand() {
   switch (cmd) {
     case 0U:  // CMD0: GO_IDLE_STATE
       in_idle_state_ = true;
+      app_cmd_pending_ = false;
       multi_read_active_ = false;
       resp_queue_.push_back(kR1Idle);
       break;
