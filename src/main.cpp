@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
 
   prism::MachineConfig cfg;
   std::string exec_mode = "jit";
+  std::string virtio_transport = "pci";
   std::string console_mode = "auto";
   std::string net_spec = "none";
   std::vector<std::string> hostfwd_specs;
@@ -52,6 +53,10 @@ int main(int argc, char** argv) {
   app.add_option("--exec", exec_mode, "Execution mode: jit or ir-interp")
       ->default_val("jit")
       ->check(CLI::IsMember({"jit", "ir-interp"}));
+  app.add_option("--virtio-transport", virtio_transport,
+                 "VirtIO transport bus: pci (default, QEMU virt) or mmio")
+      ->default_val("pci")
+      ->check(CLI::IsMember({"pci", "mmio"}));
   app.add_option("--console", console_mode,
                  "Console input routing: auto (UART -> VirtIO-console), uart, or virtio")
       ->default_val("auto")
@@ -64,7 +69,7 @@ int main(int argc, char** argv) {
                  "Host-to-guest TCP port forward (repeatable): "
                  "tcp:[bind_addr]:<host_port>-[guest_ip]:<guest_port>");
   app.add_option("--share", share_specs,
-                 "Host directory to share via VirtIO-fs (repeatable, max 4): "
+                 "Host directory to share via VirtIO-fs (repeatable, max 16 PCI / 4 MMIO): "
                  "<host_dir>[:<tag>][:ro|:rw]");
   app.add_flag("--no-reboot", cfg.platform.no_reboot,
                "Exit cleanly on guest reboot (SiFive Test reset) instead of warm rebooting");
@@ -98,6 +103,9 @@ int main(int argc, char** argv) {
 
   cfg.platform.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IR_INTERP
                                                       : prism::MachineConfig::ExecMode::JIT;
+  cfg.platform.virtio_transport = (virtio_transport == "mmio")
+                                      ? prism::virt_map::VirtioTransportMode::MMIO
+                                      : prism::virt_map::VirtioTransportMode::PCI;
   if (console_mode == "uart") {
     cfg.platform.console_mode = prism::MachineConfig::ConsoleMode::UART;
   } else if (console_mode == "virtio") {
@@ -143,7 +151,11 @@ int main(int argc, char** argv) {
   }
 
   if (!cfg.platform.shares.empty()) {
-    if (const prism::Status share_st = prism::ValidateShareConfigs(cfg.platform.shares);
+    const size_t max_shares =
+        (cfg.platform.virtio_transport == prism::virt_map::VirtioTransportMode::PCI)
+            ? prism::kMaxVirtioFsSharesPci
+            : prism::kMaxVirtioFsShares;
+    if (const prism::Status share_st = prism::ValidateShareConfigs(cfg.platform.shares, max_shares);
         !share_st.IsOk()) {
       fmt::print(stderr, "Error: {}\n", share_st.Message());
       return 1;

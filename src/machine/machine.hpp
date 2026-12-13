@@ -95,10 +95,11 @@ struct MachineConfig {
     size_t ram_mb = 128;
     uint32_t num_harts = 1U;  // Number of guest RISC-V harts (`1..kMaxHarts`, default `1`).
     ExecMode exec_mode = ExecMode::JIT;
+    virt_map::VirtioTransportMode virtio_transport = virt_map::VirtioTransportMode::PCI;
     ConsoleMode console_mode = ConsoleMode::AUTO;
     NetMode net_mode = NetMode::NONE;
     std::vector<HostFwdRule> hostfwd_rules;
-    std::vector<ShareConfig> shares;  // Up to 4 VirtIO-fs shares (`--share`, Slots 4..7).
+    std::vector<ShareConfig> shares;  // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares (`--share`).
     bool enable_virtio_rng = true;
     bool no_reboot = false;  // Treat `SifiveTest` reset (`0x7777`) as clean poweroff (`exit 0`).
   } platform;

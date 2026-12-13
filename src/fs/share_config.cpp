@@ -105,11 +105,11 @@ Result<ShareConfig> ParseShareOption(std::string_view spec) {
   return cfg;
 }
 
-Status ValidateShareConfigs(const std::vector<ShareConfig>& shares) {
-  if (shares.size() > kMaxVirtioFsShares) {
+Status ValidateShareConfigs(const std::vector<ShareConfig>& shares, size_t max_shares) {
+  if (shares.size() > max_shares) {
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
                           "too many --share entries ({}): maximum supported is {}", shares.size(),
-                          kMaxVirtioFsShares);
+                          max_shares);
   }
 
   std::unordered_set<std::string> seen_tags;

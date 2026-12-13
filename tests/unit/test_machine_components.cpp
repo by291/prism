@@ -37,6 +37,7 @@
 #include "devices/virtio_fs.hpp"
 #include "devices/virtio_mmio.hpp"
 #include "devices/virtio_net.hpp"
+#include "devices/virtio_pci.hpp"
 #include "fs/fuse_protocol.hpp"
 #include "fs/fuse_server.hpp"
 #include "io/io_event_loop.hpp"
@@ -50,6 +51,8 @@
 #include "machine/virt_board.hpp"
 #include "mmu/mmu.hpp"
 #include "mmu/soft_tlb.hpp"
+#include "pci/pci_device.hpp"
+#include "pci/pci_host.hpp"
 
 namespace {
 
@@ -800,21 +803,23 @@ TEST(MachineComponentsTest, VirtBoardMultiSlotVirtioRegistryAndResetDevices) {
   cfg.ram_mb = 4;
   cfg.num_harts = 1U;
   cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
 
   auto board_res = prism::VirtBoard::Create(cfg);
   ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
   prism::VirtBoard& board = *board_res.Value();
 
-  // Slot 0 is MMIO-mapped even with no disk attached, reporting DeviceID == 0 and
-  // omitted from `ActiveVirtioSlots()`.
-  uint64_t dev_id = 99ULL;
-  ASSERT_TRUE(board.Bus().ReadPhys(
-      prism::virt_map::VirtioSlotBase(0U) + prism::VirtioMmioDevice::kRegDeviceId, 4U, dev_id));
-  EXPECT_EQ(dev_id, 0ULL);
+  // With no `--drive`, neither PCI nor MMIO mounts a block device (matching QEMU `virt`).
+  EXPECT_EQ(board.VirtioBlkDev(), nullptr);
+  EXPECT_EQ(board.VirtioSlot(0U), nullptr);
   EXPECT_TRUE(board.ActiveVirtioSlots().empty());
 
-  // Attaching an image to Slot 0 and installing a backend in Slot 2 exposes both.
-  board.VirtioBlk().AttachMemoryImage(std::vector<uint8_t>(4096U, 0U));
+  // Explicitly attaching a memory-backed block device in Slot 0 and an RNG
+  // backend in Slot 2 exposes both in `ActiveVirtioSlots()`.
+  auto blk_backend = std::make_unique<prism::VirtioBlkBackend>();
+  blk_backend->AttachMemoryImage(std::vector<uint8_t>(4096U, 0U));
+  ASSERT_TRUE(board.AttachVirtioDevice(0U, std::move(blk_backend)).IsOk());
+
   auto rng = std::make_unique<DummyRngBackend>();
   DummyRngBackend* rng_ptr = rng.get();
   ASSERT_TRUE(board.AttachVirtioDevice(2U, std::move(rng)).IsOk());
@@ -833,6 +838,7 @@ TEST(MachineComponentsTest, VirtBoardMultiSlotVirtioRegistryAndResetDevices) {
   EXPECT_EQ(active[1].base, prism::virt_map::VirtioSlotBase(2U));
   EXPECT_EQ(active[1].irq, prism::virt_map::VirtioSlotIrq(2U));
 
+  uint64_t dev_id = 99ULL;
   ASSERT_TRUE(board.Bus().ReadPhys(
       prism::virt_map::VirtioSlotBase(2U) + prism::VirtioMmioDevice::kRegDeviceId, 4U, dev_id));
   EXPECT_EQ(dev_id, 4ULL);
@@ -847,6 +853,98 @@ TEST(MachineComponentsTest, VirtBoardMultiSlotVirtioRegistryAndResetDevices) {
   EXPECT_EQ(board.Uart().Read(prism::Uart16550::kRegScr, 1U), 0ULL);
   EXPECT_EQ(board.VirtioSlot(2U)->Read(prism::VirtioMmioDevice::kRegStatus, 4U), 0ULL);
   EXPECT_EQ(rng_ptr->reset_count, 1U);
+}
+
+TEST(MachineComponentsTest, VirtBoardPciDefaultMountingWarmResetAndSixShares) {
+  namespace vm = prism::virt_map;
+
+  const auto base_dir = std::filesystem::temp_directory_path() /
+                        ("prism_pci_board_test_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(base_dir);
+  std::filesystem::create_directories(base_dir);
+  const auto disk_path = base_dir / "disk.raw";
+  {
+    std::ofstream out(disk_path, std::ios::binary | std::ios::trunc);
+    std::vector<uint8_t> zeros(4096U, 0U);
+    out.write(reinterpret_cast<const char*>(zeros.data()),
+              static_cast<std::streamsize>(zeros.size()));
+  }
+
+  std::vector<prism::ShareConfig> shares;
+  for (int i = 0; i < 6; ++i) {
+    const auto dir = base_dir / ("share_" + std::to_string(i));
+    std::filesystem::create_directories(dir);
+    shares.push_back(prism::ShareConfig{dir.string(), "s" + std::to_string(i), false});
+  }
+
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{base_dir};
+
+  // Default transport is PCI: empty `disk_path` mounts no block device.
+  {
+    prism::VirtBoardConfig empty_cfg{};
+    empty_cfg.ram_mb = 4;
+    empty_cfg.num_harts = 1U;
+    empty_cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+    auto res = prism::VirtBoard::Create(empty_cfg);
+    ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+    EXPECT_EQ(res.Value()->TransportMode(), vm::VirtioTransportMode::PCI);
+    EXPECT_EQ(res.Value()->VirtioBlkDev(), nullptr);
+    EXPECT_TRUE(res.Value()->ActiveVirtioSlots().empty());
+  }
+
+  // Mount blk + rng + console + 6 VirtIO-fs shares over PCI (exceeding MMIO's 4-share cap).
+  prism::VirtBoardConfig cfg{};
+  cfg.ram_mb = 4;
+  cfg.num_harts = 1U;
+  cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.disk_path = disk_path.string();
+  cfg.enable_virtio_rng = true;
+  cfg.enable_virtio_console = true;
+  cfg.shares = shares;
+
+  auto board_res = prism::VirtBoard::Create(cfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  prism::VirtBoard& board = *board_res.Value();
+
+  EXPECT_NE(board.VirtioBlkDev(), nullptr);
+  EXPECT_NE(board.VirtioConsoleDev(), nullptr);
+  EXPECT_TRUE(board.ActiveVirtioSlots().empty());
+  EXPECT_EQ(board.VirtioTransports().size(), 9U);
+
+  // Verify ECAM exposes Root Bridge at Slot 0 and 9 Modern VirtIO-PCI devices at Slots 1..9.
+  const std::array<uint16_t, 9> expected_dev_ids = {
+      0x1042U,                                               // blk
+      0x1044U,                                               // rng
+      0x1043U,                                               // console
+      0x105AU, 0x105AU, 0x105AU, 0x105AU, 0x105AU, 0x105AU,  // 6x virtio-fs
+  };
+  for (uint8_t i = 0U; i < expected_dev_ids.size(); ++i) {
+    const uint8_t slot = static_cast<uint8_t>(i + 1U);
+    const uint64_t ecam_addr = vm::kPcieEcamBase + (static_cast<uint64_t>(slot) << 15);
+    uint64_t id_dword = 0ULL;
+    ASSERT_TRUE(board.Bus().ReadPhys(ecam_addr, 4U, id_dword));
+    EXPECT_EQ(id_dword & 0xFFFFU, prism::VirtioPciDevice::kVendorIdVirtio);
+    EXPECT_EQ(id_dword >> 16, expected_dev_ids[i]);
+  }
+
+  // Program BAR0 + `Command.MSE` on Slot 1 and confirm `ResetDevices()` clears PCI state.
+  const uint64_t slot1_ecam = vm::kPcieEcamBase + (1ULL << 15);
+  ASSERT_TRUE(board.Bus().WritePhys(slot1_ecam + prism::PciDevice::kCfgBar0, 4U,
+                                    vm::kPcieMmio32Base + 0x10000ULL));
+  ASSERT_TRUE(board.Bus().WritePhys(slot1_ecam + prism::PciDevice::kCfgCommand, 2U,
+                                    prism::PciDevice::kCmdMemorySpace));
+
+  board.ResetDevices();
+  uint64_t cmd = 99ULL;
+  ASSERT_TRUE(board.Bus().ReadPhys(slot1_ecam + prism::PciDevice::kCfgCommand, 2U, cmd));
+  EXPECT_EQ(cmd, 0ULL);
+  board.ShutdownAsyncIo();
 }
 
 TEST(MachineComponentsTest, IoEventLoopPollOnceOneshotAndTimers) {
@@ -1325,6 +1423,7 @@ TEST(MachineComponentsTest, VirtBoardMountsVirtioNetInSlot3WhenBackendProvided) 
   cfg.ram_mb = 4;
   cfg.num_harts = 1U;
   cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
   cfg.net_backend = &stub_net;
 
   auto board_res = prism::VirtBoard::Create(cfg);
@@ -1368,6 +1467,7 @@ TEST(MachineComponentsTest, VirtBoardMountsVirtioFsInSlots4To7) {
   cfg.ram_mb = 4;
   cfg.num_harts = 1U;
   cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
   cfg.shares = {
       prism::ShareConfig{tmpl1, "host", false},
       prism::ShareConfig{tmpl2, "rodata", true},
@@ -1530,6 +1630,7 @@ TEST(VirtBoardAsyncIoTest, SharedPoolAttachedAndDrainsCleanlyOnResetAndShutdown)
   cfg.ram_mb = 4;
   cfg.num_harts = 1U;
   cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
   cfg.disk_path = disk_path.string();
   cfg.shares = {prism::ShareConfig{share_dir, "shared", false}};
   cfg.on_irq_wake = [&]() { wake_count.fetch_add(1, std::memory_order_relaxed); };
@@ -1560,7 +1661,9 @@ TEST(VirtBoardAsyncIoTest, SharedPoolAttachedAndDrainsCleanlyOnResetAndShutdown)
   prism::AddressSpace& bus = board.Bus();
 
   // 1. Submit an async VirtIO-blk write + FLUSH on Slot 0.
-  prism::VirtioMmioDevice& blk = board.VirtioBlkDev();
+  prism::VirtioMmioDevice* blk_ptr = board.VirtioSlot(prism::virt_map::kVirtioBlkSlot);
+  ASSERT_NE(blk_ptr, nullptr);
+  prism::VirtioMmioDevice& blk = *blk_ptr;
   constexpr uint64_t kBlkDesc = kDram + 0x10000ULL;
   constexpr uint64_t kBlkAvail = kDram + 0x11000ULL;
   constexpr uint64_t kBlkUsed = kDram + 0x12000ULL;

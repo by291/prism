@@ -24,8 +24,8 @@
 #include "core/trap.hpp"
 #include "debug/gdb_target.hpp"
 #include "devices/virtio_console.hpp"
-#include "devices/virtio_mmio.hpp"
 #include "devices/virtio_net.hpp"
+#include "devices/virtio_transport.hpp"
 #include "io/io_event_loop.hpp"
 #include "jit/shared_tb_store.hpp"
 #include "machine/execution_engine.hpp"
@@ -143,6 +143,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   board_cfg.ram_mb = cfg.platform.ram_mb;
   board_cfg.num_harts = cfg.platform.num_harts;
   board_cfg.isa = machine->isa_;
+  board_cfg.virtio_transport = cfg.platform.virtio_transport;
   board_cfg.bios_path = cfg.boot.bios_path;
   board_cfg.kernel_path = cfg.boot.kernel_path;
   board_cfg.initrd_path = cfg.boot.initrd_path;
@@ -192,7 +193,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
 
   if (machine->user_net_ != nullptr) {
     machine->user_net_->SetRxCallback([raw = machine.get()](std::span<const uint8_t> frame) {
-      VirtioMmioDevice* vnic_dev = raw->board_->VirtioNetDev();
+      VirtioTransport* vnic_dev = raw->board_->VirtioNetDev();
       VirtioNetBackend* vnic = raw->board_->VirtioNet();
       if (vnic_dev == nullptr || vnic == nullptr) {
         return;
@@ -698,7 +699,7 @@ Result<int> Machine::Run() {
   auto console_session = console_->BeginSession();
 
   auto sync_console_size = [this](uint16_t cols, uint16_t rows, bool notify_guest) {
-    VirtioMmioDevice* vcon_dev = board_->VirtioConsoleDev();
+    VirtioTransport* vcon_dev = board_->VirtioConsoleDev();
     VirtioConsoleBackend* vcon = board_->VirtioConsole();
     if (vcon_dev == nullptr || vcon == nullptr) {
       return;
@@ -723,7 +724,7 @@ Result<int> Machine::Run() {
         [this](uint64_t timer_id) { io_loop_->RemoveTimer(static_cast<TimerId>(timer_id)); });
 
     auto route_rx_byte = [this](uint8_t b) {
-      VirtioMmioDevice* vcon_dev = board_->VirtioConsoleDev();
+      VirtioTransport* vcon_dev = board_->VirtioConsoleDev();
       VirtioConsoleBackend* vcon = board_->VirtioConsole();
       const bool use_virtio = (vcon_dev != nullptr && vcon != nullptr) &&
                               (cfg_.platform.console_mode == MachineConfig::ConsoleMode::VIRTIO ||

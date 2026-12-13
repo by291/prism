@@ -4,17 +4,21 @@
 // machine/virt_board.hpp — QEMU `virt` Hardware Platform & Boot Image Assembly
 // =============================================================================
 //
-// Owns the physical address space (`AddressSpace`), shared `AsyncIoPool`, and
-// QEMU `virt` MMIO peripherals, registering every aperture strictly from
-// `prism::virt_map`:
+// Owns the physical address space (`AddressSpace`), shared `AsyncIoPool`,
+// PCIe ECAM host bridge (`PciHostBridge`), and QEMU `virt` MMIO peripherals,
+// registering every aperture strictly from `prism::virt_map`:
 //   - DRAM:           `virt_map::kDramBase` (`ram_mb` MiB)
 //   - SiFive Test:    `virt_map::kSifiveTestBase` (`4 KiB`)
 //   - Goldfish RTC:   `virt_map::kGoldfishRtcBase` (`4 KiB`, PLIC IRQ 11)
 //   - CLINT:          `virt_map::kClintBase` (`64 KiB`, `num_harts` contexts)
 //   - PLIC:           `virt_map::kPlicBase` (`6 MiB`, `95` IRQ sources, `2 * N` ctx)
 //   - UART0:          `virt_map::kUartBase` (`256 B`, PLIC IRQ 10)
-//   - VirtIO Slots:   `0..7` (`0x1000_1000..0x1000_8000`, PLIC IRQs `1..8`:
-//                     blk, rng, console, net, and up to 4 virtio-fs shares)
+//   - PCIe Host:      ECAM `0x3000_0000` (256 MiB), MMIO32 `0x4000_0000` (1 GiB),
+//                     MMIO64 `0x4_0000_0000+` (16 GiB), shared INTx PLIC `32..35`
+//   - VirtIO Devices: Mounted uniformly via `AttachVirtioBackend()` onto either
+//                     `PciHostBridge` (default `PCI`, matching QEMU `virt`) or
+//                     VirtIO-MMIO Slots `0..7` (`MMIO`, `0x1000_1000..0x1000_8000`,
+//                     PLIC IRQs `1..8`), all managed through `VirtioTransport*`.
 //
 // Also encapsulates bare-metal ELF64 vs. OpenSBI + Linux firmware/kernel/initrd
 // loading (including CLINT wall-clock activation at `virt_map::kTimebaseHz`)
@@ -44,23 +48,26 @@
 
 namespace prism {
 
-// Forward-declared to keep heavy VirtIO device headers and `AsyncIoPool` out of
+// Forward-declared to keep heavy VirtIO/PCI headers and `AsyncIoPool` out of
 // `virt_board.hpp`; only the 5 fixed QEMU `virt` peripherals + `AddressSpace`
-// are stored inline by value, while optional VirtIO slots live behind pointers.
+// are stored inline by value, while PCI and VirtIO devices live behind pointers.
 class AsyncIoPool;
 class CsrBank;
 class NetBackend;
+class PciHostBridge;
 class VirtioBlkBackend;
 class VirtioConsoleBackend;
 class VirtioDeviceBackend;
 class VirtioMmioDevice;
 class VirtioNetBackend;
+class VirtioTransport;
 
 // Configuration parameters consumed by `VirtBoard::Create`.
 struct VirtBoardConfig {
   size_t ram_mb = 128;
   uint32_t num_harts = 1U;
   IsaConfig isa;
+  virt_map::VirtioTransportMode virtio_transport = virt_map::VirtioTransportMode::PCI;
 
   std::string bios_path;
   std::string kernel_path;
@@ -70,8 +77,8 @@ struct VirtBoardConfig {
   std::string disk_path;
   bool enable_virtio_rng = false;
   bool enable_virtio_console = false;
-  NetBackend* net_backend = nullptr;  // Non-null mounts `VirtioNetBackend` in Slot 3.
-  std::vector<ShareConfig> shares;    // Up to 4 VirtIO-fs shares mounted in Slots 4..7.
+  NetBackend* net_backend = nullptr;  // Non-null mounts `VirtioNetBackend`.
+  std::vector<ShareConfig> shares;    // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares.
 
   std::function<void(uint8_t)> uart_tx_callback;
   std::function<void(int)> on_poweroff;
@@ -88,16 +95,16 @@ struct VirtBootInfo {
   std::optional<Addr> tohost_addr;
 };
 
-// QEMU `virt`-compatible hardware platform owning physical memory and MMIO devices.
+// QEMU `virt`-compatible hardware platform owning physical memory, PCIe ECAM,
+// and MMIO devices.
 class VirtBoard {
  public:
-  // Builds a complete QEMU `virt` board, attaches optional VirtIO disk storage,
+  // Builds a complete QEMU `virt` board, attaches configured VirtIO devices,
   // and loads the configured ELF64 or OpenSBI + Linux boot images into DRAM.
   static Result<std::unique_ptr<VirtBoard>> Create(const VirtBoardConfig& cfg);
 
-  // Out-of-line destructor required because `io_pool_` (`AsyncIoPool`) and
-  // `virtio_slots_` (`VirtioMmioDevice`) hold `std::unique_ptr` to forward-
-  // declared types whose complete definitions live in `virt_board.cpp`.
+  // Out-of-line destructor required because `io_pool_`, `pci_host_`, and
+  // `virtio_mmio_slots_` hold `std::unique_ptr` to forward-declared types.
   ~VirtBoard();
 
   VirtBoard(const VirtBoard&) = delete;
@@ -122,8 +129,20 @@ class VirtBoard {
   GoldfishRtc& Rtc() noexcept { return rtc_; }
   const GoldfishRtc& Rtc() const noexcept { return rtc_; }
 
-  // Attaches a `VirtioDeviceBackend` into QEMU `virt` MMIO slot `0..7`
-  // (`VirtioSlotBase(slot)`, `VirtioSlotIrq(slot)`) and registers its MMIO window.
+  PciHostBridge& PciHost() noexcept { return *pci_host_; }
+  const PciHostBridge& PciHost() const noexcept { return *pci_host_; }
+
+  virt_map::VirtioTransportMode TransportMode() const noexcept { return virtio_transport_; }
+  virt_map::PcieHostFdtDesc PcieHostDesc() const noexcept;
+
+  // Unified VirtIO attachment entry point: mounts `backend` onto `PciHostBridge`
+  // when `virtio_transport_ == PCI`, or onto VirtIO-MMIO slot `mmio_slot` (or
+  // the next free MMIO slot if omitted) when `virtio_transport_ == MMIO`.
+  Result<VirtioTransport*> AttachVirtioBackend(std::unique_ptr<VirtioDeviceBackend> backend,
+                                               std::optional<uint32_t> mmio_slot = std::nullopt);
+
+  // Explicit VirtIO-MMIO slot attachment (`0..7`), registering the MMIO window
+  // on `bus_` regardless of `virtio_transport_` (used by MMIO tests & boards).
   Status AttachVirtioDevice(uint32_t slot, std::unique_ptr<VirtioDeviceBackend> backend);
 
   // Returns descriptors for every populated VirtIO-MMIO slot (`DeviceId() != 0`),
@@ -131,7 +150,7 @@ class VirtBoard {
   std::vector<virt_map::VirtioMmioSlotDesc> ActiveVirtioSlots() const;
 
   // Resets all board peripherals to power-on state in deterministic order
-  // (leaf MMIO devices first -> PLIC -> CLINT) while preserving static wiring.
+  // (PCIe host & VirtIO devices first -> RTC/UART/Test -> PLIC -> CLINT).
   void ResetDevices();
 
   // Returns `true` iff any async VirtIO disk or filesystem request is currently
@@ -151,38 +170,37 @@ class VirtBoard {
   Status ReloadBootImages();
 
   VirtioMmioDevice* VirtioSlot(uint32_t slot) noexcept {
-    return (slot < virt_map::kVirtioSlotCount) ? virtio_slots_[slot].get() : nullptr;
+    return (slot < virt_map::kVirtioSlotCount) ? virtio_mmio_slots_[slot].get() : nullptr;
   }
   const VirtioMmioDevice* VirtioSlot(uint32_t slot) const noexcept {
-    return (slot < virt_map::kVirtioSlotCount) ? virtio_slots_[slot].get() : nullptr;
+    return (slot < virt_map::kVirtioSlotCount) ? virtio_mmio_slots_[slot].get() : nullptr;
   }
 
-  VirtioMmioDevice& VirtioBlkDev() noexcept { return *virtio_slots_[virt_map::kVirtioBlkSlot]; }
-  const VirtioMmioDevice& VirtioBlkDev() const noexcept {
-    return *virtio_slots_[virt_map::kVirtioBlkSlot];
-  }
+  VirtioTransport* VirtioBlkDev() noexcept { return virtio_blk_transport_; }
+  const VirtioTransport* VirtioBlkDev() const noexcept { return virtio_blk_transport_; }
+  VirtioBlkBackend* VirtioBlk() noexcept { return virtio_blk_backend_; }
+  const VirtioBlkBackend* VirtioBlk() const noexcept { return virtio_blk_backend_; }
 
-  VirtioBlkBackend& VirtioBlk() noexcept { return *virtio_blk_backend_; }
-  const VirtioBlkBackend& VirtioBlk() const noexcept { return *virtio_blk_backend_; }
-
-  VirtioMmioDevice* VirtioConsoleDev() noexcept { return VirtioSlot(virt_map::kVirtioConsoleSlot); }
-  const VirtioMmioDevice* VirtioConsoleDev() const noexcept {
-    return VirtioSlot(virt_map::kVirtioConsoleSlot);
-  }
+  VirtioTransport* VirtioConsoleDev() noexcept { return virtio_console_transport_; }
+  const VirtioTransport* VirtioConsoleDev() const noexcept { return virtio_console_transport_; }
   VirtioConsoleBackend* VirtioConsole() noexcept { return virtio_console_backend_; }
   const VirtioConsoleBackend* VirtioConsole() const noexcept { return virtio_console_backend_; }
 
-  VirtioMmioDevice* VirtioNetDev() noexcept { return VirtioSlot(virt_map::kVirtioNetSlot); }
-  const VirtioMmioDevice* VirtioNetDev() const noexcept {
-    return VirtioSlot(virt_map::kVirtioNetSlot);
-  }
+  VirtioTransport* VirtioNetDev() noexcept { return virtio_net_transport_; }
+  const VirtioTransport* VirtioNetDev() const noexcept { return virtio_net_transport_; }
   VirtioNetBackend* VirtioNet() noexcept { return virtio_net_backend_; }
   const VirtioNetBackend* VirtioNet() const noexcept { return virtio_net_backend_; }
+
+  const std::vector<VirtioTransport*>& VirtioTransports() const noexcept {
+    return virtio_transports_;
+  }
 
   const VirtBootInfo& BootInfo() const noexcept { return boot_info_; }
 
  private:
   VirtBoard(AddressSpace bus, const VirtBoardConfig& cfg);
+  Result<VirtioTransport*> AttachVirtioMmioSlot(uint32_t slot,
+                                                std::unique_ptr<VirtioDeviceBackend> backend);
   Status LoadConfiguredBootImages();
 
   AddressSpace bus_;
@@ -192,13 +210,23 @@ class VirtBoard {
   GoldfishRtc rtc_;
   Uart16550 uart_;
   std::function<void(uint64_t paddr)> on_dma_code_page_write_;
-  // Declared BEFORE `virtio_slots_` so reverse member destruction tears down
-  // every `VirtioMmioDevice` (draining async backends) before `io_pool_` joins
-  // workers, and strictly before `plic_` / `bus_` are destroyed.
+  virt_map::VirtioTransportMode virtio_transport_ = virt_map::VirtioTransportMode::PCI;
+
+  // Declared BEFORE `pci_host_` and `virtio_mmio_slots_` so reverse member
+  // destruction drains every VirtIO backend (PCI and MMIO) before `io_pool_`
+  // joins workers, and strictly before `plic_` / `bus_` are destroyed.
   std::unique_ptr<AsyncIoPool> io_pool_;
-  std::array<std::unique_ptr<VirtioMmioDevice>, virt_map::kVirtioSlotCount> virtio_slots_{};
+  std::unique_ptr<PciHostBridge> pci_host_;
+  std::array<std::unique_ptr<VirtioMmioDevice>, virt_map::kVirtioSlotCount> virtio_mmio_slots_{};
+
+  // Non-owning unified registry of every mounted VirtIO transport (PCI or MMIO)
+  // for transport-agnostic `DrainAsyncIo()` and device accessors.
+  std::vector<VirtioTransport*> virtio_transports_;
+  VirtioTransport* virtio_blk_transport_ = nullptr;
   VirtioBlkBackend* virtio_blk_backend_ = nullptr;
+  VirtioTransport* virtio_console_transport_ = nullptr;
   VirtioConsoleBackend* virtio_console_backend_ = nullptr;
+  VirtioTransport* virtio_net_transport_ = nullptr;
   VirtioNetBackend* virtio_net_backend_ = nullptr;
 
   // Immutable boot-image configuration retained so `ReloadBootImages()` can

@@ -21,11 +21,14 @@
 #include <vector>
 
 #include "core/status.hpp"
+#include "core/virt_map.hpp"
 
 namespace prism {
 
-// Maximum number of concurrent VirtIO-fs shares (Slots 4..7 on QEMU `virt`).
-inline constexpr size_t kMaxVirtioFsShares = 4U;
+// Maximum number of concurrent VirtIO-fs shares on VirtIO-MMIO (Slots 4..7)
+// vs. VirtIO-PCI (Bus 0 endpoint slots).
+inline constexpr size_t kMaxVirtioFsShares = virt_map::kVirtioFsMaxSharesMmio;
+inline constexpr size_t kMaxVirtioFsSharesPci = virt_map::kVirtioFsMaxSharesPci;
 
 // Parsed configuration for a single VirtIO-fs host shared directory.
 struct ShareConfig {
@@ -38,8 +41,9 @@ struct ShareConfig {
 // the host filesystem yet (existence is validated in `ValidateShareConfigs`).
 Result<ShareConfig> ParseShareOption(std::string_view spec);
 
-// Validates a list of `ShareConfig` entries: checks count <= `kMaxVirtioFsShares`,
+// Validates a list of `ShareConfig` entries: checks count <= `max_shares`,
 // tag validity and uniqueness, and that every `host_path` exists and is a directory.
-Status ValidateShareConfigs(const std::vector<ShareConfig>& shares);
+Status ValidateShareConfigs(const std::vector<ShareConfig>& shares,
+                            size_t max_shares = kMaxVirtioFsShares);
 
 }  // namespace prism
