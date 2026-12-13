@@ -120,5 +120,4 @@ Detailed architectural and subsystem design references live under `docs/`:
 | [docs/virtio-fs.md](docs/virtio-fs.md) | Embedded sandboxed FUSE v7.31 server (`FuseCodec`, O(1) `SandboxInodeTable`, lock-split `FuseHandleTable`), `dir_fd` + `O_NOFOLLOW` confinement, lock-free `OPENDIR`, ABI translation, and persistent Alpine rootfs |
 | [docs/debugging.md](docs/debugging.md) | Multi-hart all-stop GDB RSP stub, static-CSR-driven Target XML, breakpoints, pre-access hardware watchpoints (`Z2`–`Z4`) & `lr`/`sc` preservation, `Sdtrig` priority, and Capstone disassembly |
 | [docs/roadmap.md](docs/roadmap.md) | Completed engineering milestones & verification history |
-| [docs/qemu-gaps.md](docs/qemu-gaps.md) | Living benchmark & feature gap tracker vs. `qemu-system-riscv64` |
 | [tests/system/README.md](tests/system/README.md) | Running `riscv-tests`, `xv6-riscv` (1-hart / 3-hart SMP), Linux 6.12 boot/net/fs/rootfs suites, GDB system tests, and `scripts/linux.py bench` |
