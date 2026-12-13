@@ -181,6 +181,7 @@ add_library(prism_devices STATIC
   src/devices/virtio_net.cpp
   src/devices/virtio_pci.cpp
   src/devices/virtio_rng.cpp
+  src/devices/virtio_snd.cpp
   src/devices/virtio_transport.cpp
 )
 target_link_libraries(prism_devices
@@ -548,6 +549,7 @@ prism_add_unit_test_target(prism_jit_tests
 prism_add_unit_test_target(prism_devices_fs_net_tests
   NO_STRICT_ALIASING
   SOURCES
+    tests/unit/test_audio.cpp
     tests/unit/test_devices.cpp
     tests/unit/test_display.cpp
     tests/unit/test_pci.cpp
