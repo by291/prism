@@ -23,7 +23,7 @@ from linux_tools.run import add_run_parser
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="linux.py",
-        description="Download, run, and benchmark Alpine RISC-V Linux guests on prism-rv.",
+        description="Download, run, and benchmark Debian Trixie RISC-V Linux guests on prism-rv.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     add_fetch_parser(subparsers)

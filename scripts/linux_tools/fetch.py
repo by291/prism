@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import lzma
 import os
@@ -29,11 +31,6 @@ DEFAULT_DEBIAN_MIRROR = os.environ.get(
 )
 DEFAULT_DEBIAN_SUITE = os.environ.get("DEBIAN_SUITE", "trixie")
 
-DEFAULT_MIRROR = os.environ.get(
-    "ALPINE_MIRROR", "https://dl-cdn.alpinelinux.org/alpine"
-)
-DEFAULT_BRANCH = os.environ.get("ALPINE_BRANCH", "v3.21")
-
 # Curated Debian Trixie (`riscv64`) packages backing the lightweight initramfs:
 # `linux-image-6.12.*-riscv64` (multi-board kernel: `ARCH_VIRT` + `ARCH_SIFIVE`),
 # `busybox-static`, and `e2fsprogs` with its exact `Pre-Depends` runtime libraries.
@@ -46,6 +43,18 @@ DEBIAN_INITRAMFS_PACKAGES = (
     "libuuid1",
     "libcom-err2",
     "libss2",
+)
+
+# Seed packages combined with Debian `Essential: yes` to form the minimal
+# zero-systemd Debian Trixie CLI rootfs (`apt`, `dpkg`, `glibc`, `bash`,
+# `iproute2`, `e2fsprogs`, TLS trust store, and BusyBox PID 1 / DHCP).
+DEBIAN_ROOTFS_SEEDS = (
+    "apt",
+    "busybox-static",
+    "ca-certificates",
+    "debian-archive-keyring",
+    "e2fsprogs",
+    "iproute2",
 )
 
 # Root feature modules resolved automatically via `modules.dep`, `modules.softdep`,
@@ -72,18 +81,16 @@ ROOT_KERNEL_MODULES = (
 _KERNEL_PKG_RE = re.compile(r"^linux-image-6\.12\.[0-9]+(?:\+deb[0-9]+)?-riscv64$")
 
 # Lightweight X11 + JWM desktop stack installed natively into `desktop.ext4`
-# via Alpine `main` + `community` (`riscv64`) repositories.
+# via Debian Trixie (`riscv64`) `apt-get install --no-install-recommends`.
 DESKTOP_PACKAGES = (
-    "xorg-server",
+    "xserver-xorg-core",
     "xinit",
-    "xf86-input-evdev",
+    "xserver-xorg-input-evdev",
     "jwm",
     "xterm",
-    "font-dejavu",
-    "xsetroot",
-    "xeyes",
-    "xclock",
-    "xcalc",
+    "fonts-dejavu-core",
+    "x11-xserver-utils",
+    "x11-apps",
     "pcmanfm",
     "alsa-utils",
 )
@@ -95,53 +102,25 @@ _HOST_MKE2FS_CANDIDATES = (
     "/sbin/mke2fs",
 )
 
-_ALPINE_METADATA_PATTERNS = (
-    ".SIGN.*",
-    ".PKGINFO",
-    ".pre-install",
-    ".post-install",
-    ".pre-upgrade",
-    ".post-upgrade",
-    ".trigger",
+_DEBIAN_PRIORITY_RANK = {
+    "required": 0,
+    "important": 1,
+    "standard": 2,
+    "optional": 3,
+    "extra": 4,
+}
+
+# Packages avoided when selecting among alternative dependencies or virtual
+# package providers so the persistent rootfs remains zero-systemd and boots
+# cleanly through lightweight BusyBox PID 1.
+_AVOIDED_INIT_PROVIDERS = frozenset(
+    {
+        "systemd",
+        "systemd-sysv",
+        "sysvinit-core",
+        "runit-init",
+    }
 )
-
-
-def parse_apkindex(index_text: str, wanted: tuple[str, ...]) -> dict[str, str]:
-    """Resolve `pkg -> '<pkg>-<ver>.apk'` from an Alpine `APKINDEX` file."""
-    versions: dict[str, str] = {}
-    cur_pkg: str | None = None
-    cur_ver: str | None = None
-
-    for raw in index_text.splitlines():
-        if not raw:
-            if cur_pkg and cur_ver:
-                versions[cur_pkg] = cur_ver
-            cur_pkg = cur_ver = None
-        elif raw.startswith("P:"):
-            cur_pkg = raw[2:]
-        elif raw.startswith("V:"):
-            cur_ver = raw[2:]
-    if cur_pkg and cur_ver:
-        versions[cur_pkg] = cur_ver
-
-    missing = [pkg for pkg in wanted if pkg not in versions]
-    if missing:
-        raise RuntimeError(f"packages missing from APKINDEX: {missing}")
-
-    return {pkg: f"{pkg}-{versions[pkg]}.apk" for pkg in wanted}
-
-
-def parse_minirootfs_filename(yaml_text: str) -> str:
-    """Extract the `alpine-minirootfs-*.tar.gz` filename from `latest-releases.yaml`."""
-    for line in yaml_text.splitlines():
-        stripped = line.strip()
-        if (
-            stripped.startswith("file:")
-            and "alpine-minirootfs-" in stripped
-            and stripped.endswith(".tar.gz")
-        ):
-            return stripped.split(":", 1)[1].strip()
-    raise RuntimeError("alpine-minirootfs tarball not found in latest-releases.yaml")
 
 
 def find_host_mke2fs() -> str | None:
@@ -153,20 +132,50 @@ def find_host_mke2fs() -> str | None:
     return None
 
 
-def _download(url: str, dest: Path) -> None:
+def _download(url: str, dest: Path, *, quiet: bool = False) -> None:
     """Atomically download `url` to `dest` via `curl` with retries."""
     part = dest.with_name(dest.name + ".part")
-    subprocess.run(["curl", "-fSL", "--retry", "3", "-o", str(part), url], check=True)
+    flags = "-fsSL" if quiet else "-fSL"
+    subprocess.run(["curl", flags, "--retry", "3", "-o", str(part), url], check=True)
     os.replace(part, dest)
 
 
-def _extract_apk(apk: Path, dest_dir: Path) -> None:
-    """Extract an Alpine APK (concatenated gzip streams may emit harmless tar warnings)."""
-    subprocess.run(
-        ["tar", "-xzf", str(apk), "-C", str(dest_dir)],
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
+def _download_debs_parallel(
+    base_url: str,
+    pool_paths: dict[str, str],
+    debs_dir: Path,
+    *,
+    force: bool,
+    max_workers: int = 6,
+) -> dict[str, Path]:
+    """Download missing Debian `.deb` files into `debs_dir` concurrently."""
+    resolved: dict[str, Path] = {}
+    to_download: list[tuple[str, Path]] = []
+
+    for logical_name, rel_pool_path in pool_paths.items():
+        filename = Path(rel_pool_path).name
+        dest = debs_dir / filename
+        resolved[logical_name] = dest
+        if force or not dest.is_file():
+            to_download.append((f"{base_url}/{rel_pool_path}", dest))
+
+    cached_count = len(resolved) - len(to_download)
+    if cached_count:
+        print(f"  -> Reusing {cached_count} cached .deb package(s) in {debs_dir}")
+    if to_download:
+        print(
+            f"  -> Downloading {len(to_download)} Debian package(s) "
+            f"(up to {max_workers} concurrent)"
+        )
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [
+                pool.submit(_download, url, dest, quiet=True)
+                for url, dest in to_download
+            ]
+            for fut in futures:
+                fut.result()
+
+    return resolved
 
 
 def _decompress_or_copy(src: Path, dst: Path) -> None:
@@ -210,17 +219,8 @@ def _pack_initramfs(root_dir: Path, out_gz: Path) -> None:
         gz.write(cpio.stdout)
 
 
-def parse_debian_packages(
-    index_text: str,
-    wanted: tuple[str, ...] = DEBIAN_INITRAMFS_PACKAGES,
-) -> dict[str, str]:
-    """Resolve `logical_pkg -> pool/.../*.deb` from a Debian `Packages` index.
-
-    Returns `"linux-image"` mapped to the active Debian 6.12 `riscv64` kernel
-    `.deb` path (preferring the version pinned by meta-package
-    `linux-image-riscv64`, falling back to the highest matching
-    `linux-image-6.12.*-riscv64` stanza), plus every package in `wanted`.
-    """
+def parse_debian_index(index_text: str) -> dict[str, dict[str, str]]:
+    """Parse a Debian `Packages` file into `pkg_name -> metadata_fields`."""
     entries: dict[str, dict[str, str]] = {}
     cur: dict[str, str] = {}
 
@@ -236,9 +236,33 @@ def parse_debian_packages(
         if ": " in raw:
             key, val = raw.split(": ", 1)
             cur[key] = val.strip()
+
     if cur.get("Package") and "Filename" in cur:
         entries[cur["Package"]] = cur
 
+    return entries
+
+
+def parse_debian_packages(
+    index_text: str,
+    wanted: tuple[str, ...] = DEBIAN_INITRAMFS_PACKAGES,
+) -> dict[str, str]:
+    """Resolve `logical_pkg -> pool/.../*.deb` from a Debian `Packages` index.
+
+    Returns `"linux-image"` mapped to the active Debian 6.12 `riscv64` kernel
+    `.deb` path (preferring the version pinned by meta-package
+    `linux-image-riscv64`, falling back to the highest matching
+    `linux-image-6.12.*-riscv64` stanza), plus every package in `wanted`.
+    """
+    entries = parse_debian_index(index_text)
+    return _resolve_kernel_and_tools_from_index(entries, wanted)
+
+
+def _resolve_kernel_and_tools_from_index(
+    entries: dict[str, dict[str, str]],
+    wanted: tuple[str, ...] = DEBIAN_INITRAMFS_PACKAGES,
+) -> dict[str, str]:
+    """Select active 6.12 kernel and `wanted` packages from a parsed Debian index."""
     kernel_pkg: str | None = None
     meta = entries.get("linux-image-riscv64")
     if meta and "Depends" in meta:
@@ -267,6 +291,124 @@ def parse_debian_packages(
     for pkg in wanted:
         resolved[pkg] = entries[pkg]["Filename"]
     return resolved
+
+
+def resolve_debian_closure(
+    entries: dict[str, dict[str, str]],
+    seeds: tuple[str, ...] = DEBIAN_ROOTFS_SEEDS,
+    *,
+    include_essential: bool = True,
+) -> dict[str, str]:
+    """Compute the transitive `Pre-Depends` + `Depends` closure for a Debian rootfs.
+
+    Selects all `Essential: yes` packages (when `include_essential=True`) plus
+    `seeds`, then expands `Pre-Depends` and `Depends` clauses transitively.
+    Virtual packages (`Provides:`) and `|` alternatives prefer non-systemd
+    candidates and higher Debian `Priority` (`required` -> `important` ->
+    `standard` -> `optional`) for deterministic, minimal closures.
+    """
+    provides: dict[str, list[str]] = {}
+    for pkg, meta in entries.items():
+        raw_prov = meta.get("Provides", "")
+        if not raw_prov:
+            continue
+        for item in raw_prov.split(","):
+            toks = item.strip().split()
+            if toks:
+                vname = toks[0].split(":")[0]
+                provides.setdefault(vname, []).append(pkg)
+
+    def _provider_sort_key(pkg_name: str) -> tuple[int, int, str]:
+        avoided = 1 if pkg_name in _AVOIDED_INIT_PROVIDERS else 0
+        prio = _DEBIAN_PRIORITY_RANK.get(
+            entries[pkg_name].get("Priority", "optional"), 5
+        )
+        return (avoided, prio, pkg_name)
+
+    for vname in provides:
+        provides[vname].sort(key=_provider_sort_key)
+
+    selected: set[str] = set()
+    queue: deque[str] = deque()
+
+    def _add(pkg_name: str) -> None:
+        if pkg_name not in selected:
+            selected.add(pkg_name)
+            queue.append(pkg_name)
+
+    if include_essential:
+        for pkg in sorted(entries):
+            meta = entries[pkg]
+            if pkg in _AVOIDED_INIT_PROVIDERS:
+                continue
+            if meta.get("Essential") == "yes" or meta.get("Priority") == "required":
+                _add(pkg)
+
+    missing_seeds = [seed for seed in seeds if seed not in entries]
+    if missing_seeds:
+        raise RuntimeError(
+            f"seed packages missing from Debian Packages index: {missing_seeds}"
+        )
+    for seed in seeds:
+        _add(seed)
+
+    while queue:
+        pkg = queue.popleft()
+        meta = entries[pkg]
+        for field in ("Pre-Depends", "Depends"):
+            raw_deps = meta.get(field, "")
+            if not raw_deps:
+                continue
+            for clause in raw_deps.split(","):
+                alts = []
+                for alt in clause.split("|"):
+                    toks = alt.strip().split()
+                    if toks:
+                        alts.append(toks[0].split(":")[0])
+                if not alts:
+                    continue
+
+                # Skip clause if any real or virtual alternative is already chosen.
+                if any(
+                    alt in selected
+                    or any(prov in selected for prov in provides.get(alt, ()))
+                    for alt in alts
+                ):
+                    continue
+
+                # Prefer the first non-systemd real package, then highest-priority
+                # non-systemd virtual provider, falling back to any real/virtual match.
+                chosen: str | None = None
+                for alt in alts:
+                    if alt in entries and alt not in _AVOIDED_INIT_PROVIDERS:
+                        chosen = alt
+                        break
+                if chosen is None:
+                    for alt in alts:
+                        for prov in provides.get(alt, ()):
+                            if prov not in _AVOIDED_INIT_PROVIDERS:
+                                chosen = prov
+                                break
+                        if chosen is not None:
+                            break
+                if chosen is None:
+                    for alt in alts:
+                        if alt in entries:
+                            chosen = alt
+                            break
+                        provs = provides.get(alt, ())
+                        if provs:
+                            chosen = provs[0]
+                            break
+
+                if chosen is None:
+                    raise RuntimeError(
+                        f"unresolvable Debian dependency '{clause.strip()}' "
+                        f"required by '{pkg}'"
+                    )
+                _add(chosen)
+
+    return {pkg: entries[pkg]["Filename"] for pkg in sorted(selected)}
 
 
 def normalize_mod_name(name: str) -> str:
@@ -628,6 +770,22 @@ def _copy_entry_preserving_symlink(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _fetch_debian_index(
+    work_dir: Path,
+    debian_mirror: str,
+    debian_suite: str,
+) -> dict[str, dict[str, str]]:
+    """Download and parse the Debian `Packages.gz` index for `riscv64`."""
+    base_url = debian_mirror.rstrip("/")
+    index_url = f"{base_url}/dists/{debian_suite}/main/binary-riscv64/Packages.gz"
+    print(f"==> Fetching Debian {debian_suite} (riscv64) Packages index from {index_url}")
+    packages_gz = work_dir / "Packages.gz"
+    _download(index_url, packages_gz)
+    with gzip.open(packages_gz, "rt", encoding="utf-8", errors="replace") as f:
+        index_text = f.read()
+    return parse_debian_index(index_text)
+
+
 def _resolve_debs(
     debs_dir: Path,
     work_dir: Path,
@@ -636,8 +794,8 @@ def _resolve_debs(
     *,
     rebuild_initramfs: bool,
     force: bool,
-) -> dict[str, Path]:
-    """Download or locate cached Debian Trixie (`riscv64`) `.deb` packages."""
+) -> tuple[dict[str, Path], dict[str, dict[str, str]] | None]:
+    """Download or locate cached Debian Trixie (`riscv64`) initramfs `.deb` packages."""
     resolved: dict[str, Path] = {}
 
     if rebuild_initramfs and not force:
@@ -658,27 +816,16 @@ def _resolve_debs(
                 )
             print(f"  -> Using cached {matches[0].name}")
             resolved[logical_name] = matches[0]
-        return resolved
+        return resolved, None
 
-    base_url = debian_mirror.rstrip("/")
-    index_url = f"{base_url}/dists/{debian_suite}/main/binary-riscv64/Packages.gz"
-    print(f"==> Fetching Debian {debian_suite} (riscv64) Packages index from {index_url}")
-    packages_gz = work_dir / "Packages.gz"
-    _download(index_url, packages_gz)
-    with gzip.open(packages_gz, "rt", encoding="utf-8", errors="replace") as f:
-        index_text = f.read()
-
-    pool_paths = parse_debian_packages(index_text, DEBIAN_INITRAMFS_PACKAGES)
-    for logical_name, rel_pool_path in pool_paths.items():
-        filename = Path(rel_pool_path).name
-        dest = debs_dir / filename
-        if force or not dest.is_file():
-            print(f"  -> Downloading {filename}")
-            _download(f"{base_url}/{rel_pool_path}", dest)
-        else:
-            print(f"  -> Using cached {filename}")
-        resolved[logical_name] = dest
-    return resolved
+    debian_index = _fetch_debian_index(work_dir, debian_mirror, debian_suite)
+    pool_paths = _resolve_kernel_and_tools_from_index(
+        debian_index, DEBIAN_INITRAMFS_PACKAGES
+    )
+    resolved = _download_debs_parallel(
+        debian_mirror.rstrip("/"), pool_paths, debs_dir, force=force
+    )
+    return resolved, debian_index
 
 
 def _assemble_kernel_and_initramfs(
@@ -907,56 +1054,176 @@ def _build_disk_ext4(
     shutil.move(str(disk_tmp), str(out_dir / "disk.ext4"))
 
 
-def _stage_and_format_alpine_image(
+_DEBIAN_BOOTSTRAP_SCRIPT = """\
+#!/bin/sh
+set -eu
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export DEBIAN_FRONTEND=noninteractive
+export LC_ALL=C
+
+# 1. Format and mount the target case-sensitive ext4 image on /mnt.
+/sbin/mke2fs -q -t ext4 -F /dev/vda
+mount -t ext4 /dev/vda /mnt
+
+# 2. Initialize base dpkg/apt state directories (base-files provides the
+#    Debian Trixie usrmerge symlinks bin/sbin/lib -> usr/* when unpacked first).
+mkdir -p \\
+  /mnt/usr/bin /mnt/usr/sbin /mnt/usr/lib /mnt/etc /mnt/etc/apt \\
+  /mnt/var/lib/dpkg/info /mnt/var/lib/dpkg/updates /mnt/var/lib/dpkg/triggers \\
+  /mnt/var/cache/apt/archives/partial /mnt/var/lib/apt/lists/partial \\
+  /mnt/var/log /mnt/dev/pts /mnt/proc /mnt/sys /mnt/run /mnt/tmp \\
+  /mnt/mnt/host /mnt/root
+chmod 1777 /mnt/tmp
+: >/mnt/var/lib/dpkg/status
+
+# 3. Extract every closure .deb via BusyBox dpkg-deb so real Debian dpkg,
+#    libc6, dash, bash, coreutils, and perl-base can run inside chroot.
+mkdir -p /debs
+mount -t virtiofs debs /debs
+while IFS= read -r deb; do
+  [ -n "$deb" ] || continue
+  busybox dpkg-deb -x "/debs/$deb" /mnt
+done </stage/pkg.list
+umount /debs
+
+# Ensure usrmerge symlinks, /bin/sh, and base passwd/group tables exist.
+[ -e /mnt/bin ] || ln -s usr/bin /mnt/bin
+[ -e /mnt/sbin ] || ln -s usr/sbin /mnt/sbin
+[ -e /mnt/lib ] || ln -s usr/lib /mnt/lib
+[ -e /mnt/usr/bin/sh ] || ln -sf dash /mnt/usr/bin/sh
+if [ ! -f /mnt/etc/passwd ] && [ -f /mnt/usr/share/base-passwd/passwd.master ]; then
+  cp /mnt/usr/share/base-passwd/passwd.master /mnt/etc/passwd
+fi
+if [ ! -f /mnt/etc/group ] && [ -f /mnt/usr/share/base-passwd/group.master ]; then
+  cp /mnt/usr/share/base-passwd/group.master /mnt/etc/group
+fi
+
+# Prevent maintainer scripts from launching background services inside chroot.
+printf '#!/bin/sh\\nexit 101\\n' >/mnt/usr/sbin/policy-rc.d
+chmod 0755 /mnt/usr/sbin/policy-rc.d
+
+# 4. Run real Debian dpkg --unpack + --configure -a inside chroot so dpkg
+#    metadata, ldconfig cache, and ca-certificates are 100% consistent.
+mkdir -p /mnt/debs
+mount -t proc proc /mnt/proc
+mount -t sysfs sysfs /mnt/sys
+mount -o bind /dev /mnt/dev
+mount -t virtiofs debs /mnt/debs
+
+DEB_PATHS=""
+while IFS= read -r deb; do
+  [ -n "$deb" ] || continue
+  DEB_PATHS="$DEB_PATHS /debs/$deb"
+done </stage/pkg.list
+
+chroot /mnt /usr/bin/dpkg --force-depends --unpack $DEB_PATHS
+chroot /mnt /usr/bin/dpkg --configure -a
+
+umount /mnt/debs
+umount /mnt/dev
+umount /mnt/sys
+umount /mnt/proc
+rmdir /mnt/debs
+rm -f /mnt/usr/sbin/policy-rc.d
+
+# 5. Copy kernel modules, udhcpc hook, and prism-rv guest config overlays
+#    while resetting ownership to root:root (VirtIO-fs exposes host UIDs).
+if [ -d /stage/modules ]; then
+  mkdir -p /mnt/usr/lib/modules
+  cp -a /stage/modules/. /mnt/usr/lib/modules/
+  chown -R 0:0 /mnt/usr/lib/modules
+fi
+cp /stage/udhcpc.script /mnt/etc/udhcpc.script
+chmod 0755 /mnt/etc/udhcpc.script
+chown 0:0 /mnt/etc/udhcpc.script
+
+cp -a /stage/overlay/. /mnt/
+(
+  cd /stage/overlay
+  find . | while IFS= read -r rel; do
+    [ "$rel" = "." ] && continue
+    chown -h 0:0 "/mnt/$rel"
+  done
+)
+
+# Remove default root dotfiles from base-files so /etc/profile controls PS1.
+rm -f /mnt/root/.profile /mnt/root/.bashrc
+
+# 6. Wire lightweight BusyBox PID 1, power/reboot applets, DHCP, and modprobe.
+for cmd in init poweroff reboot halt udhcpc; do
+  ln -sf /usr/bin/busybox "/mnt/usr/sbin/$cmd"
+done
+if [ ! -e /mnt/usr/sbin/modprobe ]; then
+  ln -sf /usr/bin/busybox /mnt/usr/sbin/modprobe
+fi
+
+sync
+umount /mnt
+"""
+
+
+def _build_debian_base_ext4(
     work_dir: Path,
     out_dir: Path,
-    apks_dir: Path,
+    debs_dir: Path,
     initramfs_root: Path,
+    debian_index: dict[str, dict[str, str]],
     *,
     image_name: str,
     stage_subdir: str,
     overlay_dir: Path | None,
-    enable_community_repo: bool,
-    mirror: str,
-    branch: str,
+    debian_mirror: str,
+    debian_suite: str,
     size_mb: int,
     force: bool,
-    host_mke2fs: str | None,
     bios: Path | None,
 ) -> Path:
-    """Download Alpine minirootfs, overlay guest configs, and build an ext4 image."""
-    releases_url = f"{mirror.rstrip('/')}/{branch}/releases/riscv64"
+    """Bootstrap a zero-systemd Debian Trixie ext4 image natively inside prism-rv.
+
+    Extracting Debian packages inside the Linux guest via `VirtIO-fs` onto a
+    real case-sensitive ext4 filesystem avoids host `root` requirements and
+    macOS APFS case-insensitivity collisions (e.g., `ncurses-base` terminfo).
+    """
+    resolved_bios = resolve_bios(bios, out_dir)
+    prism_bin = default_prism_bin()
+    if resolved_bios is None or not resolved_bios.is_file():
+        raise RuntimeError(
+            f"OpenSBI firmware not found (required to bootstrap Debian {image_name} inside prism-rv)"
+        )
+    if not (prism_bin.is_file() and os.access(prism_bin, os.X_OK)):
+        raise RuntimeError(
+            f"prism-rv binary not found at '{prism_bin}' "
+            f"(build it first before bootstrapping {image_name})"
+        )
+
+    base_url = debian_mirror.rstrip("/")
+    closure_pool = resolve_debian_closure(debian_index, DEBIAN_ROOTFS_SEEDS)
     print(
-        f"==> Resolving official Alpine {branch} (riscv64) minirootfs from {releases_url}"
+        f"==> Resolved Debian {debian_suite} (riscv64) minimal rootfs closure: "
+        f"{len(closure_pool)} packages (zero systemd)"
     )
-    latest_yaml = work_dir / f"latest-releases-{stage_subdir}.yaml"
-    _download(f"{releases_url}/latest-releases.yaml", latest_yaml)
-    tar_name = parse_minirootfs_filename(
-        latest_yaml.read_text(encoding="utf-8", errors="replace")
+    closure_debs = _download_debs_parallel(
+        base_url, closure_pool, debs_dir, force=force
     )
 
-    minirootfs_tar = apks_dir / tar_name
-    if force or not minirootfs_tar.is_file():
-        print(f"  -> Downloading {tar_name}")
-        _download(f"{releases_url}/{tar_name}", minirootfs_tar)
-    else:
-        print(f"  -> Using cached {tar_name}")
-
-    print(
-        f"==> Staging persistent Alpine image ({size_mb} MiB -> {out_dir / image_name})"
-    )
     stage = work_dir / stage_subdir
-    stage.mkdir()
-    subprocess.run(["tar", "-xzf", str(minirootfs_tar), "-C", str(stage)], check=True)
-    for sub in ("lib/modules", "etc/init.d", "mnt/host", "run", "dev/pts", "var/log"):
-        (stage / sub).mkdir(parents=True, exist_ok=True)
-    (stage / "tmp").chmod(0o1777)
+    overlay_stage = stage / "overlay"
+    stage.mkdir(parents=True, exist_ok=True)
+    overlay_stage.mkdir(parents=True, exist_ok=True)
 
+    # Emit ordered `.deb` filenames (consumed by `bootstrap.sh` over VirtIO-fs),
+    # unpacking `base-files` first so its `usrmerge` symlinks (`bin`/`sbin`/`lib`)
+    # are established before any remaining packages extract.
+    ordered_pkgs = sorted(closure_debs, key=lambda p: (0 if p == "base-files" else 1, p))
+    pkg_filenames = [closure_debs[pkg].name for pkg in ordered_pkgs]
+    (stage / "pkg.list").write_text("\n".join(pkg_filenames) + "\n", encoding="utf-8")
+
+    # Stage kernel modules and udhcpc hook from the freshly assembled initramfs.
     src_mods = initramfs_root / "lib" / "modules"
-    dst_mods = stage / "lib" / "modules"
     if src_mods.is_dir():
-        shutil.copytree(src_mods, dst_mods, dirs_exist_ok=True)
-    udhcpc_dst = stage / "etc" / "udhcpc.script"
+        shutil.copytree(src_mods, stage / "modules", dirs_exist_ok=True)
+    udhcpc_dst = stage / "udhcpc.script"
     shutil.copyfile(initramfs_root / "etc" / "udhcpc.script", udhcpc_dst)
     udhcpc_dst.chmod(0o755)
 
@@ -968,68 +1235,65 @@ def _stage_and_format_alpine_image(
     for layer in asset_layers:
         for src in layer.rglob("*"):
             if src.is_file():
-                dst = stage / src.relative_to(layer)
+                dst = overlay_stage / src.relative_to(layer)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dst)
                 if src.stat().st_mode & 0o111:
                     dst.chmod(0o755)
 
-    if enable_community_repo:
-        base_mirror = mirror.rstrip("/")
-        repos_text = (
-            f"{base_mirror}/{branch}/main\n"
-            f"{base_mirror}/{branch}/community\n"
-        )
-        (stage / "etc" / "apk" / "repositories").write_text(
-            repos_text, encoding="utf-8"
-        )
+    # Configure APT against the requested Debian mirror and suite.
+    apt_dir = overlay_stage / "etc" / "apt"
+    apt_dir.mkdir(parents=True, exist_ok=True)
+    (apt_dir / "sources.list").write_text(
+        f"deb {base_url} {debian_suite} main\n",
+        encoding="utf-8",
+    )
 
+    bootstrap_sh = stage / "bootstrap.sh"
+    bootstrap_sh.write_text(_DEBIAN_BOOTSTRAP_SCRIPT, encoding="utf-8")
+    bootstrap_sh.chmod(0o755)
+
+    print(
+        f"==> Bootstrapping Debian {debian_suite} {image_name} "
+        f"({size_mb} MiB) natively inside prism-rv + VirtIO-fs"
+    )
     img_tmp = work_dir / image_name
     _create_zero_image(img_tmp, size_mb)
 
-    if host_mke2fs:
-        subprocess.run(
-            [host_mke2fs, "-q", "-t", "ext4", "-d", str(stage), "-F", str(img_tmp)],
-            check=True,
-        )
-    else:
-        resolved_bios = resolve_bios(bios, out_dir)
-        prism_bin = default_prism_bin()
-        if (
-            resolved_bios is None
-            or not resolved_bios.is_file()
-            or not (prism_bin.is_file() and os.access(prism_bin, os.X_OK))
-        ):
-            raise RuntimeError(
-                "host mke2fs not found and prism-rv/OpenSBI unavailable for VirtIO-fs rootfs bootstrap"
-            )
+    cmd = build_prism_cmd(
+        prism_bin=prism_bin,
+        bios=resolved_bios,
+        kernel=out_dir / "Image",
+        initrd=out_dir / "initramfs.cpio.gz",
+        cmdline="console=ttyS0 earlycon=sbi",
+        ram_mb=512,
+        smp=4,
+        disk=img_tmp,
+        net_mode=None,
+        shares=[f"{debs_dir}:debs:ro", f"{stage}:stage:ro"],
+        console="uart",
+    )
 
-        print(f"  -> Formatting and populating {image_name} via prism-rv + VirtIO-fs")
-        cmd = build_prism_cmd(
-            prism_bin=prism_bin,
-            bios=resolved_bios,
-            kernel=out_dir / "Image",
-            initrd=out_dir / "initramfs.cpio.gz",
-            disk=img_tmp,
-            net_mode=None,
-            shares=[f"{stage}:stage:ro"],
+    with PtyRunner(cmd) as runner:
+        pos = runner.wait_for(b"\n# ", timeout=90.0)
+        runner.send(
+            "mkdir -p /stage && mount -t virtiofs stage /stage && "
+            "sh /stage/bootstrap.sh && umount /stage && "
+            "echo __ROOTFS''_OK__ || echo __ROOTFS''_FAIL__"
         )
-        with PtyRunner(cmd) as runner:
-            pos = runner.wait_for(b"\n# ", timeout=90.0)
-            runner.send(
-                "mke2fs -q -t ext4 -F /dev/vda && "
-                "mount -t ext4 /dev/vda /mnt && "
-                "mkdir -p /stage && mount -t virtiofs stage /stage && "
-                "cp -a /stage/. /mnt/ && "
-                "sync && umount /stage && umount /mnt && "
-                "echo __ROOTFS''_OK__ || echo __ROOTFS''_FAIL__"
+        out_pos = runner.wait_for(b"__ROOTFS_", timeout=300.0, start_pos=pos)
+        runner.wait_for(b"# ", timeout=30.0, start_pos=out_pos)
+        if b"__ROOTFS_OK__" not in runner.buf[pos:]:
+            tail = runner.buf[max(0, len(runner.buf) - 2500) :].decode(
+                "utf-8", errors="replace"
             )
-            runner.wait_for(b"\n__ROOTFS_OK__", timeout=120.0, start_pos=pos)
-            rc = runner.shutdown(timeout=15.0)
-            if rc != 0:
-                raise RuntimeError(
-                    f"guest exited with status {rc} while building {image_name}"
-                )
+            raise RuntimeError(f"failed to bootstrap Debian {image_name}:\n{tail}")
+
+        rc = runner.shutdown(timeout=20.0)
+        if rc != 0:
+            raise RuntimeError(
+                f"guest exited with status {rc} while bootstrapping {image_name}"
+            )
 
     return img_tmp
 
@@ -1037,31 +1301,30 @@ def _stage_and_format_alpine_image(
 def _build_rootfs_ext4(
     work_dir: Path,
     out_dir: Path,
-    apks_dir: Path,
+    debs_dir: Path,
     initramfs_root: Path,
+    debian_index: dict[str, dict[str, str]],
     *,
-    mirror: str,
-    branch: str,
+    debian_mirror: str,
+    debian_suite: str,
     rootfs_mb: int,
     force: bool,
-    host_mke2fs: str | None,
     bios: Path | None,
 ) -> None:
-    """Download Alpine minirootfs and assemble minimal CLI `rootfs.ext4`."""
-    rootfs_tmp = _stage_and_format_alpine_image(
+    """Build minimal zero-systemd Debian Trixie CLI `rootfs.ext4`."""
+    rootfs_tmp = _build_debian_base_ext4(
         work_dir,
         out_dir,
-        apks_dir,
+        debs_dir,
         initramfs_root,
+        debian_index,
         image_name="rootfs.ext4",
         stage_subdir="rootfs_stage",
         overlay_dir=None,
-        enable_community_repo=False,
-        mirror=mirror,
-        branch=branch,
+        debian_mirror=debian_mirror,
+        debian_suite=debian_suite,
         size_mb=rootfs_mb,
         force=force,
-        host_mke2fs=host_mke2fs,
         bios=bios,
     )
     shutil.move(str(rootfs_tmp), str(out_dir / "rootfs.ext4"))
@@ -1070,49 +1333,51 @@ def _build_rootfs_ext4(
 def _build_desktop_ext4(
     work_dir: Path,
     out_dir: Path,
-    apks_dir: Path,
+    debs_dir: Path,
     initramfs_root: Path,
+    debian_index: dict[str, dict[str, str]],
     *,
-    mirror: str,
-    branch: str,
+    debian_mirror: str,
+    debian_suite: str,
     desktop_mb: int,
     force: bool,
-    host_mke2fs: str | None,
     bios: Path | None,
 ) -> None:
-    """Build standalone X11/JWM graphical `desktop.ext4` via native `apk add` in prism-rv."""
+    """Build standalone Debian Trixie X11/JWM `desktop.ext4` via native `apt-get`."""
     resolved_bios = resolve_bios(bios, out_dir)
     prism_bin = default_prism_bin()
     if resolved_bios is None or not resolved_bios.is_file():
         raise RuntimeError(
-            "OpenSBI firmware not found (required to install Alpine desktop packages inside prism-rv)"
+            "OpenSBI firmware not found (required to install Debian desktop packages inside prism-rv)"
         )
     if not (prism_bin.is_file() and os.access(prism_bin, os.X_OK)):
         raise RuntimeError(
             f"prism-rv binary not found at '{prism_bin}' (build it first before fetch --desktop)"
         )
 
-    desktop_tmp = _stage_and_format_alpine_image(
+    desktop_tmp = _build_debian_base_ext4(
         work_dir,
         out_dir,
-        apks_dir,
+        debs_dir,
         initramfs_root,
+        debian_index,
         image_name="desktop.ext4",
         stage_subdir="desktop_stage",
         overlay_dir=ASSETS_DIR / "desktop",
-        enable_community_repo=True,
-        mirror=mirror,
-        branch=branch,
+        debian_mirror=debian_mirror,
+        debian_suite=debian_suite,
         size_mb=desktop_mb,
         force=force,
-        host_mke2fs=host_mke2fs,
         bios=resolved_bios,
     )
 
-    # Boot the freshly staged `desktop.ext4` headless inside `prism-rv` with
+    # Boot the freshly bootstrapped `desktop.ext4` headless inside `prism-rv` with
     # user-mode NAT networking to install the native riscv64 X11 + JWM packages.
     pkg_list = " ".join(DESKTOP_PACKAGES)
-    print(f"==> Provisioning X11 + JWM desktop packages inside prism-rv ({pkg_list})")
+    print(
+        f"==> Provisioning Debian {debian_suite} X11 + JWM desktop packages "
+        f"inside prism-rv ({pkg_list})"
+    )
     cmd = build_prism_cmd(
         prism_bin=prism_bin,
         bios=resolved_bios,
@@ -1129,15 +1394,21 @@ def _build_desktop_ext4(
     with PtyRunner(cmd) as runner:
         pos = runner.wait_for(b"prism-rv:~# ", timeout=60.0)
         runner.send(
-            f"apk update && apk add --no-cache {pkg_list} && "
-            "fc-cache -f && "
+            "printf '#!/bin/sh\\nexit 101\\n' >/usr/sbin/policy-rc.d && "
+            "chmod 0755 /usr/sbin/policy-rc.d && "
+            "DEBIAN_FRONTEND=noninteractive apt-get update && "
+            f"DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {pkg_list} && "
+            "rm -f /usr/sbin/policy-rc.d && "
+            "apt-get clean && rm -rf /var/lib/apt/lists/* && "
+            "(command -v fc-cache >/dev/null 2>&1 && fc-cache -f || true) && "
+            "ln -sf /usr/bin/busybox /usr/sbin/init && "
             "test -x /usr/bin/Xorg && test -x /usr/bin/jwm && "
             "sync && echo __DESKTOP''_OK__ || echo __DESKTOP''_FAIL__"
         )
-        out_pos = runner.wait_for(b"__DESKTOP_", timeout=360.0, start_pos=pos)
+        out_pos = runner.wait_for(b"__DESKTOP_", timeout=600.0, start_pos=pos)
         runner.wait_for(b"# ", timeout=30.0, start_pos=out_pos)
         if b"__DESKTOP_OK__" not in runner.buf[pos:]:
-            tail = runner.buf[max(0, len(runner.buf) - 2000) :].decode(
+            tail = runner.buf[max(0, len(runner.buf) - 2500) :].decode(
                 "utf-8", errors="replace"
             )
             raise RuntimeError(f"failed to install desktop packages in guest:\n{tail}")
@@ -1156,20 +1427,20 @@ def run_fetch(
     out_dir: Path,
     debian_mirror: str = DEFAULT_DEBIAN_MIRROR,
     debian_suite: str = DEFAULT_DEBIAN_SUITE,
-    mirror: str = DEFAULT_MIRROR,
-    branch: str = DEFAULT_BRANCH,
     disk_mb: int = 8,
     rootfs: bool = False,
-    rootfs_mb: int = 256,
+    rootfs_mb: int = 512,
     desktop: bool = False,
-    desktop_mb: int = 512,
+    desktop_mb: int = 1024,
     bios: Path | None = None,
     rebuild_initramfs: bool = False,
     force: bool = False,
 ) -> int:
-    """Execute the full Linux artifact download & image assembly pipeline."""
+    """Execute the full Debian Trixie Linux artifact download & assembly pipeline."""
     required_tools = (
-        ["ar", "tar", "cpio"] if rebuild_initramfs else ["curl", "ar", "tar", "cpio"]
+        ["ar", "tar", "cpio"]
+        if (rebuild_initramfs and not rootfs and not desktop)
+        else ["curl", "ar", "tar", "cpio"]
     )
     for tool in required_tools:
         if not shutil.which(tool):
@@ -1187,19 +1458,18 @@ def run_fetch(
         and (not desktop or (out_dir / "desktop.ext4").is_file())
     ):
         print(
-            f"==> Linux artifacts already present in {out_dir} (pass --rebuild-initramfs or --force to rebuild)."
+            f"==> Linux artifacts already present in {out_dir} "
+            "(pass --rebuild-initramfs or --force to rebuild)."
         )
         return 0
 
     debs_dir = out_dir / "debs"
-    apks_dir = out_dir / "apks"
     out_dir.mkdir(parents=True, exist_ok=True)
     debs_dir.mkdir(parents=True, exist_ok=True)
-    apks_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="prism-rv-fetch-linux.") as td:
         work_dir = Path(td)
-        debs = _resolve_debs(
+        debs, debian_index = _resolve_debs(
             debs_dir,
             work_dir,
             debian_mirror,
@@ -1209,42 +1479,52 @@ def run_fetch(
         )
         initramfs_root = _assemble_kernel_and_initramfs(debs, work_dir, out_dir)
 
+        need_disk = force or not (out_dir / "disk.ext4").is_file()
+        need_rootfs = rootfs and (force or not (out_dir / "rootfs.ext4").is_file())
+        need_desktop = desktop and (force or not (out_dir / "desktop.ext4").is_file())
+
         if (
             rebuild_initramfs
             and not force
-            and not rootfs
-            and not desktop
-            and (out_dir / "disk.ext4").is_file()
+            and not need_rootfs
+            and not need_desktop
+            and not need_disk
         ):
             print(f"==> Preserving existing {out_dir / 'disk.ext4'}")
         else:
             host_mke2fs = find_host_mke2fs()
-            if force or not (out_dir / "disk.ext4").is_file():
+            if need_disk:
                 _build_disk_ext4(work_dir, out_dir, disk_mb, host_mke2fs, bios)
-            if rootfs and (force or not (out_dir / "rootfs.ext4").is_file()):
+            if (need_rootfs or need_desktop) and debian_index is None:
+                debian_index = _fetch_debian_index(
+                    work_dir, debian_mirror, debian_suite
+                )
+            if need_rootfs:
+                assert debian_index is not None
                 _build_rootfs_ext4(
                     work_dir,
                     out_dir,
-                    apks_dir,
+                    debs_dir,
                     initramfs_root,
-                    mirror=mirror,
-                    branch=branch,
+                    debian_index,
+                    debian_mirror=debian_mirror,
+                    debian_suite=debian_suite,
                     rootfs_mb=rootfs_mb,
                     force=force,
-                    host_mke2fs=host_mke2fs,
                     bios=bios,
                 )
-            if desktop and (force or not (out_dir / "desktop.ext4").is_file()):
+            if need_desktop:
+                assert debian_index is not None
                 _build_desktop_ext4(
                     work_dir,
                     out_dir,
-                    apks_dir,
+                    debs_dir,
                     initramfs_root,
-                    mirror=mirror,
-                    branch=branch,
+                    debian_index,
+                    debian_mirror=debian_mirror,
+                    debian_suite=debian_suite,
                     desktop_mb=desktop_mb,
                     force=force,
-                    host_mke2fs=host_mke2fs,
                     bios=bios,
                 )
 
@@ -1255,12 +1535,13 @@ def run_fetch(
             print(f"  {p} ({p.stat().st_size / (1024 * 1024):.1f} MiB)")
     if (out_dir / "desktop.ext4").is_file():
         print(
-            "==> Launch graphical X11/JWM desktop with: "
+            "==> Launch graphical Debian Trixie X11/JWM desktop with: "
             "./scripts/linux.py run --desktop --vnc 5900,password=prism"
         )
     if (out_dir / "rootfs.ext4").is_file():
         print(
-            "==> Launch persistent Alpine rootfs with: ./scripts/linux.py run --rootfs"
+            "==> Launch persistent Debian Trixie rootfs with: "
+            "./scripts/linux.py run --rootfs"
         )
     print("==> Launch interactive Linux (virt) with: ./scripts/linux.py run")
     print(
@@ -1273,7 +1554,7 @@ def run_fetch(
 def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
     p = subparsers.add_parser(
         "fetch",
-        help="Download & assemble Debian 6.12 multi-board Linux + BusyBox + ext4 images.",
+        help="Download & assemble Debian Trixie 6.12 multi-board Linux + ext4 images.",
     )
     p.add_argument(
         "--out-dir",
@@ -1289,15 +1570,7 @@ def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--debian-suite",
         default=DEFAULT_DEBIAN_SUITE,
-        help="Debian suite for kernel + BusyBox + e2fsprogs (default: trixie).",
-    )
-    p.add_argument(
-        "--mirror", default=DEFAULT_MIRROR, help="Alpine mirror base URL (for --rootfs/--desktop)."
-    )
-    p.add_argument(
-        "--branch",
-        default=DEFAULT_BRANCH,
-        help="Alpine branch for --rootfs/--desktop (default: v3.21).",
+        help="Debian suite for kernel, initramfs, and ext4 rootfs images (default: trixie).",
     )
     p.add_argument(
         "--disk-mb", type=int, default=8, help="Size of disk.ext4 in MiB (default: 8)."
@@ -1305,24 +1578,24 @@ def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--rootfs",
         action="store_true",
-        help="Also build persistent CLI Alpine rootfs.ext4.",
+        help="Also build persistent CLI Debian Trixie rootfs.ext4 (zero systemd).",
     )
     p.add_argument(
         "--rootfs-mb",
         type=int,
-        default=256,
-        help="Size of rootfs.ext4 in MiB (default: 256).",
+        default=512,
+        help="Size of rootfs.ext4 in MiB (default: 512).",
     )
     p.add_argument(
         "--desktop",
         action="store_true",
-        help="Also build standalone graphical Alpine X11 + JWM desktop.ext4.",
+        help="Also build standalone graphical Debian Trixie X11 + JWM desktop.ext4.",
     )
     p.add_argument(
         "--desktop-mb",
         type=int,
-        default=512,
-        help="Size of desktop.ext4 in MiB (default: 512).",
+        default=1024,
+        help="Size of desktop.ext4 in MiB (default: 1024).",
     )
     p.add_argument(
         "--bios", type=Path, help="OpenSBI firmware for guest ext4 self-bootstrap."
@@ -1346,8 +1619,6 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             out_dir=args.out_dir,
             debian_mirror=args.debian_mirror,
             debian_suite=args.debian_suite,
-            mirror=args.mirror,
-            branch=args.branch,
             disk_mb=args.disk_mb,
             rootfs=args.rootfs,
             rootfs_mb=args.rootfs_mb,

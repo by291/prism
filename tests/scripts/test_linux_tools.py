@@ -48,51 +48,72 @@ class TestLinuxAssets(unittest.TestCase):
 
 
 class TestFetchParsers(unittest.TestCase):
-    """Verify pure-Python Alpine index and release parsers."""
+    """Verify pure-Python Debian index, dependency closure, and module resolvers."""
 
-    def test_parse_apkindex_resolves_requested_packages(self) -> None:
+    def test_parse_debian_index_and_resolve_closure(self) -> None:
         sample = (
-            "C:Q1abc=\n"
-            "P:linux-lts\n"
-            "V:6.12.20-r0\n"
+            "Package: base-files\n"
+            "Essential: yes\n"
+            "Priority: required\n"
+            "Pre-Depends: awk\n"
+            "Filename: pool/main/b/base-files/base-files_13.8_riscv64.deb\n"
             "\n"
-            "P:busybox-static\n"
-            "V:1.37.0-r12\n"
+            "Package: mawk\n"
+            "Priority: required\n"
+            "Provides: awk\n"
+            "Depends: libc6 (>= 2.38)\n"
+            "Filename: pool/main/m/mawk/mawk_1.3.4_riscv64.deb\n"
             "\n"
-            "P:musl\n"
-            "V:1.2.5-r9\n"
+            "Package: gawk\n"
+            "Priority: optional\n"
+            "Provides: awk\n"
+            "Depends: libc6, libmpfr6\n"
+            "Filename: pool/main/g/gawk/gawk_5.2.1_riscv64.deb\n"
+            "\n"
+            "Package: mount\n"
+            "Priority: required\n"
+            "Depends: libc6 (>= 2.38)\n"
+            "Filename: pool/main/u/util-linux/mount_2.41_riscv64.deb\n"
+            "\n"
+            "Package: libc6\n"
+            "Priority: required\n"
+            "Filename: pool/main/g/glibc/libc6_2.41_riscv64.deb\n"
+            "\n"
+            "Package: apt\n"
+            "Priority: important\n"
+            "Depends: systemd | busybox-static, debconf | debconf-2.0\n"
+            "Filename: pool/main/a/apt/apt_3.0.3_riscv64.deb\n"
+            "\n"
+            "Package: systemd\n"
+            "Priority: important\n"
+            "Filename: pool/main/s/systemd/systemd_257_riscv64.deb\n"
+            "\n"
+            "Package: busybox-static\n"
+            "Priority: optional\n"
+            "Filename: pool/main/b/busybox/busybox-static_1.37_riscv64.deb\n"
+            "\n"
+            "Package: debconf\n"
+            "Priority: important\n"
+            "Provides: debconf-2.0\n"
+            "Filename: pool/main/d/debconf/debconf_1.5.91_all.deb\n"
         )
-        resolved = fetch.parse_apkindex(sample, ("linux-lts", "musl"))
+        entries = fetch.parse_debian_index(sample)
+        closure = fetch.resolve_debian_closure(entries, seeds=("apt",))
         self.assertEqual(
-            resolved,
-            {
-                "linux-lts": "linux-lts-6.12.20-r0.apk",
-                "musl": "musl-1.2.5-r9.apk",
-            },
+            set(closure.keys()),
+            {"base-files", "mawk", "mount", "libc6", "apt", "busybox-static", "debconf"},
         )
+        # Non-systemd alternative and `Priority: required` awk (`mawk`) must win.
+        self.assertNotIn("systemd", closure)
+        self.assertNotIn("gawk", closure)
 
-    def test_parse_apkindex_raises_on_missing_package(self) -> None:
+    def test_resolve_debian_closure_raises_on_missing_seed(self) -> None:
+        entries = fetch.parse_debian_index(
+            "Package: libc6\nFilename: pool/main/g/glibc/libc6_2.41_riscv64.deb\n"
+        )
         with self.assertRaises(RuntimeError) as ctx:
-            fetch.parse_apkindex("P:musl\nV:1.2.5-r9\n", ("musl", "e2fsprogs"))
-        self.assertIn("e2fsprogs", str(ctx.exception))
-
-    def test_parse_minirootfs_filename(self) -> None:
-        yaml_text = (
-            "- flavor: alpine-standard\n"
-            "  file: alpine-standard-3.21.3-riscv64.iso\n"
-            "- flavor: alpine-minirootfs\n"
-            "  file: alpine-minirootfs-3.21.3-riscv64.tar.gz\n"
-        )
-        self.assertEqual(
-            fetch.parse_minirootfs_filename(yaml_text),
-            "alpine-minirootfs-3.21.3-riscv64.tar.gz",
-        )
-
-    def test_parse_minirootfs_filename_raises_when_absent(self) -> None:
-        with self.assertRaises(RuntimeError):
-            fetch.parse_minirootfs_filename(
-                "- flavor: alpine-standard\n  file: foo.iso\n"
-            )
+            fetch.resolve_debian_closure(entries, seeds=("nonexistent-pkg",))
+        self.assertIn("nonexistent-pkg", str(ctx.exception))
 
     def test_parse_debian_packages_resolves_kernel_and_tools(self) -> None:
         sample = (

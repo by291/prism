@@ -1,4 +1,4 @@
-"""Interactive Linux + BusyBox / Alpine rootfs launcher for prism-rv and QEMU."""
+"""Interactive Linux + BusyBox / Debian Trixie rootfs launcher for prism-rv and QEMU."""
 
 from __future__ import annotations
 
@@ -119,7 +119,7 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         const="",
         default=None,
         metavar="FILE",
-        help="Boot persistent CLI Alpine ext4 rootfs (default: <linux-dir>/rootfs.ext4).",
+        help="Boot persistent CLI Debian Trixie ext4 rootfs (default: <linux-dir>/rootfs.ext4).",
     )
     p.add_argument(
         "--desktop",
@@ -127,7 +127,7 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         const="",
         default=None,
         metavar="FILE",
-        help="Boot standalone graphical X11/JWM desktop rootfs (default: <linux-dir>/desktop.ext4; implies --vnc).",
+        help="Boot standalone graphical Debian Trixie X11/JWM desktop rootfs (default: <linux-dir>/desktop.ext4; implies --vnc).",
     )
     p.add_argument(
         "--no-net", action="store_true", help="Disable user-mode VirtIO-net networking."
@@ -351,12 +351,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         if use_desktop:
             print(
-                "==> Graphical Alpine X11/JWM desktop mounted at / (/dev/vda); 'poweroff -f' to exit cleanly.",
+                "==> Graphical Debian Trixie X11/JWM desktop mounted at / (/dev/vda); 'poweroff -f' to exit cleanly.",
                 file=sys.stderr,
             )
         elif use_rootfs:
             print(
-                "==> Persistent Alpine rootfs mounted at / (/dev/vda); 'poweroff -f' to exit cleanly.",
+                "==> Persistent Debian Trixie rootfs mounted at / (/dev/vda); 'poweroff -f' to exit cleanly.",
                 file=sys.stderr,
             )
         else:
