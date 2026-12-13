@@ -52,6 +52,7 @@ prism_add_unit_test_target(prism_core_tests
 prism_add_unit_test_target(prism_mmu_tests
   NO_STRICT_ALIASING
   SOURCES
+    unit/test_a64_mmu.cpp
     unit/test_mmu_tlb.cpp
   LIBS
     prism_core
