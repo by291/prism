@@ -404,6 +404,21 @@ target_link_libraries(prism_net
     prism_warnings
 )
 
+# Zero-external-dependency RFB 3.8 (VNC) display server running on `IoEventLoop`.
+add_library(prism_display STATIC
+  src/display/vnc_config.cpp
+  src/display/vnc_keymap.cpp
+  src/display/vnc_server.cpp
+)
+target_link_libraries(prism_display
+  PUBLIC
+    prism_core
+    prism_devices
+    prism_io
+  PRIVATE
+    prism_warnings
+)
+
 # Full-system QEMU `virt` machine orchestration, JIT/IR engines, and SMP runtime.
 add_library(prism_machine STATIC
   src/machine/execution_engine.cpp
@@ -418,6 +433,7 @@ add_library(prism_machine STATIC
 target_link_libraries(prism_machine
   PUBLIC
     prism_core
+    prism_display
     prism_fs
     prism_io
     prism_net
@@ -525,8 +541,9 @@ prism_add_unit_test_target(prism_jit_tests
     asmjit::asmjit
 )
 
-# Layer 2/3 peripheral, VirtIO-FS, and networking tests (`prism_net` transitively
-# exposes `prism_core`, `prism_devices`, `prism_fs`, `prism_mmu`, and `prism_io`).
+# Layer 2/3 peripheral, display/VNC, VirtIO-FS, and networking tests (`prism_net` and
+# `prism_display` transitively expose `prism_core`, `prism_devices`, `prism_fs`, `prism_mmu`,
+# and `prism_io`).
 prism_add_unit_test_target(prism_devices_fs_net_tests
   NO_STRICT_ALIASING
   SOURCES
@@ -536,6 +553,7 @@ prism_add_unit_test_target(prism_devices_fs_net_tests
     tests/unit/test_virtio_fs.cpp
     tests/unit/test_net.cpp
   LIBS
+    prism_display
     prism_net
 )
 

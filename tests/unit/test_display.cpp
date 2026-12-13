@@ -2,12 +2,20 @@
 // tests/unit/test_display.cpp — VirtIO-GPU 2D, VirtIO-Input & VNC Server Tests
 // =============================================================================
 
+#include <arpa/inet.h>
 #include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -17,6 +25,10 @@
 #include "devices/virtio_gpu.hpp"
 #include "devices/virtio_input.hpp"
 #include "devices/virtio_mmio.hpp"
+#include "display/vnc_config.hpp"
+#include "display/vnc_keymap.hpp"
+#include "display/vnc_server.hpp"
+#include "io/io_event_loop.hpp"
 #include "mmu/address_space.hpp"
 
 namespace {
@@ -365,6 +377,393 @@ TEST(VirtioInputTest, KeyboardAndTabletConfigSpaceAndEventQueueDelivery) {
   EXPECT_EQ(tab_dev.Read(VirtioMmioDevice::kRegConfigBase + 8ULL, 4U), 0U);
   EXPECT_EQ(tab_dev.Read(VirtioMmioDevice::kRegConfigBase + 12ULL, 4U),
             VirtioInputBackend::kTabletAbsMax);
+}
+
+// =============================================================================
+// Layer 3 VNC Configuration, Keymap & RFB 3.8 Server Tests
+// =============================================================================
+
+uint16_t ReadBe16(const uint8_t* p) {
+  return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8U) | p[1]);
+}
+
+uint32_t ReadBe32(const uint8_t* p) {
+  return (static_cast<uint32_t>(p[0]) << 24U) | (static_cast<uint32_t>(p[1]) << 16U) |
+         (static_cast<uint32_t>(p[2]) << 8U) | static_cast<uint32_t>(p[3]);
+}
+
+void AppendBe16(std::vector<uint8_t>& out, uint16_t v) {
+  out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+  out.push_back(static_cast<uint8_t>(v & 0xFFU));
+}
+
+void AppendBe32(std::vector<uint8_t>& out, uint32_t v) {
+  out.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+  out.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+  out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+  out.push_back(static_cast<uint8_t>(v & 0xFFU));
+}
+
+// Minimal blocking TCP helper with a 5s socket timeout for loopback RFB tests.
+class TestTcpClient {
+ public:
+  TestTcpClient() = default;
+  ~TestTcpClient() { Close(); }
+
+  TestTcpClient(const TestTcpClient&) = delete;
+  TestTcpClient& operator=(const TestTcpClient&) = delete;
+
+  bool Connect(uint16_t port) {
+    fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd_ < 0)
+      return false;
+
+    timeval tv{};
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    (void)::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      Close();
+      return false;
+    }
+    return true;
+  }
+
+  void Close() {
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+  }
+
+  bool SendAll(const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    size_t sent = 0U;
+    while (sent < len) {
+      const ssize_t n = ::send(fd_, p + sent, len - sent, 0);
+      if (n <= 0)
+        return false;
+      sent += static_cast<size_t>(n);
+    }
+    return true;
+  }
+
+  bool RecvExact(void* data, size_t len) {
+    auto* p = static_cast<uint8_t*>(data);
+    size_t got = 0U;
+    while (got < len) {
+      const ssize_t n = ::recv(fd_, p + got, len - got, 0);
+      if (n <= 0)
+        return false;
+      got += static_cast<size_t>(n);
+    }
+    return true;
+  }
+
+  bool DoRfb38Handshake(uint16_t& out_w, uint16_t& out_h) {
+    std::array<char, 12> banner{};
+    if (!RecvExact(banner.data(), banner.size()))
+      return false;
+    if (std::string_view(banner.data(), banner.size()) != "RFB 003.008\n")
+      return false;
+    if (!SendAll("RFB 003.008\n", 12U))
+      return false;
+
+    std::array<uint8_t, 2> sec{};
+    if (!RecvExact(sec.data(), sec.size()))
+      return false;
+    if (sec[0] != 1U || sec[1] != 1U)
+      return false;
+    const uint8_t chosen = 1U;
+    if (!SendAll(&chosen, 1U))
+      return false;
+
+    std::array<uint8_t, 4> sec_res{};
+    if (!RecvExact(sec_res.data(), sec_res.size()))
+      return false;
+    if (ReadBe32(sec_res.data()) != 0U)
+      return false;
+
+    const uint8_t shared = 1U;
+    if (!SendAll(&shared, 1U))
+      return false;
+
+    std::array<uint8_t, 24> init{};
+    if (!RecvExact(init.data(), init.size()))
+      return false;
+    out_w = ReadBe16(init.data() + 0U);
+    out_h = ReadBe16(init.data() + 2U);
+    const uint32_t name_len = ReadBe32(init.data() + 20U);
+    std::string name(name_len, '\0');
+    if (name_len > 0U && !RecvExact(name.data(), name_len))
+      return false;
+    return name == "prism-rv";
+  }
+
+ private:
+  int fd_ = -1;
+};
+
+TEST(VncServerTest, ConfigAndKeymapParsing) {
+  auto c1 = prism::ParseVncOption("5900");
+  ASSERT_TRUE(c1.IsOk());
+  EXPECT_EQ(c1.Value().bind_host, "127.0.0.1");
+  EXPECT_EQ(c1.Value().port, 5900U);
+
+  auto c2 = prism::ParseVncOption(":0");
+  ASSERT_TRUE(c2.IsOk());
+  EXPECT_EQ(c2.Value().bind_host, "127.0.0.1");
+  EXPECT_EQ(c2.Value().port, 0U);
+
+  auto c3 = prism::ParseVncOption("0.0.0.0:5901");
+  ASSERT_TRUE(c3.IsOk());
+  EXPECT_EQ(c3.Value().bind_host, "0.0.0.0");
+  EXPECT_EQ(c3.Value().port, 5901U);
+
+  EXPECT_FALSE(prism::ParseVncOption("").IsOk());
+  EXPECT_FALSE(prism::ParseVncOption("99999").IsOk());
+  EXPECT_FALSE(prism::ParseVncOption("127.0.0.1:abc").IsOk());
+
+  uint32_t w = 0U;
+  uint32_t h = 0U;
+  EXPECT_TRUE(prism::ParseDisplayResolution("800x600", w, h).IsOk());
+  EXPECT_EQ(w, 800U);
+  EXPECT_EQ(h, 600U);
+  EXPECT_FALSE(prism::ParseDisplayResolution("801x600", w, h).IsOk());    // Odd width.
+  EXPECT_FALSE(prism::ParseDisplayResolution("100x100", w, h).IsOk());    // Below min.
+  EXPECT_FALSE(prism::ParseDisplayResolution("4096x2160", w, h).IsOk());  // Above max.
+
+  EXPECT_EQ(prism::KeysymToLinuxKeycode('a'), 30U);
+  EXPECT_EQ(prism::KeysymToLinuxKeycode('A'), 30U);
+  EXPECT_EQ(prism::KeysymToLinuxKeycode(0xFF0DU), 28U);   // Return -> KEY_ENTER
+  EXPECT_EQ(prism::KeysymToLinuxKeycode(0xFF1BU), 1U);    // Escape -> KEY_ESC
+  EXPECT_EQ(prism::KeysymToLinuxKeycode(0xFF52U), 103U);  // Up -> KEY_UP
+  EXPECT_EQ(prism::KeysymToLinuxKeycode(0xFFE1U), 42U);   // Shift_L -> KEY_LEFTSHIFT
+  EXPECT_EQ(prism::KeysymToLinuxKeycode(0x123456U), 0U);  // Unmapped
+}
+
+TEST(VncServerTest, HandshakePixelFormatsDesktopSizeInputAndWarmReset) {
+  prism::VncConfig cfg{};
+  cfg.bind_host = "127.0.0.1";
+  cfg.port = 0U;
+  cfg.width = 320U;
+  cfg.height = 200U;
+
+  // Declare `loop` before `vnc` so stack unwinding on any early assertion
+  // destroys `vnc` (calling `DetachFromEventLoop()`) before `~IoEventLoop()`.
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  auto loop = std::move(loop_res.Value());
+
+  auto vnc_res = prism::VncServer::Create(cfg);
+  ASSERT_TRUE(vnc_res.IsOk()) << vnc_res.GetStatus().Message();
+  auto vnc = std::move(vnc_res.Value());
+  const uint16_t port = vnc->BoundPort();
+  ASSERT_NE(port, 0U);
+
+  std::mutex ev_mu;
+  std::condition_variable ev_cv;
+  std::vector<InputEvent> kbd_events;
+  std::vector<InputEvent> ptr_events;
+
+  vnc->SetKeyboardCallback([&](std::span<const InputEvent> evs) {
+    std::lock_guard<std::mutex> lock(ev_mu);
+    kbd_events.insert(kbd_events.end(), evs.begin(), evs.end());
+    ev_cv.notify_all();
+  });
+  vnc->SetPointerCallback([&](std::span<const InputEvent> evs) {
+    std::lock_guard<std::mutex> lock(ev_mu);
+    ptr_events.insert(ptr_events.end(), evs.begin(), evs.end());
+    ev_cv.notify_all();
+  });
+
+  vnc->AttachToEventLoop(*loop);
+  ASSERT_TRUE(loop->Start().IsOk());
+
+  TestTcpClient client;
+  ASSERT_TRUE(client.Connect(port));
+  uint16_t init_w = 0U;
+  uint16_t init_h = 0U;
+  ASSERT_TRUE(client.DoRfb38Handshake(init_w, init_h));
+  EXPECT_EQ(init_w, 320U);
+  EXPECT_EQ(init_h, 200U);
+
+  // Advertise Raw (0) and DesktopSize (-223).
+  std::vector<uint8_t> enc_msg = {2U, 0U};
+  AppendBe16(enc_msg, 2U);
+  AppendBe32(enc_msg, 0U);
+  AppendBe32(enc_msg, static_cast<uint32_t>(-223));
+  ASSERT_TRUE(client.SendAll(enc_msg.data(), enc_msg.size()));
+
+  // Drain the initial full-screen blank framebuffer first (standard RFB viewer flow).
+  std::vector<uint8_t> init_req = {3U, 0U};
+  AppendBe16(init_req, 0U);
+  AppendBe16(init_req, 0U);
+  AppendBe16(init_req, 320U);
+  AppendBe16(init_req, 200U);
+  ASSERT_TRUE(client.SendAll(init_req.data(), init_req.size()));
+
+  std::array<uint8_t, 4> upd_hdr{};
+  std::array<uint8_t, 12> rect_hdr{};
+  ASSERT_TRUE(client.RecvExact(upd_hdr.data(), upd_hdr.size()));
+  EXPECT_EQ(upd_hdr[0], 0U);
+  EXPECT_EQ(ReadBe16(upd_hdr.data() + 2U), 1U);
+  ASSERT_TRUE(client.RecvExact(rect_hdr.data(), rect_hdr.size()));
+  EXPECT_EQ(ReadBe16(rect_hdr.data() + 4U), 320U);
+  EXPECT_EQ(ReadBe16(rect_hdr.data() + 6U), 200U);
+  std::vector<uint8_t> init_pixels(320U * 200U * 4U, 0U);
+  ASSERT_TRUE(client.RecvExact(init_pixels.data(), init_pixels.size()));
+
+  // Present a 320x200 BGRX frame with a red pixel at (10, 20) inside dirty rect (8, 16, 16, 16).
+  std::vector<uint8_t> fb(320U * 200U * 4U, 0U);
+  const size_t red_off = (20U * 320U + 10U) * 4U;
+  fb[red_off + 0U] = 0x00U;  // B
+  fb[red_off + 1U] = 0x00U;  // G
+  fb[red_off + 2U] = 0xFFU;  // R
+  fb[red_off + 3U] = 0x00U;  // X
+  vnc->PresentFrame(320U, 200U, 320U * 4U, fb, DisplayRect{8U, 16U, 16U, 16U});
+
+  // Request an incremental update -> should receive ONLY the 16x16 dirty rectangle in native BGRX.
+  std::vector<uint8_t> fb_req = {3U, 1U};
+  AppendBe16(fb_req, 0U);
+  AppendBe16(fb_req, 0U);
+  AppendBe16(fb_req, 320U);
+  AppendBe16(fb_req, 200U);
+  ASSERT_TRUE(client.SendAll(fb_req.data(), fb_req.size()));
+
+  ASSERT_TRUE(client.RecvExact(upd_hdr.data(), upd_hdr.size()));
+  EXPECT_EQ(upd_hdr[0], 0U);
+  EXPECT_EQ(ReadBe16(upd_hdr.data() + 2U), 1U);
+
+  ASSERT_TRUE(client.RecvExact(rect_hdr.data(), rect_hdr.size()));
+  EXPECT_EQ(ReadBe16(rect_hdr.data() + 0U), 8U);
+  EXPECT_EQ(ReadBe16(rect_hdr.data() + 2U), 16U);
+  EXPECT_EQ(ReadBe16(rect_hdr.data() + 4U), 16U);
+  EXPECT_EQ(ReadBe16(rect_hdr.data() + 6U), 16U);
+  EXPECT_EQ(ReadBe32(rect_hdr.data() + 8U), 0U);
+
+  std::vector<uint8_t> raw_rect(16U * 16U * 4U, 0U);
+  ASSERT_TRUE(client.RecvExact(raw_rect.data(), raw_rect.size()));
+  const size_t local_off = ((20U - 16U) * 16U + (10U - 8U)) * 4U;
+  EXPECT_EQ(raw_rect[local_off + 0U], 0x00U);
+  EXPECT_EQ(raw_rect[local_off + 1U], 0x00U);
+  EXPECT_EQ(raw_rect[local_off + 2U], 0xFFU);
+
+  // Switch client format to 16-bpp little-endian RGB565 and fetch pixel (10, 20).
+  std::vector<uint8_t> set_pf = {
+      0U,  0U, 0U, 0U,      // SetPixelFormat + 3-byte pad
+      16U,                  // bits-per-pixel
+      16U,                  // depth
+      0U,                   // little-endian
+      1U,                   // true-color
+  };
+  AppendBe16(set_pf, 31U);  // red-max
+  AppendBe16(set_pf, 63U);  // green-max
+  AppendBe16(set_pf, 31U);  // blue-max
+  set_pf.push_back(11U);    // red-shift
+  set_pf.push_back(5U);     // green-shift
+  set_pf.push_back(0U);     // blue-shift
+  set_pf.push_back(0U);
+  set_pf.push_back(0U);
+  set_pf.push_back(0U);
+  ASSERT_TRUE(client.SendAll(set_pf.data(), set_pf.size()));
+
+  std::vector<uint8_t> px_req = {3U, 0U};  // non-incremental
+  AppendBe16(px_req, 10U);
+  AppendBe16(px_req, 20U);
+  AppendBe16(px_req, 1U);
+  AppendBe16(px_req, 1U);
+  ASSERT_TRUE(client.SendAll(px_req.data(), px_req.size()));
+
+  ASSERT_TRUE(client.RecvExact(upd_hdr.data(), upd_hdr.size()));
+  ASSERT_TRUE(client.RecvExact(rect_hdr.data(), rect_hdr.size()));
+  std::array<uint8_t, 2> rgb565{};
+  ASSERT_TRUE(client.RecvExact(rgb565.data(), rgb565.size()));
+  // Pure red in LE RGB565 is `0xF800` -> bytes `[0x00, 0xF8]`.
+  EXPECT_EQ(rgb565[0], 0x00U);
+  EXPECT_EQ(rgb565[1], 0xF8U);
+
+  // Dynamic resize to 320x240 should emit a `DesktopSize (-223)` pseudo-rect.
+  std::vector<uint8_t> resized_fb(320U * 240U * 4U, 0U);
+  vnc->PresentFrame(320U, 240U, 320U * 4U, resized_fb, DisplayRect{0U, 0U, 320U, 240U});
+
+  std::vector<uint8_t> resize_req = {3U, 1U};
+  AppendBe16(resize_req, 0U);
+  AppendBe16(resize_req, 0U);
+  AppendBe16(resize_req, 320U);
+  AppendBe16(resize_req, 200U);
+  ASSERT_TRUE(client.SendAll(resize_req.data(), resize_req.size()));
+
+  ASSERT_TRUE(client.RecvExact(upd_hdr.data(), upd_hdr.size()));
+  ASSERT_TRUE(client.RecvExact(rect_hdr.data(), rect_hdr.size()));
+  EXPECT_EQ(ReadBe16(rect_hdr.data() + 4U), 320U);
+  EXPECT_EQ(ReadBe16(rect_hdr.data() + 6U), 240U);
+  EXPECT_EQ(static_cast<int32_t>(ReadBe32(rect_hdr.data() + 8U)), -223);
+
+  // Send KeyEvent ('a' down) and PointerEvent (left button + scroll up at (160, 120)).
+  std::vector<uint8_t> key_msg = {4U, 1U, 0U, 0U};
+  AppendBe32(key_msg, static_cast<uint32_t>('a'));
+  ASSERT_TRUE(client.SendAll(key_msg.data(), key_msg.size()));
+
+  std::vector<uint8_t> ptr_msg = {5U, static_cast<uint8_t>(0x01U | 0x08U)};
+  AppendBe16(ptr_msg, 160U);
+  AppendBe16(ptr_msg, 120U);
+  ASSERT_TRUE(client.SendAll(ptr_msg.data(), ptr_msg.size()));
+
+  {
+    std::unique_lock<std::mutex> lock(ev_mu);
+    ASSERT_TRUE(ev_cv.wait_for(lock, std::chrono::seconds(3),
+                               [&] { return kbd_events.size() >= 2U && ptr_events.size() >= 5U; }));
+    EXPECT_EQ(kbd_events[0].type, VirtioInputBackend::kEvKey);
+    EXPECT_EQ(kbd_events[0].code, 30U);  // KEY_A
+    EXPECT_EQ(kbd_events[0].value, 1U);
+    EXPECT_EQ(kbd_events[1].type, VirtioInputBackend::kEvSyn);
+
+    bool saw_abs_x = false;
+    bool saw_btn_left = false;
+    bool saw_wheel_up = false;
+    for (const auto& ev : ptr_events) {
+      if (ev.type == VirtioInputBackend::kEvAbs && ev.code == VirtioInputBackend::kAbsX) {
+        saw_abs_x = (ev.value > 16000U && ev.value < 17000U);
+      }
+      if (ev.type == VirtioInputBackend::kEvKey && ev.code == VirtioInputBackend::kBtnLeft) {
+        saw_btn_left = (ev.value == 1U);
+      }
+      if (ev.type == VirtioInputBackend::kEvRel && ev.code == VirtioInputBackend::kRelWheel) {
+        saw_wheel_up = (ev.value == 1U);
+      }
+    }
+    EXPECT_TRUE(saw_abs_x);
+    EXPECT_TRUE(saw_btn_left);
+    EXPECT_TRUE(saw_wheel_up);
+  }
+
+  client.Close();
+
+  // Simulate warm reboot: stop loop, Reset() server, restart loop, and reconnect on the same port.
+  vnc->DetachFromEventLoop();
+  loop->Stop();
+  vnc->Reset();
+  EXPECT_EQ(vnc->BoundPort(), port);
+
+  vnc->AttachToEventLoop(*loop);
+  ASSERT_TRUE(loop->Start().IsOk());
+
+  TestTcpClient client2;
+  ASSERT_TRUE(client2.Connect(port));
+  ASSERT_TRUE(client2.DoRfb38Handshake(init_w, init_h));
+  EXPECT_EQ(init_w, 320U);
+  EXPECT_EQ(init_h, 200U);
+
+  client2.Close();
+  vnc->DetachFromEventLoop();
+  loop->Stop();
 }
 
 }  // namespace

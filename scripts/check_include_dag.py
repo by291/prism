@@ -34,13 +34,15 @@ ALLOWED_EDGES: dict[str, set[str]] = {
     "frontend": {"core", "ir", "mmu"},
     "jit": {"core", "ir", "mmu"},
     "devices": {"core", "fs", "mmu", "pci"},
-    # Layer 3: Host networking backends bridging `devices` and `io`.
+    # Layer 3: Host networking and display backends bridging `devices` and `io`.
     "net": {"core", "devices", "io"},
+    "display": {"core", "devices", "io"},
     # Layer 4: Full virtual machine composition and hart orchestration.
     "machine": {
         "core",
         "debug",
         "devices",
+        "display",
         "frontend",
         "fs",
         "io",
@@ -52,7 +54,7 @@ ALLOWED_EDGES: dict[str, set[str]] = {
         "pci",
     },
     # Layer 5: CLI entrypoint (`src/main.cpp`).
-    ".": {"core", "fs", "machine", "net"},
+    ".": {"core", "display", "fs", "machine", "net"},
 }
 
 # External C/logging headers forbidden in any `.hpp` under `src/`.
