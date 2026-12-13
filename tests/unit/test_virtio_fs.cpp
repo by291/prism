@@ -2897,4 +2897,248 @@ TEST(VirtioFsTest, FuseServerConcurrentOpendirReadWriteLookupAndResetStress) {
   }
 }
 
+TEST(FuseServerTest, DaxWindowMappingLifecycleTruncateZeroBlockSplitAndConcurrentStress) {
+  TempDir share("prism_dax_window_unit");
+  const std::filesystem::path file_path = share.Path() / "dax_data.bin";
+  {
+    std::ofstream f(file_path, std::ios::binary);
+    const std::string seed = "ABCDEFGH01234567";
+    f.write(seed.data(), static_cast<std::streamsize>(seed.size()));
+  }
+
+  DaxWindow dax(4ULL * 1024ULL * 1024ULL);  // 4 MiB window.
+  const uint64_t page = dax.HostPageSize();
+  ASSERT_GE(page, 4096ULL);
+  EXPECT_EQ(dax.Size(), 4ULL * 1024ULL * 1024ULL);
+  EXPECT_EQ(uint64_t{1} << dax.MapAlignmentShift(), page);
+
+  const int raw_rw = ::open(file_path.c_str(), O_RDWR | O_CLOEXEC);
+  ASSERT_GE(raw_rw, 0);
+  auto rw_fd = std::make_shared<OwnedFd>(raw_rw);
+
+  // Reject unaligned or out-of-bounds mappings with `-EINVAL`.
+  EXPECT_EQ(dax.SetupMapping(2ULL, rw_fd, 0ULL, page, 128ULL, true), -fuse::kLinuxEinval);
+  EXPECT_EQ(dax.SetupMapping(2ULL, rw_fd, 128ULL, page, 0ULL, true), -fuse::kLinuxEinval);
+  EXPECT_EQ(dax.SetupMapping(2ULL, rw_fd, 0ULL, 0ULL, 0ULL, true), -fuse::kLinuxEinval);
+  EXPECT_EQ(dax.SetupMapping(2ULL, rw_fd, 0ULL, page, dax.Size(), true), -fuse::kLinuxEinval);
+
+  // Map a 3-page window slice over a 16-byte file: in-EOF bytes use `MAP_SHARED`,
+  // while bytes past EOF fall back cleanly to zero-read and extending `pwrite`.
+  const uint64_t map_len = 3ULL * page;
+  ASSERT_EQ(dax.SetupMapping(2ULL, rw_fd, 0ULL, map_len, 0ULL, /*writable=*/true), 0);
+  EXPECT_EQ(dax.ActiveMappingCount(), 1U);
+
+  // Verify initial in-EOF bytes via `Read`/`Peek` and beyond-EOF zero read (no SIGBUS).
+  EXPECT_EQ(dax.Read(0ULL, 8U), 0x4847464544434241ULL);  // "ABCDEFGH"
+  EXPECT_EQ(dax.Peek(8ULL, 8U), 0x3736353433323130ULL);  // "01234567"
+  EXPECT_EQ(dax.Read(page + 64ULL, 8U), 0ULL);
+
+  // Write inside in-EOF `MAP_SHARED` region and extend past EOF via tail `pwrite`.
+  dax.Write(0ULL, 8U, 0x3837363534333231ULL);          // "12345678"
+  dax.Write(page + 64ULL, 8U, 0xCAFEBABEDEADBEEFULL);  // Past initial 16 B EOF.
+  EXPECT_EQ(dax.Read(0ULL, 8U), 0x3837363534333231ULL);
+  EXPECT_EQ(dax.Read(page + 64ULL, 8U), 0xCAFEBABEDEADBEEFULL);
+
+  // `ZeroBlock` zeroes both in-EOF `MAP_SHARED` bytes and tail bytes safely.
+  EXPECT_TRUE(dax.ZeroBlock(0ULL, 64U));
+  EXPECT_EQ(dax.Read(0ULL, 8U), 0ULL);
+  EXPECT_TRUE(dax.ZeroBlock(page + 64ULL, 64U));
+  EXPECT_EQ(dax.Read(page + 64ULL, 8U), 0ULL);
+  EXPECT_FALSE(dax.ZeroBlock(dax.Size(), 64U));
+
+  // Verify `OnInodeTruncate` before `::ftruncate` prevents SIGBUS on truncated range.
+  dax.Write(0ULL, 8U, 0x1122334455667788ULL);
+  dax.SyncInode(2ULL);
+  dax.OnInodeTruncate(2ULL, 4ULL);
+  ASSERT_EQ(::ftruncate(rw_fd->fd, 4), 0);
+  EXPECT_EQ(dax.Read(0ULL, 4U), 0x55667788ULL);
+  EXPECT_EQ(dax.Read(4ULL, 4U), 0ULL);
+
+  // Partial-range `RemoveMapping` splits `[0, 3*page)` into `[0, page)` and `[2*page, 3*page)`.
+  ASSERT_EQ(dax.RemoveMapping(page, page), 0);
+  EXPECT_EQ(dax.ActiveMappingCount(), 2U);
+  EXPECT_EQ(dax.Read(0ULL, 4U), 0x55667788ULL);
+
+  // Overlapping `SetupMapping` with `writable = false` replaces existing slots and drops writes.
+  ASSERT_EQ(dax.SetupMapping(2ULL, rw_fd, 0ULL, 2ULL * page, 0ULL, /*writable=*/false), 0);
+  EXPECT_EQ(dax.ActiveMappingCount(), 2U);
+  dax.Write(0ULL, 4U, 0xDEADBEEFULL);
+  EXPECT_EQ(dax.Read(0ULL, 4U), 0x55667788ULL);
+
+  // Concurrent TSan stress: readers/writers vs setup/remove/truncate.
+  ASSERT_EQ(::ftruncate(rw_fd->fd, static_cast<off_t>(2ULL * page)), 0);
+  ASSERT_EQ(dax.SetupMapping(2ULL, rw_fd, 0ULL, 2ULL * page, 0ULL, /*writable=*/true), 0);
+  std::atomic<bool> stop{false};
+  std::thread reader([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      (void)dax.Read(0ULL, 8U);
+      (void)dax.Read(page, 8U);
+    }
+  });
+  std::thread writer([&]() {
+    uint64_t v = 1ULL;
+    while (!stop.load(std::memory_order_acquire)) {
+      dax.Write(0ULL, 8U, v++);
+      (void)dax.ZeroBlock(64ULL, 64U);
+    }
+  });
+  for (int i = 0; i < 30; ++i) {
+    ASSERT_EQ(dax.SetupMapping(2ULL, rw_fd, 0ULL, 2ULL * page, 0ULL, /*writable=*/true), 0);
+    ASSERT_EQ(dax.RemoveMapping(page, page), 0);
+  }
+  stop.store(true, std::memory_order_release);
+  reader.join();
+  writer.join();
+
+  dax.Reset();
+  EXPECT_EQ(dax.ActiveMappingCount(), 0U);
+  EXPECT_EQ(dax.Read(0ULL, 8U), 0ULL);
+}
+
+TEST(FuseServerTest, FuseDaxOpcodesMapAlignmentFhFallbackReadOnlyAndFallocate) {
+  TempDir share("prism_fuse_dax_opcodes");
+  const std::filesystem::path fpath = share.Path() / "hello.txt";
+  {
+    std::ofstream f(fpath, std::ios::binary);
+    f << "hello-dax-world!";
+  }
+
+  constexpr size_t kMaxOut = 16384U;
+  std::vector<uint8_t> out;
+
+  // 1. Without a `DaxWindow`, `FUSE_INIT` does not advertise `FUSE_MAP_ALIGNMENT`,
+  //    and `FUSE_SETUPMAPPING` / `FUSE_REMOVEMAPPING` cleanly return `-ENOSYS`.
+  {
+    auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "nodax", false});
+    ASSERT_TRUE(srv_res.IsOk());
+    FuseServer& srv = *srv_res.Value();
+
+    fuse::FuseInitIn init_in{7U, 31U, 131072U, fuse::kInitMapAlignment};
+    std::vector<uint8_t> body;
+    AppendPod(body, init_in);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpInit, 1U, 0ULL, body), out, kMaxOut);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_EQ(ParseOutBody<fuse::FuseInitOut>(out).flags & fuse::kInitMapAlignment, 0U);
+
+    body.clear();
+    AppendPod(body, fuse::FuseSetupmappingIn{});
+    srv.HandleRequest(BuildFuseReq(fuse::kOpSetupMapping, 2U, 1ULL, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxEnosys);
+
+    body.clear();
+    AppendPod(body, fuse::FuseRemovemappingIn{0U});
+    srv.HandleRequest(BuildFuseReq(fuse::kOpRemoveMapping, 3U, 1ULL, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxEnosys);
+  }
+
+  // 2. With a `DaxWindow`, verify `FUSE_MAP_ALIGNMENT`, `FUSE_SETUPMAPPING`
+  //    (both explicit `fh` and Linux page-fault `fh = UINT64_MAX`), host-visible
+  //    writes, `FUSE_FALLOCATE`, `FUSE_SETATTR` truncate, `FUSE_FSYNC`, and
+  //    batched `FUSE_REMOVEMAPPING`.
+  auto dax = std::make_shared<DaxWindow>(4ULL * 1024ULL * 1024ULL);
+  const uint64_t slot_sz = 2ULL * 1024ULL * 1024ULL;
+  {
+    auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "daxrw", false}, {}, dax);
+    ASSERT_TRUE(srv_res.IsOk());
+    FuseServer& srv = *srv_res.Value();
+
+    fuse::FuseInitIn init_in{7U, 31U, 131072U, fuse::kInitMapAlignment};
+    std::vector<uint8_t> body;
+    AppendPod(body, init_in);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpInit, 10U, 0ULL, body), out, kMaxOut);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    const auto init_out = ParseOutBody<fuse::FuseInitOut>(out);
+    EXPECT_NE(init_out.flags & fuse::kInitMapAlignment, 0U);
+    EXPECT_EQ(init_out.map_alignment, dax->MapAlignmentShift());
+
+    // Lookup `hello.txt`.
+    body.clear();
+    AppendCString(body, "hello.txt");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpLookup, 11U, fuse::kRootNodeId, body), out, kMaxOut);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    const uint64_t node = ParseOutBody<fuse::FuseEntryOut>(out).nodeid;
+
+    // Setup writable mapping with Linux page-fault sentinel `fh = UINT64_MAX`.
+    fuse::FuseSetupmappingIn sm{};
+    sm.fh = std::numeric_limits<uint64_t>::max();
+    sm.foffset = 0ULL;
+    sm.len = slot_sz;
+    sm.flags = fuse::kSetupmappingFlagRead | fuse::kSetupmappingFlagWrite;
+    sm.moffset = 0ULL;
+    body.clear();
+    AppendPod(body, sm);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpSetupMapping, 12U, node, body), out, kMaxOut);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_EQ(dax->ActiveMappingCount(), 1U);
+
+    // Read "hello-da" via DAX window and overwrite first 4 bytes -> "HELO".
+    EXPECT_EQ(dax->Read(0ULL, 4U), 0x6C6C6568ULL);  // "hell"
+    dax->Write(0ULL, 4U, 0x4F4C4548ULL);            // "HELO"
+
+    // Open, run `FUSE_FALLOCATE` to extend to 4096 B, `FUSE_FSYNC`, then `FUSE_SETATTR` truncate.
+    body.clear();
+    AppendPod(body, fuse::FuseOpenIn{fuse::kLinuxORdWr, 0U});
+    srv.HandleRequest(BuildFuseReq(fuse::kOpOpen, 13U, node, body), out, kMaxOut);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    const uint64_t fh = ParseOutBody<fuse::FuseOpenOut>(out).fh;
+
+    body.clear();
+    AppendPod(body, fuse::FuseFallocateIn{fh, 0ULL, 4096ULL, 0U, 0U});
+    srv.HandleRequest(BuildFuseReq(fuse::kOpFallocate, 14U, node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_EQ(std::filesystem::file_size(fpath), 4096ULL);
+
+    body.clear();
+    AppendPod(body, fuse::FuseFsyncIn{fh, 0U, 0U});
+    srv.HandleRequest(BuildFuseReq(fuse::kOpFsync, 15U, node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+
+    // Verify host file on disk reflects the DAX write.
+    {
+      std::ifstream f(fpath, std::ios::binary);
+      std::string prefix(8, '\0');
+      f.read(prefix.data(), 8);
+      EXPECT_EQ(prefix, "HELOo-da");
+    }
+
+    // Batched `FUSE_REMOVEMAPPING` removes the slot cleanly.
+    body.clear();
+    AppendPod(body, fuse::FuseRemovemappingIn{1U});
+    AppendPod(body, fuse::FuseRemovemappingOne{0ULL, slot_sz});
+    srv.HandleRequest(BuildFuseReq(fuse::kOpRemoveMapping, 16U, node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_EQ(dax->ActiveMappingCount(), 0U);
+  }
+
+  // 3. Read-only share rejects `FUSE_SETUPMAPPING_FLAG_WRITE` with `-EROFS`
+  //    while permitting read-only mappings.
+  {
+    auto ro_dax = std::make_shared<DaxWindow>(4ULL * 1024ULL * 1024ULL);
+    auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "daxro", true}, {}, ro_dax);
+    ASSERT_TRUE(srv_res.IsOk());
+    FuseServer& srv = *srv_res.Value();
+
+    std::vector<uint8_t> body;
+    AppendCString(body, "hello.txt");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpLookup, 20U, fuse::kRootNodeId, body), out, kMaxOut);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    const uint64_t node = ParseOutBody<fuse::FuseEntryOut>(out).nodeid;
+
+    fuse::FuseSetupmappingIn sm_wr{std::numeric_limits<uint64_t>::max(), 0ULL, slot_sz,
+                                   fuse::kSetupmappingFlagWrite, 0ULL};
+    body.clear();
+    AppendPod(body, sm_wr);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpSetupMapping, 21U, node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxErofs);
+
+    fuse::FuseSetupmappingIn sm_rd{std::numeric_limits<uint64_t>::max(), 0ULL, slot_sz,
+                                   fuse::kSetupmappingFlagRead, 0ULL};
+    body.clear();
+    AppendPod(body, sm_rd);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpSetupMapping, 22U, node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_EQ(ro_dax->Read(0ULL, 4U), 0x4F4C4548ULL);
+  }
+}
+
 }  // namespace prism

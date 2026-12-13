@@ -34,7 +34,8 @@
 
 namespace prism {
 
-Result<std::unique_ptr<FuseServer>> FuseServer::Create(ShareConfig cfg, FuseServerLimits limits) {
+Result<std::unique_ptr<FuseServer>> FuseServer::Create(ShareConfig cfg, FuseServerLimits limits,
+                                                       std::shared_ptr<DaxWindow> dax_window) {
   if (const Status st = ValidateShareConfigs({cfg}); !st.IsOk()) {
     return st;
   }
@@ -54,12 +55,15 @@ Result<std::unique_ptr<FuseServer>> FuseServer::Create(ShareConfig cfg, FuseServ
   }
 
   const HostInoKey root_key{root_st.st_dev, root_st.st_ino};
-  return std::unique_ptr<FuseServer>(new FuseServer(std::move(cfg), limits, root_fd, root_key));
+  return std::unique_ptr<FuseServer>(
+      new FuseServer(std::move(cfg), limits, root_fd, root_key, std::move(dax_window)));
 }
 
-FuseServer::FuseServer(ShareConfig cfg, FuseServerLimits limits, int root_fd, HostInoKey root_key)
+FuseServer::FuseServer(ShareConfig cfg, FuseServerLimits limits, int root_fd, HostInoKey root_key,
+                       std::shared_ptr<DaxWindow> dax_window)
     : cfg_(std::move(cfg)),
       limits_(limits),
+      dax_window_(std::move(dax_window)),
       inodes_(root_fd, root_key, limits),
       handle_table_(limits) {}
 
@@ -80,6 +84,9 @@ void FuseServer::ResetLocked() {
   initialized_.store(false, std::memory_order_release);
   inodes_.Reset();
   handle_table_.Reset();
+  if (dax_window_ != nullptr) {
+    dax_window_->Reset();
+  }
 }
 
 bool FuseServer::IsInitialized() const noexcept {
@@ -259,6 +266,15 @@ void FuseServer::HandleRequest(std::span<const uint8_t> in_bytes, std::vector<ui
     case fuse::kOpReaddirplus:
       HandleReaddir(hdr, body, out_buf, max_out_bytes, /*plus=*/true);
       break;
+    case fuse::kOpFallocate:
+      HandleFallocate(hdr, body, out_buf);
+      break;
+    case fuse::kOpSetupMapping:
+      HandleSetupMapping(hdr, body, out_buf);
+      break;
+    case fuse::kOpRemoveMapping:
+      HandleRemoveMapping(hdr, body, out_buf);
+      break;
     default: {
       std::lock_guard<std::mutex> lock(inode_mu_);
       switch (hdr.opcode) {
@@ -350,20 +366,26 @@ void FuseServer::HandleInit(const fuse::FuseInHeader& hdr, std::span<const uint8
     return;
   }
 
-  constexpr uint32_t kSupportedFlags = fuse::kInitAtomicOTrunc | fuse::kInitBigWrites |
-                                       fuse::kInitDoReaddirplus | fuse::kInitReaddirplusAuto |
-                                       fuse::kInitMaxPages;
+  uint32_t supported_flags = fuse::kInitAtomicOTrunc | fuse::kInitBigWrites |
+                             fuse::kInitDoReaddirplus | fuse::kInitReaddirplusAuto |
+                             fuse::kInitMaxPages;
+  if (dax_window_ != nullptr) {
+    supported_flags |= fuse::kInitMapAlignment;
+  }
 
   fuse::FuseInitOut out{};
   out.major = fuse::kKernelVersion;
   out.minor = std::min(in.minor, fuse::kKernelMinorVersion);
   out.max_readahead = std::min(in.max_readahead, fuse::kMaxReadaheadBytes);
-  out.flags = in.flags & kSupportedFlags;
+  out.flags = in.flags & supported_flags;
   out.max_background = fuse::kMaxBackground;
   out.congestion_threshold = fuse::kCongestionThreshold;
   out.max_write = fuse::kMaxWriteBytes;
   out.time_gran = 1U;
   out.max_pages = fuse::kMaxPages;
+  if (dax_window_ != nullptr && (out.flags & fuse::kInitMapAlignment) != 0U) {
+    out.map_alignment = dax_window_->MapAlignmentShift();
+  }
 
   initialized_.store(true, std::memory_order_release);
   fuse_codec::WriteStructReply(out_buf, hdr.unique, out);
@@ -491,6 +513,12 @@ void FuseServer::HandleSetattr(const fuse::FuseInHeader& hdr, std::span<const ui
     if (inode->is_dir) {
       fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEisdir);
       return;
+    }
+
+    // Clamp active DAX `mmap_end` BEFORE `::ftruncate` shrinks the backing file
+    // so concurrent guest BAR4 readers never touch truncated pages (SIGBUS-free).
+    if (dax_window_ != nullptr) {
+      dax_window_->OnInodeTruncate(inode->nodeid, in.size);
     }
 
     if (fh_fd >= 0) {
@@ -1167,6 +1195,11 @@ void FuseServer::HandleOpen(const fuse::FuseInHeader& hdr, std::span<const uint8
   }
 
   const int host_flags = fuse::LinuxOpenFlagsToHost(in.flags, /*allow_create=*/false);
+  if ((host_flags & O_TRUNC) != 0 && dax_window_ != nullptr) {
+    // Clamp active DAX mappings before `openat(..., O_TRUNC)` shrinks the file.
+    dax_window_->OnInodeTruncate(inode->nodeid, 0ULL);
+  }
+
   const int fd = ::openat(parent_fd, name.c_str(), host_flags);
   if (fd < 0) {
     fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
@@ -1422,6 +1455,10 @@ void FuseServer::HandleFsync(const fuse::FuseInHeader& hdr, std::span<const uint
   if (owned_fd == nullptr || owned_fd->fd < 0) {
     fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
     return;
+  }
+
+  if (!is_dir && dax_window_ != nullptr) {
+    dax_window_->SyncInode(hdr.nodeid);
   }
 
   while (::fsync(owned_fd->fd) != 0) {
@@ -1695,6 +1732,185 @@ void FuseServer::HandleAccess(const fuse::FuseInHeader& hdr, std::span<const uin
   }
 
   fuse_codec::WriteErrorReply(out_buf, hdr.unique, 0);
+}
+
+void FuseServer::HandleFallocate(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
+                                 std::vector<uint8_t>& out_buf) {
+  if (cfg_.read_only) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    return;
+  }
+
+  fuse::FuseFallocateIn in{};
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+    return;
+  }
+
+  constexpr uint64_t kMaxOffT = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+  if (in.length == 0ULL || in.offset > kMaxOffT || in.length > kMaxOffT - in.offset) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+    return;
+  }
+
+  if ((in.mode & ~fuse::kFallocFlKeepSize) != 0U) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEopnotsupp);
+    return;
+  }
+
+  const auto owned_fd = handle_table_.GetFileFd(in.fh, hdr.nodeid);
+  if (owned_fd == nullptr || owned_fd->fd < 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
+    return;
+  }
+
+  // Standard `mode == 0` extends the file size if `offset + length` exceeds EOF;
+  // `FALLOC_FL_KEEP_SIZE` preserves `st_size` as a no-op preallocation hint.
+  if (in.mode == 0U) {
+    struct stat st{};
+    if (::fstat(owned_fd->fd, &st) != 0) {
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+      return;
+    }
+
+    const uint64_t cur_size = (st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0ULL;
+    const uint64_t target_end = in.offset + in.length;
+    if (target_end > cur_size && ::ftruncate(owned_fd->fd, static_cast<off_t>(target_end)) != 0) {
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+      return;
+    }
+  }
+
+  fuse_codec::WriteErrorReply(out_buf, hdr.unique, 0);
+}
+
+void FuseServer::HandleSetupMapping(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
+                                    std::vector<uint8_t>& out_buf) {
+  if (dax_window_ == nullptr) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnosys);
+    return;
+  }
+
+  fuse::FuseSetupmappingIn in{};
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+    return;
+  }
+
+  constexpr uint64_t kAllowedFlags = fuse::kSetupmappingFlagWrite | fuse::kSetupmappingFlagRead;
+  if ((in.flags & ~kAllowedFlags) != 0ULL) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+    return;
+  }
+
+  const bool want_write = (in.flags & fuse::kSetupmappingFlagWrite) != 0ULL;
+  if (want_write && cfg_.read_only) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    return;
+  }
+
+  auto fd_has_mmap_access = [want_write](int fd) noexcept -> bool {
+    const int fl = ::fcntl(fd, F_GETFL);
+    if (fl < 0) {
+      return false;
+    }
+    const int acc = fl & O_ACCMODE;
+    return want_write ? (acc == O_RDWR) : (acc == O_RDONLY || acc == O_RDWR);
+  };
+
+  // Prefer the caller's open `fh` when valid and compatible with `mmap`,
+  // falling back to opening by `hdr.nodeid` when Linux `fs/fuse/dax.c` sends
+  // `fh = UINT64_MAX` / `0` (page-fault path) or an `O_WRONLY` descriptor.
+  std::shared_ptr<OwnedFd> target_fd;
+  if (in.fh != std::numeric_limits<uint64_t>::max() && in.fh != 0ULL) {
+    auto fh_fd = handle_table_.GetFileFd(in.fh, hdr.nodeid);
+    if (fh_fd != nullptr && fh_fd->fd >= 0 && fd_has_mmap_access(fh_fd->fd)) {
+      target_fd = std::move(fh_fd);
+    }
+  }
+
+  if (target_fd == nullptr) {
+    int32_t resolve_err = 0;
+    {
+      std::lock_guard<std::mutex> lock(inode_mu_);
+      const InodeEntry* const inode = inodes_.Find(hdr.nodeid);
+      if (inode == nullptr) {
+        resolve_err = -fuse::kLinuxEnoent;
+      } else if (inode->is_dir) {
+        resolve_err = -fuse::kLinuxEisdir;
+      } else {
+        int parent_fd = -1;
+        std::string name;
+        if (inodes_.ResolveNonDirAnchor(*inode, parent_fd, name)) {
+          const int open_flags = (want_write ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC;
+          const int raw_fd = ::openat(parent_fd, name.c_str(), open_flags);
+          if (raw_fd < 0) {
+            resolve_err = fuse::HostErrnoToLinux(errno);
+          } else {
+            target_fd = std::make_shared<OwnedFd>(raw_fd);
+          }
+        } else {
+          auto fallback_fd = handle_table_.FindOpenFdForNode(inode->nodeid);
+          if (fallback_fd == nullptr || fallback_fd->fd < 0) {
+            resolve_err = -fuse::kLinuxEnoent;
+          } else if (!fd_has_mmap_access(fallback_fd->fd)) {
+            resolve_err = -fuse::kLinuxEacces;
+          } else {
+            target_fd = std::move(fallback_fd);
+          }
+        }
+      }
+    }
+
+    if (resolve_err != 0) {
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, resolve_err);
+      return;
+    }
+  }
+
+  const int32_t map_err = dax_window_->SetupMapping(hdr.nodeid, std::move(target_fd), in.foffset,
+                                                    in.len, in.moffset, want_write);
+  fuse_codec::WriteErrorReply(out_buf, hdr.unique, map_err);
+}
+
+void FuseServer::HandleRemoveMapping(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
+                                     std::vector<uint8_t>& out_buf) {
+  if (dax_window_ == nullptr) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnosys);
+    return;
+  }
+
+  fuse::FuseRemovemappingIn in{};
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+    return;
+  }
+
+  constexpr uint32_t kMaxRemoveEntries = 1024U;
+  const size_t avail_bytes = body.size() - sizeof(fuse::FuseRemovemappingIn);
+  if (in.count > kMaxRemoveEntries ||
+      static_cast<size_t>(in.count) > avail_bytes / sizeof(fuse::FuseRemovemappingOne)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+    return;
+  }
+
+  int32_t first_err = 0;
+  size_t off = sizeof(fuse::FuseRemovemappingIn);
+  for (uint32_t i = 0U; i < in.count; ++i) {
+    fuse::FuseRemovemappingOne one{};
+    if (!fuse_codec::ReadPod(body, off, one)) {
+      first_err = -fuse::kLinuxEinval;
+      break;
+    }
+
+    const int32_t err = dax_window_->RemoveMapping(one.moffset, one.len);
+    if (err != 0 && first_err == 0) {
+      first_err = err;
+    }
+    off += sizeof(fuse::FuseRemovemappingOne);
+  }
+
+  fuse_codec::WriteErrorReply(out_buf, hdr.unique, first_err);
 }
 
 }  // namespace prism

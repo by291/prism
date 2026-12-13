@@ -90,6 +90,14 @@ inline constexpr uint32_t kInitBigWrites = 1U << 5;
 inline constexpr uint32_t kInitDoReaddirplus = 1U << 13;
 inline constexpr uint32_t kInitReaddirplusAuto = 1U << 14;
 inline constexpr uint32_t kInitMaxPages = 1U << 22;
+inline constexpr uint32_t kInitMapAlignment = 1U << 26;
+
+// `FUSE_SETUPMAPPING` access flags (`include/uapi/linux/fuse.h`).
+inline constexpr uint64_t kSetupmappingFlagWrite = 1ULL << 0;
+inline constexpr uint64_t kSetupmappingFlagRead = 1ULL << 1;
+
+// `FUSE_FALLOCATE` Linux mode flags (`include/uapi/linux/falloc.h`).
+inline constexpr uint32_t kFallocFlKeepSize = 1U << 0;
 
 // `FUSE_GETATTR` input flags.
 inline constexpr uint32_t kGetattrFh = 1U << 0;
@@ -389,5 +397,34 @@ struct FuseStatfsOut {
   FuseKstatfs st{};
 };
 static_assert(sizeof(FuseStatfsOut) == 80U);
+
+struct FuseFallocateIn {
+  uint64_t fh = 0ULL;
+  uint64_t offset = 0ULL;
+  uint64_t length = 0ULL;
+  uint32_t mode = 0U;
+  uint32_t padding = 0U;
+};
+static_assert(sizeof(FuseFallocateIn) == 32U);
+
+struct FuseSetupmappingIn {
+  uint64_t fh = 0ULL;
+  uint64_t foffset = 0ULL;
+  uint64_t len = 0ULL;
+  uint64_t flags = 0ULL;
+  uint64_t moffset = 0ULL;
+};
+static_assert(sizeof(FuseSetupmappingIn) == 40U);
+
+struct FuseRemovemappingIn {
+  uint32_t count = 0U;
+};
+static_assert(sizeof(FuseRemovemappingIn) == 4U);
+
+struct FuseRemovemappingOne {
+  uint64_t moffset = 0ULL;
+  uint64_t len = 0ULL;
+};
+static_assert(sizeof(FuseRemovemappingOne) == 16U);
 
 }  // namespace prism::fuse

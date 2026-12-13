@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "core/status.hpp"
+#include "fs/dax_window.hpp"
 #include "fs/fuse_handle_table.hpp"
 #include "fs/fuse_limits.hpp"
 #include "fs/fuse_protocol.hpp"
@@ -53,7 +54,11 @@ class FuseServer {
   static constexpr size_t kMaxReadBytes = 256U * 1024U;
 
   // Opens `cfg.host_path` as the immutable sandbox root and constructs a server.
-  static Result<std::unique_ptr<FuseServer>> Create(ShareConfig cfg, FuseServerLimits limits = {});
+  // An optional shared `DaxWindow` enables `FUSE_MAP_ALIGNMENT`,
+  // `FUSE_SETUPMAPPING`, and `FUSE_REMOVEMAPPING` on PCI VirtIO-fs shares.
+  static Result<std::unique_ptr<FuseServer>> Create(
+      ShareConfig cfg, FuseServerLimits limits = {},
+      std::shared_ptr<DaxWindow> dax_window = nullptr);
 
   ~FuseServer();
 
@@ -74,6 +79,7 @@ class FuseServer {
 
   const ShareConfig& Config() const noexcept { return cfg_; }
   const FuseServerLimits& Limits() const noexcept { return limits_; }
+  const std::shared_ptr<DaxWindow>& Dax() const noexcept { return dax_window_; }
   bool IsInitialized() const noexcept;
 
   // Inspection helpers for deterministic unit testing (thread-safe).
@@ -82,7 +88,8 @@ class FuseServer {
   size_t OpenDirHandleCount() const noexcept;
 
  private:
-  FuseServer(ShareConfig cfg, FuseServerLimits limits, int root_fd, HostInoKey root_key);
+  FuseServer(ShareConfig cfg, FuseServerLimits limits, int root_fd, HostInoKey root_key,
+             std::shared_ptr<DaxWindow> dax_window);
   void ResetLocked();
 
   static int RenameNoReplaceAt(int old_dirfd, const char* old_name, int new_dirfd,
@@ -140,12 +147,20 @@ class FuseServer {
   void HandleStatfs(const fuse::FuseInHeader& hdr, std::vector<uint8_t>& out_buf);
   void HandleAccess(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                     std::vector<uint8_t>& out_buf);
+  void HandleFallocate(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
+                       std::vector<uint8_t>& out_buf);
+  void HandleSetupMapping(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
+                          std::vector<uint8_t>& out_buf);
+  void HandleRemoveMapping(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
+                           std::vector<uint8_t>& out_buf);
 
   ShareConfig cfg_;
   FuseServerLimits limits_{};
+  std::shared_ptr<DaxWindow> dax_window_;
   std::atomic<bool> initialized_{false};
 
-  // Protects `inodes_`. Strict global lock order: `inode_mu_` -> `handle_table_.mu_`.
+  // Protects `inodes_`. Strict global lock order:
+  // `inode_mu_` -> `handle_table_.mu_` -> `dax_window_->mu_`.
   mutable std::mutex inode_mu_;
   SandboxInodeTable inodes_;
   FuseHandleTable handle_table_;

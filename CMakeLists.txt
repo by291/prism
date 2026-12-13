@@ -137,6 +137,7 @@ target_compile_options(prism_mmu PRIVATE -fno-strict-aliasing)
 
 # Sandboxed cross-platform FUSE v7.31 server and VirtIO-fs share configuration.
 add_library(prism_fs STATIC
+  src/fs/dax_window.cpp
   src/fs/fuse_codec.cpp
   src/fs/fuse_handle_table.cpp
   src/fs/fuse_server.cpp
@@ -150,6 +151,9 @@ target_link_libraries(prism_fs
   PRIVATE
     prism_warnings
 )
+# `DaxWindow` uses `std::atomic_ref<uint16_t/uint32_t/uint64_t>` over `uint8_t`-backed
+# `MAP_SHARED` host buffers.
+target_compile_options(prism_fs PRIVATE -fno-strict-aliasing)
 
 # Layer 1 PCIe ECAM host bridge, Type 0 config space, BAR router, and INTx aggregator.
 add_library(prism_pci STATIC
