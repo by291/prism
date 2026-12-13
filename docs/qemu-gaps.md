@@ -6,17 +6,22 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 
 ## 1. Performance Gaps
 
-**Reference Snapshot:** `a5c17c7` (2026-12-08, macOS Apple Silicon ARM64, `Release` `-O2`, default `--isa rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt` with `Sv57` + 16-region `PMP` + async `VirtIO-blk`/`VirtIO-fs`, `--console uart --net none`) vs. `qemu-system-riscv64 11.1.4` (TCG / MTTCG) on OpenSBI + Linux 6.12.120 LTS + BusyBox 1.37.0 + ext4 `VirtIO-blk` (`256 MiB` RAM, 3-run median via `scripts/linux.py bench`).
+**Reference Snapshot:** `c2d315f` (2026-12-13, macOS Apple Silicon ARM64, `Release` `-O2`, default `--isa rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt` with `Sv57` + 16-region `PMP` + async `VirtIO-blk`/`VirtIO-fs`, `--virtio-transport pci --console uart --net none`) vs. `qemu-system-riscv64 11.1.4` (TCG / MTTCG) on OpenSBI + Linux 6.12.120 LTS + Alpine/BusyBox + ext4 `VirtIO-blk` (`256 MiB` RAM, 5-run median via `scripts/linux.py bench --runs 5`).
 
 ### Open Minor Performance Gaps (Apple Silicon ARM64 vs. QEMU 11.1.4)
 
-- **P2 (`10× e2fsck + mount + umount`, `0.414 s` vs. `0.355 s`, `1.17×`, Open):**
-  - Regressed ~`+31 ms` (`0.383 s` → `0.414 s`, `1.05×` → `1.17×`) after moving `VirtioBlkBackend` to the async `AsyncIoPool` + real POSIX `::fsync(fd)` on `VIRTIO_BLK_T_FLUSH` (previously `std::fstream::flush()` only flushed userspace buffers). Remaining overhead on single-hart sequential 4 KiB reads comes from per-request worker condvar round-trips, heap-allocated `std::vector` / `std::function` job wrappers, and redundant `on_idle_wake_` notifications after `RaiseUsedIrq()`.
-- **P3 (`200× /bin/true` `1.16×` & `--smp 3` cold boot `1.10×`, Open):**
-  - Drifted from `0.99×` / `1.01×` (`af6f1ce`, `Sv39` without `PMP`) to `1.09×`–`1.16×` / `1.07×`–`1.10×` after enabling 5-level `Sv57` page-table walks and 16-region hardware `PMP` by default (already mitigated on hot paths by the disjoint `R|W|X` PMP fast span in `fb67874`, but short-lived process page-table setup / TLB refill still pays extra walk levels).
+- None currently tracked — all 5 Linux benchmark workloads are at parity with or faster than `qemu-system-riscv64 11.1.4` (`0.71×`–`1.05×`).
 
 ### Recently Closed Performance Gaps
 
+- **P2 (`10× e2fsck + mount + umount`, `1.17×` → `1.05×`, Closed in `ede34ec`..`c2d315f`):**
+  - Replaced per-request `std::function` / `std::vector` heap allocations in `AsyncIoPool`, `VirtioAsyncDispatcher`, and `VirtioBlkBackend` with a zero-dependency move-only `AsyncTask` (256-byte inline SBO + heap overflow) and a compact union `AsyncBlkJob` (4 inline scatter-gather segments + reused `VirtqChain` scratch buffer), eliminating heap churn on every async 4 KiB block request (`c2d315f`).
+  - Short-circuited armed-disabled `Clint::MtipPending()` (`mtimecmp == UINT64_MAX`) / `CsrFile::EffectiveMip()` (`stimecmp == UINT64_MAX`) and deduplicated double `EffectiveMip()` reads in `CheckPendingInterrupt` / `HandleWfiIdle`, avoiding redundant `steady_clock::now()` calls on timer-idle harts (`c2d315f`).
+  - Combined with the MMU/JIT fast paths below, `10× e2fsck + mount + umount` dropped from `0.414 s` (`1.17×`) to **`0.378 s`** vs. QEMU's `0.361 s` (**`1.05×`**, within `17 ms`).
+- **P3 (`200× /bin/true` `1.16×` → `1.01×` & `--smp 3` Linux cold boot `1.10×` → `0.96×`, Closed in `ede34ec`..`e61c810`):**
+  - **SoftTLB `PTE.G` preservation, multi-tag install & fetch/atomic fast paths (`ede34ec`):** Tracked per-slot global (`PTE.G`, including non-leaf propagation per Priv Spec §4.3.1.1) and superpage bitsets in `SoftTlb` (preserving 32-byte `SoftTlbEntry`), hoisted `HasActivePmp()` out of the 5-level `Sv57` walker loop with relaxed DRAM PTE loads, installed all ready `R|W|X` tags on a single walk (with `MPRV` privilege guards and Dekker code-page checks), and wired `ResolveTbFrontend` and `HelperAmo`/`HelperLr`/`HelperSc` through `SoftTlb` fast translation.
+  - **Surgical `LocalVaddrCache` invalidation & per-privilege unchaining (`e61c810`):** Split same-mode `csrw satp` (`csr_change::kSatpSwitch`) from mode transitions so global kernel mappings survive context switches, added a per-bank 4096-bit 2-hash executable-page Bloom filter plus ASID-scoped (`rs2 != 0`) `sfence.vma` filtering (`FlushVaddrPage`), and partitioned `PhysTbIndex` cross-page links by privilege bank (`UnchainCrossPagePriv`) so user-mode context switches never unchain supervisor kernel TBs.
+  - `200× /bin/true` dropped from `0.416 s` (`1.16×`) to **`0.381 s`** vs. QEMU's `0.379 s` (**`1.01×`**, parity within `2 ms`), and `--smp 3` Linux cold boot dropped from `0.772 s` (`1.10×`) to **`0.702 s`** vs. QEMU's `0.734 s` (**`0.96×`**, faster than QEMU).
 - **P1 (`--smp 3` Linux cold boot, `1.25×` → `1.01×` on `Sv39`, Closed):**
   - `SmpCoordinator::HandleWfiIdle` honors each hart's own pending `MTIP`/`Sstc` `STIP` deadline instead of sleeping a flat `2 ms` when sibling harts are active (`f23e767`).
   - `--smp > 1` shares a `64 MiB` `CodeCache` and physical TB pool (`SharedTbStore`) with lock-free parallel `CompileToBuffer`, hart-private 3-bank `LocalVaddrCache`, atomic `SAME_PAGE` direct chaining (ARM64 `B` & 4-byte-aligned `x86_64` `jmp+1` `disp32`), lock-free unchainable-edge filtering, and a deadlock-free safepoint flush barrier (`6471c5c`..`af6f1ce`). `boot3 --stats` dropped `tbs_compiled` from `139,439` → **`71,443`** (**−48.8%**, matching `--smp 1`'s `71,334`).
@@ -28,11 +33,11 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 | `compute_bench` (4.16B insns, `af6f1ce`) | **1.000 s** (4,161 MIPS) | 1.483 s (2,805 MIPS) | **0.67×** (1.48× faster) |
 | `xv6` `usertests -q` (`--smp 1`, `af6f1ce`) | **14.740 s** (1,994 MIPS) | 43.805 s | **0.34×** (2.97× faster) |
 | `xv6` `usertests -q` (`--smp 3`, `af6f1ce`) | **13.879 s** (2,287 MIPS) | 42.881 s | **0.32×** (3.09× faster) |
-| `sha256sum 64 MiB` (`--smp 1`) | **0.768 s** (0.757–0.774 s) | 1.070 s (1.062–1.087 s) | **0.72×** (1.39× faster) |
-| Linux cold boot (`--smp 1`) | **0.704 s** (0.700–0.725 s) | 0.687 s (0.679–0.688 s) | **1.02×** (Parity) |
-| Linux cold boot (`--smp 3`) | **0.772 s** (0.765–0.775 s) | 0.701 s (0.695–0.720 s) | **1.10×** (P3 open) |
-| `200× /bin/true` (`--smp 1`) | **0.416 s** (0.385–0.427 s) | 0.360 s (0.324–0.362 s) | **1.16×** (P3 open) |
-| `10× e2fsck + mount + umount` (`--smp 1`) | **0.414 s** (0.407–0.425 s) | 0.355 s (0.333–0.359 s) | **1.17×** (P2 open) |
+| `sha256sum 64 MiB` (`--smp 1`) | **0.777 s** (0.773–0.824 s) | 1.094 s (1.086–1.116 s) | **0.71×** (1.41× faster) |
+| Linux cold boot (`--smp 1`) | **0.651 s** (0.645–0.657 s) | 0.720 s (0.715–0.740 s) | **0.90×** (1.11× faster) |
+| Linux cold boot (`--smp 3`) | **0.702 s** (0.693–0.708 s) | 0.734 s (0.724–0.739 s) | **0.96×** (1.05× faster) |
+| `200× /bin/true` (`--smp 1`) | **0.381 s** (0.369–0.398 s) | 0.379 s (0.355–0.398 s) | **1.01×** (Parity) |
+| `10× e2fsck + mount + umount` (`--smp 1`) | **0.378 s** (0.365–0.400 s) | 0.361 s (0.352–0.378 s) | **1.05×** (Near-parity) |
 
 ---
 
