@@ -79,6 +79,7 @@ def build_prism_cmd(
     hostfwd: list[str] | None = None,
     shares: list[str] | None = None,
     console: str | None = None,
+    aia: str | None = None,
     vnc: str | None = None,
     display: str | None = None,
     audio: str | None = None,
@@ -118,6 +119,8 @@ def build_prism_cmd(
         cmd.append("--stats")
     if console:
         cmd.extend(["--console", console])
+    if aia:
+        cmd.extend(["--aia", aia])
     if vnc:
         cmd.extend(["--vnc", vnc])
     if display:
@@ -143,14 +146,16 @@ def build_qemu_cmd(
     smp: int = 1,
     disk: Path | None = None,
     enable_net: bool = True,
+    aia: str | None = None,
     hostfwd: list[str] | None = None,
     extra_args: list[str] | None = None,
 ) -> list[str]:
     """Assemble an equivalent `qemu-system-riscv64` virt-machine invocation."""
+    machine = f"virt,aia={aia}" if aia and aia != "none" else "virt"
     cmd = [
         "qemu-system-riscv64",
         "-machine",
-        "virt",
+        machine,
         "-cpu",
         "rv64",
         "-m",

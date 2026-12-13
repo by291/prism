@@ -129,6 +129,7 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
             hostfwd=["tcp::8080-:80"],
             shares=["/src:src:ro"],
             console="uart",
+            aia="aplic-imsic",
             vnc="127.0.0.1:5900",
             display="800x600",
             audio="wav:/tmp/test.wav",
@@ -145,6 +146,8 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
         self.assertIn("--hostfwd", cmd)
         self.assertIn("--share", cmd)
         self.assertIn("--console", cmd)
+        self.assertIn("--aia", cmd)
+        self.assertEqual(cmd[cmd.index("--aia") + 1], "aplic-imsic")
         self.assertIn("--vnc", cmd)
         self.assertEqual(cmd[cmd.index("--vnc") + 1], "127.0.0.1:5900")
         self.assertIn("--display", cmd)
@@ -164,9 +167,11 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
             ram_mb=256,
             disk=Path("/disk.ext4"),
             enable_net=True,
+            aia="aplic-imsic",
             hostfwd=["tcp::8080-:80", "tcp::2222-:22"],
         )
         self.assertEqual(cmd[0], "qemu-system-riscv64")
+        self.assertEqual(cmd[cmd.index("-machine") + 1], "virt,aia=aplic-imsic")
         self.assertIn("file=/disk.ext4,format=raw,id=hd0,if=none", cmd)
         self.assertIn("user,id=net0,hostfwd=tcp::8080-:80,hostfwd=tcp::2222-:22", cmd)
 
@@ -216,9 +221,19 @@ class TestCliParsing(unittest.TestCase):
         self.assertEqual(args2.display, "640x480")
 
         args3 = parser.parse_args(
-            ["run", "--desktop", "--vnc", "5900,password=prism", "--audio", "null"]
+            [
+                "run",
+                "--desktop",
+                "--aia",
+                "aplic-imsic",
+                "--vnc",
+                "5900,password=prism",
+                "--audio",
+                "null",
+            ]
         )
         self.assertEqual(args3.desktop, "")
+        self.assertEqual(args3.aia, "aplic-imsic")
         self.assertEqual(args3.vnc, "5900,password=prism")
         self.assertEqual(args3.audio, "null")
 

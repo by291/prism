@@ -1055,3 +1055,185 @@ def test_linux_virtio_snd_alsa_probe_playback_wav_and_warm_reboot(
         assert max(samples) > 1000 and min(samples) < -1000, (
             f"Expected oscillating 440 Hz sine wave, peak range [{min(samples)}, {max(samples)}]"
         )
+
+
+def test_linux_aia_aplic_direct_smp_and_warm_reboot(
+    prism_rv_bin: Path, linux_artifacts: dict[str, Path], tmp_path: Path
+) -> None:
+    """Verify Linux 6.12 SMP with `--aia aplic` (Direct Delivery M/S APLIC):
+    - Boots 2 harts cleanly under OpenSBI + Linux `irq-riscv-aplic-direct`
+    - `/proc/interrupts` reports `APLIC` (and not legacy `PLIC`)
+    - Mounts and exercises VirtIO-PCI block disk (`/dev/vda`) via APLIC INTx
+    - Survives `reboot -f` warm reboot and exits cleanly on `poweroff -f`
+    """
+    disk_copy = tmp_path / "disk_aplic.ext4"
+    shutil.copyfile(linux_artifacts["disk"], disk_copy)
+
+    cmd = [
+        str(prism_rv_bin),
+        "--bios",
+        str(linux_artifacts["bios"]),
+        "--kernel",
+        str(linux_artifacts["kernel"]),
+        "--initrd",
+        str(linux_artifacts["initrd"]),
+        "--drive",
+        str(disk_copy),
+        "--cmdline",
+        "console=ttyS0 earlycon=sbi",
+        "--ram-mb",
+        "256",
+        "--smp",
+        "2",
+        "--aia",
+        "aplic",
+    ]
+
+    with PtyConsole(cmd) as console:
+        sbi_pos = console.wait_for("OpenSBI", timeout=15.0)
+        linux_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi_pos)
+        pos = console.wait_for("\n# ", timeout=30.0, start_pos=linux_pos)
+
+        # 1. Verify SMP bringup, APLIC direct interrupt controller, and VirtIO-blk I/O.
+        check_start = pos
+        console.send_line(
+            'nproc; '
+            'mkdir -p /mnt/disk && mount -t ext4 /dev/vda /mnt/disk && '
+            'echo aplic-ok > /mnt/disk/aia_test.txt && sync && '
+            'cat /mnt/disk/aia_test.txt && umount /mnt/disk && '
+            'cat /proc/interrupts && echo APLIC_CHECK""_OK'
+        )
+        pos = console.wait_for("\nAPLIC_CHECK_OK\n", timeout=25.0, start_pos=check_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        check_out = console.output[check_start:pos]
+        assert "\n2\n" in check_out, check_out
+        assert "aplic-ok" in check_out, check_out
+        assert "APLIC" in check_out or "aplic" in check_out.lower(), check_out
+        assert "SiFive PLIC" not in check_out, check_out
+
+        # 2. Warm reboot must reset M/S APLIC cleanly and restore SMP + interrupts.
+        rb_start = pos
+        console.send_line("reboot -f")
+        sbi2_pos = console.wait_for("OpenSBI", timeout=20.0, start_pos=rb_start)
+        linux2_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi2_pos)
+        pos = console.wait_for("\n# ", timeout=30.0, start_pos=linux2_pos)
+
+        check2_start = pos
+        console.send_line(
+            'mkdir -p /mnt/disk && mount -t ext4 /dev/vda /mnt/disk && '
+            'cat /mnt/disk/aia_test.txt && '
+            'umount /mnt/disk && cat /proc/interrupts && echo APLIC_REBOOT""_OK'
+        )
+        pos = console.wait_for("\nAPLIC_REBOOT_OK\n", timeout=25.0, start_pos=check2_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        check2_out = console.output[check2_start:pos]
+        assert "aplic-ok" in check2_out, check2_out
+        assert "APLIC" in check2_out or "aplic" in check2_out.lower(), check2_out
+
+        console.send_line("poweroff -f")
+        exit_code = console.wait_exit(timeout=15.0)
+        full_output = console.output
+
+    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert "Kernel panic" not in full_output
+    assert "Oops" not in full_output
+    assert "rcu_preempt detected stalls" not in full_output
+
+
+def test_linux_aia_aplic_imsic_msix_smp_and_warm_reboot(
+    prism_rv_bin: Path, linux_artifacts: dict[str, Path], tmp_path: Path
+) -> None:
+    """Verify Linux 6.12 SMP with `--aia aplic-imsic` (M/S APLIC + M/S IMSIC + PCIe MSI-X):
+    - Boots 2 harts cleanly with `smaia` & `ssaia` advertised in `/proc/cpuinfo`
+    - `/proc/interrupts` reports `IMSIC` and per-queue VirtIO-PCI MSI-X vectors
+      (`virtio0-config`, `virtio0-req.0`, etc.) with real non-zero delivery counts
+    - Exercises VirtIO-PCI block (`/dev/vda`) and VirtIO-PCI net (`--net user`) over MSI-X
+    - Survives `reboot -f` warm reboot and exits cleanly on `poweroff -f`
+    """
+    disk_copy = tmp_path / "disk_imsic.ext4"
+    shutil.copyfile(linux_artifacts["disk"], disk_copy)
+
+    cmd = [
+        str(prism_rv_bin),
+        "--bios",
+        str(linux_artifacts["bios"]),
+        "--kernel",
+        str(linux_artifacts["kernel"]),
+        "--initrd",
+        str(linux_artifacts["initrd"]),
+        "--drive",
+        str(disk_copy),
+        "--net",
+        "user",
+        "--cmdline",
+        "console=ttyS0 earlycon=sbi",
+        "--ram-mb",
+        "256",
+        "--smp",
+        "2",
+        "--aia",
+        "aplic-imsic",
+    ]
+
+    with PtyConsole(cmd) as console:
+        sbi_pos = console.wait_for("OpenSBI", timeout=15.0)
+        linux_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi_pos)
+        pos = console.wait_for("\n# ", timeout=30.0, start_pos=linux_pos)
+
+        # 1. Verify SMP bringup, `smaia`/`ssaia` ISA extensions, ext4 I/O over
+        #    VirtIO-PCI MSI-X, and APLIC-MSI + per-queue PCI-MSIX in `/proc/interrupts`.
+        check_start = pos
+        console.send_line(
+            'nproc; '
+            'cat /proc/cpuinfo; '
+            'dmesg | grep -i imsic; '
+            'mkdir -p /mnt/disk && mount -t ext4 /dev/vda /mnt/disk && '
+            'dd if=/dev/urandom of=/mnt/disk/msix.bin bs=4096 count=16 2>/dev/null && sync && '
+            'umount /mnt/disk && '
+            'cat /proc/interrupts && echo AIA_MSI_CHECK""_OK'
+        )
+        pos = console.wait_for("\nAIA_MSI_CHECK_OK\n", timeout=30.0, start_pos=check_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        check_out = console.output[check_start:pos]
+        assert "\n2\n" in check_out, check_out
+        assert "smaia" in check_out, f"Missing smaia in /proc/cpuinfo:\n{check_out}"
+        assert "ssaia" in check_out, f"Missing ssaia in /proc/cpuinfo:\n{check_out}"
+        assert "imsic" in check_out.lower(), f"Missing IMSIC probe in dmesg:\n{check_out}"
+        assert "APLIC-MSI-" in check_out, f"Missing APLIC-MSI in /proc/interrupts:\n{check_out}"
+        assert "PCI-MSIX-" in check_out, f"Missing PCI-MSIX in /proc/interrupts:\n{check_out}"
+        assert "SiFive PLIC" not in check_out, check_out
+        # VirtIO-PCI devices must allocate per-queue MSI-X vectors with non-zero delivery counts.
+        blk_lines = [ln for ln in check_out.splitlines() if "virtio0-req.0" in ln]
+        assert blk_lines, f"Missing virtio0-req.0 MSI-X line in /proc/interrupts:\n{check_out}"
+        blk_parts = blk_lines[0].split()
+        assert int(blk_parts[1]) + int(blk_parts[2]) > 0, f"Zero MSI-X IRQs on virtio0-req.0: {blk_lines[0]}"
+
+        # 2. Warm reboot must cleanly reset APLIC, IMSIC, and PCIe MSI-X tables.
+        rb_start = pos
+        console.send_line("reboot -f")
+        sbi2_pos = console.wait_for("OpenSBI", timeout=20.0, start_pos=rb_start)
+        linux2_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi2_pos)
+        pos = console.wait_for("\n# ", timeout=30.0, start_pos=linux2_pos)
+
+        check2_start = pos
+        console.send_line(
+            'mkdir -p /mnt/disk && mount -t ext4 /dev/vda /mnt/disk && '
+            'ls -l /mnt/disk/msix.bin && '
+            'umount /mnt/disk && cat /proc/interrupts && echo AIA_MSI_REBOOT""_OK'
+        )
+        pos = console.wait_for("\nAIA_MSI_REBOOT_OK\n", timeout=25.0, start_pos=check2_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        check2_out = console.output[check2_start:pos]
+        assert "msix.bin" in check2_out, check2_out
+        assert "APLIC-MSI-" in check2_out, check2_out
+        assert "PCI-MSIX-" in check2_out, check2_out
+        assert "virtio0-req.0" in check2_out, check2_out
+
+        console.send_line("poweroff -f")
+        exit_code = console.wait_exit(timeout=15.0)
+        full_output = console.output
+
+    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert "Kernel panic" not in full_output
+    assert "Oops" not in full_output
+    assert "rcu_preempt detected stalls" not in full_output

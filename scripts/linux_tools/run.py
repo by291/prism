@@ -63,6 +63,12 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Console routing (prism-rv only).",
     )
     p.add_argument(
+        "--aia",
+        choices=("none", "aplic", "aplic-imsic"),
+        default=None,
+        help="RISC-V AIA interrupt controller mode: none (PLIC), aplic, or aplic-imsic.",
+    )
+    p.add_argument(
         "--hostfwd",
         action="append",
         default=[],
@@ -291,6 +297,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 smp=smp,
                 disk=active_disk,
                 enable_net=not args.no_net,
+                aia=args.aia,
                 hostfwd=args.hostfwd,
                 extra_args=extra,
             )
@@ -309,6 +316,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 hostfwd=args.hostfwd,
                 shares=args.share,
                 console=args.console,
+                aia=args.aia,
                 vnc=vnc_spec,
                 display=args.display,
                 audio=audio_spec,
