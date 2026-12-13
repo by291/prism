@@ -164,6 +164,7 @@ class VncServer final : public DisplaySink {
   std::array<uint8_t, 16> auth_challenge_{};
   PixelFormat client_pf_{};
   bool supports_desktop_size_ = false;
+  bool supports_hextile_ = false;
   bool update_requested_ = false;
   DisplayRect req_rect_{};
   uint32_t client_width_ = 0U;

@@ -30,7 +30,14 @@ namespace {
 constexpr std::string_view kRfbServerVersion = "RFB 003.008\n";
 constexpr std::string_view kServerName = "prism-rv";
 constexpr int32_t kEncodingRaw = 0;
+constexpr int32_t kEncodingHextile = 5;
 constexpr int32_t kEncodingDesktopSize = -223;
+
+// RFC 6143 §7.7.4 Hextile tile subencoding flags.
+constexpr uint8_t kHextileRaw = 0x01U;
+constexpr uint8_t kHextileBgSpecified = 0x02U;
+constexpr uint8_t kHextileFgSpecified = 0x04U;
+constexpr uint8_t kHextileAnySubrects = 0x08U;
 
 void IgnoreSigpipeOnce() noexcept {
   static std::once_flag once;
@@ -371,6 +378,7 @@ void VncServer::OnListenReadable() {
     client_minor_ver_ = 8U;
     client_pf_ = PixelFormat{};
     supports_desktop_size_ = false;
+    supports_hextile_ = false;
     update_requested_ = false;
     req_rect_ = {};
     prev_button_mask_ = 0U;
@@ -717,10 +725,14 @@ void VncServer::ParseClientRxOnLoop() {
         }
 
         supports_desktop_size_ = false;
+        supports_desktop_size_ = false;
+        supports_hextile_ = false;
         for (uint16_t i = 0U; i < count; ++i) {
           const int32_t enc = static_cast<int32_t>(ReadBe32(data + 4U + i * 4U));
           if (enc == kEncodingDesktopSize) {
             supports_desktop_size_ = true;
+          } else if (enc == kEncodingHextile) {
+            supports_hextile_ = true;
           }
         }
         consumed += total;
@@ -880,9 +892,11 @@ void VncServer::TrySendFramebufferUpdateOnLoop() {
   const uint16_t num_rects =
       static_cast<uint16_t>((send_resize ? 1U : 0U) + (send_pixels ? 1U : 0U));
   const size_t bytes_per_pixel = client_pf_.bpp / 8U;
+  const size_t raw_est =
+      send_pixels ? static_cast<size_t>(rect.width) * rect.height * bytes_per_pixel : 0U;
   std::vector<uint8_t> pkt;
   pkt.reserve(4U + num_rects * 12U +
-              (send_pixels ? static_cast<size_t>(rect.width) * rect.height * bytes_per_pixel : 0U));
+              (supports_hextile_ ? std::min<size_t>(raw_est, 65536U) : raw_est));
 
   // `FramebufferUpdate` header (4 bytes).
   pkt.push_back(0U);  // message-type = FramebufferUpdate
@@ -898,46 +912,216 @@ void VncServer::TrySendFramebufferUpdateOnLoop() {
   }
 
   if (send_pixels) {
+    auto encode_pixel_val = [&](uint8_t b, uint8_t g, uint8_t r) noexcept -> uint32_t {
+      if (client_pf_.IsNativeBgrx()) {
+        return static_cast<uint32_t>(b) | (static_cast<uint32_t>(g) << 8U) |
+               (static_cast<uint32_t>(r) << 16U);
+      }
+      const uint32_t sr = (static_cast<uint32_t>(r) * client_pf_.red_max + 127U) / 255U;
+      const uint32_t sg = (static_cast<uint32_t>(g) * client_pf_.green_max + 127U) / 255U;
+      const uint32_t sb = (static_cast<uint32_t>(b) * client_pf_.blue_max + 127U) / 255U;
+      return (sr << client_pf_.red_shift) | (sg << client_pf_.green_shift) |
+             (sb << client_pf_.blue_shift);
+    };
+
+    auto append_pixel = [&](uint32_t pix) {
+      if (bytes_per_pixel == 4U) {
+        if (client_pf_.big_endian) {
+          AppendBe32(pkt, pix);
+        } else {
+          pkt.push_back(static_cast<uint8_t>(pix & 0xFFU));
+          pkt.push_back(static_cast<uint8_t>((pix >> 8U) & 0xFFU));
+          pkt.push_back(static_cast<uint8_t>((pix >> 16U) & 0xFFU));
+          pkt.push_back(static_cast<uint8_t>((pix >> 24U) & 0xFFU));
+        }
+      } else if (bytes_per_pixel == 2U) {
+        if (client_pf_.big_endian) {
+          AppendBe16(pkt, static_cast<uint16_t>(pix));
+        } else {
+          pkt.push_back(static_cast<uint8_t>(pix & 0xFFU));
+          pkt.push_back(static_cast<uint8_t>((pix >> 8U) & 0xFFU));
+        }
+      } else {
+        pkt.push_back(static_cast<uint8_t>(pix & 0xFFU));
+      }
+    };
+
     AppendBe16(pkt, static_cast<uint16_t>(rect.x));
     AppendBe16(pkt, static_cast<uint16_t>(rect.y));
     AppendBe16(pkt, static_cast<uint16_t>(rect.width));
     AppendBe16(pkt, static_cast<uint16_t>(rect.height));
-    AppendBe32(pkt, static_cast<uint32_t>(kEncodingRaw));
 
-    if (client_pf_.IsNativeBgrx()) {
-      // Zero-conversion fast path for standard 32-bpp little-endian BGRX clients.
-      pkt.insert(pkt.end(), rect_bgrx.begin(), rect_bgrx.end());
+    if (supports_hextile_) {
+      // RFC 6143 §7.7.4 Hextile encoding (`16x16` tiles): compresses solid UI
+      // backgrounds to 1 byte/tile and 2-color text/border tiles into compact
+      // 2-byte subrectangles, falling back to tile-local Raw for complex tiles.
+      AppendBe32(pkt, static_cast<uint32_t>(kEncodingHextile));
+
+      bool bg_valid = false;
+      uint32_t last_bg = 0U;
+      bool fg_valid = false;
+      uint32_t last_fg = 0U;
+
+      struct Subrect {
+        uint8_t x;
+        uint8_t y;
+        uint8_t w;
+        uint8_t h;
+      };
+      std::array<uint32_t, 256> tile{};
+      std::vector<Subrect> subrects;
+      subrects.reserve(64U);
+
+      for (uint32_t ty = 0U; ty < rect.height; ty += 16U) {
+        const uint32_t th = std::min<uint32_t>(16U, rect.height - ty);
+        for (uint32_t tx = 0U; tx < rect.width; tx += 16U) {
+          const uint32_t tw = std::min<uint32_t>(16U, rect.width - tx);
+          const uint32_t tile_n = tw * th;
+
+          // Load tile pixels in client pixel format and detect 1-color vs 2-color tiles.
+          uint32_t c0 = 0U;
+          uint32_t c1 = 0U;
+          uint32_t count0 = 0U;
+          uint32_t count1 = 0U;
+          uint32_t distinct = 0U;
+
+          for (uint32_t y = 0U; y < th; ++y) {
+            const size_t row_base = (static_cast<size_t>(ty + y) * rect.width + tx) * 4U;
+            for (uint32_t x = 0U; x < tw; ++x) {
+              const size_t off = row_base + static_cast<size_t>(x) * 4U;
+              const uint32_t pix =
+                  encode_pixel_val(rect_bgrx[off + 0U], rect_bgrx[off + 1U], rect_bgrx[off + 2U]);
+              tile[y * tw + x] = pix;
+
+              if (distinct == 0U) {
+                c0 = pix;
+                count0 = 1U;
+                distinct = 1U;
+              } else if (pix == c0) {
+                ++count0;
+              } else if (distinct == 1U) {
+                c1 = pix;
+                count1 = 1U;
+                distinct = 2U;
+              } else if (distinct == 2U && pix == c1) {
+                ++count1;
+              } else {
+                distinct = 3U;
+              }
+            }
+          }
+
+          if (distinct == 1U) {
+            // Solid 1-color tile: 1 byte if matching previous background, else `1 + bpp`.
+            if (bg_valid && last_bg == c0) {
+              pkt.push_back(0U);
+            } else {
+              pkt.push_back(kHextileBgSpecified);
+              append_pixel(c0);
+              bg_valid = true;
+              last_bg = c0;
+            }
+            continue;
+          }
+
+          bool emitted_subrects = false;
+          if (distinct == 2U) {
+            // Choose the more frequent color as background so fewer foreground subrects emit.
+            const uint32_t bg = (count0 >= count1) ? c0 : c1;
+            const uint32_t fg = (count0 >= count1) ? c1 : c0;
+
+            subrects.clear();
+            for (uint32_t y = 0U; y < th; ++y) {
+              uint32_t x = 0U;
+              while (x < tw) {
+                if (tile[y * tw + x] == bg) {
+                  ++x;
+                  continue;
+                }
+                const uint32_t x0 = x;
+                while (x < tw && tile[y * tw + x] != bg) {
+                  ++x;
+                }
+                const uint8_t rx = static_cast<uint8_t>(x0);
+                const uint8_t rw = static_cast<uint8_t>(x - x0);
+                // Merge vertically with a matching run on the immediately preceding row.
+                bool merged = false;
+                if (y > 0U) {
+                  for (auto it = subrects.rbegin(); it != subrects.rend(); ++it) {
+                    if (it->y + it->h < y) {
+                      break;
+                    }
+                    if (it->x == rx && it->w == rw && it->y + it->h == y) {
+                      ++it->h;
+                      merged = true;
+                      break;
+                    }
+                  }
+                }
+                if (!merged) {
+                  subrects.push_back(Subrect{rx, static_cast<uint8_t>(y), rw, 1U});
+                }
+              }
+            }
+
+            const bool need_bg = (!bg_valid || last_bg != bg);
+            const bool need_fg = (!fg_valid || last_fg != fg);
+            const size_t subrect_bytes = 1U + (need_bg ? bytes_per_pixel : 0U) +
+                                         (need_fg ? bytes_per_pixel : 0U) + 1U +
+                                         subrects.size() * 2U;
+            const size_t raw_bytes = 1U + static_cast<size_t>(tile_n) * bytes_per_pixel;
+
+            if (!subrects.empty() && subrects.size() <= 255U && subrect_bytes < raw_bytes) {
+              uint8_t flags = kHextileAnySubrects;
+              if (need_bg) {
+                flags |= kHextileBgSpecified;
+              }
+              if (need_fg) {
+                flags |= kHextileFgSpecified;
+              }
+              pkt.push_back(flags);
+              if (need_bg) {
+                append_pixel(bg);
+                bg_valid = true;
+                last_bg = bg;
+              }
+              if (need_fg) {
+                append_pixel(fg);
+                fg_valid = true;
+                last_fg = fg;
+              }
+              pkt.push_back(static_cast<uint8_t>(subrects.size()));
+              for (const Subrect& sr : subrects) {
+                pkt.push_back(static_cast<uint8_t>((sr.x << 4U) | sr.y));
+                pkt.push_back(static_cast<uint8_t>(((sr.w - 1U) << 4U) | (sr.h - 1U)));
+              }
+              emitted_subrects = true;
+            }
+          }
+
+          if (!emitted_subrects) {
+            // Complex tile (3+ colors or dense pattern): fall back to tile-local Raw.
+            pkt.push_back(kHextileRaw);
+            for (uint32_t i = 0U; i < tile_n; ++i) {
+              append_pixel(tile[i]);
+            }
+            // RFC 6143 §7.7.4: Raw tile invalidates inherited bg/fg colors.
+            bg_valid = false;
+            fg_valid = false;
+          }
+        }
+      }
     } else {
-      const size_t pixel_count = static_cast<size_t>(rect.width) * rect.height;
-      for (size_t i = 0U; i < pixel_count; ++i) {
-        const uint32_t b = rect_bgrx[i * 4U + 0U];
-        const uint32_t g = rect_bgrx[i * 4U + 1U];
-        const uint32_t r = rect_bgrx[i * 4U + 2U];
+      AppendBe32(pkt, static_cast<uint32_t>(kEncodingRaw));
 
-        const uint32_t sr = (r * client_pf_.red_max + 127U) / 255U;
-        const uint32_t sg = (g * client_pf_.green_max + 127U) / 255U;
-        const uint32_t sb = (b * client_pf_.blue_max + 127U) / 255U;
-        const uint32_t pix = (sr << client_pf_.red_shift) | (sg << client_pf_.green_shift) |
-                             (sb << client_pf_.blue_shift);
-
-        if (bytes_per_pixel == 4U) {
-          if (client_pf_.big_endian) {
-            AppendBe32(pkt, pix);
-          } else {
-            pkt.push_back(static_cast<uint8_t>(pix & 0xFFU));
-            pkt.push_back(static_cast<uint8_t>((pix >> 8) & 0xFFU));
-            pkt.push_back(static_cast<uint8_t>((pix >> 16) & 0xFFU));
-            pkt.push_back(static_cast<uint8_t>((pix >> 24) & 0xFFU));
-          }
-        } else if (bytes_per_pixel == 2U) {
-          if (client_pf_.big_endian) {
-            AppendBe16(pkt, static_cast<uint16_t>(pix));
-          } else {
-            pkt.push_back(static_cast<uint8_t>(pix & 0xFFU));
-            pkt.push_back(static_cast<uint8_t>((pix >> 8) & 0xFFU));
-          }
-        } else {
-          pkt.push_back(static_cast<uint8_t>(pix & 0xFFU));
+      if (client_pf_.IsNativeBgrx()) {
+        // Zero-conversion fast path for standard 32-bpp little-endian BGRX clients.
+        pkt.insert(pkt.end(), rect_bgrx.begin(), rect_bgrx.end());
+      } else {
+        const size_t pixel_count = static_cast<size_t>(rect.width) * rect.height;
+        for (size_t i = 0U; i < pixel_count; ++i) {
+          append_pixel(encode_pixel_val(rect_bgrx[i * 4U + 0U], rect_bgrx[i * 4U + 1U],
+                                        rect_bgrx[i * 4U + 2U]));
         }
       }
     }

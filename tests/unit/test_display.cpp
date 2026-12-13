@@ -569,6 +569,8 @@ TEST(VncServerTest, ConfigAndKeymapParsing) {
   EXPECT_EQ(prism::KeysymToLinuxKeycode(0xFF1BU), 1U);    // Escape -> KEY_ESC
   EXPECT_EQ(prism::KeysymToLinuxKeycode(0xFF52U), 103U);  // Up -> KEY_UP
   EXPECT_EQ(prism::KeysymToLinuxKeycode(0xFFE1U), 42U);   // Shift_L -> KEY_LEFTSHIFT
+  EXPECT_EQ(prism::KeysymToLinuxKeycode(0xFE20U), 15U);   // ISO_Left_Tab -> KEY_TAB
+  EXPECT_EQ(prism::KeysymToLinuxKeycode(0xFFE7U), 125U);  // Meta_L -> KEY_LEFTMETA
   EXPECT_EQ(prism::KeysymToLinuxKeycode(0x123456U), 0U);  // Unmapped
 }
 
@@ -901,6 +903,179 @@ TEST(VncServerTest, DesKnownAnswerVectorsAndVncAuthHandshake) {
     EXPECT_EQ(name, "prism-rv");
   }
 
+  vnc->DetachFromEventLoop();
+  loop->Stop();
+}
+
+TEST(VncServerTest, HextileEncodingReconstructsAllTileTypes) {
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  auto loop = std::move(loop_res.Value());
+
+  // Use 324x204 (not divisible by 16) to exercise partial right/bottom edge tiles too.
+  constexpr uint32_t kW = 324U;
+  constexpr uint32_t kH = 204U;
+  prism::VncConfig cfg{};
+  cfg.bind_host = "127.0.0.1";
+  cfg.port = 0U;
+  cfg.width = kW;
+  cfg.height = kH;
+
+  auto vnc_res = prism::VncServer::Create(cfg);
+  ASSERT_TRUE(vnc_res.IsOk()) << vnc_res.GetStatus().Message();
+  auto vnc = std::move(vnc_res.Value());
+  const uint16_t port = vnc->BoundPort();
+  ASSERT_NE(port, 0U);
+
+  vnc->AttachToEventLoop(*loop);
+  ASSERT_TRUE(loop->Start().IsOk());
+
+  // Compose a synthetic frame exercising all 3 Hextile paths:
+  //   1. Mostly solid slate background (1-byte repeated tiles).
+  //   2. 2-color monochrome rectangle & stripes inside tile (16, 16) (subrect compression).
+  //   3. 4-color gradient inside tile (48, 16) (Raw tile fallback + bg/fg invalidation).
+  //   4. Non-16-aligned right/bottom edge stripe at x=320..323, y=200..203.
+  std::vector<uint8_t> expected(kW * kH * 4U, 0U);
+  auto set_px = [&](uint32_t x, uint32_t y, uint8_t b, uint8_t g, uint8_t r) {
+    const size_t off = (static_cast<size_t>(y) * kW + x) * 4U;
+    expected[off + 0U] = b;
+    expected[off + 1U] = g;
+    expected[off + 2U] = r;
+    expected[off + 3U] = 0U;
+  };
+
+  for (uint32_t y = 0U; y < kH; ++y) {
+    for (uint32_t x = 0U; x < kW; ++x) {
+      set_px(x, y, 0x4AU, 0x3AU, 0x2BU);  // Slate desktop background.
+    }
+  }
+  for (uint32_t y = 18U; y < 28U; ++y) {
+    for (uint32_t x = 20U; x < 30U; ++x) {
+      set_px(x, y, 0xFFU, 0xFFU, 0xFFU);  // 2-color foreground box.
+    }
+  }
+  for (uint32_t y = 16U; y < 32U; ++y) {
+    for (uint32_t x = 48U; x < 64U; ++x) {
+      set_px(x, y, static_cast<uint8_t>(x * 4U), static_cast<uint8_t>(y * 7U),
+             static_cast<uint8_t>((x + y) * 3U));  // Multi-color Raw tile fallback.
+    }
+  }
+  for (uint32_t y = 200U; y < kH; ++y) {
+    for (uint32_t x = 320U; x < kW; ++x) {
+      set_px(x, y, 0x00U, 0xCCU, 0xFFU);  // Bottom-right partial edge tile.
+    }
+  }
+
+  vnc->PresentFrame(kW, kH, kW * 4U, expected, DisplayRect{0U, 0U, kW, kH});
+
+  TestTcpClient client;
+  ASSERT_TRUE(client.Connect(port));
+  uint16_t init_w = 0U;
+  uint16_t init_h = 0U;
+  ASSERT_TRUE(client.DoRfb38Handshake(init_w, init_h));
+  EXPECT_EQ(init_w, kW);
+  EXPECT_EQ(init_h, kH);
+
+  // Advertise Hextile (5) + Raw (0).
+  std::vector<uint8_t> enc_msg = {2U, 0U};
+  AppendBe16(enc_msg, 2U);
+  AppendBe32(enc_msg, 5U);  // Hextile
+  AppendBe32(enc_msg, 0U);  // Raw
+  ASSERT_TRUE(client.SendAll(enc_msg.data(), enc_msg.size()));
+
+  std::vector<uint8_t> req = {3U, 0U};
+  AppendBe16(req, 0U);
+  AppendBe16(req, 0U);
+  AppendBe16(req, static_cast<uint16_t>(kW));
+  AppendBe16(req, static_cast<uint16_t>(kH));
+  ASSERT_TRUE(client.SendAll(req.data(), req.size()));
+
+  std::array<uint8_t, 4> upd_hdr{};
+  std::array<uint8_t, 12> rect_hdr{};
+  ASSERT_TRUE(client.RecvExact(upd_hdr.data(), upd_hdr.size()));
+  EXPECT_EQ(upd_hdr[0], 0U);
+  EXPECT_EQ(ReadBe16(upd_hdr.data() + 2U), 1U);
+  ASSERT_TRUE(client.RecvExact(rect_hdr.data(), rect_hdr.size()));
+  EXPECT_EQ(ReadBe16(rect_hdr.data() + 4U), kW);
+  EXPECT_EQ(ReadBe16(rect_hdr.data() + 6U), kH);
+  EXPECT_EQ(static_cast<int32_t>(ReadBe32(rect_hdr.data() + 8U)), 5);  // Hextile
+
+  // Decode Hextile stream per RFC 6143 §7.7.4 and verify pixel-exact equality + compression.
+  std::vector<uint8_t> decoded(kW * kH * 4U, 0U);
+  std::array<uint8_t, 4> bg{};
+  std::array<uint8_t, 4> fg{};
+  size_t wire_bytes = 0U;
+
+  for (uint32_t ty = 0U; ty < kH; ty += 16U) {
+    const uint32_t th = std::min<uint32_t>(16U, kH - ty);
+    for (uint32_t tx = 0U; tx < kW; tx += 16U) {
+      const uint32_t tw = std::min<uint32_t>(16U, kW - tx);
+
+      uint8_t subenc = 0U;
+      ASSERT_TRUE(client.RecvExact(&subenc, 1U));
+      wire_bytes += 1U;
+
+      if ((subenc & 0x01U) != 0U) {
+        std::vector<uint8_t> raw_tile(tw * th * 4U, 0U);
+        ASSERT_TRUE(client.RecvExact(raw_tile.data(), raw_tile.size()));
+        wire_bytes += raw_tile.size();
+        for (uint32_t y = 0U; y < th; ++y) {
+          std::memcpy(decoded.data() + (static_cast<size_t>(ty + y) * kW + tx) * 4U,
+                      raw_tile.data() + static_cast<size_t>(y) * tw * 4U, tw * 4U);
+        }
+        continue;
+      }
+
+      if ((subenc & 0x02U) != 0U) {
+        ASSERT_TRUE(client.RecvExact(bg.data(), 4U));
+        wire_bytes += 4U;
+      }
+      if ((subenc & 0x04U) != 0U) {
+        ASSERT_TRUE(client.RecvExact(fg.data(), 4U));
+        wire_bytes += 4U;
+      }
+
+      for (uint32_t y = 0U; y < th; ++y) {
+        for (uint32_t x = 0U; x < tw; ++x) {
+          std::memcpy(decoded.data() + (static_cast<size_t>(ty + y) * kW + (tx + x)) * 4U,
+                      bg.data(), 4U);
+        }
+      }
+
+      if ((subenc & 0x08U) != 0U) {
+        uint8_t n_sub = 0U;
+        ASSERT_TRUE(client.RecvExact(&n_sub, 1U));
+        wire_bytes += 1U;
+        const bool coloured = (subenc & 0x10U) != 0U;
+        for (uint8_t s = 0U; s < n_sub; ++s) {
+          std::array<uint8_t, 4> col = fg;
+          if (coloured) {
+            ASSERT_TRUE(client.RecvExact(col.data(), 4U));
+            wire_bytes += 4U;
+          }
+          std::array<uint8_t, 2> xywh{};
+          ASSERT_TRUE(client.RecvExact(xywh.data(), 2U));
+          wire_bytes += 2U;
+          const uint32_t sx = (xywh[0] >> 4U) & 0x0FU;
+          const uint32_t sy = xywh[0] & 0x0FU;
+          const uint32_t sw = ((xywh[1] >> 4U) & 0x0FU) + 1U;
+          const uint32_t sh = (xywh[1] & 0x0FU) + 1U;
+          for (uint32_t y = sy; y < sy + sh; ++y) {
+            for (uint32_t x = sx; x < sx + sw; ++x) {
+              std::memcpy(decoded.data() + (static_cast<size_t>(ty + y) * kW + (tx + x)) * 4U,
+                          col.data(), 4U);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  EXPECT_EQ(decoded, expected);
+  // Raw would be 324 * 204 * 4 = 264,384 bytes; Hextile must compress > 50x here.
+  EXPECT_LT(wire_bytes, 4096U);
+
+  client.Close();
   vnc->DetachFromEventLoop();
   loop->Stop();
 }

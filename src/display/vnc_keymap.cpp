@@ -162,11 +162,20 @@ uint16_t KeysymToLinuxKeycode(uint32_t keysym) noexcept {
     case 0xFF08U:   // XK_BackSpace
       return 14U;   // KEY_BACKSPACE
     case 0xFF09U:   // XK_Tab
+    case 0xFE20U:   // XK_ISO_Left_Tab (Shift+Tab)
       return 15U;   // KEY_TAB
     case 0xFF0DU:   // XK_Return
       return 28U;   // KEY_ENTER
+    case 0xFF13U:   // XK_Pause
+      return 119U;  // KEY_PAUSE
+    case 0xFF14U:   // XK_Scroll_Lock
+      return 70U;   // KEY_SCROLLLOCK
     case 0xFF1BU:   // XK_Escape
       return 1U;    // KEY_ESC
+    case 0xFF61U:   // XK_Print
+      return 99U;   // KEY_SYSRQ
+    case 0xFF7FU:   // XK_Num_Lock
+      return 69U;   // KEY_NUMLOCK
     case 0xFF50U:   // XK_Home
       return 102U;  // KEY_HOME
     case 0xFF51U:   // XK_Left
@@ -228,9 +237,12 @@ uint16_t KeysymToLinuxKeycode(uint32_t keysym) noexcept {
     case 0xFFE9U:   // XK_Alt_L
       return 56U;   // KEY_LEFTALT
     case 0xFFEAU:   // XK_Alt_R
+    case 0xFE03U:   // XK_ISO_Level3_Shift
       return 100U;  // KEY_RIGHTALT
+    case 0xFFE7U:   // XK_Meta_L
     case 0xFFEBU:   // XK_Super_L
       return 125U;  // KEY_LEFTMETA
+    case 0xFFE8U:   // XK_Meta_R
     case 0xFFECU:   // XK_Super_R
       return 126U;  // KEY_RIGHTMETA
 
