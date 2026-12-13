@@ -1,7 +1,7 @@
 # `prism` ARM64 `virt` Core Hardware & Linux 6.12 SMP Boot Design (Project 3 of ARM64 Roadmap)
 
 **Date:** 2026-12-14  
-**Status:** Approved (Builder-Checked)
+**Status:** Implemented (Verified: 451/451 CTest, 42/42 Python tests, 0 DAG violations, upstream Linux 6.12.120 `aarch64` `--smp 2` boot + shell + `nproc == 2` + `PL031` RTC `date` + `reboot -f` + `poweroff -f` passing on both `--exec jit` and `--exec ir-interp`)
 
 ---
 

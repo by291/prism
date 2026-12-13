@@ -12,7 +12,7 @@ To bring `aarch64` QEMU `virt` to full feature parity with `riscv64` QEMU `virt`
 flowchart LR
     M1["Project 1 ✅<br/>Multi-Architecture<br/>Foundation"]
     M2["Project 2 ✅<br/>AArch64 CPU Core, Decoder,<br/>Translator & ARMv8 MMU"]
-    M3["Project 3 (Planned)<br/>ARM64 virt Core Hardware &<br/>Linux 6.12 SMP Boot"]
+    M3["Project 3 ✅<br/>ARM64 virt Core Hardware &<br/>Linux 6.12 SMP Boot"]
     M4["Project 4 (Planned)<br/>VirtIO/MSI-X Parity,<br/>AArch64 GDB & System Tests"]
 
     M1 --> M2
@@ -29,8 +29,10 @@ flowchart LR
    - Implemented `src/core/arch/aarch64/` (EL1/EL0 system registers, exception & `ERET` model, VMSAv8-64 Stage-1 4K/16K/64K MMU + 4-bank `SoftTlb` + `PAN`/`TBI`/`AT`/`TLBI`, exclusive monitor & `FEAT_LSE` atomics, deterministic pure-C++20 ARMv8 soft-FP, 128-bit ASIMD/NEON, `FEAT_CRC32`, and C-ABI runtime helpers).
    - Implemented declarative A64 decoder codegen (`scripts/gen_a64_decoder.py` + `src/jit/frontend/aarch64/a64_isa.def`, 149 validated encodings), modular A64 → Flat IR translators (`src/jit/frontend/aarch64/`), `Aarch64Cpu` (`src/machine/arch/aarch64/`), and `EM_AARCH64` ELF64 loading (`LoadElf64`).
    - Verified: 6-module CMake build with `-Werror` clean, **441/441** CTest unit, IR-vs-JIT differential, and bare-metal `EM_AARCH64` ELF64 tests passing, **42/42** Python script tests passing, and `check_include_dag.py` 0 violations.
-3. **Project 3 — ARM64 `virt` Core Hardware & Linux 6.12 SMP Boot *(Planned)***
-   - Implement `GICv3` (Distributor + Redistributor), `PL011` UART, `PL031` RTC, ARM Generic Timer (`CNTVCT`/`CNTV_CVAL`), built-in `PSCI` (`CPU_ON`/`SYSTEM_OFF`/`SYSTEM_RESET`), Linux AArch64 `Image` Boot ABI (`x0 = dtb`) + FDT, and interactive SMP shell/poweroff/reboot.
+3. **Project 3 — ARM64 `virt` Core Hardware & Linux 6.12 SMP Boot *(Completed ✅)***
+   - Completed AArch64 EL1 GICv3 `ICC_*_EL1` / ID-space RAZ sysreg handling, immediate IRQ/timer slice wakeup, arch-neutral secondary CPU power-state hooks (`IsPoweredOff`/`HasPendingPowerOn`/`ConsumePendingPowerOn`/`WaitWhilePoweredOff`), and safepoint-synchronized cross-CPU `TLBI *IS` / `IC IALLUIS` broadcast.
+   - Implemented cohesive `Gicv3` (`GICD` + per-CPU `GICR` + `ICC_*_EL1` including `ICC_AP0R0..3_EL1` / `ICC_AP1R0..3_EL1` / `ICC_SGI1R_EL1` / `EOImode` / live timer PPI 27 & 30 sync), `Pl011` UART (`ttyAMA0`), `Pl031` UTC/alarm RTC, `ArmSystemCounter` (`62.5 MHz` wall-clock & deterministic tick modes), built-in `PSCI 1.1` / `SMCCC 1.1` (`hvc`), `BuildArmVirtFdt` (DTB v17), `LoadArm64BootImages` (`ARM\x64` Linux `Image` + `EM_AARCH64` ELF64), and `ArmVirtBoard` wired in `board_factory.cpp`.
+   - Verified: 6-module CMake build with `-Werror` clean, **451/451** CTest unit/differential/SMP tests passing, **42/42** Python tests passing, `check_include_dag.py` 0 violations, `clang-format` clean, and unmodified upstream Alpine Linux `6.12.120-0-virt` `aarch64` `--smp 2` full boot (`2.77 s` on JIT; also passing on `ir-interp`) with interactive `PL011` BusyBox shell, `uname -a`, `nproc == 2`, `PL031` UTC `date`, warm `reboot -f`, and clean `poweroff -f` (exit code `0`, zero panics/oops).
 4. **Project 4 — VirtIO/MSI-X Parity, AArch64 GDB & System Test Suite *(Planned)***
    - Implement `GICv3` ITS + PCIe MSI-X, full VirtIO device parity (blk/rng/console/net/fs+DAX/GPU+VNC/snd), `aarch64` GDB Target XML & watchpoints, and `scripts/linux.py` & `tests/system/` `--arch aarch64` coverage.
 
