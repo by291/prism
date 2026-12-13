@@ -16,12 +16,12 @@
 
 #include <spdlog/logger.h>
 
-#include "core/cpu/csr.hpp"
-#include "core/cpu/isa_config.hpp"
-#include "core/cpu/tb_spec_flags.hpp"
-#include "core/cpu/trap.hpp"
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/runtime_helpers.hpp"
+#include "core/arch/riscv/tb_spec_flags.hpp"
+#include "core/arch/riscv/trap.hpp"
 #include "core/mmu/address_space.hpp"
-#include "core/runtime/runtime_helpers.hpp"
 #include "debug/disassembler.hpp"
 #include "jit/backend/code_cache.hpp"
 #include "jit/backend/jit_backend.hpp"

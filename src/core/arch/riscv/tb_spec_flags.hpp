@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/cpu/tb_spec_flags.hpp — Shared Translation Block Specialization Contract
+// core/arch/riscv/tb_spec_flags.hpp — Shared Translation Block Specialization Contract
 // =============================================================================
 //
 // Defines `TbSpecFlags`, the single source of truth for architectural state
@@ -24,14 +24,11 @@
 
 #include <cstdint>
 
+#include "core/arch/riscv/csr.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
 #include "core/types.hpp"
 
 namespace prism {
-
-// Byte offset within a 4 KiB page where a 32-bit instruction straddles into the next page.
-inline constexpr uint64_t kStraddlePageOffset = kPageSize - 2ULL;
 
 // Typed TB specialization state packed into `TbKey::flags`.
 struct TbSpecFlags {

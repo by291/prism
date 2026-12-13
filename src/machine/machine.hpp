@@ -30,8 +30,8 @@
 #include <string>
 #include <vector>
 
-#include "core/cpu/isa_config.hpp"
-#include "core/runtime/runtime_helpers.hpp"
+#include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/stats.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
@@ -150,7 +150,7 @@ uint32_t DefaultHartCountForBoard(BoardKind kind) noexcept;
 class Machine {
  public:
   static constexpr uint64_t kDramBase = 0x8000'0000ULL;
-  static constexpr uint32_t kMaxHarts = prism::kMaxHarts;
+  static constexpr uint32_t kMaxHarts = prism::kMaxCpus;
 
   // Default shared JIT code cache in SMP mode (`64 MiB`, matching QEMU's
   // `ram_size / 4` sizing for 256 MiB guests while staying inside ARM64 `±128 MiB` `B` range).

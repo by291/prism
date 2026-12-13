@@ -4,7 +4,7 @@
 
 #include "jit/frontend/rvc_decoder.hpp"
 
-#include "core/cpu/isa_config.hpp"
+#include "core/arch/riscv/isa_config.hpp"
 #include "core/types.hpp"
 
 namespace prism {

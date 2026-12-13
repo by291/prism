@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/cpu/csr.hpp — Static RISC-V CSR Table & Architectural CSR Bank
+// core/arch/riscv/csr.hpp — Static RISC-V CSR Table & Architectural CSR Bank
 // =============================================================================
 //
 // Defines the table-driven Control and Status Register (`CsrBank`) layer
@@ -38,11 +38,11 @@
 #include <span>
 #include <vector>
 
-#include "core/cpu/aia_interface.hpp"
+#include "core/arch/riscv/aia_interface.hpp"
+#include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/pmp_unit.hpp"
+#include "core/arch/riscv/trigger_unit.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/isa_config.hpp"
-#include "core/cpu/pmp_unit.hpp"
-#include "core/cpu/trigger_unit.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 

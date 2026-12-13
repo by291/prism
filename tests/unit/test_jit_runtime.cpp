@@ -17,8 +17,8 @@
 #include <asmjit/x86.h>
 #endif
 
+#include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/runtime/runtime_helpers.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "jit/ir/ir_block.hpp"

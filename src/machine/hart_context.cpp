@@ -63,7 +63,7 @@ void HartContext::ResetToBoot(const HartBootParams& boot, bool is_warm_reboot) {
   // `a2 = fw_dynamic_info`.
   cpu.pc = boot.entry_pc;
   cpu.priv = PrivMode::MACHINE;
-  cpu.mhartid = hart_id;
+  cpu.cpu_id = hart_id;
   cpu.gpr[10] = hart_id;
   cpu.gpr[11] = boot.dtb_addr;
   cpu.gpr[12] = boot.fw_dynamic_info_addr;

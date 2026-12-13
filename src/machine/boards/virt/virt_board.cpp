@@ -15,7 +15,7 @@
 #include <span>
 #include <utility>
 
-#include "core/cpu/csr.hpp"
+#include "core/arch/riscv/csr.hpp"
 #include "host/display/display_backend.hpp"
 #include "host/fs/dax_window.hpp"
 #include "host/io/io_event_loop.hpp"

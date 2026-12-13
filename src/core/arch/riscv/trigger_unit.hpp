@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/cpu/trigger_unit.hpp — Architectural `Sdtrig` Debug Trigger Unit
+// core/arch/riscv/trigger_unit.hpp — Architectural `Sdtrig` Debug Trigger Unit
 // =============================================================================
 //
 // Self-contained implementation of the RISC-V Debug Spec v1.0 (`Sdtrig`)
@@ -21,7 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "core/cpu/isa_config.hpp"
+#include "core/arch/riscv/isa_config.hpp"
 #include "core/types.hpp"
 
 namespace prism {

@@ -19,7 +19,7 @@
 #include <array>
 #include <cstdint>
 
-#include "core/cpu/isa_config.hpp"
+#include "core/arch/riscv/isa_config.hpp"
 #include "jit/frontend/decoded_inst.hpp"
 
 namespace prism {

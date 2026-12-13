@@ -1,8 +1,8 @@
 // =============================================================================
-// core/cpu/trigger_unit.cpp — Architectural `Sdtrig` Debug Trigger Implementation
+// core/arch/riscv/trigger_unit.cpp — Architectural `Sdtrig` Debug Trigger Implementation
 // =============================================================================
 
-#include "core/cpu/trigger_unit.hpp"
+#include "core/arch/riscv/trigger_unit.hpp"
 
 #include <algorithm>
 

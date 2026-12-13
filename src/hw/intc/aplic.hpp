@@ -50,7 +50,7 @@ class Aplic final : public Device {
   static constexpr uint32_t kMaxSources = 128U;  // Supports up to 127 sources (default 96).
   static constexpr uint32_t kDefaultNumSources = 96U;
   static constexpr uint32_t kNumWords = kMaxSources / 32U;
-  static constexpr uint32_t kMaxHarts = prism::kMaxHarts;
+  static constexpr uint32_t kMaxHarts = prism::kMaxCpus;
   static constexpr uint64_t kDefaultImsicMBase = 0x2400'0000ULL;
   static constexpr uint64_t kDefaultImsicSBase = 0x2800'0000ULL;
 

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/runtime/runtime_helpers.hpp — Unified 4-Arg C-ABI Runtime Helpers & Packing
+// core/arch/riscv/runtime_helpers.hpp — Unified 4-Arg C-ABI Runtime Helpers & Packing
 // =============================================================================
 //
 // Defines the shared C-ABI runtime helper table (`RuntimeHelperTable`) and the
@@ -29,6 +29,7 @@
 #include <mutex>
 #include <vector>
 
+#include "core/cpu/jit_helpers.hpp"
 #include "core/cpu/watchpoint.hpp"
 #include "core/types.hpp"
 
@@ -70,10 +71,6 @@ struct RuntimeEnv {
   bool suppress_gdb_watchpoints_once = false;
   WatchpointHit gdb_watch_info{};
 };
-
-// Unified C-ABI signature shared by every runtime helper callable from both
-// `IrInterpreter` (`IrOp::CallHelper`) and compiled ARM64 JIT machine code.
-using HelperFn = uint64_t (*)(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 
 // Sentinel `cause` passed by `ECALL` to `RuntimeHelperTable::trap` so the
 // runtime helper resolves `EnvironmentCallFrom{U,S,M}` (`8 + uint64(cpu->priv)`)
@@ -175,29 +172,6 @@ constexpr bool UnpackFpIsDouble(uint64_t packed) noexcept {
 
 constexpr uint8_t UnpackFpRm(uint64_t packed) noexcept {
   return static_cast<uint8_t>((packed >> 9) & 0x7ULL);
-}
-
-// -----------------------------------------------------------------------------
-// Slow-Path Memory Access Packing (`load_slow` / `store_slow`)
-// -----------------------------------------------------------------------------
-// Layout:
-//   [7:0]   `MemWidth` (`0..6`)
-//   [23:8]  `insns_so_far` (`0..65535`) — retired instructions prior to access
-//
-// `load_slow(cpu, a0 = vaddr, a1 = pack_mem_arg(width, insns), a2 = pc, a3 = 0) -> value`
-// `store_slow(cpu, a0 = vaddr, a1 = val, a2 = pack_mem_arg(width, insns), a3 = pc) -> 0`
-// -----------------------------------------------------------------------------
-
-constexpr uint64_t PackMemArg(MemWidth width, uint16_t insns_so_far = 0) noexcept {
-  return (static_cast<uint64_t>(width) & 0xFFULL) | (static_cast<uint64_t>(insns_so_far) << 8);
-}
-
-constexpr MemWidth UnpackMemWidth(uint64_t packed) noexcept {
-  return static_cast<MemWidth>(packed & 0xFFULL);
-}
-
-constexpr uint16_t UnpackMemInsns(uint64_t packed) noexcept {
-  return static_cast<uint16_t>((packed >> 8) & 0xFFFFULL);
 }
 
 // -----------------------------------------------------------------------------
@@ -378,6 +352,15 @@ struct RuntimeHelperTable {
   HelperFn fp_cmp = nullptr;
   HelperFn fp_cvt = nullptr;
   HelperFn fp_mark_dirty = nullptr;
+
+  // Extracts the arch-neutral 3-helper slow-path table consumed by JIT backends.
+  constexpr JitSlowPathHelpers SlowPathHelpers() const noexcept {
+    return JitSlowPathHelpers{
+        .load_slow = load_slow,
+        .store_slow = store_slow,
+        .cbo_zero = cbo_zero,
+    };
+  }
 };
 
 // Default C-ABI runtime helper functions (implemented in

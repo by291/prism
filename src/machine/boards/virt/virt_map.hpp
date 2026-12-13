@@ -26,7 +26,7 @@ namespace prism::virt_map {
 // Re-export global platform limit and mode enums under `virt_map` for existing
 // `virt`-specific board, loader, and test callers.
 using ::prism::AiaMode;
-using ::prism::kMaxHarts;
+inline constexpr uint32_t kMaxHarts = ::prism::kMaxCpus;
 using ::prism::VirtioTransportMode;
 
 // Main DRAM physical base address (`0x8000_0000`, matching OpenSBI & QEMU `virt`).

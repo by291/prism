@@ -19,12 +19,12 @@
 #include <elfio/elfio.hpp>
 
 #include "common/rv64_asm.hpp"
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
-#include "core/cpu/isa_config.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/mmu/soft_tlb.hpp"
-#include "core/runtime/runtime_helpers.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "hw/misc/uart16550.hpp"
@@ -1842,7 +1842,7 @@ TEST(MachineElfTest, HartContextResetToBootWarmRebootFlushesMmuBankAndNapotState
 
   EXPECT_EQ(hart.cpu.pc, boot_params.entry_pc);
   EXPECT_EQ(hart.cpu.priv, PrivMode::MACHINE);
-  EXPECT_EQ(hart.cpu.mhartid, kHartId);
+  EXPECT_EQ(hart.cpu.cpu_id, kHartId);
   EXPECT_EQ(hart.cpu.gpr[10], kHartId);
   EXPECT_EQ(hart.cpu.gpr[11], boot_params.dtb_addr);
   EXPECT_EQ(hart.cpu.gpr[12], boot_params.fw_dynamic_info_addr);

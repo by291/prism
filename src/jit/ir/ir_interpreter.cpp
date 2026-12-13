@@ -90,7 +90,7 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
             block.pcrel ? (cpu.pc_page_base + (inst.guest_pc & kPageMask)) : inst.guest_pc;
         if (!hooks.guest_load) {
           cpu.trap_pending = true;
-          cpu.pending_trap = TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr);
+          cpu.pending_trap = TrapCause::RawException(hooks.unbound_load_fault_code, vaddr);
           cpu.pc = fault_pc;
           cpu.instret += inst.insns_so_far;
           return;
@@ -116,7 +116,7 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
             block.pcrel ? (cpu.pc_page_base + (inst.guest_pc & kPageMask)) : inst.guest_pc;
         if (!hooks.guest_store) {
           cpu.trap_pending = true;
-          cpu.pending_trap = TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr);
+          cpu.pending_trap = TrapCause::RawException(hooks.unbound_store_fault_code, vaddr);
           cpu.pc = fault_pc;
           cpu.instret += inst.insns_so_far;
           return;
@@ -138,7 +138,7 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
             block.pcrel ? (cpu.pc_page_base + (inst.guest_pc & kPageMask)) : inst.guest_pc;
         if (!hooks.cbo_zero) {
           cpu.trap_pending = true;
-          cpu.pending_trap = TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr);
+          cpu.pending_trap = TrapCause::RawException(hooks.unbound_store_fault_code, vaddr);
           cpu.pc = fault_pc;
           cpu.instret += inst.insns_so_far;
           return;

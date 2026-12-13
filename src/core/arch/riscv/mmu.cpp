@@ -1,8 +1,8 @@
 // =============================================================================
-// core/mmu/mmu.cpp — RISC-V Sv39/Sv48/Sv57 MMU, SoftTLB, & Cross-Page Access Engine
+// core/arch/riscv/mmu.cpp — RISC-V Sv39/Sv48/Sv57 MMU, SoftTLB, & Cross-Page Access Engine
 // =============================================================================
 
-#include "core/mmu/mmu.hpp"
+#include "core/arch/riscv/mmu.hpp"
 
 #include <atomic>
 #include <cstring>

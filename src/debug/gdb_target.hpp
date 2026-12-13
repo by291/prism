@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-#include "core/cpu/isa_config.hpp"
+#include "core/arch/riscv/isa_config.hpp"
 #include "core/cpu/watchpoint.hpp"
 #include "core/types.hpp"
 

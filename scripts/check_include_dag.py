@@ -48,12 +48,12 @@ ALLOWED_EDGES: dict[str, set[str]] = {
 #   root (`""`) -> {}
 #   `cpu`       -> {""}
 #   `mmu`       -> {"", "cpu"}
-#   `runtime`   -> {"", "cpu", "mmu"}
+#   `arch`      -> {"", "cpu", "mmu"}
 CORE_SUB_ALLOWED: dict[str, set[str]] = {
     "": set(),
     "cpu": {""},
     "mmu": {"", "cpu"},
-    "runtime": {"", "cpu", "mmu"},
+    "arch": {"", "cpu", "mmu"},
 }
 
 # Allowed intra-module dependencies inside `src/jit/`:

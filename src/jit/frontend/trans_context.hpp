@@ -22,8 +22,8 @@
 
 #include <cstdint>
 
-#include "core/cpu/trap.hpp"
-#include "core/runtime/runtime_helpers.hpp"
+#include "core/arch/riscv/runtime_helpers.hpp"
+#include "core/arch/riscv/trap.hpp"
 #include "core/types.hpp"
 #include "jit/frontend/decoded_inst.hpp"
 #include "jit/ir/ir_builder.hpp"

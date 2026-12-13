@@ -38,7 +38,7 @@
 #include <string_view>
 #include <vector>
 
-#include "core/cpu/isa_config.hpp"
+#include "core/arch/riscv/isa_config.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"

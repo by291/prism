@@ -11,18 +11,18 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/mmu.hpp"
+#include "core/arch/riscv/pmp_unit.hpp"
+#include "core/arch/riscv/runtime_helpers.hpp"
+#include "core/arch/riscv/tb_spec_flags.hpp"
+#include "core/arch/riscv/trap.hpp"
+#include "core/arch/riscv/trigger_unit.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
-#include "core/cpu/isa_config.hpp"
-#include "core/cpu/pmp_unit.hpp"
-#include "core/cpu/tb_spec_flags.hpp"
-#include "core/cpu/trap.hpp"
-#include "core/cpu/trigger_unit.hpp"
 #include "core/cpu/watchpoint.hpp"
 #include "core/mmu/address_space.hpp"
-#include "core/mmu/mmu.hpp"
 #include "core/mmu/soft_tlb.hpp"
-#include "core/runtime/runtime_helpers.hpp"
 #include "core/types.hpp"
 
 namespace {

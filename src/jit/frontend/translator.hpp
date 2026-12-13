@@ -21,12 +21,12 @@
 #include <cstdint>
 #include <unordered_set>
 
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/mmu.hpp"
+#include "core/arch/riscv/runtime_helpers.hpp"
+#include "core/arch/riscv/tb_spec_flags.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
-#include "core/cpu/isa_config.hpp"
-#include "core/cpu/tb_spec_flags.hpp"
-#include "core/mmu/mmu.hpp"
-#include "core/runtime/runtime_helpers.hpp"
 #include "core/types.hpp"
 #include "jit/ir/ir_block.hpp"
 #include "jit/ir/ir_optimizer.hpp"

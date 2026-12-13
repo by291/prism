@@ -18,7 +18,7 @@
 #include <optional>
 #include <string_view>
 
-#include "core/cpu/aia_interface.hpp"
+#include "core/arch/riscv/aia_interface.hpp"
 #include "core/types.hpp"
 
 namespace prism {

@@ -43,8 +43,14 @@ struct IrRuntimeHooks {
   std::function<bool(CpuState& cpu, Addr vaddr, uint16_t insns, Addr pc)> cbo_zero;
 
   // Invokes a C-ABI helper `(CpuState*, a0, a1, a2, a3) -> uint64_t`.
-  // When left unset, `run_ir_block` invokes `fn` directly via `IrHelperFn`.
+  // When left unset, `RunIrBlock` invokes `fn` directly via `IrHelperFn`.
   std::function<uint64_t(void* fn, CpuState& cpu, const uint64_t args[4])> invoke_helper;
+
+  // Fallback architectural exception codes raised only when a unit test leaves
+  // `guest_load` / `guest_store` / `cbo_zero` unbound (defaults match RV64
+  // Load/Store Access Fault codes `5` and `7`).
+  uint64_t unbound_load_fault_code = 5ULL;
+  uint64_t unbound_store_fault_code = 7ULL;
 };
 
 // Executes `block` once against `cpu`, stopping cleanly on any synchronous trap

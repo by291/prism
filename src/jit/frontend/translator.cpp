@@ -10,7 +10,7 @@
 #include <limits>
 #include <string>
 
-#include "core/cpu/trap.hpp"
+#include "core/arch/riscv/trap.hpp"
 #include "jit/frontend/decode_table.hpp"
 #include "jit/frontend/decoded_inst.hpp"
 #include "jit/frontend/trans_context.hpp"

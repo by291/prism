@@ -11,7 +11,7 @@
 #include <optional>
 #include <utility>
 
-#include "core/cpu/csr.hpp"
+#include "core/arch/riscv/csr.hpp"
 #include "host/net/net_backend.hpp"
 #include "machine/boards/sifive_u/sifive_u_fdt.hpp"
 #include "machine/boot/boot_loader.hpp"

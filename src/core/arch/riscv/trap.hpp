@@ -1,27 +1,25 @@
 #pragma once
 
 // =============================================================================
-// core/cpu/trap.hpp — RISC-V Trap Causes & Privilege Transition Declarations
+// core/arch/riscv/trap.hpp — RISC-V Trap Causes & Privilege Transition Declarations
 // =============================================================================
 //
-// Defines RISC-V exception/interrupt cause encodings (`TrapCause`, embedded as
-// a standard-layout POD inside `CpuState`) and declares the architectural trap
-// entry/return and interrupt arbitration routines (`take_trap`, `exec_mret`,
-// `exec_sret`, `check_pending_interrupt`).
+// Defines RISC-V exception/interrupt cause encodings (`ExceptionCode`,
+// `InterruptCode`) and declares the architectural trap entry/return and
+// interrupt arbitration routines (`TakeTrap`, `ExecMret`, `ExecSret`,
+// `CheckPendingInterrupt`).
 //
-// HEADER HYGIENE:
-// - `cpu_state.hpp` includes `trap.hpp`, so `trap.hpp` forward-declares
-//   `CpuState` and `CsrBank` rather than including `cpu_state.hpp` or
-//   `csr.hpp`.
+// The arch-neutral POD `TrapCause` itself lives in `core/cpu/cpu_state.hpp` so
+// `CpuState` stays completely decoupled from RISC-V trap definitions.
 // =============================================================================
 
 #include <cstdint>
 #include <optional>
-#include <type_traits>
+
+#include "core/cpu/cpu_state.hpp"
 
 namespace prism {
 
-struct CpuState;
 class CsrBank;
 
 // Synchronous exception cause codes matching RISC-V Privileged Spec Table 3.6
@@ -53,35 +51,6 @@ enum class InterruptCode : uint64_t {
   SUPERVISOR_EXTERNAL = 9,
   MACHINE_EXTERNAL = 11,
 };
-
-// Architectural trap payload passed between MMU/helpers, JIT exit stubs, and
-// privilege transition handlers (`take_trap`).
-//
-// Kept strictly standard-layout and trivially copyable because `TrapCause` is
-// embedded directly inside `CpuState` for offset-based ARM64 JIT inspection.
-struct TrapCause {
-  bool is_interrupt = false;  // True for asynchronous interrupt (mcause[63] = 1)
-  uint64_t code = 0;          // Architectural exception or interrupt code
-  uint64_t tval = 0;          // Faulting address, raw instruction, or 0
-
-  static constexpr TrapCause Exception(ExceptionCode exc, uint64_t trap_val = 0) noexcept {
-    return TrapCause{false, static_cast<uint64_t>(exc), trap_val};
-  }
-
-  static constexpr TrapCause Interrupt(InterruptCode irq) noexcept {
-    return TrapCause{true, static_cast<uint64_t>(irq), 0};
-  }
-
-  // Encodes the RV64 `mcause` / `scause` register value: bit 63 indicates an
-  // interrupt, and bits [62:0] carry the exception or interrupt code.
-  constexpr uint64_t EncodedCause() const noexcept {
-    return (is_interrupt ? (uint64_t{1} << 63) : 0ULL) | code;
-  }
-};
-
-static_assert(std::is_standard_layout_v<TrapCause>,
-              "TrapCause must remain standard-layout for embedding in CpuState");
-static_assert(std::is_trivially_copyable_v<TrapCause>, "TrapCause must remain trivially copyable");
 
 // Delivers a synchronous exception or asynchronous interrupt to M-mode or S-mode
 // (honoring `medeleg`/`mideleg`, updating `mepc`/`sepc`, `mcause`/`scause`,

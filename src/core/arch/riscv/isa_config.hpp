@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/cpu/isa_config.hpp — Modular RISC-V ISA Extension Configuration & `misa`
+// core/arch/riscv/isa_config.hpp — Modular RISC-V ISA Extension Configuration & `misa`
 // =============================================================================
 //
 // Models enabled RISC-V ISA extensions explicitly as a bitmask (`IsaExt`) so

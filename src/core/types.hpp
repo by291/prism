@@ -1,44 +1,82 @@
 #pragma once
 
 // =============================================================================
-// core/types.hpp — Fundamental Guest Address, Register, and Privilege Types
+// core/types.hpp — Fundamental Guest Architecture, Address, and Privilege Types
 // =============================================================================
 //
-// Shared architectural primitives used across the frontend, IR, MMU, runtime
-// helpers, JIT backend, and device models:
-//   - `Addr` / `RegIdx`: 64-bit guest addresses and 5-bit GPR indices (x0..x31).
-//   - Page geometry constants (`kPageShift`, `kPageSize`, `kPageMask`) matching
-//     RISC-V Sv39 4 KiB base pages.
-//   - `PrivMode`: architectural 2-bit privilege level encodings (`U=0`, `S=1`,
-//     `M=3`) matching `mstatus.MPP` and `sstatus.SPP`.
+// Shared architectural primitives used across the core, JIT, debug, hardware,
+// and machine layers:
+//   - `GuestArch` / `HostArch`: target guest and native host ISA identifiers.
+//   - `Addr` / `RegIdx`: 64-bit guest addresses and 5-bit GPR indices (0..31).
+//   - `kMaxCpus`: upper bound on simultaneous SMP CPUs across all boards.
+//   - Page geometry constants (`kPageShift`, `kPageSize`, `kPageMask`,
+//     `kStraddlePageOffset`) for 4 KiB base pages.
+//   - `PrivMode` & `AiaMode`: compact architectural enums kept in Layer 0 so
+//     board/device configs remain free of `core/arch/*` dependencies.
 //   - `MemWidth`, `MemWidthName`, `MemWidthBytes`, `Sext32`, and
 //     `NormalizeLoadValue`: shared guest memory access width and sign-extension
-//     contracts kept in Layer 0 (`core`) so `runtime` never depends on `ir`.
+//     contracts kept in Layer 0 (`core`) so runtime helpers never depend on IR.
 // =============================================================================
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace prism {
 
-// Guest virtual or physical address (RV64 uses 64-bit effective addresses).
+// Guest ISA architecture emulated by a `Machine` instance (`--arch`).
+enum class GuestArch : uint8_t {
+  RISCV64 = 0,
+  AARCH64 = 1,
+};
+
+// Returns the canonical lowercase CLI name for `arch`.
+constexpr std::string_view GuestArchName(GuestArch arch) noexcept {
+  switch (arch) {
+    case GuestArch::RISCV64:
+      return "riscv64";
+    case GuestArch::AARCH64:
+      return "aarch64";
+  }
+
+  return "unknown";
+}
+
+// Parses a canonical `--arch` CLI value (`"riscv64"` or `"aarch64"`).
+constexpr std::optional<GuestArch> ParseGuestArch(std::string_view name) noexcept {
+  if (name == "riscv64") {
+    return GuestArch::RISCV64;
+  }
+  if (name == "aarch64") {
+    return GuestArch::AARCH64;
+  }
+
+  return std::nullopt;
+}
+
+// Guest virtual or physical address (64-bit effective addresses on RV64/AArch64).
 using Addr = uint64_t;
 
-// Architectural RISC-V general-purpose register index (x0..x31).
+// Architectural general-purpose register index (`0..31`).
 using RegIdx = uint8_t;
 
-inline constexpr std::size_t kNumGprs = 32;  // Integer registers x0..x31 (`x0` hardwired 0)
-inline constexpr std::size_t kNumFprs = 32;  // Floating-point registers f0..f31 (all R/W)
+inline constexpr std::size_t kNumGprs = 32;  // Integer registers (`x0..x31` / `X0..X30,SP`)
+inline constexpr std::size_t kNumFprs =
+    32;  // Floating-point / SIMD low lanes (`f0..f31` / `V0..V31`)
 
-// Maximum supported simultaneous SMP harts across all boards (bounded by
-// `AddressSpace::kMaxHartBits = 31` per-hart code-page tracking bits).
-inline constexpr uint32_t kMaxHarts = 8U;
+// Maximum supported simultaneous SMP CPUs across all boards (bounded by
+// `AddressSpace::kMaxHartBits = 31` per-CPU code-page tracking bits).
+inline constexpr uint32_t kMaxCpus = 8U;
 
-// Standard RISC-V Sv39 / Sv48 base page geometry (4 KiB pages).
+// Standard 4 KiB base page geometry (shared by RV64 Sv39/48/57 and AArch64 4K).
 inline constexpr uint64_t kPageShift = 12;
 inline constexpr uint64_t kPageSize = 1ULL << kPageShift;
 inline constexpr uint64_t kPageMask = kPageSize - 1ULL;
+
+// Byte offset within a 4 KiB page where a 32-bit instruction in a 2-byte-aligned
+// ISA (such as RV64C) straddles into the next page.
+inline constexpr uint64_t kStraddlePageOffset = kPageSize - 2ULL;
 
 // RISC-V privilege levels (Privileged Architecture Spec §1.2).
 // Values match the 2-bit architectural encoding stored in `mstatus.MPP` and
@@ -47,6 +85,16 @@ enum class PrivMode : uint8_t {
   USER = 0,
   SUPERVISOR = 1,
   MACHINE = 3,
+};
+
+// RISC-V Advanced Interrupt Architecture (AIA) platform interrupt controller
+// mode (`--aia none|aplic|aplic-imsic`). Kept in Layer 0 `core/types.hpp` so
+// platform configs and interrupt controller abstractions do not depend on
+// `core/arch/riscv/*`.
+enum class AiaMode : uint8_t {
+  NONE = 0,         // Traditional SiFive PLIC.
+  APLIC = 1,        // Dual-domain M/S APLIC in Direct Delivery mode.
+  APLIC_IMSIC = 2,  // Dual-domain M/S APLIC (MSI mode) + per-hart M/S IMSIC + MSI-X.
 };
 
 // Native host ISA targeted by a `JitBackend`, `JitTrampoline`, or `Disassembler`.

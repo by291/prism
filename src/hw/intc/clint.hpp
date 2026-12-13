@@ -45,7 +45,7 @@ class Clint final : public Device {
  public:
   static constexpr uint64_t kBaseAddr = 0x0200'0000ULL;
   static constexpr uint64_t kSize = 0x10000ULL;
-  static constexpr uint32_t kMaxHarts = prism::kMaxHarts;
+  static constexpr uint32_t kMaxHarts = prism::kMaxCpus;
   static constexpr uint64_t kDefaultTimebaseHz = 10'000'000ULL;
 
   static constexpr uint64_t kMsipOffset = 0x0000ULL;

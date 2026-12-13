@@ -1,5 +1,5 @@
 // =============================================================================
-// core/runtime/runtime_helpers.cpp — Unified 4-Arg C-ABI Runtime Helper Implementations
+// core/arch/riscv/runtime_helpers.cpp — Unified 4-Arg C-ABI Runtime Helper Implementations
 // =============================================================================
 //
 // Implements the core integer, CSR, atomic, and privileged `extern "C"` runtime
@@ -19,7 +19,7 @@
 //     `cpu->exec_budget` on privilege/context/synchronization exits.
 // =============================================================================
 
-#include "core/runtime/runtime_helpers.hpp"
+#include "core/arch/riscv/runtime_helpers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -27,11 +27,11 @@
 #include <cstdint>
 #include <mutex>
 
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/mmu.hpp"
+#include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
-#include "core/cpu/trap.hpp"
 #include "core/mmu/address_space.hpp"
-#include "core/mmu/mmu.hpp"
 #include "core/mmu/soft_tlb.hpp"
 #include "core/stats.hpp"
 #include "core/types.hpp"

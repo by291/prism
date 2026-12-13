@@ -21,7 +21,7 @@
 #include <cstdint>
 #include <string_view>
 
-#include "core/cpu/isa_config.hpp"
+#include "core/arch/riscv/isa_config.hpp"
 #include "core/types.hpp"
 #include "jit/frontend/rv64_opcodes_gen.hpp"
 

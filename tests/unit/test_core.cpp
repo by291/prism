@@ -9,10 +9,10 @@
 #include <vector>
 
 #include "common/wait_helpers.hpp"
+#include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/tb_spec_flags.hpp"
+#include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/isa_config.hpp"
-#include "core/cpu/tb_spec_flags.hpp"
-#include "core/cpu/trap.hpp"
 #include "core/stats.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
@@ -224,7 +224,7 @@ TEST(CpuStateTest, StandardLayoutForJitOffsets) {
   // scaled immediate range so single-instruction [x19, #offset] loads/stores work.
   EXPECT_EQ(offsetof(prism::CpuState, exec_budget) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, instret) % 8, 0U);
-  EXPECT_EQ(offsetof(prism::CpuState, mhartid) % 8, 0U);
+  EXPECT_EQ(offsetof(prism::CpuState, cpu_id) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, reservation_paddr) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, pending_trap) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, tlb_ptr) % 8, 0U);
@@ -237,6 +237,10 @@ TEST(CpuStateTest, StandardLayoutForJitOffsets) {
   EXPECT_EQ(offsetof(prism::CpuState, indirect_cache_hits) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, fpr) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, fcsr) % 4, 0U);
+  EXPECT_EQ(offsetof(prism::CpuState, vreg_hi) % 8, 0U);
+  EXPECT_EQ(offsetof(prism::CpuState, pstate) % 8, 0U);
+  EXPECT_EQ(offsetof(prism::CpuState, fpcr) % 4, 0U);
+  EXPECT_EQ(offsetof(prism::CpuState, fpsr) % 4, 0U);
   EXPECT_LT(sizeof(prism::CpuState), 4096U);
 
   prism::CpuState cpu{};
@@ -461,6 +465,17 @@ TEST(WaitHelpersTest, WaitUntilAndAtomicLoadU16AcquireHandleNullAndUnaligned) {
   alignas(4) std::array<uint8_t, 4> buf{0x34U, 0x12U, 0x78U, 0x56U};
   EXPECT_EQ(prism::test::AtomicLoadU16Acquire(buf.data()), 0x1234U);
   EXPECT_EQ(prism::test::AtomicLoadU16Acquire(buf.data() + 1U), 0x7812U);
+}
+
+TEST(GuestArchTest, NameAndParseRoundTrip) {
+  EXPECT_EQ(prism::GuestArchName(prism::GuestArch::RISCV64), "riscv64");
+  EXPECT_EQ(prism::GuestArchName(prism::GuestArch::AARCH64), "aarch64");
+
+  EXPECT_EQ(prism::ParseGuestArch("riscv64"), prism::GuestArch::RISCV64);
+  EXPECT_EQ(prism::ParseGuestArch("aarch64"), prism::GuestArch::AARCH64);
+  EXPECT_EQ(prism::ParseGuestArch("arm64"), std::nullopt);
+  EXPECT_EQ(prism::ParseGuestArch("x86_64"), std::nullopt);
+  EXPECT_EQ(prism::ParseGuestArch(""), std::nullopt);
 }
 
 }  // namespace

@@ -16,8 +16,8 @@
 
 #include <spdlog/logger.h>
 
-#include "core/cpu/csr.hpp"
-#include "core/cpu/isa_config.hpp"
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/isa_config.hpp"
 #include "core/mmu/address_space.hpp"
 #include "hw/intc/clint.hpp"
 #include "hw/intc/irq_controller.hpp"

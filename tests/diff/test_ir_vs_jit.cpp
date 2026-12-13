@@ -27,12 +27,12 @@
 #include <vector>
 
 #include "common/rv64_asm.hpp"
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/runtime_helpers.hpp"
+#include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
-#include "core/cpu/isa_config.hpp"
-#include "core/cpu/trap.hpp"
 #include "core/mmio_device.hpp"
-#include "core/runtime/runtime_helpers.hpp"
 #include "core/stats.hpp"
 #include "core/types.hpp"
 #include "debug/disassembler.hpp"
@@ -49,8 +49,8 @@
 #elif defined(PRISM_HOST_X86_64)
 #include "jit/backend/x86_64/x86_64_backend.hpp"
 #endif
+#include "core/arch/riscv/mmu.hpp"
 #include "core/mmu/address_space.hpp"
-#include "core/mmu/mmu.hpp"
 #include "core/mmu/soft_tlb.hpp"
 #include "jit/backend/jit_backend.hpp"
 #include "jit/backend/jit_target.hpp"

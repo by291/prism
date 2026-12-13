@@ -1,14 +1,14 @@
 // =============================================================================
-// core/cpu/trap.cpp — RISC-V Trap Delivery, Return & Interrupt Arbitration
+// core/arch/riscv/trap.cpp — RISC-V Trap Delivery, Return & Interrupt Arbitration
 // =============================================================================
 
-#include "core/cpu/trap.hpp"
+#include "core/arch/riscv/trap.hpp"
 
 #include <array>
 
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/isa_config.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
-#include "core/cpu/isa_config.hpp"
 #include "core/types.hpp"
 
 namespace prism {

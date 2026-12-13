@@ -25,13 +25,13 @@
 #include <mutex>
 #include <vector>
 
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/mmu.hpp"
+#include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
-#include "core/cpu/isa_config.hpp"
 #include "core/mmu/address_space.hpp"
-#include "core/mmu/mmu.hpp"
 #include "core/mmu/soft_tlb.hpp"
-#include "core/runtime/runtime_helpers.hpp"
 #include "core/stats.hpp"
 #include "core/types.hpp"
 #include "jit/frontend/translator.hpp"

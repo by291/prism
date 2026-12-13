@@ -258,8 +258,8 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_hart, GdbStopReaso
   // during this session. Keying watchpoint stops on the exact stopped `pc`
   // ensures editing `$pc` via `P20=...` / `set $pc = ...` never leaks
   // watchpoint or IRQ suppression onto the newly selected instruction.
-  std::array<bool, kMaxHarts> reported_bp_harts{};
-  std::array<std::optional<Addr>, kMaxHarts> reported_watch_pc{};
+  std::array<bool, kMaxCpus> reported_bp_harts{};
+  std::array<std::optional<Addr>, kMaxCpus> reported_watch_pc{};
   if (initial_reason == GdbStopReason::SW_BREAK || initial_reason == GdbStopReason::HW_BREAK) {
     reported_bp_harts[cur_hart] = true;
   }

@@ -26,12 +26,12 @@
 #include <vector>
 
 #include "common/wait_helpers.hpp"
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/mmu.hpp"
+#include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
-#include "core/cpu/isa_config.hpp"
-#include "core/mmu/mmu.hpp"
 #include "core/mmu/soft_tlb.hpp"
-#include "core/runtime/runtime_helpers.hpp"
 #include "host/audio/audio_backend.hpp"
 #include "host/display/display_backend.hpp"
 #include "host/fs/fuse_protocol.hpp"

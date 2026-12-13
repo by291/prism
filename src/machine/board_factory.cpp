@@ -29,10 +29,10 @@ uint32_t DefaultHartCountForBoard(BoardKind kind) noexcept {
 Status ValidateBoardConfig(const MachineConfig& cfg) {
   switch (cfg.platform.board_kind) {
     case BoardKind::VIRT: {
-      if (cfg.platform.num_harts == 0U || cfg.platform.num_harts > kMaxHarts) {
+      if (cfg.platform.num_harts == 0U || cfg.platform.num_harts > kMaxCpus) {
         return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
                               "MachineConfig::platform.num_harts must be in range 1..{} (got {})",
-                              kMaxHarts, cfg.platform.num_harts);
+                              kMaxCpus, cfg.platform.num_harts);
       }
       return Status::Ok();
     }

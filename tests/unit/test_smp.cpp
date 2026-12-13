@@ -17,8 +17,8 @@
 #include <elfio/elfio.hpp>
 
 #include "common/rv64_asm.hpp"
+#include "core/arch/riscv/csr.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"

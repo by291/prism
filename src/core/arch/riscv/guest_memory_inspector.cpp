@@ -1,8 +1,8 @@
 // =============================================================================
-// core/mmu/guest_memory_inspector.cpp — Side-Effect-Free Debugger Memory Inspector
+// core/arch/riscv/guest_memory_inspector.cpp — Side-Effect-Free Debugger Memory Inspector
 // =============================================================================
 
-#include "core/mmu/guest_memory_inspector.hpp"
+#include "core/arch/riscv/guest_memory_inspector.hpp"
 
 #include <algorithm>
 #include <cstddef>

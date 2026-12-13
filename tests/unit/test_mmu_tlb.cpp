@@ -12,15 +12,15 @@
 #include <type_traits>
 #include <vector>
 
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/guest_memory_inspector.hpp"
+#include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/mmu.hpp"
+#include "core/arch/riscv/page_table_walker.hpp"
+#include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
-#include "core/cpu/isa_config.hpp"
-#include "core/cpu/trap.hpp"
 #include "core/mmio_device.hpp"
 #include "core/mmu/address_space.hpp"
-#include "core/mmu/guest_memory_inspector.hpp"
-#include "core/mmu/mmu.hpp"
-#include "core/mmu/page_table_walker.hpp"
 #include "core/mmu/soft_tlb.hpp"
 #include "core/types.hpp"
 #include "hw/intc/plic.hpp"

@@ -8,26 +8,23 @@
 # =============================================================================
 
 add_library(prism_core STATIC
-  # Base contracts and OS entropy utilities.
+  # Arch-neutral core contracts, OS entropy, physical bus, and SoftTLB.
   host_entropy.cpp
-
-  # RV64 architectural CPU state, CSRs, ISA configuration, PMP, traps, triggers.
-  cpu/csr.cpp
-  cpu/isa_config.cpp
-  cpu/pmp_unit.cpp
-  cpu/trap.cpp
-  cpu/trigger_unit.cpp
-
-  # Physical address space, Sv39/Sv48/Sv57 page-table walker, and SoftTLB.
   mmu/address_space.cpp
-  mmu/guest_memory_inspector.cpp
-  mmu/mmu.cpp
-  mmu/page_table_walker.cpp
   mmu/soft_tlb.cpp
 
-  # C-ABI slow-path runtime helpers and SoftFloat-3 RV64FD arithmetic.
-  runtime/fp_helpers.cpp
-  runtime/runtime_helpers.cpp
+  # RISC-V architectural CPU state, CSRs, ISA config, PMP, traps, triggers,
+  # Sv39/48/57 MMU, and C-ABI slow-path/SoftFloat runtime helpers.
+  arch/riscv/csr.cpp
+  arch/riscv/fp_helpers.cpp
+  arch/riscv/guest_memory_inspector.cpp
+  arch/riscv/isa_config.cpp
+  arch/riscv/mmu.cpp
+  arch/riscv/page_table_walker.cpp
+  arch/riscv/pmp_unit.cpp
+  arch/riscv/runtime_helpers.cpp
+  arch/riscv/trap.cpp
+  arch/riscv/trigger_unit.cpp
 )
 
 target_include_directories(prism_core PUBLIC

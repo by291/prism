@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/cpu/aia_interface.hpp — Layer 0 Abstract IMSIC CSR Target Contract
+// core/arch/riscv/aia_interface.hpp — Layer 0 Abstract IMSIC CSR Target Contract
 // =============================================================================
 //
 // Decouples Layer 0 `CsrBank` (`Smaia` / `Ssaia` indirect CSRs `miselect`/
@@ -27,17 +27,9 @@
 
 #include <cstdint>
 
-namespace prism {
+#include "core/types.hpp"
 
-// RISC-V Advanced Interrupt Architecture (AIA) platform interrupt controller
-// mode (`--aia none|aplic|aplic-imsic`). Kept in `core` alongside
-// `ImsicCsrTarget` because it is a pure RISC-V architectural mode shared across
-// interrupt controllers, boards, FDT generation, and CLI configuration.
-enum class AiaMode : uint8_t {
-  NONE = 0,         // Traditional SiFive PLIC.
-  APLIC = 1,        // Dual-domain M/S APLIC in Direct Delivery mode.
-  APLIC_IMSIC = 2,  // Dual-domain M/S APLIC (MSI mode) + per-hart M/S IMSIC + MSI-X.
-};
+namespace prism {
 
 // Per-hart IMSIC CSR bridge consumed by `CsrBank` and implemented by `Imsic`.
 class ImsicCsrTarget {

@@ -36,7 +36,7 @@
 #include <functional>
 #include <mutex>
 
-#include "core/cpu/aia_interface.hpp"
+#include "core/arch/riscv/aia_interface.hpp"
 #include "core/mmio_device.hpp"
 #include "core/types.hpp"
 
@@ -49,7 +49,7 @@ class Imsic final {
   static constexpr uint64_t kSBaseAddr = 0x2800'0000ULL;
   static constexpr uint64_t kHartStride = 0x1000ULL;
   static constexpr uint32_t kNumIds = 255U;
-  static constexpr uint32_t kMaxHarts = prism::kMaxHarts;
+  static constexpr uint32_t kMaxHarts = prism::kMaxCpus;
   static constexpr uint32_t kNumWords = 4U;  // 4 * 64 = 256 bits (`0..255`).
 
   static constexpr uint64_t kRegSetEipNumLe = 0x00ULL;

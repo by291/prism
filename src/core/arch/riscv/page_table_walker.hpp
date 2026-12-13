@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/mmu/page_table_walker.hpp — RISC-V Sv39/Sv48/Sv57 Page-Table Walker
+// core/arch/riscv/page_table_walker.hpp — RISC-V Sv39/Sv48/Sv57 Page-Table Walker
 // =============================================================================
 //
 // Encapsulates RISC-V Sv39 (3-level), Sv48 (4-level), and Sv57 (5-level)
@@ -40,9 +40,9 @@
 #include <functional>
 #include <optional>
 
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
-#include "core/cpu/trap.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/types.hpp"
 

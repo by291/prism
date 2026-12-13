@@ -20,8 +20,8 @@
 #include <spdlog/logger.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
-#include "core/cpu/csr.hpp"
-#include "core/cpu/trap.hpp"
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/trap.hpp"
 #include "core/mmu/address_space.hpp"
 #include "debug/gdb_target.hpp"
 #include "host/audio/audio_config.hpp"

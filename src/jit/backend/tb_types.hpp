@@ -24,7 +24,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "core/cpu/tb_spec_flags.hpp"
+#include "core/arch/riscv/tb_spec_flags.hpp"
 #include "core/types.hpp"
 #include "jit/backend/jit_backend.hpp"
 

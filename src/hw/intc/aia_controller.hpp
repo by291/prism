@@ -17,7 +17,7 @@
 #include <functional>
 #include <memory>
 
-#include "core/cpu/aia_interface.hpp"
+#include "core/arch/riscv/aia_interface.hpp"
 #include "core/status.hpp"
 #include "hw/intc/aplic.hpp"
 #include "hw/intc/imsic.hpp"

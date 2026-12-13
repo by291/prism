@@ -1,8 +1,8 @@
 // =============================================================================
-// core/cpu/isa_config.cpp — RV64 ISA String Parser, `misa`, & Devicetree Formatting
+// core/arch/riscv/isa_config.cpp — RV64 ISA String Parser, `misa`, & Devicetree Formatting
 // =============================================================================
 
-#include "core/cpu/isa_config.hpp"
+#include "core/arch/riscv/isa_config.hpp"
 
 #include <array>
 #include <cctype>

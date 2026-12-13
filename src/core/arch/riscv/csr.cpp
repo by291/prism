@@ -1,8 +1,8 @@
 // =============================================================================
-// core/cpu/csr.cpp — Static RISC-V CSR Table & Architectural CSR Bank Implementation
+// core/arch/riscv/csr.cpp — Static RISC-V CSR Table & Architectural CSR Bank Implementation
 // =============================================================================
 
-#include "core/cpu/csr.hpp"
+#include "core/arch/riscv/csr.hpp"
 
 #include <array>
 #include <cassert>
@@ -601,7 +601,7 @@ struct CsrStaticTable {
   // ---------------------------------------------------------------------------
 
   static uint64_t ReadMhartid(const CsrBank&, const CpuState& cpu, uint16_t) noexcept {
-    return cpu.mhartid;
+    return cpu.cpu_id;
   }
 
   static uint64_t ReadMstatus(const CsrBank& bank, const CpuState&, uint16_t) noexcept {

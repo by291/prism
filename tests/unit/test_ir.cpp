@@ -6,8 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/trap.hpp"
 #include "core/types.hpp"
 #include "jit/ir/ir_block.hpp"
 #include "jit/ir/ir_builder.hpp"

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/mmu/mmu.hpp — RISC-V Sv39/Sv48/Sv57 Virtual Memory MMU & Cross-Page Engine
+// core/arch/riscv/mmu.hpp — RISC-V Sv39/Sv48/Sv57 Virtual Memory MMU & Cross-Page Engine
 // =============================================================================
 //
 // Coordinates SoftTLB-accelerated `Load`/`Store`/`Fetch`/`CboZero`, precise
@@ -36,13 +36,13 @@
 #include <optional>
 #include <vector>
 
+#include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/guest_memory_inspector.hpp"
+#include "core/arch/riscv/page_table_walker.hpp"
+#include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
-#include "core/cpu/csr.hpp"
-#include "core/cpu/trap.hpp"
 #include "core/cpu/watchpoint.hpp"
 #include "core/mmu/address_space.hpp"
-#include "core/mmu/guest_memory_inspector.hpp"
-#include "core/mmu/page_table_walker.hpp"
 #include "core/mmu/soft_tlb.hpp"
 #include "core/types.hpp"
 

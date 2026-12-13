@@ -58,7 +58,7 @@ class Plic final : public Device, public PlatformIrqController {
   static constexpr uint32_t kMaxIrqs = 1024U;
   static constexpr uint32_t kDefaultNumSources = 95U;
   static constexpr uint32_t kNumWords = kMaxIrqs / 32U;
-  static constexpr uint32_t kMaxHarts = prism::kMaxHarts;
+  static constexpr uint32_t kMaxHarts = prism::kMaxCpus;
   static constexpr uint32_t kMaxContexts = kMaxHarts * 2U;
   static constexpr uint32_t kNoContext = ~uint32_t{0};
 

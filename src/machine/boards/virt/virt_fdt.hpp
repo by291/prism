@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-#include "core/cpu/isa_config.hpp"
+#include "core/arch/riscv/isa_config.hpp"
 #include "core/status.hpp"
 #include "machine/boards/virt/virt_map.hpp"
 #include "machine/platform_config.hpp"
