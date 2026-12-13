@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Parses and validates the `--audio <spec>` host audio backend selector used by
-// `prism-rv`, `MachineConfig`, and `HostAudioBackend`:
+// `prism`, `MachineConfig`, and `HostAudioBackend`:
 //   - `none`       — No VirtIO-snd device mounted (headless default).
 //   - `auto`       — Native macOS CoreAudio (`AudioToolbox`) on Apple hosts
 //                    (gracefully falling back to paced `null` on headless hosts

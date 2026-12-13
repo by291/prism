@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Lightweight runtime counters exposed via `--stats` and used to benchmark
-// `prism-rv` against `qemu-system-riscv64` and validate SoftTLB hit rate and
+// `prism` against `qemu-system-riscv64` and validate SoftTLB hit rate and
 // direct/indirect block-chaining effectiveness.
 // =============================================================================
 

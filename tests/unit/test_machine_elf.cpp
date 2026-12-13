@@ -105,7 +105,7 @@ struct TempElfFile {
   std::filesystem::path path;
 
   explicit TempElfFile(const std::string& name) {
-    path = std::filesystem::temp_directory_path() / ("prism_rv_test_" + name + ".elf");
+    path = std::filesystem::temp_directory_path() / ("prism_test_" + name + ".elf");
     std::filesystem::remove(path);
   }
 

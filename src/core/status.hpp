@@ -4,7 +4,7 @@
 // core/status.hpp — Exception-Free Error Propagation (`Status` & `Result<T>`)
 // =============================================================================
 //
-// Defines `ErrorCode`, `Status`, and `Result<T>` used across `prism-rv` in place
+// Defines `ErrorCode`, `Status`, and `Result<T>` used across `prism` in place
 // of C++ exception handling. Programmer misuse such as calling `.Value()` on an
 // error `Result<T>` aborts deterministically rather than raising an exception.
 // =============================================================================

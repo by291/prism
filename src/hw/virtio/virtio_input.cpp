@@ -87,8 +87,8 @@ void VirtioInputBackend::RefreshConfigPayload() {
 
   switch (select_) {
     case kCfgIdName:
-      set_string(kind_ == VirtioInputKind::KEYBOARD ? "prism-rv VirtIO Keyboard"
-                                                    : "prism-rv VirtIO Tablet");
+      set_string(kind_ == VirtioInputKind::KEYBOARD ? "prism VirtIO Keyboard"
+                                                    : "prism VirtIO Tablet");
       return;
 
     case kCfgIdSerial:

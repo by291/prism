@@ -510,7 +510,7 @@ class TestTcpClient {
     std::string name(name_len, '\0');
     if (name_len > 0U && !RecvExact(name.data(), name_len))
       return fail("recv_name");
-    if (name != "prism-rv")
+    if (name != "prism")
       return fail("bad_name");
     return true;
   }
@@ -900,7 +900,7 @@ TEST(VncServerTest, DesKnownAnswerVectorsAndVncAuthHandshake) {
     const uint32_t name_len = ReadBe32(init.data() + 20U);
     std::string name(name_len, '\0');
     ASSERT_TRUE(ok_client.RecvExact(name.data(), name.size()));
-    EXPECT_EQ(name, "prism-rv");
+    EXPECT_EQ(name, "prism");
   }
 
   vnc->DetachFromEventLoop();

@@ -14,7 +14,7 @@
 //
 // Providing `sifive_test` allows freestanding RISC-V kernels, benchmarks, and
 // Linux `poweroff`/`reboot` (via OpenSBI SRST) to exit or warm-reboot cleanly
-// under both `prism-rv` and `qemu-system-riscv64 -machine virt` with zero
+// under both `prism` and `qemu-system-riscv64 -machine virt` with zero
 // special flags.
 // =============================================================================
 

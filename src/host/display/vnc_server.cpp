@@ -27,7 +27,7 @@ namespace prism {
 namespace {
 
 constexpr std::string_view kRfbServerVersion = "RFB 003.008\n";
-constexpr std::string_view kServerName = "prism-rv";
+constexpr std::string_view kServerName = "prism";
 constexpr int32_t kEncodingRaw = 0;
 constexpr int32_t kEncodingHextile = 5;
 constexpr int32_t kEncodingDesktopSize = -223;

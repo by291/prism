@@ -548,7 +548,7 @@ TEST(DevicesTest, VirtioBlkMmioV2HandshakeSectorRoundTripAndCodePageHook) {
 
 TEST(DevicesTest, VirtioBlkFileBackedImagePersistence) {
   namespace fs = std::filesystem;
-  const fs::path temp_path = fs::temp_directory_path() / "prism_rv_test_virtio_blk_disk.img";
+  const fs::path temp_path = fs::temp_directory_path() / "prism_test_virtio_blk_disk.img";
   std::error_code ec;
   fs::remove(temp_path, ec);
 
@@ -2150,7 +2150,7 @@ TEST(VirtioBlkAsyncTest, ConcurrentReadWriteFlushBarrierSmcAndPersistence) {
 
   // Prepare a 32-sector (16 KiB) backing disk image file on disk.
   const auto tmp_path =
-      std::filesystem::temp_directory_path() / "prism_rv_async_blk_concurrent_test.img";
+      std::filesystem::temp_directory_path() / "prism_async_blk_concurrent_test.img";
   {
     std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
     std::vector<uint8_t> zeros(32U * 512U, 0U);

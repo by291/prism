@@ -15,7 +15,7 @@
 //
 // ARCHITECTURAL & ISOLATION INVARIANTS:
 // 1. `<berkeley-softfloat-riscv/softfloat.h>` is strictly confined to this
-//    translation unit and never leaks into public `prism-rv` headers.
+//    translation unit and never leaks into public `prism` headers.
 // 2. SoftFloat-3 is compiled with `source/RISCV/specialize.h` (canonical quiet
 //    NaNs `0x7FC00000` / `0x7FF8000000000000`, RISC-V saturation constants) and
 //    thread-local control/exception state (`THREAD_LOCAL=__thread`).

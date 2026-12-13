@@ -55,7 +55,7 @@ constexpr uint64_t kHtifSliceBudget = 256ULL;
 Machine::Machine(const MachineConfig& cfg, const IsaConfig& isa)
     : cfg_(cfg),
       logger_(std::make_shared<spdlog::logger>(
-          "prism-rv", std::make_shared<spdlog::sinks::stderr_color_sink_mt>())),
+          "prism", std::make_shared<spdlog::sinks::stderr_color_sink_mt>())),
       isa_(isa),
       helpers_(MakeDefaultRuntimeHelpers()),
       console_(std::make_unique<HostConsole>(cfg.runtime.enable_stdin)),
@@ -597,7 +597,7 @@ void Machine::PrintStatsSummary() const {
                           ? (static_cast<double>(stats_.guest_insns) / (wall_seconds_ * 1.0e6))
                           : 0.0;
   fmt::print(stderr,
-             "\n--- prism-rv stats ---\n"
+             "\n--- prism stats ---\n"
              "guest_insns={}\n"
              "wall_sec={:.6f}\n"
              "mips={:.2f}\n"

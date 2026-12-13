@@ -1,15 +1,15 @@
 # =============================================================================
-# CMakeLists.txt — `prism-rv` Top-Level Build Configuration
+# CMakeLists.txt — `prism` Top-Level Build Configuration
 # =============================================================================
 #
 # Configures C++20 toolchain flags, validates pinned vcpkg dependencies,
-# builds the 6 layered domain libraries under `src/`, links the `prism-rv`
+# builds the 6 layered domain libraries under `src/`, links the `prism`
 # CLI executable, and registers the layered CTest suite under `tests/`.
 # =============================================================================
 
 cmake_minimum_required(VERSION 3.24)
 
-project(prism-rv VERSION 0.1.0 LANGUAGES CXX)
+project(prism VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -103,12 +103,12 @@ endif()
 
 add_subdirectory(src)
 
-# Keep `prism-rv` at the top-level binary directory (`build/prism-rv`) to match
+# Keep `prism` at the top-level binary directory (`build/prism`) to match
 # `scripts/linux_tools/` and developer workflows.
-add_executable(prism-rv
+add_executable(prism
   src/main.cpp
 )
-target_link_libraries(prism-rv PRIVATE
+target_link_libraries(prism PRIVATE
   CLI11::CLI11
   prism_machine
   prism_warnings

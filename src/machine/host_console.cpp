@@ -316,7 +316,7 @@ bool HostConsole::ProcessInputBytes(std::span<const uint8_t> bytes, bool tty_act
         }
         if (b == 'h' || b == 'H' || b == '?') {
           WriteStderrBestEffort(
-              "\r\n[prism-rv] Ctrl-A x: exit | Ctrl-A Ctrl-A: send Ctrl-A | Ctrl-A h: help\r\n");
+              "\r\n[prism] Ctrl-A x: exit | Ctrl-A Ctrl-A: send Ctrl-A | Ctrl-A h: help\r\n");
           continue;
         }
         if (b == 0x01U) {

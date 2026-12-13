@@ -1,5 +1,5 @@
 // =============================================================================
-// main.cpp — `prism-rv` Full-System RISC-V Emulator CLI Entrypoint
+// main.cpp — `prism` Full-System Multi-Architecture Emulator CLI Entrypoint
 // =============================================================================
 
 #include <cstdint>
@@ -18,7 +18,7 @@
 #include "machine/platform_config.hpp"
 
 int main(int argc, char** argv) {
-  CLI::App app{"prism-rv — RISC-V RV64 full-system QEMU-inspired JIT emulator", "prism-rv"};
+  CLI::App app{"prism — Full-system multi-architecture QEMU-inspired JIT emulator", "prism"};
 
   prism::MachineConfig cfg;
   std::string machine_name = "virt";

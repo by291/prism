@@ -4,7 +4,7 @@
 // debug/gdb_stub.hpp — TCP GDB Remote Serial Protocol (RSP) Server
 // =============================================================================
 //
-// Implements a QEMU-compatible TCP GDB RSP server for `prism-rv`:
+// Implements a QEMU-compatible TCP GDB RSP server for `prism`:
 //   - Binds to `<port>` (defaults to `127.0.0.1:<port>`) or `<host>:<port>`,
 //     supporting ephemeral port `0` for automated loopback tests.
 //   - Serves dynamic XML target descriptions (`target.xml`,
