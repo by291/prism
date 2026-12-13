@@ -354,6 +354,24 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
   const uint64_t base_instret = cpu->instret;
   cpu->instret = base_instret + insns;
 
+  // Fast atomic path for `mtopei` (`0x35C`) / `stopei` (`0x15C`): per RISC-V
+  // AIA Spec §3.8, a CSR write/swap (e.g. Linux's `csrrw rd, stopei, x0`) must
+  // read and clear the winning external interrupt identity atomically under one
+  // IMSIC lock so concurrent SMP MSIs are never lost between read and clear.
+  if (addr == csr::kMtopei || addr == csr::kStopei) {
+    const CsrResult res = env->csrs->AccessTopei(addr, *cpu, /*perform_claim=*/should_write);
+    cpu->instret = base_instret;
+    if (!res.ok) {
+      return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
+                       insns);
+    }
+    if (should_write) {
+      ApplyCsrChanges(csr_change::kInterruptOrTrapCtrl, *cpu, *env->csrs, env->mmu, env->tlb,
+                      env->on_flush_vaddr_cache);
+    }
+    return should_read ? res.value : 0ULL;
+  }
+
   uint64_t old_val = 0;
   if (should_read) {
     const CsrResult res = env->csrs->Read(addr, *cpu);
@@ -367,12 +385,14 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 
   uint8_t write_changes = csr_change::kNone;
   if (should_write) {
-    // Per RISC-V Privileged Spec §3.1.9, `CSRRS`/`CSRRC` on `mip`/`sip` return
-    // the logical-OR of software and hardware lines in `rd`, but the RMW update
-    // modifies ONLY the software-writable latch (`SoftwareMip()`), never
-    // latching an asserted external PLIC `SEIP` line into software `mip`.
-    const uint64_t rmw_base =
-        (addr == csr::kMip || addr == csr::kSip) ? env->csrs->SoftwareMip() : old_val;
+    // Per RISC-V Privileged Spec §3.1.9 + AIA §5.3, `CSRRS`/`CSRRC` on
+    // `mip`/`sip` return the full effective value in `rd`, while the RMW update
+    // operates strictly on the software-writable bits (`SoftwareMip()` /
+    // `SoftwareSip()`), never latching external hardware lines or clobbering
+    // virtual `mvip.SSIP`.
+    const uint64_t rmw_base = (addr == csr::kMip)   ? env->csrs->SoftwareMip()
+                              : (addr == csr::kSip) ? env->csrs->SoftwareSip()
+                                                    : old_val;
     uint64_t new_val = src_val;
     if (op == CsrOp::SET) {
       new_val = rmw_base | src_val;

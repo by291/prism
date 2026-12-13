@@ -53,6 +53,30 @@ inline constexpr uint64_t kPlicBase = 0x0C00'0000ULL;
 inline constexpr uint64_t kPlicSize = 0x0060'0000ULL;
 inline constexpr uint32_t kPlicNumSources = 95U;
 
+// RISC-V AIA interrupt controller mode (`--aia none|aplic|aplic-imsic`),
+// matching QEMU `-machine virt,aia=...`.
+enum class AiaMode : uint8_t {
+  NONE,         // Traditional PLIC (`0x0C00_0000`)
+  APLIC,        // Dual-domain M/S APLIC in Direct Delivery mode (replaces PLIC)
+  APLIC_IMSIC,  // Dual-domain M/S APLIC (MSI mode) + per-hart M/S IMSIC + MSI-X
+};
+
+// QEMU `virt`-compatible RISC-V AIA APLIC & IMSIC physical map (verified
+// against upstream `qemu-system-riscv64 -M virt,aia=aplic` / `aplic-imsic`):
+//   - M-APLIC (root domain):  `0x0C00_0000` (32 KiB, 96 sources `1..96`)
+//   - S-APLIC (child domain): `0x0D00_0000` (32 KiB, delegated from M-APLIC)
+//   - M-IMSIC (per-hart M):   `0x2400_0000` (`num_harts * 4 KiB`, 255 IDs)
+//   - S-IMSIC (per-hart S):   `0x2800_0000` (`num_harts * 4 KiB`, 255 IDs)
+inline constexpr uint64_t kAplicMBase = 0x0C00'0000ULL;
+inline constexpr uint64_t kAplicSBase = 0x0D00'0000ULL;
+inline constexpr uint64_t kAplicSize = 0x8000ULL;
+inline constexpr uint32_t kAplicNumSources = 96U;
+
+inline constexpr uint64_t kImsicMBase = 0x2400'0000ULL;
+inline constexpr uint64_t kImsicSBase = 0x2800'0000ULL;
+inline constexpr uint64_t kImsicHartStride = 0x1000ULL;
+inline constexpr uint32_t kImsicNumIds = 255U;
+
 // NS16550A UART0 (`0x1000_0000`, 256 B, PLIC IRQ 10).
 inline constexpr uint64_t kUartBase = 0x1000'0000ULL;
 inline constexpr uint64_t kUartSize = 0x100ULL;

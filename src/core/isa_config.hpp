@@ -30,9 +30,9 @@ namespace prism {
 // Individual RISC-V ISA extensions gated explicitly by `IsaConfig`.
 //
 // Implemented extensions: `I`, `M`, `A`, `C`, `F`, `D`, `Zicsr`, `Zifencei`,
-// `Zicntr`, `Zba`, `Zbb`, `Zbc`, `Zbs`, `Zicond`, `Zicboz`, `Zicbom`, `Sstc`,
-// `Svnapot`, and `Svpbmt`. `V` remains reserved here so decoder tables, CSR
-// descriptors, and `misa` generation stay extensible.
+// `Zicntr`, `Zba`, `Zbb`, `Zbc`, `Zbs`, `Zicond`, `Zicboz`, `Zicbom`, `Smaia`,
+// `Ssaia`, `Sstc`, `Svnapot`, and `Svpbmt`. `V` remains reserved here so
+// decoder tables, CSR descriptors, and `misa` generation stay extensible.
 enum class IsaExt : uint32_t {
   I = 0,
   M = 1,
@@ -54,6 +54,8 @@ enum class IsaExt : uint32_t {
   SVNAPOT = 17,
   SVPBMT = 18,
   V = 19,
+  SMAIA = 20,
+  SSAIA = 21,
 };
 
 // Parsed RISC-V ISA configuration controlling instruction decoding, CSR access
@@ -113,7 +115,9 @@ class IsaConfig {
            (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZICBOZ)) |
            (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZICBOM)) |
            (uint64_t{1} << static_cast<uint32_t>(IsaExt::SVNAPOT)) |
-           (uint64_t{1} << static_cast<uint32_t>(IsaExt::SVPBMT));
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::SVPBMT)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::SMAIA)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::SSAIA));
   }
 
   // Returns the bitmask of enabled extensions that are not yet implemented.

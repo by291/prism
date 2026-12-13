@@ -38,6 +38,7 @@
 #include <span>
 #include <vector>
 
+#include "core/aia_interface.hpp"
 #include "core/cpu_state.hpp"
 #include "core/isa_config.hpp"
 #include "core/pmp_unit.hpp"
@@ -87,7 +88,11 @@ inline constexpr uint16_t kScause = 0x142;
 inline constexpr uint16_t kStval = 0x143;
 inline constexpr uint16_t kSip = 0x144;
 inline constexpr uint16_t kStimecmp = 0x14D;
+inline constexpr uint16_t kSiselect = 0x150;
+inline constexpr uint16_t kSireg = 0x151;
+inline constexpr uint16_t kStopei = 0x15C;
 inline constexpr uint16_t kSatp = 0x180;
+inline constexpr uint16_t kStopi = 0xDB0;
 
 // Machine-mode trap setup, configuration, and trap handling CSRs.
 inline constexpr uint16_t kMstatus = 0x300;
@@ -97,6 +102,8 @@ inline constexpr uint16_t kMideleg = 0x303;
 inline constexpr uint16_t kMie = 0x304;
 inline constexpr uint16_t kMtvec = 0x305;
 inline constexpr uint16_t kMcounteren = 0x306;
+inline constexpr uint16_t kMvien = 0x308;
+inline constexpr uint16_t kMvip = 0x309;
 inline constexpr uint16_t kMenvcfg = 0x30A;
 inline constexpr uint16_t kMcountinhibit = 0x320;
 inline constexpr uint16_t kMscratch = 0x340;
@@ -104,6 +111,10 @@ inline constexpr uint16_t kMepc = 0x341;
 inline constexpr uint16_t kMcause = 0x342;
 inline constexpr uint16_t kMtval = 0x343;
 inline constexpr uint16_t kMip = 0x344;
+inline constexpr uint16_t kMiselect = 0x350;
+inline constexpr uint16_t kMireg = 0x351;
+inline constexpr uint16_t kMtopei = 0x35C;
+inline constexpr uint16_t kMtopi = 0xFB0;
 
 // Machine-mode performance counters.
 inline constexpr uint16_t kMcycle = 0xB00;
@@ -328,12 +339,24 @@ class CsrBank {
   // Binds the CLINT `mtime` callback used by `time` (`Zicntr`) and `stimecmp` (`Sstc`).
   void SetMtimeSource(std::function<uint64_t()> fn);
 
+  // Binds the per-hart IMSIC CSR bridge used by `Smaia`/`Ssaia` indirect
+  // selectors `0x70..0xFF` and `mtopei`/`stopei`. Preserved across `Reset()`.
+  void SetImsicTarget(ImsicCsrTarget* target) noexcept { imsic_target_ = target; }
+  ImsicCsrTarget* ImsicTarget() const noexcept { return imsic_target_; }
+
+  // Atomic `mtopei` (`0x35C`) / `stopei` (`0x15C`) access used by `HelperCsr`:
+  // enforces privilege, `Smaia`/`Ssaia` ISA gating, and `imsic_target_ != nullptr`.
+  // When `perform_claim == true` (e.g. `csrrw rd, stopei, x0`), atomically claims
+  // and returns the winning external interrupt identity under one IMSIC lock.
+  CsrResult AccessTopei(uint16_t addr, const CpuState& cpu, bool perform_claim);
+
   // Asserts or clears hardware-driven interrupt pending bits (`MSIP`, `MTIP`,
   // `MEIP`, `SEIP`) without overwriting software-writable `mip` bits.
   void SetIrqBits(uint64_t mask, bool asserted);
 
   // Returns the architectural `mip` value, dynamically ORing `STIP` (bit 5) when
-  // `Sstc` is enabled, `menvcfg.STCE == 1`, and `mtime >= stimecmp`.
+  // `Sstc` is enabled, `menvcfg.STCE == 1`, and `mtime >= stimecmp`, and live
+  // `MEIP`/`SEIP` from `imsic_target_` when IMSIC is attached.
   uint64_t EffectiveMip() const;
 
   // Returns ONLY the software-writable `mip` latch bits (excluding external
@@ -343,6 +366,15 @@ class CsrBank {
   // so external PLIC `SEIP` is never inadvertently latched into `mip_`.
   uint64_t SoftwareMip() const noexcept { return mip_; }
 
+  // Returns the architectural `sip` / `sie` views (including `Smaia` virtual
+  // S-mode interrupts controlled by `mvien`/`mvip` when `mideleg[i] == 0`).
+  uint64_t EffectiveSip() const;
+  uint64_t EffectiveSie() const noexcept;
+
+  // Returns the software-writable `sip` RMW base for `CSRRS`/`CSRRC` on `sip`,
+  // merging delegated `mip_.SSIP` with virtual `mvip_.SSIP`.
+  uint64_t SoftwareSip() const noexcept;
+
   // Direct fast getters for MMU, trap handling, and JIT control loops.
   uint64_t Satp() const noexcept { return satp_; }
   uint64_t Mstatus() const noexcept { return mstatus_; }
@@ -351,6 +383,8 @@ class CsrBank {
   uint64_t Mtvec() const noexcept { return mtvec_; }
   uint64_t Medeleg() const noexcept { return medeleg_; }
   uint64_t Mideleg() const noexcept { return mideleg_; }
+  uint64_t Mvien() const noexcept { return mvien_; }
+  uint64_t Mvip() const noexcept { return mvip_; }
   uint64_t Mie() const noexcept { return mie_; }
   uint64_t Stimecmp() const noexcept { return stimecmp_; }
   uint64_t Menvcfg() const noexcept { return menvcfg_; }
@@ -443,12 +477,16 @@ class CsrBank {
   std::vector<CsrDescriptor> custom_descriptors_;
 
   std::function<uint64_t()> mtime_source_;
+  ImsicCsrTarget* imsic_target_ = nullptr;
 
   // Architectural CSR state (zero-initialized except reset `UXL`/`SXL` in `mstatus_`).
   uint64_t mstatus_ = 0;
   uint64_t misa_ = 0;
   uint64_t medeleg_ = 0;
   uint64_t mideleg_ = 0;
+  uint64_t mvien_ = 0;
+  uint64_t mvip_ = 0;
+  uint64_t vsie_ = 0;  // Independent `sie` bits when `mvien[i] == 1 && mideleg[i] == 0`.
   uint64_t mie_ = 0;
   uint64_t mtvec_ = 0;
   uint64_t mcounteren_ = 0;
@@ -459,6 +497,7 @@ class CsrBank {
   uint64_t mtval_ = 0;
   uint64_t mip_ = 0;             // Software-writable `mip` bits (`SSIP`, `SEIP`, legacy `STIP`).
   uint64_t hw_irq_pending_ = 0;  // Device-driven `MSIP`, `MTIP`, `MEIP`, `SEIP` lines.
+  uint64_t miselect_ = 0;
   uint64_t mcycle_offset_ = 0;
 
   uint64_t stvec_ = 0;
@@ -469,6 +508,7 @@ class CsrBank {
   uint64_t scause_ = 0;
   uint64_t stval_ = 0;
   uint64_t stimecmp_ = 0;
+  uint64_t siselect_ = 0;
   uint64_t satp_ = 0;
 
   // Embedded value sub-units for 16-region PMP and 4-slot `Sdtrig` triggers.

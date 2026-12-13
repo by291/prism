@@ -23,7 +23,7 @@ struct IsaExtMeta {
   const char* dt_name;  // Canonical lowercase name for parsing, diagnostics, and FDT.
 };
 
-constexpr std::array<IsaExtMeta, 20> kIsaExtTable{{
+constexpr std::array<IsaExtMeta, 22> kIsaExtTable{{
     {IsaExt::I, 'i', 'I', "i"},
     {IsaExt::M, 'm', 'M', "m"},
     {IsaExt::A, 'a', 'A', "a"},
@@ -41,6 +41,8 @@ constexpr std::array<IsaExtMeta, 20> kIsaExtTable{{
     {IsaExt::ZICOND, '\0', '\0', "zicond"},
     {IsaExt::ZICBOZ, '\0', '\0', "zicboz"},
     {IsaExt::ZICBOM, '\0', '\0', "zicbom"},
+    {IsaExt::SMAIA, '\0', '\0', "smaia"},
+    {IsaExt::SSAIA, '\0', '\0', "ssaia"},
     {IsaExt::SSTC, '\0', '\0', "sstc"},
     {IsaExt::SVNAPOT, '\0', '\0', "svnapot"},
     {IsaExt::SVPBMT, '\0', '\0', "svpbmt"},

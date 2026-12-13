@@ -88,6 +88,35 @@ constexpr uint64_t kMedelegWritableMask = 0x000000000000B3FFULL;
 // Delegatable & supervisor-visible interrupts: `SSIP` (1), `STIP` (5), `SEIP` (9).
 constexpr uint64_t kSupervisorIrqMask = csr::kIrqSsip | csr::kIrqStip | csr::kIrqSeip;
 
+// Virtual supervisor interrupt enable mask in `mvien` (AIA Spec §5.3):
+// bits 1 (`SSIP`) and 9 (`SEIP`) are writable; bit 5 (`STIP`) is read-only zero.
+constexpr uint64_t kMvienWritableMask = csr::kIrqSsip | csr::kIrqSeip;
+
+// Returns `true` iff `isel` selects an RV64 RO-0 `iprio` register (`0x30..0x3E` even).
+constexpr bool IsValidIprioSelector(uint64_t isel) noexcept {
+  return isel >= 0x30ULL && isel <= 0x3EULL && ((isel & 1ULL) == 0ULL);
+}
+
+// Returns `true` iff `isel` selects an IMSIC indirect register (`0x70..0xFF`).
+constexpr bool IsImsicSelectorRange(uint64_t isel) noexcept {
+  return isel >= 0x70ULL && isel <= 0xFFULL;
+}
+
+// Computes the highest-priority pending+enabled interrupt ID from `mask` using
+// RISC-V Privileged Spec §3.1.9 / AIA §5.4 default order:
+//   MEI (11) > MSI (3) > MTI (7) > SEI (9) > SSI (1) > STI (5).
+// Returns `(iid << 16) | 1` (RO-0 `iprio` encodes `IPRIO = 1` per AIA §5.4.2),
+// or `0` if no interrupt is pending.
+constexpr uint64_t EncodeTopi(uint64_t pending_enabled_mask) noexcept {
+  constexpr std::array<uint64_t, 6> kPriorityOrder = {11ULL, 3ULL, 7ULL, 9ULL, 1ULL, 5ULL};
+  for (uint64_t iid : kPriorityOrder) {
+    if ((pending_enabled_mask & (uint64_t{1} << iid)) != 0ULL) {
+      return (iid << 16U) | 1ULL;
+    }
+  }
+  return 0ULL;
+}
+
 // All standard RV64 interrupts supported in `mie` / `mip`: S+M software/timer/external.
 constexpr uint64_t kMachineIrqMask =
     kSupervisorIrqMask | csr::kIrqMsip | csr::kIrqMtip | csr::kIrqMeip;
@@ -154,7 +183,7 @@ struct CsrStaticTable {
     WriteFn write;           // Null iff `meta.read_only == true`.
   };
 
-  static constexpr std::size_t kBuiltinCount = 62U;
+  static constexpr std::size_t kBuiltinCount = 72U;
 
   // ---------------------------------------------------------------------------
   // Shared Generic Handlers
@@ -205,6 +234,26 @@ struct CsrStaticTable {
   // `satp`: S-mode access traps when `mstatus.TVM == 1`.
   static bool CanAccessSatp(const CsrBank& bank, const CpuState& cpu, uint16_t) noexcept {
     return !(cpu.priv == PrivMode::SUPERVISOR && (bank.mstatus_ & csr::kMstatusTvm) != 0ULL);
+  }
+
+  // `mireg` / `sireg` (`Smaia` / `Ssaia`): legal iff the active `miselect` /
+  // `siselect` selects an even RV64 `iprio` (`0x30..0x3E`) or a legal IMSIC
+  // indirect register (`0x70..0xFF`) with an attached `imsic_target_`.
+  static bool CanAccessIreg(const CsrBank& bank, const CpuState&, uint16_t addr) noexcept {
+    const uint64_t isel = (addr == csr::kMireg) ? bank.miselect_ : bank.siselect_;
+    if (IsValidIprioSelector(isel)) {
+      return true;
+    }
+    if (IsImsicSelectorRange(isel) && bank.imsic_target_ != nullptr) {
+      return bank.imsic_target_->IsValidSelector(static_cast<uint32_t>(isel));
+    }
+    return false;
+  }
+
+  // `mtopei` / `stopei` (`Smaia` / `Ssaia`): implemented iff an IMSIC is present
+  // on this hart (RISC-V AIA Spec §3.8).
+  static bool CanAccessTopei(const CsrBank& bank, const CpuState&, uint16_t) noexcept {
+    return bank.imsic_target_ != nullptr;
   }
 
   // ---------------------------------------------------------------------------
@@ -286,12 +335,15 @@ struct CsrStaticTable {
   }
 
   static uint64_t ReadSie(const CsrBank& bank, const CpuState&, uint16_t) noexcept {
-    return bank.mie_ & bank.mideleg_ & kSupervisorIrqMask;
+    return bank.EffectiveSie();
   }
 
   static uint8_t WriteSie(CsrBank& bank, CpuState&, uint16_t, uint64_t val) noexcept {
-    const uint64_t writable = bank.mideleg_ & kSupervisorIrqMask;
-    bank.mie_ = (bank.mie_ & ~writable) | (val & writable);
+    const uint64_t deleg_writable = bank.mideleg_ & kSupervisorIrqMask;
+    bank.mie_ = (bank.mie_ & ~deleg_writable) | (val & deleg_writable);
+
+    const uint64_t virt_writable = (~bank.mideleg_) & bank.mvien_ & kMvienWritableMask;
+    bank.vsie_ = (bank.vsie_ & ~virt_writable) | (val & virt_writable);
     return csr_change::kNone;
   }
 
@@ -377,14 +429,127 @@ struct CsrStaticTable {
   }
 
   static uint64_t ReadSip(const CsrBank& bank, const CpuState&, uint16_t) {
-    return bank.EffectiveMip() & bank.mideleg_ & kSupervisorIrqMask;
+    return bank.EffectiveSip();
   }
 
   static uint8_t WriteSip(CsrBank& bank, CpuState&, uint16_t, uint64_t val) noexcept {
-    // Per RISC-V Privileged Spec §4.1.4, only `SSIP` is writable via `sip`.
-    const uint64_t writable = bank.mideleg_ & csr::kIrqSsip;
-    bank.mip_ = (bank.mip_ & ~writable) | (val & writable);
+    // Per RISC-V Privileged Spec §4.1.4 + AIA §5.3, only `SSIP` is writable via
+    // `sip` (modifying `mip_` when delegated, or `mvip_` when virtual via `mvien`).
+    if ((bank.mideleg_ & csr::kIrqSsip) != 0ULL) {
+      bank.mip_ = (bank.mip_ & ~csr::kIrqSsip) | (val & csr::kIrqSsip);
+    } else if ((bank.mvien_ & csr::kIrqSsip) != 0ULL) {
+      bank.mvip_ = (bank.mvip_ & ~csr::kIrqSsip) | (val & csr::kIrqSsip);
+    }
     return csr_change::kNone;
+  }
+
+  // ---------------------------------------------------------------------------
+  // RISC-V AIA (`Smaia` / `Ssaia`) CSR Handlers
+  // ---------------------------------------------------------------------------
+
+  static uint64_t ReadMvien(const CsrBank& bank, const CpuState&, uint16_t) noexcept {
+    return bank.mvien_;
+  }
+
+  static uint8_t WriteMvien(CsrBank& bank, CpuState&, uint16_t, uint64_t val) noexcept {
+    bank.mvien_ = bank.isa_.HasSupervisor() ? (val & kMvienWritableMask) : 0ULL;
+    return csr_change::kInterruptOrTrapCtrl;
+  }
+
+  static uint64_t ReadMvip(const CsrBank& bank, const CpuState&, uint16_t) noexcept {
+    if (!bank.isa_.HasSupervisor()) {
+      return 0ULL;
+    }
+
+    uint64_t out = 0ULL;
+    // Per AIA §5.3: for `SSIP`/`SEIP`, `mvip[i]` is independent when
+    // `mvien[i] == 1` and aliases software-writable `mip[i]` when `mvien[i] == 0`.
+    const uint64_t virt_bits = bank.mvien_ & kMvienWritableMask;
+    const uint64_t alias_bits = (~bank.mvien_) & kMvienWritableMask;
+    out |= (bank.mvip_ & virt_bits) | (bank.mip_ & alias_bits);
+
+    // `mvien.STIP` is RO-0: `mvip.STIP` aliases software `mip.STIP` unless Sstc owns STIP.
+    if (!bank.SstcTimerActive()) {
+      out |= (bank.mip_ & csr::kIrqStip);
+    }
+    return out;
+  }
+
+  static uint8_t WriteMvip(CsrBank& bank, CpuState&, uint16_t, uint64_t val) noexcept {
+    if (!bank.isa_.HasSupervisor()) {
+      return csr_change::kNone;
+    }
+
+    const uint64_t virt_bits = bank.mvien_ & kMvienWritableMask;
+    const uint64_t alias_bits = (~bank.mvien_) & kMvienWritableMask;
+    bank.mvip_ = (bank.mvip_ & ~virt_bits) | (val & virt_bits);
+    bank.mip_ = (bank.mip_ & ~alias_bits) | (val & alias_bits);
+
+    if (!bank.SstcTimerActive()) {
+      bank.mip_ = (bank.mip_ & ~csr::kIrqStip) | (val & csr::kIrqStip);
+    }
+    return csr_change::kInterruptOrTrapCtrl;
+  }
+
+  static uint64_t ReadIselect(const CsrBank& bank, const CpuState&, uint16_t addr) noexcept {
+    return (addr == csr::kMiselect) ? bank.miselect_ : bank.siselect_;
+  }
+
+  static uint8_t WriteIselect(CsrBank& bank, CpuState&, uint16_t addr, uint64_t val) noexcept {
+    if (addr == csr::kMiselect) {
+      bank.miselect_ = val;
+    } else {
+      bank.siselect_ = val;
+    }
+    return csr_change::kNone;
+  }
+
+  static uint64_t ReadIreg(const CsrBank& bank, const CpuState&, uint16_t addr) {
+    const bool is_m = (addr == csr::kMireg);
+    const uint64_t isel = is_m ? bank.miselect_ : bank.siselect_;
+    if (IsValidIprioSelector(isel)) {
+      return 0ULL;  // RO-0 `iprio` array (AIA Spec §5.1).
+    }
+    if (IsImsicSelectorRange(isel) && bank.imsic_target_ != nullptr &&
+        bank.imsic_target_->IsValidSelector(static_cast<uint32_t>(isel))) {
+      return bank.imsic_target_->ReadIndirect(is_m, static_cast<uint32_t>(isel));
+    }
+    // Safe fallback for `DebugRead` bypassing `CanAccessIreg`.
+    return 0ULL;
+  }
+
+  static uint8_t WriteIreg(CsrBank& bank, CpuState&, uint16_t addr, uint64_t val) {
+    const bool is_m = (addr == csr::kMireg);
+    const uint64_t isel = is_m ? bank.miselect_ : bank.siselect_;
+    if (IsImsicSelectorRange(isel) && bank.imsic_target_ != nullptr &&
+        bank.imsic_target_->IsValidSelector(static_cast<uint32_t>(isel))) {
+      bank.imsic_target_->WriteIndirect(is_m, static_cast<uint32_t>(isel), val);
+      return csr_change::kInterruptOrTrapCtrl;
+    }
+    return csr_change::kNone;
+  }
+
+  static uint64_t ReadTopei(const CsrBank& bank, const CpuState&, uint16_t addr) {
+    if (bank.imsic_target_ == nullptr) {
+      return 0ULL;
+    }
+    return bank.imsic_target_->ReadTopei(addr == csr::kMtopei);
+  }
+
+  // Note: `DebugWriteWithChanges` invokes `entry.write` directly, so keeping
+  // `WriteTopeiNoOp` side-effect-free guarantees debugger writes never
+  // destructively claim live guest interrupts; architectural writes go through
+  // `CsrBank::AccessTopei` / `CsrBank::WriteWithChanges`.
+  static uint8_t WriteTopeiNoOp(CsrBank&, CpuState&, uint16_t, uint64_t) noexcept {
+    return csr_change::kNone;
+  }
+
+  static uint64_t ReadMtopi(const CsrBank& bank, const CpuState&, uint16_t) {
+    return EncodeTopi(bank.EffectiveMip() & bank.mie_ & ~bank.mideleg_);
+  }
+
+  static uint64_t ReadStopi(const CsrBank& bank, const CpuState&, uint16_t) {
+    return EncodeTopi(bank.EffectiveSip() & bank.EffectiveSie());
   }
 
   static uint64_t ReadStimecmp(const CsrBank& bank, const CpuState&, uint16_t) noexcept {
@@ -638,7 +803,7 @@ struct CsrStaticTable {
   }
 
   // ---------------------------------------------------------------------------
-  // Built-in RV64 CSR Master Table (62 entries: 6 U + 12 S + 44 M)
+  // Built-in RV64 CSR Master Table (72 entries: 6 U + 16 S + 50 M)
   // ---------------------------------------------------------------------------
 
   static constexpr std::array<StaticCsrEntry, kBuiltinCount> kBuiltinCsrTable = {{
@@ -686,6 +851,16 @@ struct CsrStaticTable {
       {CsrMeta{csr::kSatp, "satp", PrivMode::SUPERVISOR, false, std::nullopt},
        csr_change::kAddressTranslation, &CanAccessSatp, &ReadSatp, &WriteSatp},
 
+      // --- Supervisor AIA (`Ssaia`) CSRs (4) ---
+      {CsrMeta{csr::kSiselect, "siselect", PrivMode::SUPERVISOR, false, IsaExt::SSAIA},
+       csr_change::kNone, nullptr, &ReadIselect, &WriteIselect},
+      {CsrMeta{csr::kSireg, "sireg", PrivMode::SUPERVISOR, false, IsaExt::SSAIA}, csr_change::kNone,
+       &CanAccessIreg, &ReadIreg, &WriteIreg},
+      {CsrMeta{csr::kStopei, "stopei", PrivMode::SUPERVISOR, false, IsaExt::SSAIA},
+       csr_change::kInterruptOrTrapCtrl, &CanAccessTopei, &ReadTopei, &WriteTopeiNoOp},
+      {CsrMeta{csr::kStopi, "stopi", PrivMode::SUPERVISOR, true, IsaExt::SSAIA}, csr_change::kNone,
+       nullptr, &ReadStopi, nullptr},
+
       // --- Machine Read-Only Information CSRs (5) ---
       {CsrMeta{csr::kMvendorid, "mvendorid", PrivMode::MACHINE, true, std::nullopt},
        csr_change::kNone, nullptr, &ReadZero, nullptr},
@@ -729,6 +904,20 @@ struct CsrStaticTable {
        nullptr, &ReadMtval, &WriteMtval},
       {CsrMeta{csr::kMip, "mip", PrivMode::MACHINE, false, std::nullopt},
        csr_change::kInterruptOrTrapCtrl, nullptr, &ReadMip, &WriteMip},
+
+      // --- Machine AIA (`Smaia`) CSRs (6) ---
+      {CsrMeta{csr::kMvien, "mvien", PrivMode::MACHINE, false, IsaExt::SMAIA},
+       csr_change::kInterruptOrTrapCtrl, nullptr, &ReadMvien, &WriteMvien},
+      {CsrMeta{csr::kMvip, "mvip", PrivMode::MACHINE, false, IsaExt::SMAIA},
+       csr_change::kInterruptOrTrapCtrl, nullptr, &ReadMvip, &WriteMvip},
+      {CsrMeta{csr::kMiselect, "miselect", PrivMode::MACHINE, false, IsaExt::SMAIA},
+       csr_change::kNone, nullptr, &ReadIselect, &WriteIselect},
+      {CsrMeta{csr::kMireg, "mireg", PrivMode::MACHINE, false, IsaExt::SMAIA}, csr_change::kNone,
+       &CanAccessIreg, &ReadIreg, &WriteIreg},
+      {CsrMeta{csr::kMtopei, "mtopei", PrivMode::MACHINE, false, IsaExt::SMAIA},
+       csr_change::kInterruptOrTrapCtrl, &CanAccessTopei, &ReadTopei, &WriteTopeiNoOp},
+      {CsrMeta{csr::kMtopi, "mtopi", PrivMode::MACHINE, true, IsaExt::SMAIA}, csr_change::kNone,
+       nullptr, &ReadMtopi, nullptr},
 
       // --- Machine Performance Counters (2) ---
       {CsrMeta{csr::kMcycle, "mcycle", PrivMode::MACHINE, false, std::nullopt}, csr_change::kNone,
@@ -870,8 +1059,8 @@ constexpr std::array<int8_t, CsrBank::kCsrSpaceSize> kBuiltinCsrIndex =
     kBuiltinCsrIndexResult.index;
 
 static_assert(std::is_trivially_copyable_v<CsrMeta>, "CsrMeta must remain trivially copyable");
-static_assert(CsrStaticTable::kBuiltinCsrTable.size() == 62U,
-              "Built-in RV64 CSR table must contain all 62 architectural CSRs");
+static_assert(CsrStaticTable::kBuiltinCsrTable.size() == 72U,
+              "Built-in RV64 CSR table must contain all 72 architectural CSRs");
 static_assert(CsrStaticTable::kBuiltinCsrTable.size() <= 127U,
               "Built-in CSR table indices must fit in int8_t");
 static_assert(kBuiltinCsrIndexResult.valid,
@@ -900,6 +1089,9 @@ void CsrBank::Reset() noexcept {
 
   medeleg_ = 0ULL;
   mideleg_ = 0ULL;
+  mvien_ = 0ULL;
+  mvip_ = 0ULL;
+  vsie_ = 0ULL;
   mie_ = 0ULL;
   mtvec_ = 0ULL;
   mcounteren_ = 0ULL;
@@ -910,6 +1102,7 @@ void CsrBank::Reset() noexcept {
   mtval_ = 0ULL;
   mip_ = 0ULL;
   hw_irq_pending_ = 0ULL;
+  miselect_ = 0ULL;
   mcycle_offset_ = 0ULL;
 
   stvec_ = 0ULL;
@@ -920,6 +1113,7 @@ void CsrBank::Reset() noexcept {
   scause_ = 0ULL;
   stval_ = 0ULL;
   stimecmp_ = 0ULL;
+  siselect_ = 0ULL;
   satp_ = 0ULL;
 
   pmp_.Reset();
@@ -1118,8 +1312,39 @@ CsrWriteResult CsrBank::WriteWithChanges(uint16_t addr, CpuState& cpu, uint64_t 
     return CsrWriteResult{false, csr_change::kNone};
   }
 
+  // Architectural writes to `mtopei`/`stopei` atomically claim the top pending
+  // IMSIC external interrupt (while `DebugWriteWithChanges` stays non-destructive).
+  if ((addr == csr::kMtopei || addr == csr::kStopei) && imsic_target_ != nullptr) {
+    (void)imsic_target_->ClaimTopei(addr == csr::kMtopei);
+    return CsrWriteResult{true, csr_change::kInterruptOrTrapCtrl};
+  }
+
   const uint8_t dynamic_changes = entry.write(*this, cpu, addr, val);
   return CsrWriteResult{true, static_cast<uint8_t>(entry.write_changes | dynamic_changes)};
+}
+
+CsrResult CsrBank::AccessTopei(uint16_t addr, const CpuState& cpu, bool perform_claim) {
+  if (addr != csr::kMtopei && addr != csr::kStopei) {
+    return CsrResult{false, 0ULL};
+  }
+
+  const int8_t idx = kBuiltinCsrIndex[addr];
+  if (idx < 0) {
+    return CsrResult{false, 0ULL};
+  }
+
+  const CsrStaticTable::StaticCsrEntry& entry =
+      CsrStaticTable::kBuiltinCsrTable[static_cast<std::size_t>(idx)];
+  if (!IsImplementedForIsa(entry.meta, isa_) ||
+      static_cast<uint8_t>(cpu.priv) < static_cast<uint8_t>(entry.meta.min_priv) ||
+      imsic_target_ == nullptr) {
+    return CsrResult{false, 0ULL};
+  }
+
+  const bool is_m = (addr == csr::kMtopei);
+  const uint64_t val =
+      perform_claim ? imsic_target_->ClaimTopei(is_m) : imsic_target_->ReadTopei(is_m);
+  return CsrResult{true, val};
 }
 
 bool CsrBank::Write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed) {
@@ -1278,13 +1503,45 @@ uint64_t CsrBank::EffectiveMip() const {
   // When `Sstc` is active (`menvcfg.STCE == 1`), `STIP` (bit 5) is driven
   // purely by `mtime >= stimecmp` rather than software `mip.STIP`.
   const uint64_t sw_mip = sstc_active ? (mip_ & ~csr::kIrqStip) : mip_;
-  uint64_t mip = sw_mip | hw_irq_pending_;
 
+  // When an IMSIC is attached, drive `MEIP`/`SEIP` live from lock-free IMSIC
+  // pending flags so `stopei` claims and self-MSI writes are instantaneously
+  // reflected in `mip`/`sip`/`mtopi`/`stopi` within the same JIT slice.
+  uint64_t hw = hw_irq_pending_;
+  if (imsic_target_ != nullptr) {
+    hw &= ~(csr::kIrqMeip | csr::kIrqSeip);
+    if (imsic_target_->MeipPending()) {
+      hw |= csr::kIrqMeip;
+    }
+    if (imsic_target_->SeipPending()) {
+      hw |= csr::kIrqSeip;
+    }
+  }
+
+  uint64_t mip = sw_mip | hw;
   if (sstc_active && ReadMtime() >= stimecmp_) {
     mip |= csr::kIrqStip;
   }
 
   return mip;
+}
+
+uint64_t CsrBank::EffectiveSip() const {
+  const uint64_t deleg_bits = EffectiveMip() & mideleg_ & kSupervisorIrqMask;
+  const uint64_t virt_bits = mvip_ & (~mideleg_) & mvien_ & kMvienWritableMask;
+  return deleg_bits | virt_bits;
+}
+
+uint64_t CsrBank::EffectiveSie() const noexcept {
+  const uint64_t deleg_bits = mie_ & mideleg_ & kSupervisorIrqMask;
+  const uint64_t virt_bits = vsie_ & (~mideleg_) & mvien_ & kMvienWritableMask;
+  return deleg_bits | virt_bits;
+}
+
+uint64_t CsrBank::SoftwareSip() const noexcept {
+  const uint64_t deleg_sw = mip_ & mideleg_ & csr::kIrqSsip;
+  const uint64_t virt_sw = mvip_ & (~mideleg_) & mvien_ & csr::kIrqSsip;
+  return deleg_sw | virt_sw;
 }
 
 uint64_t CsrBank::Sstatus() const noexcept {

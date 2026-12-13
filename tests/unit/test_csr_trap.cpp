@@ -1472,7 +1472,7 @@ TEST(CsrTrapTest, StaticTableStorageFootprintAndIsaFilteredMetadata) {
   // the shared `.rodata` static table.
   static_assert(sizeof(CsrBank) < 2048U,
                 "CsrBank must not embed a per-hart 4096-entry lookup table");
-  EXPECT_EQ(CsrBank::BuiltinCsrs().size(), 62U);
+  EXPECT_EQ(CsrBank::BuiltinCsrs().size(), 72U);
 
   auto collect_addrs = [](const std::vector<CsrMeta>& metas) {
     std::unordered_map<uint16_t, std::string> by_addr;
@@ -1902,6 +1902,164 @@ TEST(CsrTrapTest, ApplyCsrChangesMapsArchitecturalDomainsToRuntimeActions) {
   EXPECT_FALSE(bank_warm(prism::TlbBank::SUPERVISOR, kSupVa));
   EXPECT_FALSE(bank_warm(prism::TlbBank::SUPERVISOR_SUM, kSupSumVa));
   EXPECT_FALSE(bank_warm(prism::TlbBank::MACHINE, kMachPa));
+}
+
+TEST(CsrTrapTest, SmaiaSsaiaIndirectCsrsMvienMvipTopiAndAtomicTopei) {
+  class MockImsicTarget final : public prism::ImsicCsrTarget {
+   public:
+    bool IsValidSelector(uint32_t isel) const noexcept override {
+      if (isel == 0x70U || isel == 0x72U) {
+        return true;
+      }
+      return ((isel >= 0x80U && isel <= 0xBEU) || (isel >= 0xC0U && isel <= 0xFEU)) &&
+             ((isel & 1U) == 0U);
+    }
+
+    uint64_t ReadIndirect(bool is_m, uint32_t isel) const override {
+      if (isel == 0x70U) {
+        return is_m ? m_eidelivery : s_eidelivery;
+      }
+      if (isel == 0x80U) {
+        return is_m ? m_eip0 : s_eip0;
+      }
+      return 0ULL;
+    }
+
+    void WriteIndirect(bool is_m, uint32_t isel, uint64_t val) override {
+      if (isel == 0x70U) {
+        (is_m ? m_eidelivery : s_eidelivery) = val & 1ULL;
+      } else if (isel == 0x80U) {
+        (is_m ? m_eip0 : s_eip0) = val & ~1ULL;
+      }
+    }
+
+    uint64_t ReadTopei(bool is_m) const override {
+      const uint64_t pending = is_m ? m_eip0 : s_eip0;
+      const uint64_t deliv = is_m ? m_eidelivery : s_eidelivery;
+      if (deliv == 0ULL || pending == 0ULL) {
+        return 0ULL;
+      }
+      const uint64_t id = static_cast<uint64_t>(__builtin_ctzll(pending));
+      return (id << 16U) | id;
+    }
+
+    uint64_t ClaimTopei(bool is_m) override {
+      ++claim_calls;
+      const uint64_t top = ReadTopei(is_m);
+      if (top != 0ULL) {
+        const uint64_t id = top & 0xFFFFULL;
+        (is_m ? m_eip0 : s_eip0) &= ~(uint64_t{1} << id);
+      }
+      return top;
+    }
+
+    bool MeipPending() const noexcept override { return ReadTopei(true) != 0ULL; }
+    bool SeipPending() const noexcept override { return ReadTopei(false) != 0ULL; }
+
+    uint64_t m_eidelivery = 0ULL;
+    uint64_t s_eidelivery = 0ULL;
+    uint64_t m_eip0 = 0ULL;
+    uint64_t s_eip0 = 0ULL;
+    int claim_calls = 0;
+  };
+
+  const auto isa_res = IsaConfig::Parse("rv64gc_zicntr_smaia_ssaia_sstc");
+  ASSERT_TRUE(isa_res.IsOk());
+  const IsaConfig isa = isa_res.Value();
+  EXPECT_TRUE(isa.Has(prism::IsaExt::SMAIA));
+  EXPECT_TRUE(isa.Has(prism::IsaExt::SSAIA));
+  EXPECT_EQ(isa.UnimplementedMask(), 0ULL);
+
+  CsrBank csrs(isa);
+  EXPECT_EQ(csrs.ImplementedCsrs().size(), 72U);
+
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+  bool ctx_changed = false;
+
+  // 1. Without an attached IMSIC: even `iprio` (`0x30..0x3E`) is RO-0, odd
+  //    `iprio` (`0x31`) traps, and IMSIC selectors / `mtopei` / `stopei` trap.
+  ASSERT_TRUE(csrs.Write(prism::csr::kMiselect, cpu, 0x30ULL, ctx_changed));
+  EXPECT_TRUE(csrs.Read(prism::csr::kMireg, cpu).ok);
+  EXPECT_EQ(csrs.Read(prism::csr::kMireg, cpu).value, 0ULL);
+  ASSERT_TRUE(csrs.Write(prism::csr::kMiselect, cpu, 0x31ULL, ctx_changed));
+  EXPECT_FALSE(csrs.Read(prism::csr::kMireg, cpu).ok);
+  ASSERT_TRUE(csrs.Write(prism::csr::kMiselect, cpu, 0x70ULL, ctx_changed));
+  EXPECT_FALSE(csrs.Read(prism::csr::kMireg, cpu).ok);
+  EXPECT_FALSE(csrs.Read(prism::csr::kMtopei, cpu).ok);
+  EXPECT_FALSE(csrs.AccessTopei(prism::csr::kMtopei, cpu, /*perform_claim=*/true).ok);
+
+  // Debugger read/write bypassing `can_access` must stay safe and non-crashing.
+  EXPECT_TRUE(csrs.DebugRead(prism::csr::kMireg, cpu).ok);
+  EXPECT_EQ(csrs.DebugRead(prism::csr::kMtopei, cpu).value, 0ULL);
+
+  // 2. Attach MockImsicTarget: indirect `0x70`/`0x80` work, odd `0x81` traps,
+  //    `AccessTopei` peeks vs atomically claims, and `DebugWrite` is non-destructive.
+  MockImsicTarget imsic;
+  csrs.SetImsicTarget(&imsic);
+
+  cpu.priv = PrivMode::SUPERVISOR;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSiselect, cpu, 0x70ULL, ctx_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kSireg, cpu, 1ULL, ctx_changed));
+  EXPECT_EQ(csrs.Read(prism::csr::kSireg, cpu).value, 1ULL);
+
+  ASSERT_TRUE(csrs.Write(prism::csr::kSiselect, cpu, 0x80ULL, ctx_changed));
+  ASSERT_TRUE(
+      csrs.Write(prism::csr::kSireg, cpu, (uint64_t{1} << 5U) | (uint64_t{1} << 2U), ctx_changed));
+
+  // Odd `eip1` (`0x81`) traps on RV64; even `eip8` (`0x88`) is RO-0.
+  ASSERT_TRUE(csrs.Write(prism::csr::kSiselect, cpu, 0x81ULL, ctx_changed));
+  EXPECT_FALSE(csrs.Read(prism::csr::kSireg, cpu).ok);
+  ASSERT_TRUE(csrs.Write(prism::csr::kSiselect, cpu, 0x88ULL, ctx_changed));
+  EXPECT_TRUE(csrs.Read(prism::csr::kSireg, cpu).ok);
+  EXPECT_EQ(csrs.Read(prism::csr::kSireg, cpu).value, 0ULL);
+
+  // Live `SEIP` reflects `imsic.SeipPending()` directly in `EffectiveMip()`.
+  EXPECT_NE(csrs.EffectiveMip() & prism::csr::kIrqSeip, 0ULL);
+
+  // `stopei` peek returns ID 2 without clearing; `DebugWrite` does not claim.
+  const auto peek1 = csrs.AccessTopei(prism::csr::kStopei, cpu, /*perform_claim=*/false);
+  ASSERT_TRUE(peek1.ok);
+  EXPECT_EQ(peek1.value, (2ULL << 16U) | 2ULL);
+  EXPECT_TRUE(csrs.DebugWrite(prism::csr::kStopei, cpu, 0ULL, ctx_changed));
+  EXPECT_EQ(imsic.claim_calls, 0);
+
+  // Atomic claim clears ID 2, then ID 5, then live `SEIP` immediately drops to 0.
+  const auto claim1 = csrs.AccessTopei(prism::csr::kStopei, cpu, /*perform_claim=*/true);
+  ASSERT_TRUE(claim1.ok);
+  EXPECT_EQ(claim1.value, (2ULL << 16U) | 2ULL);
+  const auto claim2 = csrs.AccessTopei(prism::csr::kStopei, cpu, /*perform_claim=*/true);
+  ASSERT_TRUE(claim2.ok);
+  EXPECT_EQ(claim2.value, (5ULL << 16U) | 5ULL);
+  EXPECT_EQ(csrs.EffectiveMip() & prism::csr::kIrqSeip, 0ULL);
+
+  // 3. `mvien`/`mvip` virtual S-mode interrupt (`SSIP` bit 1 with `mideleg == 0`),
+  //    `stopi` encoding, `SoftwareSip()`, and `TakeTrap` S-mode routing.
+  cpu.priv = PrivMode::MACHINE;
+  ASSERT_TRUE(csrs.Write(prism::csr::kMideleg, cpu, 0ULL, ctx_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kMvien, cpu, prism::csr::kIrqSsip | prism::csr::kIrqSeip,
+                         ctx_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kMvip, cpu, prism::csr::kIrqSsip, ctx_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kStvec, cpu, 0x8000'2000ULL, ctx_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusSie, ctx_changed));
+
+  cpu.priv = PrivMode::SUPERVISOR;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSie, cpu, prism::csr::kIrqSsip, ctx_changed));
+  EXPECT_EQ(csrs.EffectiveSip(), prism::csr::kIrqSsip);
+  EXPECT_EQ(csrs.SoftwareSip(), prism::csr::kIrqSsip);
+  EXPECT_EQ(csrs.Read(prism::csr::kStopi, cpu).value, (1ULL << 16U) | 1ULL);
+
+  // `CheckPendingInterrupt` selects virtual `SSIP` and `TakeTrap` routes to S-mode (`stvec`).
+  const auto irq = prism::CheckPendingInterrupt(cpu, csrs);
+  ASSERT_TRUE(irq.has_value());
+  EXPECT_TRUE(irq->is_interrupt);
+  EXPECT_EQ(irq->code, static_cast<uint64_t>(prism::InterruptCode::SUPERVISOR_SOFTWARE));
+
+  cpu.pc = 0x8000'1000ULL;
+  prism::TakeTrap(cpu, csrs, *irq);
+  EXPECT_EQ(cpu.priv, PrivMode::SUPERVISOR);
+  EXPECT_EQ(cpu.pc, 0x8000'2000ULL);
+  EXPECT_EQ(csrs.Read(prism::csr::kScause, cpu).value, (uint64_t{1} << 63U) | 1ULL);
 }
 
 }  // namespace

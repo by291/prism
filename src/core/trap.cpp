@@ -66,9 +66,21 @@ void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap) {
 
   // Traps from M-mode never delegate down to S-mode; M-mode `ecall` (11) is
   // also non-delegatable (`medeleg` bit 11 is hardwired 0).
-  const uint64_t deleg_reg = trap.is_interrupt ? csrs.mideleg_ : csrs.medeleg_;
-  const bool delegated = csrs.Isa().HasSupervisor() && cpu.priv != PrivMode::MACHINE &&
-                         trap.code < 64 && ((deleg_reg >> trap.code) & uint64_t{1}) != 0;
+  // Under `Smaia` (`mvien`/`mvip`), a virtual S-mode interrupt (`mideleg[i]==0`
+  // and `mvien[i]==1`) also traps to S-mode when no real M-mode interrupt of
+  // the same ID is pending and enabled.
+  bool delegated = false;
+  if (csrs.Isa().HasSupervisor() && cpu.priv != PrivMode::MACHINE && trap.code < 64ULL) {
+    const uint64_t bit = uint64_t{1} << trap.code;
+    if (trap.is_interrupt) {
+      const bool direct_deleg = (csrs.mideleg_ & bit) != 0ULL;
+      const bool virt_s_irq = !direct_deleg && (csrs.mvien_ & bit) != 0ULL &&
+                              ((csrs.EffectiveMip() & csrs.mie_ & bit) == 0ULL);
+      delegated = direct_deleg || virt_s_irq;
+    } else {
+      delegated = (csrs.medeleg_ & bit) != 0ULL;
+    }
+  }
 
   if (delegated) {
     csrs.sepc_ = cpu.pc & pc_mask;
@@ -162,29 +174,27 @@ bool ExecSret(CpuState& cpu, CsrBank& csrs) {
 }
 
 std::optional<TrapCause> CheckPendingInterrupt(const CpuState& cpu, const CsrBank& csrs) {
-  const uint64_t pending = csrs.EffectiveMip() & csrs.Mie();
-  if (pending == 0) {
-    return std::nullopt;
-  }
-
   const uint64_t mstatus = csrs.Mstatus();
   const uint64_t mideleg = csrs.Mideleg();
 
   // M-mode (non-delegated) interrupts are globally enabled in U/S-mode, and in
-  // M-mode when `mstatus.MIE == 1`. They strictly outrank delegated S-mode IRQs.
+  // M-mode when `mstatus.MIE == 1`. They strictly outrank S-mode IRQs.
+  const uint64_t m_pending = csrs.EffectiveMip() & csrs.Mie() & ~mideleg;
   const bool m_enabled = (cpu.priv != PrivMode::MACHINE) || ((mstatus & csr::kMstatusMie) != 0);
-  if (m_enabled) {
-    if (const auto m_irq = PickHighestPriorityIrq(pending & ~mideleg)) {
+  if (m_enabled && m_pending != 0ULL) {
+    if (const auto m_irq = PickHighestPriorityIrq(m_pending)) {
       return m_irq;
     }
   }
 
-  // S-mode (delegated) interrupts are globally enabled in U-mode, enabled in
-  // S-mode when `sstatus.SIE == 1`, and never taken while executing in M-mode.
+  // S-mode interrupts (delegated via `mideleg` or virtual via `Smaia` `mvien`)
+  // are globally enabled in U-mode, enabled in S-mode when `sstatus.SIE == 1`,
+  // and never taken while executing in M-mode.
   if (csrs.Isa().HasSupervisor() && cpu.priv != PrivMode::MACHINE) {
+    const uint64_t s_pending = csrs.EffectiveSip() & csrs.EffectiveSie();
     const bool s_enabled = (cpu.priv == PrivMode::USER) || ((mstatus & csr::kMstatusSie) != 0);
-    if (s_enabled) {
-      if (const auto s_irq = PickHighestPriorityIrq(pending & mideleg)) {
+    if (s_enabled && s_pending != 0ULL) {
+      if (const auto s_irq = PickHighestPriorityIrq(s_pending)) {
         return s_irq;
       }
     }
