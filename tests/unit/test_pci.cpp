@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -603,18 +604,20 @@ TEST(VirtioPciTest, AsyncVirtioBlkRoundTripAndStatusZeroReset) {
   std::memcpy(bus.DramHostPtr(kDescPa, sizeof(descs)), descs.data(), sizeof(descs));
 
   // Submit write first, wait for completion, then submit read back.
+  auto* avail_idx_ptr =
+      reinterpret_cast<uint16_t*>(bus.DramHostPtr(kAvailPa + 2ULL, sizeof(uint16_t)));
+  auto* used_idx_ptr =
+      reinterpret_cast<uint16_t*>(bus.DramHostPtr(kUsedPa + 2ULL, sizeof(uint16_t)));
+
   uint16_t ring0 = 0U;
-  uint16_t avail_idx = 1U;
   std::memcpy(bus.DramHostPtr(kAvailPa + 4ULL, sizeof(ring0)), &ring0, sizeof(ring0));
-  std::memcpy(bus.DramHostPtr(kAvailPa + 2ULL, sizeof(avail_idx)), &avail_idx, sizeof(avail_idx));
+  std::atomic_ref<uint16_t>(*avail_idx_ptr).store(1U, std::memory_order_release);
   ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kNotifyCfgOffset, 2U, 0ULL));
 
   auto wait_used = [&](uint16_t target) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (std::chrono::steady_clock::now() < deadline) {
-      uint16_t cur = 0U;
-      std::memcpy(&cur, bus.DramHostPtr(kUsedPa + 2ULL, sizeof(cur)), sizeof(cur));
-      if (cur >= target) {
+      if (std::atomic_ref<uint16_t>(*used_idx_ptr).load(std::memory_order_acquire) >= target) {
         return true;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -624,9 +627,8 @@ TEST(VirtioPciTest, AsyncVirtioBlkRoundTripAndStatusZeroReset) {
   ASSERT_TRUE(wait_used(1U));
 
   uint16_t ring1 = 3U;
-  avail_idx = 2U;
   std::memcpy(bus.DramHostPtr(kAvailPa + 6ULL, sizeof(ring1)), &ring1, sizeof(ring1));
-  std::memcpy(bus.DramHostPtr(kAvailPa + 2ULL, sizeof(avail_idx)), &avail_idx, sizeof(avail_idx));
+  std::atomic_ref<uint16_t>(*avail_idx_ptr).store(2U, std::memory_order_release);
   ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kNotifyCfgOffset, 2U, 0ULL));
   ASSERT_TRUE(wait_used(2U));
 
