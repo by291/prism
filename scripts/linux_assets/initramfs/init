@@ -24,6 +24,10 @@ insmod /lib/modules/net_failover.ko 2>/dev/null || true
 insmod /lib/modules/virtio_net.ko 2>/dev/null || true
 insmod /lib/modules/fuse.ko 2>/dev/null || true
 insmod /lib/modules/virtiofs.ko 2>/dev/null || true
+insmod /lib/modules/virtio_dma_buf.ko 2>/dev/null || true
+insmod /lib/modules/virtio-gpu.ko 2>/dev/null || true
+insmod /lib/modules/evdev.ko 2>/dev/null || true
+insmod /lib/modules/virtio_input.ko 2>/dev/null || true
 mdev -s
 
 CONSOLE_DEV="ttyS0"

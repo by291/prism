@@ -68,7 +68,21 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         action="append",
         default=[],
         metavar="SPEC",
-        help="Share host dir via VirtIO-fs (repeatable, max 4): <dir>[:<tag>][:ro|:rw].",
+        help="Share host dir via VirtIO-fs (repeatable, max 16 PCI / 4 MMIO): <dir>[:<tag>][:ro|:rw].",
+    )
+    p.add_argument(
+        "--vnc",
+        nargs="?",
+        const="5900",
+        default=None,
+        metavar="ADDR",
+        help="Enable VNC display server with VirtIO-GPU & VirtIO-Input (default: 5900; prism-rv only).",
+    )
+    p.add_argument(
+        "--display",
+        default=None,
+        metavar="WxH",
+        help="Initial VirtIO-GPU resolution <W>x<H> (default: 1024x768; prism-rv only).",
     )
     p.add_argument(
         "--rootfs",
@@ -245,6 +259,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 hostfwd=args.hostfwd,
                 shares=args.share,
                 console=args.console,
+                vnc=args.vnc,
+                display=args.display,
                 stats=args.stats,
                 no_reboot=args.no_reboot,
                 gdb=args.gdb,
@@ -269,6 +285,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.share:
             print(
                 "==> Tip: mount shared dir inside Linux with 'mount -t virtiofs <tag> /mnt/host'.",
+                file=sys.stderr,
+            )
+        if args.vnc and not args.qemu:
+            print(
+                f"==> Tip: connect any VNC viewer (e.g. macOS Screen Sharing) to vnc://{args.vnc if ':' in args.vnc else '127.0.0.1:' + args.vnc}.",
                 file=sys.stderr,
             )
 

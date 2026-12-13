@@ -79,6 +79,8 @@ def build_prism_cmd(
     hostfwd: list[str] | None = None,
     shares: list[str] | None = None,
     console: str | None = None,
+    vnc: str | None = None,
+    display: str | None = None,
     stats: bool = False,
     no_reboot: bool = False,
     gdb: str | None = None,
@@ -115,6 +117,10 @@ def build_prism_cmd(
         cmd.append("--stats")
     if console:
         cmd.extend(["--console", console])
+    if vnc:
+        cmd.extend(["--vnc", vnc])
+    if display:
+        cmd.extend(["--display", display])
     if no_reboot:
         cmd.append("--no-reboot")
     if gdb:

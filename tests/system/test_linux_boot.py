@@ -724,3 +724,213 @@ def test_linux_virtio_mmio_transport_smoke(
     assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
+
+
+def _pick_free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError(f"VNC socket closed after {len(buf)}/{n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _rfb38_connect(port: int) -> tuple[socket.socket, int, int, str]:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=10.0)
+    banner = _recv_exact(sock, 12)
+    assert banner == b"RFB 003.008\n", f"Unexpected RFB banner: {banner!r}"
+    sock.sendall(b"RFB 003.008\n")
+
+    n_sec = _recv_exact(sock, 1)[0]
+    sec_types = _recv_exact(sock, n_sec)
+    assert 1 in sec_types, f"RFB security type None (1) not offered: {sec_types!r}"
+    sock.sendall(b"\x01")
+    sec_res = struct.unpack("!I", _recv_exact(sock, 4))[0]
+    assert sec_res == 0, f"RFB SecurityResult failed: {sec_res}"
+
+    sock.sendall(b"\x01")  # ClientInit(shared=1)
+    init_hdr = _recv_exact(sock, 24)
+    fb_w, fb_h = struct.unpack("!HH", init_hdr[:4])
+    name_len = struct.unpack("!I", init_hdr[20:24])[0]
+    name = _recv_exact(sock, name_len).decode("utf-8", errors="replace")
+    return sock, fb_w, fb_h, name
+
+
+def _rfb_fetch_raw_rect(
+    sock: socket.socket, x: int, y: int, w: int, h: int
+) -> tuple[int, int, int, int, bytes]:
+    sock.sendall(struct.pack("!BBHHHH", 3, 0, x, y, w, h))  # non-incremental
+    msg_type, _pad, n_rects = struct.unpack("!BBH", _recv_exact(sock, 4))
+    assert msg_type == 0 and n_rects >= 1
+    rx = ry = rw = rh = 0
+    pixels = b""
+    for _ in range(n_rects):
+        rx, ry, rw, rh, enc = struct.unpack("!HHHHi", _recv_exact(sock, 12))
+        if enc == 0:  # Raw 32-bpp BGRX
+            pixels = _recv_exact(sock, rw * rh * 4)
+    return rx, ry, rw, rh, pixels
+
+
+def _parse_linux_input_events(hex_text: str) -> list[tuple[int, int, int]]:
+    raw = bytes.fromhex("".join(hex_text.split()))
+    events: list[tuple[int, int, int]] = []
+    for off in range(0, len(raw) - (len(raw) % 24), 24):
+        _sec, _usec, ev_type, ev_code, ev_val = struct.unpack_from("<qqHHi", raw, off)
+        events.append((ev_type, ev_code, ev_val))
+    return events
+
+
+def test_linux_virtio_gpu_input_vnc_framebuffer_and_events(
+    prism_rv_bin: Path,
+    linux_artifacts: dict[str, Path],
+) -> None:
+    """Boot Linux with `--vnc --display 640x480`, verify `/dev/fb0` pixels & `/dev/input` over RFB."""
+    vnc_port = _pick_free_tcp_port()
+    cmd = [
+        str(prism_rv_bin),
+        "--bios",
+        str(linux_artifacts["bios"]),
+        "--kernel",
+        str(linux_artifacts["kernel"]),
+        "--initrd",
+        str(linux_artifacts["initrd"]),
+        "--cmdline",
+        "console=ttyS0 earlycon=sbi",
+        "--vnc",
+        f"127.0.0.1:{vnc_port}",
+        "--display",
+        "640x480",
+        "--ram-mb",
+        "256",
+        "--smp",
+        "1",
+    ]
+
+    with PtyConsole(cmd) as console:
+        sbi_pos = console.wait_for("OpenSBI", timeout=15.0)
+        linux_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi_pos)
+        pos = console.wait_for("\n# ", timeout=25.0, start_pos=linux_pos)
+
+        # 1. Verify Linux probed VirtIO-GPU (`/dev/fb0`, `/dev/dri/card0`, `640,480`) and
+        #    both VirtIO-Input devices (Keyboard + Tablet).
+        probe_start = pos
+        console.send_line(
+            'ls /dev/fb0 /dev/dri/card0; '
+            'echo "FB_SIZE=$(cat /sys/class/graphics/fb0/virtual_size)"; '
+            'for e in /sys/class/input/event*; do '
+            'echo "INPUT:$(basename "$e"):$(cat "$e/device/name")"; done; '
+            'echo GPU_PROBE""_OK'
+        )
+        pos = console.wait_for("\nGPU_PROBE_OK\n", timeout=15.0, start_pos=probe_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        probe_out = console.output[probe_start:pos]
+        assert "/dev/fb0" in probe_out and "/dev/dri/card0" in probe_out, probe_out
+        assert "FB_SIZE=640,480" in probe_out, probe_out
+
+        kbd_match = re.search(r"INPUT:(event\d+):prism-rv VirtIO Keyboard", probe_out)
+        tab_match = re.search(r"INPUT:(event\d+):prism-rv VirtIO Tablet", probe_out)
+        assert kbd_match is not None, f"VirtIO Keyboard evdev missing:\n{probe_out}"
+        assert tab_match is not None, f"VirtIO Tablet evdev missing:\n{probe_out}"
+        kbd_dev = f"/dev/input/{kbd_match.group(1)}"
+        tab_dev = f"/dev/input/{tab_match.group(1)}"
+
+        # 2. Paint a bright magenta BGRX band (`FF 00 FF FF`) across rows 0..15 of `/dev/fb0`
+        #    (640 * 16 * 4 = 40960 bytes) and verify the VNC client receives exact pixels.
+        paint_start = pos
+        console.send_line(
+            "printf '\\377\\000\\377\\377' > /tmp/p4 && "
+            "cat /tmp/p4 /tmp/p4 /tmp/p4 /tmp/p4 > /tmp/p16 && "
+            "cat /tmp/p16 /tmp/p16 /tmp/p16 /tmp/p16 > /tmp/p64 && "
+            "cat /tmp/p64 /tmp/p64 /tmp/p64 /tmp/p64 > /tmp/p256 && "
+            "cat /tmp/p256 /tmp/p256 /tmp/p256 /tmp/p256 > /tmp/p1k && "
+            "cat /tmp/p1k /tmp/p1k /tmp/p1k /tmp/p1k /tmp/p1k > /tmp/p5k && "
+            "cat /tmp/p5k /tmp/p5k /tmp/p5k /tmp/p5k /tmp/p5k /tmp/p5k /tmp/p5k /tmp/p5k > /dev/fb0 && "
+            "echo FB_PAINT''_OK"
+        )
+        pos = console.wait_for("\nFB_PAINT_OK\n", timeout=15.0, start_pos=paint_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+
+        sock, fb_w, fb_h, vnc_name = _rfb38_connect(vnc_port)
+        try:
+            assert (fb_w, fb_h) == (640, 480)
+            assert vnc_name == "prism-rv"
+
+            # Wait briefly for Linux DRM fbdev deferred I/O to flush `/dev/fb0` to VirtIO-GPU.
+            deadline = time.monotonic() + 5.0
+            matched_pixel = False
+            last_px = b""
+            while time.monotonic() < deadline:
+                rx, ry, rw, rh, pixels = _rfb_fetch_raw_rect(sock, 0, 0, 640, 16)
+                if rx <= 10 < rx + rw and ry <= 4 < ry + rh:
+                    off = ((4 - ry) * rw + (10 - rx)) * 4
+                    last_px = pixels[off : off + 3]
+                    if last_px == b"\xff\x00\xff":
+                        matched_pixel = True
+                        break
+                time.sleep(0.05)
+            assert matched_pixel, f"Expected magenta BGR (ff 00 ff) from /dev/fb0, got {last_px!r}"
+
+            # 3. Capture evdev events in guest while injecting VNC KeyEvent ('a') + PointerEvent.
+            ev_start = pos
+            console.send_line(
+                f"dd if={kbd_dev} bs=24 count=2 of=/tmp/kbd.bin 2>/dev/null & KPID=$!; "
+                f"dd if={tab_dev} bs=24 count=4 of=/tmp/tab.bin 2>/dev/null & TPID=$!; "
+                "echo EV_READY''_OK"
+            )
+            pos = console.wait_for("\nEV_READY_OK\n", timeout=10.0, start_pos=ev_start)
+            pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+            time.sleep(0.1)
+
+            # Send VNC KeyEvent ('a' down) and PointerEvent (left button at (320, 240)).
+            sock.sendall(struct.pack("!BBHI", 4, 1, 0, ord("a")))
+            sock.sendall(struct.pack("!BBHH", 5, 1, 320, 240))
+
+            dump_start = pos
+            console.send_line(
+                'wait $KPID $TPID; echo "KBD_HEX=$(od -tx1 -An /tmp/kbd.bin | tr -d \'\\n\')"; '
+                'echo "TAB_HEX=$(od -tx1 -An /tmp/tab.bin | tr -d \'\\n\')"; '
+                'echo EV_DONE""_OK'
+            )
+            pos = console.wait_for("\nEV_DONE_OK\n", timeout=15.0, start_pos=dump_start)
+            pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+            ev_out = console.output[dump_start:pos]
+
+            kbd_hex_m = re.search(r"KBD_HEX=([0-9a-fA-F ]+)", ev_out)
+            tab_hex_m = re.search(r"TAB_HEX=([0-9a-fA-F ]+)", ev_out)
+            assert kbd_hex_m is not None and tab_hex_m is not None, ev_out
+
+            kbd_evs = _parse_linux_input_events(kbd_hex_m.group(1))
+            tab_evs = _parse_linux_input_events(tab_hex_m.group(1))
+            assert (1, 30, 1) in kbd_evs, f"Expected EV_KEY KEY_A=30 down in {kbd_evs}"
+            assert any(t == 3 and c == 0 and 15000 <= v <= 17500 for t, c, v in tab_evs), (
+                f"Expected EV_ABS ABS_X near midpoint in {tab_evs}"
+            )
+            assert (1, 272, 1) in tab_evs, f"Expected EV_KEY BTN_LEFT=272 down in {tab_evs}"
+        finally:
+            sock.close()
+
+        # 4. Warm reboot must preserve the bound VNC listener and boot cleanly back to `# `.
+        rb_start = pos
+        console.send_line("reboot -f")
+        sbi2_pos = console.wait_for("OpenSBI", timeout=20.0, start_pos=rb_start)
+        linux2_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi2_pos)
+        pos = console.wait_for("\n# ", timeout=25.0, start_pos=linux2_pos)
+
+        sock2, fb_w2, fb_h2, _ = _rfb38_connect(vnc_port)
+        sock2.close()
+        assert (fb_w2, fb_h2) == (640, 480)
+
+        console.send_line("poweroff -f")
+        exit_code = console.wait_exit(timeout=15.0)
+        full_output = console.output
+
+    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert "Kernel panic" not in full_output
+    assert "Oops" not in full_output

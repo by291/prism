@@ -122,6 +122,8 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
             hostfwd=["tcp::8080-:80"],
             shares=["/src:src:ro"],
             console="uart",
+            vnc="127.0.0.1:5900",
+            display="800x600",
             stats=True,
             no_reboot=True,
             gdb="1234",
@@ -135,6 +137,10 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
         self.assertIn("--hostfwd", cmd)
         self.assertIn("--share", cmd)
         self.assertIn("--console", cmd)
+        self.assertIn("--vnc", cmd)
+        self.assertEqual(cmd[cmd.index("--vnc") + 1], "127.0.0.1:5900")
+        self.assertIn("--display", cmd)
+        self.assertEqual(cmd[cmd.index("--display") + 1], "800x600")
         self.assertIn("--stats", cmd)
         self.assertIn("--no-reboot", cmd)
         self.assertIn("--gdb", cmd)
@@ -183,9 +189,22 @@ class TestCliParsing(unittest.TestCase):
         self.assertEqual(args.share, ["./src:src:ro"])
         self.assertEqual(args.extra_args, ["--", "--exec", "ir-interp"])
 
-        args2 = parser.parse_args(["run", "--gdb", "9000", "--rootfs", "custom.ext4"])
+        args2 = parser.parse_args(
+            [
+                "run",
+                "--gdb",
+                "9000",
+                "--rootfs",
+                "custom.ext4",
+                "--vnc",
+                "--display",
+                "640x480",
+            ]
+        )
         self.assertEqual(args2.gdb, "9000")
         self.assertEqual(args2.rootfs, "custom.ext4")
+        self.assertEqual(args2.vnc, "5900")
+        self.assertEqual(args2.display, "640x480")
 
     def test_fetch_and_bench_subcommands(self) -> None:
         parser = linux.build_parser()

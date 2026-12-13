@@ -54,6 +54,10 @@ VIRTIO_MODULES = (
     "virtio_net",
     "fuse",
     "virtiofs",
+    "virtio_dma_buf",
+    "virtio-gpu",
+    "evdev",
+    "virtio_input",
 )
 
 _HOST_MKE2FS_CANDIDATES = (
