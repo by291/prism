@@ -27,8 +27,6 @@
 #include <fmt/format.h>
 #include <spdlog/logger.h>
 
-#include "debug/gdb_target_xml.hpp"
-
 namespace prism {
 namespace {
 
@@ -109,31 +107,31 @@ bool SplitOnce(std::string_view s, char delim, std::string_view& left,
   return true;
 }
 
-// Formats a 0-based guest hart index as a 1-based two-digit lowercase hex RSP
-// thread ID (`01`, `02`, ...), matching QEMU `virt` and single-hart tests.
-std::string FormatThreadId(uint32_t hart_id) {
-  return fmt::format("{:02x}", hart_id + 1U);
+// Formats a 0-based guest CPU index as a 1-based two-digit lowercase hex RSP
+// thread ID (`01`, `02`, ...), matching QEMU `virt` and single-CPU tests.
+std::string FormatThreadId(uint32_t cpu_id) {
+  return fmt::format("{:02x}", cpu_id + 1U);
 }
 
-// Parses a GDB RSP thread ID (`1..hart_count` in hex, plus optional `"0"` /
+// Parses a GDB RSP thread ID (`1..cpu_count` in hex, plus optional `"0"` /
 // `"-1"` wildcard selectors when `allow_special == true`). Returns `false` if
 // the thread ID is malformed or out of range; wildcards yield `std::nullopt`.
-bool ParseThreadId(std::string_view text, uint32_t hart_count, bool allow_special,
-                   std::optional<uint32_t>& out_hart) noexcept {
+bool ParseThreadId(std::string_view text, uint32_t cpu_count, bool allow_special,
+                   std::optional<uint32_t>& out_cpu) noexcept {
   if (text.empty()) {
     return false;
   }
   if (allow_special && (text == "0" || text == "-1")) {
-    out_hart = std::nullopt;
+    out_cpu = std::nullopt;
     return true;
   }
 
   uint64_t tid = 0ULL;
-  if (!gdb::ParseHexU64(text, tid) || tid == 0ULL || tid > static_cast<uint64_t>(hart_count)) {
+  if (!gdb::ParseHexU64(text, tid) || tid == 0ULL || tid > static_cast<uint64_t>(cpu_count)) {
     return false;
   }
 
-  out_hart = static_cast<uint32_t>(tid - 1ULL);
+  out_cpu = static_cast<uint32_t>(tid - 1ULL);
   return true;
 }
 
@@ -231,12 +229,12 @@ GdbStub::~GdbStub() {
 }
 
 void GdbStub::BuildXmlDocuments() {
-  xml_docs_ = BuildGdbTargetXmlMap(target_.Isa(), target_.CsrList());
+  xml_docs_ = target_.BuildTargetXmlMap();
 }
 
-uint32_t GdbStub::ClampHart(uint32_t hart_id) const noexcept {
-  const uint32_t count = std::max<uint32_t>(1U, target_.HartCount());
-  return (hart_id < count) ? hart_id : 0U;
+uint32_t GdbStub::ClampCpu(uint32_t cpu_id) const noexcept {
+  const uint32_t count = std::max<uint32_t>(1U, target_.CpuCount());
+  return (cpu_id < count) ? cpu_id : 0U;
 }
 
 bool GdbStub::TryAcceptClient() {
@@ -255,9 +253,9 @@ bool GdbStub::TryAcceptClient() {
   client_fd_.store(fd, std::memory_order_release);
   no_ack_mode_ = false;
   fresh_connect_ = true;
-  stop_hart_ = 0U;
-  general_hart_ = 0U;
-  continue_hart_.reset();
+  stop_cpu_ = 0U;
+  general_cpu_ = 0U;
+  continue_cpu_.reset();
   stop_watch_addr_ = 0ULL;
   parser_.Reset();
   last_sent_frame_.clear();
@@ -278,9 +276,9 @@ void GdbStub::CloseClient(bool clear_breakpoints) {
 
   no_ack_mode_ = false;
   fresh_connect_ = false;
-  stop_hart_ = 0U;
-  general_hart_ = 0U;
-  continue_hart_.reset();
+  stop_cpu_ = 0U;
+  general_cpu_ = 0U;
+  continue_cpu_.reset();
   stop_watch_addr_ = 0ULL;
   parser_.Reset();
   last_sent_frame_.clear();
@@ -388,9 +386,9 @@ bool GdbStub::SendPacket(std::string_view payload, const std::function<bool()>& 
   return SendAll(last_sent_frame_, should_abort);
 }
 
-std::string GdbStub::FormatStopReply(GdbStopReason reason, uint32_t stop_hart, int exit_code,
+std::string GdbStub::FormatStopReply(GdbStopReason reason, uint32_t stop_cpu, int exit_code,
                                      Addr watch_addr) const {
-  const std::string tid = FormatThreadId(ClampHart(stop_hart));
+  const std::string tid = FormatThreadId(ClampCpu(stop_cpu));
   switch (reason) {
     case GdbStopReason::SW_BREAK:
       return fmt::format("T05swbreak:;thread:{};", tid);
@@ -403,9 +401,9 @@ std::string GdbStub::FormatStopReply(GdbStopReason reason, uint32_t stop_hart, i
     case GdbStopReason::WATCH_ACCESS:
       return fmt::format("T05awatch:{:x};thread:{};", watch_addr, tid);
     case GdbStopReason::INTERRUPT:
-      // Preserve exact `"S02"` reply on single-hart targets; include `thread:<tid>;`
-      // on multi-hart targets so GDB immediately focuses the interrupted hart.
-      if (target_.HartCount() <= 1U) {
+      // Preserve exact `"S02"` reply on single-CPU targets; include `thread:<tid>;`
+      // on multi-CPU targets so GDB immediately focuses the interrupted CPU.
+      if (target_.CpuCount() <= 1U) {
         return "S02";
       }
       return fmt::format("T02thread:{};", tid);
@@ -476,25 +474,25 @@ bool GdbStub::PollRunningDeferredDisconnect(bool& out_disconnected) {
 
 void GdbStub::NotifyExit(int exit_code) {
   if (client_fd_.load(std::memory_order_acquire) >= 0) {
-    (void)SendPacket(FormatStopReply(GdbStopReason::EXITED, stop_hart_, exit_code));
+    (void)SendPacket(FormatStopReply(GdbStopReason::EXITED, stop_cpu_, exit_code));
   }
 }
 
-GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t stop_hart,
+GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t stop_cpu,
                                            int exit_code, const std::function<bool()>& should_abort,
                                            Addr watch_addr) {
-  stop_hart_ = ClampHart(stop_hart);
-  general_hart_ = stop_hart_;
-  continue_hart_.reset();
+  stop_cpu_ = ClampCpu(stop_cpu);
+  general_cpu_ = stop_cpu_;
+  continue_cpu_.reset();
   stop_watch_addr_ = watch_addr;
 
   // Block waiting for a client if none is connected yet (e.g., default entry pause).
   while (client_fd_.load(std::memory_order_acquire) < 0) {
     if (should_abort && should_abort()) {
-      return {GdbAction::KILL, stop_hart_};
+      return {GdbAction::KILL, stop_cpu_};
     }
     if (listen_fd_ < 0) {
-      return {GdbAction::DETACH, stop_hart_};
+      return {GdbAction::DETACH, stop_cpu_};
     }
 
     struct pollfd pfd{};
@@ -502,9 +500,9 @@ GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t s
     pfd.events = POLLIN;
     if (::poll(&pfd, 1, kPollSliceMs) > 0) {
       if (TryAcceptClient()) {
-        // Preserve the caller's `stop_hart_` and `stop_watch_addr_` across initial accept.
-        stop_hart_ = ClampHart(stop_hart);
-        general_hart_ = stop_hart_;
+        // Preserve the caller's `stop_cpu_` and `stop_watch_addr_` across initial accept.
+        stop_cpu_ = ClampCpu(stop_cpu);
+        general_cpu_ = stop_cpu_;
         stop_watch_addr_ = watch_addr;
       }
     }
@@ -515,15 +513,15 @@ GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t s
   if (fresh_connect_) {
     fresh_connect_ = false;
   } else if (stop_reason != GdbStopReason::NONE) {
-    if (!SendPacket(FormatStopReply(stop_reason, stop_hart_, exit_code, stop_watch_addr_),
+    if (!SendPacket(FormatStopReply(stop_reason, stop_cpu_, exit_code, stop_watch_addr_),
                     should_abort)) {
-      return {(should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH, stop_hart_};
+      return {(should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH, stop_cpu_};
     }
   }
 
   for (;;) {
     if (should_abort && should_abort()) {
-      return {GdbAction::KILL, stop_hart_};
+      return {GdbAction::KILL, stop_cpu_};
     }
 
     // Drain any buffered events before blocking in `poll()`.
@@ -535,30 +533,30 @@ GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t s
         case gdb::RspEventKind::NACK:
           if (!last_sent_frame_.empty() && !SendAll(last_sent_frame_, should_abort)) {
             return {(should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH,
-                    stop_hart_};
+                    stop_cpu_};
           }
           break;
 
         case gdb::RspEventKind::BAD_CHECKSUM:
           if (!no_ack_mode_ && !SendAll("-", should_abort)) {
             return {(should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH,
-                    stop_hart_};
+                    stop_cpu_};
           }
           break;
 
         case gdb::RspEventKind::INTERRUPT:
           // Already stopped: report interrupt stop reply so client stays synchronized.
-          if (!SendPacket(FormatStopReply(GdbStopReason::INTERRUPT, stop_hart_, exit_code),
+          if (!SendPacket(FormatStopReply(GdbStopReason::INTERRUPT, stop_cpu_, exit_code),
                           should_abort)) {
             return {(should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH,
-                    stop_hart_};
+                    stop_cpu_};
           }
           break;
 
         case gdb::RspEventKind::PACKET: {
           if (!no_ack_mode_ && !SendAll("+", should_abort)) {
             return {(should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH,
-                    stop_hart_};
+                    stop_cpu_};
           }
 
           GdbResumeRequest req{};
@@ -568,7 +566,7 @@ GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t s
 
           if (send_reply && !SendPacket(reply, should_abort)) {
             return {(should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH,
-                    stop_hart_};
+                    stop_cpu_};
           }
 
           if (req.action == GdbAction::DETACH) {
@@ -589,7 +587,7 @@ GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t s
 
     const int fd = client_fd_.load(std::memory_order_acquire);
     if (fd < 0) {
-      return {GdbAction::DETACH, stop_hart_};
+      return {GdbAction::DETACH, stop_cpu_};
     }
 
     struct pollfd pfd{};
@@ -601,20 +599,20 @@ GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t s
         continue;
       }
       CloseClient(/*clear_breakpoints=*/true);
-      return {GdbAction::DETACH, stop_hart_};
+      return {GdbAction::DETACH, stop_cpu_};
     }
     if (ready > 0) {
       if (!ReadClientNonBlocking(/*clear_breakpoints=*/true)) {
-        return {GdbAction::DETACH, stop_hart_};
+        return {GdbAction::DETACH, stop_cpu_};
       }
     }
   }
 }
 
 std::string GdbStub::HandlePacketForTest(std::string_view payload, GdbStopReason current_stop,
-                                         GdbResumeRequest& out_req, uint32_t stop_hart,
+                                         GdbResumeRequest& out_req, uint32_t stop_cpu,
                                          Addr watch_addr) {
-  stop_hart_ = ClampHart(stop_hart);
+  stop_cpu_ = ClampCpu(stop_cpu);
   stop_watch_addr_ = watch_addr;
   out_req = GdbResumeRequest{};
   bool send_reply = true;
@@ -625,7 +623,7 @@ std::string GdbStub::HandlePacketForTest(std::string_view payload, GdbStopReason
 std::string GdbStub::HandlePacketForTest(std::string_view payload, GdbStopReason current_stop,
                                          GdbAction& out_action) {
   GdbResumeRequest req{};
-  const std::string reply = HandlePacketForTest(payload, current_stop, req, stop_hart_);
+  const std::string reply = HandlePacketForTest(payload, current_stop, req, stop_cpu_);
   out_action = req.action;
   return reply;
 }
@@ -640,7 +638,7 @@ std::string GdbStub::DispatchPacket(std::string_view payload, GdbStopReason stop
   }
 
   if (payload == "?") {
-    return FormatStopReply(stop_reason, stop_hart_, exit_code, stop_watch_addr_);
+    return FormatStopReply(stop_reason, stop_cpu_, exit_code, stop_watch_addr_);
   }
   if (payload == "QStartNoAckMode") {
     no_ack_mode_ = true;
@@ -680,7 +678,7 @@ std::string GdbStub::DispatchPacket(std::string_view payload, GdbStopReason stop
     return HandleThreadAlive(payload.substr(1U));
   }
   if (payload[0] == 'c' || payload[0] == 's') {
-    const uint32_t target_hart = continue_hart_.value_or(stop_hart_);
+    const uint32_t target_cpu = continue_cpu_.value_or(stop_cpu_);
     if (payload.size() > 1U) {
       uint64_t new_pc = 0;
       if (!gdb::ParseHexU64(payload.substr(1U), new_pc)) {
@@ -690,9 +688,9 @@ std::string GdbStub::DispatchPacket(std::string_view payload, GdbStopReason stop
       for (size_t i = 0; i < 8U; ++i) {
         pc_bytes[i] = static_cast<uint8_t>((new_pc >> (i * 8U)) & 0xFFULL);
       }
-      (void)target_.WriteReg(target_hart, kGdbRegPc, pc_bytes);
+      (void)target_.WriteReg(target_cpu, target_.PcRegNum(), pc_bytes);
     }
-    out_req = {(payload[0] == 's') ? GdbAction::STEP : GdbAction::CONTINUE, target_hart};
+    out_req = {(payload[0] == 's') ? GdbAction::STEP : GdbAction::CONTINUE, target_cpu};
     send_reply = false;
     return "";
   }
@@ -704,12 +702,12 @@ std::string GdbStub::DispatchPacket(std::string_view payload, GdbStopReason stop
   }
   if (payload == "D" || payload.starts_with("D;")) {
     target_.ClearAllBreakpoints();
-    out_req = {GdbAction::DETACH, stop_hart_};
+    out_req = {GdbAction::DETACH, stop_cpu_};
     return "OK";
   }
   if (payload == "k" || payload.starts_with("vKill")) {
     target_.ClearAllBreakpoints();
-    out_req = {GdbAction::KILL, stop_hart_};
+    out_req = {GdbAction::KILL, stop_cpu_};
     send_reply = false;
     return "";
   }
@@ -723,36 +721,35 @@ std::string GdbStub::HandleThreadSelect(std::string_view payload) {
     return "E01";
   }
 
-  std::optional<uint32_t> parsed_hart;
-  if (!ParseThreadId(payload.substr(2U), target_.HartCount(), /*allow_special=*/true,
-                     parsed_hart)) {
+  std::optional<uint32_t> parsed_cpu;
+  if (!ParseThreadId(payload.substr(2U), target_.CpuCount(), /*allow_special=*/true, parsed_cpu)) {
     return "E01";
   }
 
   if (payload[1] == 'g') {
-    general_hart_ = parsed_hart.value_or(stop_hart_);
+    general_cpu_ = parsed_cpu.value_or(stop_cpu_);
   } else {
-    continue_hart_ = parsed_hart;
+    continue_cpu_ = parsed_cpu;
   }
   return "OK";
 }
 
 std::string GdbStub::HandleThreadAlive(std::string_view tid_hex) const {
-  std::optional<uint32_t> parsed_hart;
-  if (!ParseThreadId(tid_hex, target_.HartCount(), /*allow_special=*/false, parsed_hart)) {
+  std::optional<uint32_t> parsed_cpu;
+  if (!ParseThreadId(tid_hex, target_.CpuCount(), /*allow_special=*/false, parsed_cpu)) {
     return "E01";
   }
   return "OK";
 }
 
 std::string GdbStub::HandleThreadExtraInfo(std::string_view tid_hex) const {
-  std::optional<uint32_t> parsed_hart;
-  if (!ParseThreadId(tid_hex, target_.HartCount(), /*allow_special=*/false, parsed_hart) ||
-      !parsed_hart.has_value()) {
+  std::optional<uint32_t> parsed_cpu;
+  if (!ParseThreadId(tid_hex, target_.CpuCount(), /*allow_special=*/false, parsed_cpu) ||
+      !parsed_cpu.has_value()) {
     return "E01";
   }
 
-  const std::string info = target_.ThreadExtraInfo(*parsed_hart);
+  const std::string info = target_.ThreadExtraInfo(*parsed_cpu);
   return gdb::BytesToHex(
       std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(info.data()), info.size()));
 }
@@ -769,10 +766,10 @@ std::string GdbStub::HandleQuery(std::string_view payload) {
     return "1";
   }
   if (payload == "qC") {
-    return fmt::format("QC{}", FormatThreadId(general_hart_));
+    return fmt::format("QC{}", FormatThreadId(general_cpu_));
   }
   if (payload == "qfThreadInfo") {
-    const uint32_t count = std::max<uint32_t>(1U, target_.HartCount());
+    const uint32_t count = std::max<uint32_t>(1U, target_.CpuCount());
     std::string reply = "m";
     for (uint32_t h = 0U; h < count; ++h) {
       if (h > 0U) {
@@ -855,13 +852,19 @@ std::string GdbStub::HandleXferFeatures(std::string_view args) {
 }
 
 std::string GdbStub::HandleReadAllRegs() {
+  const uint32_t core_count = target_.CoreRegCount();
+  size_t total_bytes = 0U;
+  for (uint32_t i = 0; i < core_count; ++i) {
+    total_bytes += target_.CoreRegByteSize(i);
+  }
+
   std::string out;
-  out.reserve(kGdbRegCountCore * 16U);
+  out.reserve(total_bytes * 2U);
 
   std::vector<uint8_t> reg_bytes;
-  for (uint32_t i = 0; i < kGdbRegCountCore; ++i) {
+  for (uint32_t i = 0; i < core_count; ++i) {
     reg_bytes.clear();
-    if (!target_.ReadReg(general_hart_, i, reg_bytes)) {
+    if (!target_.ReadReg(general_cpu_, i, reg_bytes)) {
       return "E00";
     }
     out.append(gdb::BytesToHex(reg_bytes));
@@ -870,25 +873,39 @@ std::string GdbStub::HandleReadAllRegs() {
 }
 
 std::string GdbStub::HandleWriteAllRegs(std::string_view hex) {
+  const uint32_t core_count = target_.CoreRegCount();
+  size_t expected_bytes = 0U;
+  for (uint32_t i = 0; i < core_count; ++i) {
+    const size_t width = target_.CoreRegByteSize(i);
+    if (width == 0U) {
+      return "E01";
+    }
+    expected_bytes += width;
+  }
+
   std::vector<uint8_t> bytes;
-  if (!gdb::HexToBytes(hex, bytes) || bytes.size() != kGdbRegCountCore * 8U) {
+  if (!gdb::HexToBytes(hex, bytes) || bytes.size() != expected_bytes) {
     return "E01";
   }
 
   // Snapshot original register values first so a mid-loop write failure can
   // roll back earlier mutations instead of leaving core registers half-updated.
-  std::array<std::vector<uint8_t>, kGdbRegCountCore> saved_regs;
-  for (uint32_t i = 0; i < kGdbRegCountCore; ++i) {
-    if (!target_.ReadReg(general_hart_, i, saved_regs[i])) {
+  std::vector<std::vector<uint8_t>> saved_regs(core_count);
+  for (uint32_t i = 0; i < core_count; ++i) {
+    if (!target_.ReadReg(general_cpu_, i, saved_regs[i])) {
       return "E01";
     }
   }
 
-  for (uint32_t i = 0; i < kGdbRegCountCore; ++i) {
-    const std::span<const uint8_t> slice(bytes.data() + static_cast<size_t>(i) * 8U, 8U);
-    if (!target_.WriteReg(general_hart_, i, slice)) {
+  size_t offset = 0U;
+  for (uint32_t i = 0; i < core_count; ++i) {
+    const size_t width = target_.CoreRegByteSize(i);
+    const std::span<const uint8_t> slice(bytes.data() + offset, width);
+    offset += width;
+
+    if (!target_.WriteReg(general_cpu_, i, slice)) {
       for (uint32_t j = 0; j < i; ++j) {
-        (void)target_.WriteReg(general_hart_, j, saved_regs[j]);
+        (void)target_.WriteReg(general_cpu_, j, saved_regs[j]);
       }
       return "E01";
     }
@@ -903,7 +920,7 @@ std::string GdbStub::HandleReadOneReg(std::string_view hex_reg) {
   }
 
   std::vector<uint8_t> bytes;
-  if (!target_.ReadReg(general_hart_, static_cast<uint32_t>(regnum), bytes)) {
+  if (!target_.ReadReg(general_cpu_, static_cast<uint32_t>(regnum), bytes)) {
     return "E00";
   }
   return gdb::BytesToHex(bytes);
@@ -923,7 +940,7 @@ std::string GdbStub::HandleWriteOneReg(std::string_view args) {
     return "E01";
   }
 
-  return target_.WriteReg(general_hart_, static_cast<uint32_t>(regnum), bytes) ? "OK" : "E01";
+  return target_.WriteReg(general_cpu_, static_cast<uint32_t>(regnum), bytes) ? "OK" : "E01";
 }
 
 std::string GdbStub::HandleReadMemory(std::string_view args) {
@@ -943,7 +960,7 @@ std::string GdbStub::HandleReadMemory(std::string_view args) {
   }
 
   std::vector<uint8_t> bytes;
-  if (!target_.ReadMemory(general_hart_, addr, static_cast<size_t>(len), bytes)) {
+  if (!target_.ReadMemory(general_cpu_, addr, static_cast<size_t>(len), bytes)) {
     return "E14";
   }
   return gdb::BytesToHex(bytes);
@@ -970,7 +987,7 @@ std::string GdbStub::HandleWriteMemoryHex(std::string_view args) {
     return "E01";
   }
 
-  return target_.WriteMemory(general_hart_, addr, bytes) ? "OK" : "E14";
+  return target_.WriteMemory(general_cpu_, addr, bytes) ? "OK" : "E14";
 }
 
 std::string GdbStub::HandleWriteMemoryBinary(std::string_view args) {
@@ -1004,7 +1021,7 @@ std::string GdbStub::HandleWriteMemoryBinary(std::string_view args) {
 
   const std::span<const uint8_t> data(reinterpret_cast<const uint8_t*>(unescaped.data()),
                                       unescaped.size());
-  return target_.WriteMemory(general_hart_, addr, data) ? "OK" : "E14";
+  return target_.WriteMemory(general_cpu_, addr, data) ? "OK" : "E14";
 }
 
 std::string GdbStub::HandleBreakpoint(std::string_view payload, bool insert) {
@@ -1075,8 +1092,8 @@ std::string GdbStub::HandleVCont(std::string_view payload, GdbResumeRequest& out
     return "E01";
   }
 
-  std::optional<uint32_t> first_step_hart;
-  std::optional<uint32_t> first_cont_hart;
+  std::optional<uint32_t> first_step_cpu;
+  std::optional<uint32_t> first_cont_cpu;
   bool saw_stop = false;
 
   while (!rest.empty()) {
@@ -1094,10 +1111,10 @@ std::string GdbStub::HandleVCont(std::string_view payload, GdbResumeRequest& out
     }
 
     std::string_view act = clause;
-    std::optional<uint32_t> clause_hart;
+    std::optional<uint32_t> clause_cpu;
     std::string_view tid_part;
     if (SplitOnce(clause, ':', act, tid_part)) {
-      if (!ParseThreadId(tid_part, target_.HartCount(), /*allow_special=*/true, clause_hart)) {
+      if (!ParseThreadId(tid_part, target_.CpuCount(), /*allow_special=*/true, clause_cpu)) {
         return "E01";
       }
     }
@@ -1114,23 +1131,23 @@ std::string GdbStub::HandleVCont(std::string_view payload, GdbResumeRequest& out
       return "E01";
     }
 
-    const uint32_t resolved_hart = clause_hart.value_or(stop_hart_);
-    if ((cmd == 's' || cmd == 'S') && !first_step_hart.has_value()) {
-      first_step_hart = resolved_hart;
-    } else if ((cmd == 'c' || cmd == 'C') && !first_cont_hart.has_value()) {
-      first_cont_hart = resolved_hart;
+    const uint32_t resolved_cpu = clause_cpu.value_or(stop_cpu_);
+    if ((cmd == 's' || cmd == 'S') && !first_step_cpu.has_value()) {
+      first_step_cpu = resolved_cpu;
+    } else if ((cmd == 'c' || cmd == 'C') && !first_cont_cpu.has_value()) {
+      first_cont_cpu = resolved_cpu;
     } else if (cmd == 't') {
       saw_stop = true;
     }
   }
 
-  if (first_step_hart.has_value()) {
-    out_req = {GdbAction::STEP, *first_step_hart};
+  if (first_step_cpu.has_value()) {
+    out_req = {GdbAction::STEP, *first_step_cpu};
     send_reply = false;
     return "";
   }
-  if (first_cont_hart.has_value()) {
-    out_req = {GdbAction::CONTINUE, *first_cont_hart};
+  if (first_cont_cpu.has_value()) {
+    out_req = {GdbAction::CONTINUE, *first_cont_cpu};
     send_reply = false;
     return "";
   }

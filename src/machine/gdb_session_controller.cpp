@@ -343,8 +343,7 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_hart, GdbStopReaso
     }
 
     if (resume.action == GdbAction::STEP) {
-      const uint32_t target_id =
-          (resume.target_hart < harts_.size()) ? resume.target_hart : cur_hart;
+      const uint32_t target_id = (resume.target_cpu < harts_.size()) ? resume.target_cpu : cur_hart;
       HartContext& target = *harts_[target_id];
       const bool stepping_reported_watch = is_at_reported_watch(target_id);
       reported_bp_harts[target_id] = false;

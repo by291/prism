@@ -7,9 +7,8 @@
 // Implements a QEMU-compatible TCP GDB RSP server for `prism`:
 //   - Binds to `<port>` (defaults to `127.0.0.1:<port>`) or `<host>:<port>`,
 //     supporting ephemeral port `0` for automated loopback tests.
-//   - Serves dynamic XML target descriptions (`target.xml`,
-//     `riscv-64bit-cpu.xml`, `riscv-64bit-fpu.xml`, `riscv-64bit-virtual.xml`,
-//     `riscv-64bit-csr.xml`) generated from `GdbTarget::Isa()` and `CsrList()`.
+//   - Serves dynamic XML target descriptions (`target.xml` and feature
+//     annexes) supplied by `GdbTarget::BuildTargetXmlMap()`.
 //   - Exposes non-blocking `PollRunning()` and `PollFd()` for zero-busy-wait
 //     `Ctrl-C` (`0x03`) / late-attach detection during both JIT execution and
 //     `WFI` idle waits, plus blocking `ServeUntilResume()` while stopped.
@@ -91,10 +90,10 @@ class GdbStub {
   bool PollRunningDeferredDisconnect(bool& out_disconnected);
 
   // Blocks until the client issues a resume/step/detach/kill command (or
-  // `should_abort()` becomes `true`, e.g., host `SIGINT`). `stop_hart` is the
-  // 0-based guest hart index that caused `stop_reason`, and `watch_addr` is
+  // `should_abort()` becomes `true`, e.g., host `SIGINT`). `stop_cpu` is the
+  // 0-based guest CPU index that caused `stop_reason`, and `watch_addr` is
   // the matched virtual address for `WATCH_{WRITE,READ,ACCESS}` stop replies.
-  GdbResumeRequest ServeUntilResume(GdbStopReason stop_reason, uint32_t stop_hart, int exit_code,
+  GdbResumeRequest ServeUntilResume(GdbStopReason stop_reason, uint32_t stop_cpu, int exit_code,
                                     const std::function<bool()>& should_abort,
                                     Addr watch_addr = 0ULL);
 
@@ -103,7 +102,7 @@ class GdbStub {
 
   // Directly dispatches one RSP packet payload without sockets (for unit tests).
   std::string HandlePacketForTest(std::string_view payload, GdbStopReason current_stop,
-                                  GdbResumeRequest& out_req, uint32_t stop_hart = 0U,
+                                  GdbResumeRequest& out_req, uint32_t stop_cpu = 0U,
                                   Addr watch_addr = 0ULL);
   std::string HandlePacketForTest(std::string_view payload, GdbStopReason current_stop,
                                   GdbAction& out_action);
@@ -113,7 +112,7 @@ class GdbStub {
           std::shared_ptr<spdlog::logger> logger);
 
   void BuildXmlDocuments();
-  uint32_t ClampHart(uint32_t hart_id) const noexcept;
+  uint32_t ClampCpu(uint32_t cpu_id) const noexcept;
   bool TryAcceptClient();
   void CloseClient(bool clear_breakpoints);
   bool ReadClientNonBlocking(bool clear_breakpoints, bool* out_disconnected = nullptr);
@@ -122,7 +121,7 @@ class GdbStub {
   bool SendAll(std::string_view data, const std::function<bool()>& should_abort = {},
                bool clear_breakpoints_on_error = true, bool* out_disconnected = nullptr);
   bool SendPacket(std::string_view payload, const std::function<bool()>& should_abort = {});
-  std::string FormatStopReply(GdbStopReason reason, uint32_t stop_hart, int exit_code,
+  std::string FormatStopReply(GdbStopReason reason, uint32_t stop_cpu, int exit_code,
                               Addr watch_addr = 0ULL) const;
   std::string DispatchPacket(std::string_view payload, GdbStopReason stop_reason, int exit_code,
                              GdbResumeRequest& out_req, bool& send_reply);
@@ -154,11 +153,11 @@ class GdbStub {
   bool no_ack_mode_ = false;
   bool fresh_connect_ = false;
 
-  // All-stop multi-hart thread selectors (0-based guest hart indices) and
+  // All-stop multi-CPU thread selectors (0-based guest CPU indices) and
   // matched watchpoint address for the current stop (`?` status queries).
-  uint32_t stop_hart_ = 0U;
-  uint32_t general_hart_ = 0U;
-  std::optional<uint32_t> continue_hart_;
+  uint32_t stop_cpu_ = 0U;
+  uint32_t general_cpu_ = 0U;
+  std::optional<uint32_t> continue_cpu_;
   Addr stop_watch_addr_ = 0ULL;
 
   gdb::RspParser parser_;

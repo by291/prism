@@ -100,13 +100,17 @@ void MachineGdbAdapter::InitCsrList() {
   }
 }
 
-std::string MachineGdbAdapter::ThreadExtraInfo(uint32_t hart_id) const {
-  const HartContext* const hart = HartAt(hart_id);
+std::unordered_map<std::string, std::string> MachineGdbAdapter::BuildTargetXmlMap() const {
+  return BuildGdbTargetXmlMap(isa_, gdb_csr_list_);
+}
+
+std::string MachineGdbAdapter::ThreadExtraInfo(uint32_t cpu_id) const {
+  const HartContext* const hart = HartAt(cpu_id);
   if (hart == nullptr) {
-    return fmt::format("Hart {}", hart_id);
+    return fmt::format("Hart {}", cpu_id);
   }
 
-  return fmt::format("Hart {} ({}{})", hart_id, PrivModeName(hart->cpu.priv),
+  return fmt::format("Hart {} ({}{})", cpu_id, PrivModeName(hart->cpu.priv),
                      hart->env.wfi_requested ? ", WFI" : "");
 }
 

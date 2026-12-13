@@ -24,11 +24,13 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "core/types.hpp"
 #include "debug/gdb_target.hpp"
+#include "debug/gdb_target_xml.hpp"
 
 namespace prism {
 
@@ -43,11 +45,15 @@ class MachineGdbAdapter final : public GdbTarget {
                     std::function<void()> on_flush_all_jit,
                     std::function<void()> on_flush_all_tlb = {}, uint32_t primary_app_hart_id = 0U);
 
-  const IsaConfig& Isa() const noexcept override { return isa_; }
-  std::span<const GdbCsrEntry> CsrList() const noexcept override { return gdb_csr_list_; }
+  std::unordered_map<std::string, std::string> BuildTargetXmlMap() const override;
+  uint32_t CoreRegCount() const noexcept override { return kGdbRegCountCore; }
+  size_t CoreRegByteSize(uint32_t /*regnum*/) const noexcept override { return 8U; }
+  uint32_t PcRegNum() const noexcept override { return kGdbRegPc; }
 
-  uint32_t HartCount() const noexcept override { return static_cast<uint32_t>(harts_.size()); }
-  std::string ThreadExtraInfo(uint32_t hart_id) const override;
+  std::span<const GdbCsrEntry> CsrList() const noexcept { return gdb_csr_list_; }
+
+  uint32_t CpuCount() const noexcept override { return static_cast<uint32_t>(harts_.size()); }
+  std::string ThreadExtraInfo(uint32_t cpu_id) const override;
 
   bool ReadReg(uint32_t hart_id, uint32_t regnum, std::vector<uint8_t>& out) const override;
   bool WriteReg(uint32_t hart_id, uint32_t regnum, std::span<const uint8_t> data) override;

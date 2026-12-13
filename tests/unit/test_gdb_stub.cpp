@@ -204,11 +204,15 @@ class MockGdbTarget : public prism::GdbTarget {
     }
   }
 
-  const prism::IsaConfig& Isa() const noexcept override { return isa_; }
+  std::unordered_map<std::string, std::string> BuildTargetXmlMap() const override {
+    return prism::BuildGdbTargetXmlMap(isa_, csrs_);
+  }
 
-  std::span<const prism::GdbCsrEntry> CsrList() const noexcept override { return csrs_; }
+  uint32_t CoreRegCount() const noexcept override { return prism::kGdbRegCountCore; }
 
-  uint32_t HartCount() const noexcept override { return static_cast<uint32_t>(harts_.size()); }
+  size_t CoreRegByteSize(uint32_t /*regnum*/) const noexcept override { return 8U; }
+
+  uint32_t CpuCount() const noexcept override { return static_cast<uint32_t>(harts_.size()); }
 
   std::string ThreadExtraInfo(uint32_t hart_id) const override {
     return (hart_id < harts_.size()) ? harts_[hart_id].extra_info : "";
@@ -1873,20 +1877,20 @@ TEST(GdbStubTest, MultiHartThreadQueriesSelectionVContAndStopReplies) {
   EXPECT_EQ(stub->HandlePacketForTest("Hc3", prism::GdbStopReason::TRAP, req, 0U), "OK");
   EXPECT_EQ(stub->HandlePacketForTest("s", prism::GdbStopReason::TRAP, req, 0U), "");
   EXPECT_EQ(req.action, prism::GdbAction::STEP);
-  EXPECT_EQ(req.target_hart, 2U);
+  EXPECT_EQ(req.target_cpu, 2U);
 
   // GNU GDB default `stepi` on Thread 2 sends `vCont;s:2;c` -> must step Hart 1.
   EXPECT_EQ(stub->HandlePacketForTest("vCont;s:2;c", prism::GdbStopReason::TRAP, req, 0U), "");
   EXPECT_EQ(req.action, prism::GdbAction::STEP);
-  EXPECT_EQ(req.target_hart, 1U);
+  EXPECT_EQ(req.target_cpu, 1U);
 
   EXPECT_EQ(stub->HandlePacketForTest("vCont;c:1;s:3", prism::GdbStopReason::TRAP, req, 0U), "");
   EXPECT_EQ(req.action, prism::GdbAction::STEP);
-  EXPECT_EQ(req.target_hart, 2U);
+  EXPECT_EQ(req.target_cpu, 2U);
 
   EXPECT_EQ(stub->HandlePacketForTest("vCont;c", prism::GdbStopReason::TRAP, req, 1U), "");
   EXPECT_EQ(req.action, prism::GdbAction::CONTINUE);
-  EXPECT_EQ(req.target_hart, 1U);
+  EXPECT_EQ(req.target_cpu, 1U);
 
   // Reject invalid `vCont` thread IDs and malformed signal clauses.
   EXPECT_EQ(stub->HandlePacketForTest("vCont;s:4;c", prism::GdbStopReason::TRAP, req, 0U), "E01");
@@ -2606,6 +2610,121 @@ TEST(GdbWatchpointTest, WatchpointSetsDebugExitPendingWithoutTouchingTrapOrReser
     EXPECT_EQ(hart.cpu.pc, kTestPc);
     EXPECT_EQ(hart.cpu.gpr[10], 0x5555ULL);
   }
+}
+
+TEST(GdbStubTest, VariableWidthCoreRegsReadWriteAndRollback) {
+  // Simulates an AArch64-style core register layout:
+  //   - reg 0..32: 64-bit registers (`X0..X30`, `SP`, `PC` -> 33 * 8 = 264 bytes)
+  //   - reg 33:    32-bit `CPSR` (`4` bytes)
+  //   Total `g`/`G` payload = 268 bytes (536 hex chars).
+  class MixedWidthTarget final : public prism::GdbTarget {
+   public:
+    MixedWidthTarget() {
+      for (uint32_t i = 0; i < 33U; ++i) {
+        regs64_[i] = 0x1000'0000'0000'0000ULL + i;
+      }
+      cpsr_ = 0x6000'03C5U;
+    }
+
+    std::unordered_map<std::string, std::string> BuildTargetXmlMap() const override {
+      return {
+          {"target.xml", "<target version=\"1.0\"><architecture>aarch64</architecture></target>"}};
+    }
+    uint32_t CoreRegCount() const noexcept override { return 34U; }
+    size_t CoreRegByteSize(uint32_t regnum) const noexcept override {
+      return (regnum == 33U) ? 4U : 8U;
+    }
+    uint32_t PcRegNum() const noexcept override { return 32U; }
+
+    bool ReadReg(uint32_t cpu_id, uint32_t regnum, std::vector<uint8_t>& out) const override {
+      if (cpu_id != 0U || regnum >= 34U) {
+        return false;
+      }
+      if (regnum == 33U) {
+        out.resize(4U);
+        for (size_t i = 0; i < 4U; ++i) {
+          out[i] = static_cast<uint8_t>((cpsr_ >> (i * 8U)) & 0xFFU);
+        }
+        return true;
+      }
+      out.resize(8U);
+      for (size_t i = 0; i < 8U; ++i) {
+        out[i] = static_cast<uint8_t>((regs64_[regnum] >> (i * 8U)) & 0xFFULL);
+      }
+      return true;
+    }
+
+    bool WriteReg(uint32_t cpu_id, uint32_t regnum, std::span<const uint8_t> data) override {
+      if (cpu_id != 0U || regnum >= 34U || data.size() != CoreRegByteSize(regnum)) {
+        return false;
+      }
+      if (fail_reg_.has_value() && *fail_reg_ == regnum) {
+        return false;
+      }
+      if (regnum == 33U) {
+        uint32_t v = 0U;
+        for (size_t i = 0; i < 4U; ++i) {
+          v |= static_cast<uint32_t>(data[i]) << (i * 8U);
+        }
+        cpsr_ = v;
+        return true;
+      }
+      uint64_t v = 0ULL;
+      for (size_t i = 0; i < 8U; ++i) {
+        v |= static_cast<uint64_t>(data[i]) << (i * 8U);
+      }
+      regs64_[regnum] = v;
+      return true;
+    }
+
+    bool ReadMemory(uint32_t, prism::Addr, size_t, std::vector<uint8_t>&) const override {
+      return false;
+    }
+    bool WriteMemory(uint32_t, prism::Addr, std::span<const uint8_t>) override { return false; }
+    bool AddBreakpoint(prism::Addr, bool) override { return false; }
+    bool RemoveBreakpoint(prism::Addr, bool) override { return false; }
+    void ClearAllBreakpoints() override {}
+
+    std::array<uint64_t, 33> regs64_{};
+    uint32_t cpsr_ = 0U;
+    std::optional<uint32_t> fail_reg_;
+  };
+
+  MixedWidthTarget target;
+  auto stub = prism::GdbStub::CreateForTest(target);
+  prism::GdbAction action = prism::GdbAction::NONE;
+
+  // 1. `g` serializes 33*8 + 4 = 268 bytes (536 hex chars).
+  const std::string g_reply = stub->HandlePacketForTest("g", prism::GdbStopReason::TRAP, action);
+  ASSERT_EQ(g_reply.size(), 268U * 2U);
+  EXPECT_EQ(g_reply.substr(264U * 2U, 8U), "c5030060");
+
+  // 2. `G` rejects wrong payload size (e.g., RV64's 264 bytes).
+  EXPECT_EQ(stub->HandlePacketForTest("G" + std::string(264U * 2U, '0'), prism::GdbStopReason::TRAP,
+                                      action),
+            "E01");
+
+  // 3. `G` updates all 34 mixed-width registers atomically.
+  std::vector<uint8_t> new_payload(268U, 0U);
+  new_payload[0] = 0xAAU;    // reg 0 = 0xAA
+  new_payload[264] = 0x11U;  // CPSR = 0x44332211
+  new_payload[265] = 0x22U;
+  new_payload[266] = 0x33U;
+  new_payload[267] = 0x44U;
+  EXPECT_EQ(stub->HandlePacketForTest("G" + prism::gdb::BytesToHex(new_payload),
+                                      prism::GdbStopReason::TRAP, action),
+            "OK");
+  EXPECT_EQ(target.regs64_[0], 0xAAULL);
+  EXPECT_EQ(target.cpsr_, 0x4433'2211U);
+
+  // 4. Failure on CPSR (reg 33) rolls back earlier 64-bit register writes cleanly.
+  target.fail_reg_ = 33U;
+  std::vector<uint8_t> rollback_payload(268U, 0x77U);
+  EXPECT_EQ(stub->HandlePacketForTest("G" + prism::gdb::BytesToHex(rollback_payload),
+                                      prism::GdbStopReason::TRAP, action),
+            "E01");
+  EXPECT_EQ(target.regs64_[0], 0xAAULL);
+  EXPECT_EQ(target.cpsr_, 0x4433'2211U);
 }
 
 }  // namespace
