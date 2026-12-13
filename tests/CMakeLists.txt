@@ -84,6 +84,7 @@ prism_add_unit_test_target(prism_hw_host_tests
   NO_STRICT_ALIASING
   SOURCES
     unit/test_aia.cpp
+    unit/test_arm_hw.cpp
     unit/test_audio.cpp
     unit/test_devices.cpp
     unit/test_display.cpp

@@ -15,6 +15,7 @@ add_library(prism_hw STATIC
   intc/aia_controller.cpp
   intc/aplic.cpp
   intc/clint.cpp
+  intc/gicv3.cpp
   intc/imsic.cpp
   intc/plic.cpp
 
@@ -54,6 +55,8 @@ add_library(prism_hw STATIC
 
   # Generic platform peripherals.
   misc/goldfish_rtc.cpp
+  misc/pl011.cpp
+  misc/pl031.cpp
   misc/uart16550.cpp
 )
 
