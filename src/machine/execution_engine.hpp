@@ -45,6 +45,9 @@ struct ExecutionOptions {
   bool trace_tb = false;
   bool trace_trap = false;
   bool enable_inline_stats = false;
+  // Board-assigned per-hart ISA profile ID packed into `TbSpecFlags::isa_profile`
+  // so heterogeneous harts (e.g., FU540 E51 vs. U54) share `SharedTbStore` safely.
+  uint8_t isa_profile = 0U;
   size_t code_cache_bytes = 0;  // 0 selects `CodeCache::kDefaultCapacityBytes`.
   std::shared_ptr<spdlog::logger> logger;
 };

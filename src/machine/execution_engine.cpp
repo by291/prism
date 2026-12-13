@@ -334,7 +334,8 @@ ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& ctx, Addr pc,
   const bool has_bps = (ctx.ActiveBreakpoints() != nullptr);
   const bool allow_pcrel = !has_bps && (hart.cpu.priv == PrivMode::USER) &&
                            ((hart.csrs.Satp() >> csr::kSatpModeShift) != 0ULL);
-  const TbSpecFlags spec = TbSpecFlags::Capture(hart.csrs, hart.cpu, pc, allow_pcrel);
+  const TbSpecFlags spec =
+      TbSpecFlags::Capture(hart.csrs, hart.cpu, pc, allow_pcrel, ctx.opts.isa_profile);
   const TbKey key{tr.paddr, hart.cpu.priv, spec.ToRaw(),
                   straddle_paddr2.value_or(kInvalidPhysPage)};
 

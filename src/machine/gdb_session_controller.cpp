@@ -13,7 +13,7 @@
 #include <type_traits>
 #include <utility>
 
-#include "core/virt_map.hpp"
+#include "core/platform_config.hpp"
 #include "core/watchpoint.hpp"
 #include "debug/gdb_stub.hpp"
 #include "io/io_event_loop.hpp"
@@ -83,7 +83,7 @@ Result<std::unique_ptr<GdbSessionController>> GdbSessionController::Create(
     const IsaConfig& isa, std::shared_ptr<spdlog::logger> logger,
     std::vector<std::unique_ptr<HartContext>>& harts, SmpCoordinator& smp, IoEventLoop& io_loop,
     std::string_view listen_addr, bool wait_on_start, bool no_reboot, uint64_t max_insns,
-    GdbHostHooks hooks) {
+    GdbHostHooks hooks, uint32_t primary_app_hart_id) {
   std::unique_ptr<GdbSessionController> ctrl(
       new GdbSessionController(isa, std::move(logger), harts, smp, io_loop, wait_on_start,
                                no_reboot, max_insns, std::move(hooks)));
@@ -101,7 +101,8 @@ Result<std::unique_ptr<GdbSessionController>> GdbSessionController::Create(
         for (auto& h : raw->harts_) {
           h->mmu.FlushAllTlb();
         }
-      });
+      },
+      primary_app_hart_id);
 
   auto stub_res = GdbStub::Create(std::string(listen_addr), *ctrl->adapter_, ctrl->logger_);
   if (!stub_res.IsOk()) {
@@ -257,8 +258,8 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_hart, GdbStopReaso
   // during this session. Keying watchpoint stops on the exact stopped `pc`
   // ensures editing `$pc` via `P20=...` / `set $pc = ...` never leaks
   // watchpoint or IRQ suppression onto the newly selected instruction.
-  std::array<bool, virt_map::kMaxHarts> reported_bp_harts{};
-  std::array<std::optional<Addr>, virt_map::kMaxHarts> reported_watch_pc{};
+  std::array<bool, kMaxHarts> reported_bp_harts{};
+  std::array<std::optional<Addr>, kMaxHarts> reported_watch_pc{};
   if (initial_reason == GdbStopReason::SW_BREAK || initial_reason == GdbStopReason::HW_BREAK) {
     reported_bp_harts[cur_hart] = true;
   }

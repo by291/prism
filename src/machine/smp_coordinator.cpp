@@ -18,11 +18,14 @@
 
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
+#include "devices/clint.hpp"
+#include "devices/irq_controller.hpp"
 #include "jit/shared_tb_store.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"
-#include "machine/virt_board.hpp"
+#include "machine/platform_board.hpp"
+#include "mmu/address_space.hpp"
 
 namespace prism {
 namespace {
@@ -56,10 +59,10 @@ uint64_t ComputeWallWfiWaitUs(uint64_t ticks_left, uint64_t hz) noexcept {
 
 }  // namespace
 
-SmpCoordinator::SmpCoordinator(VirtBoard& board, const IsaConfig& isa,
+SmpCoordinator::SmpCoordinator(PlatformBoard& board,
                                std::vector<std::unique_ptr<HartContext>>& harts,
                                HostConsole& console, std::shared_ptr<spdlog::logger> logger)
-    : board_(board), isa_(isa), harts_(harts), console_(console), logger_(std::move(logger)) {
+    : board_(board), harts_(harts), console_(console), logger_(std::move(logger)) {
   hart_next_timer_.fill(std::numeric_limits<uint64_t>::max());
 }
 
@@ -347,7 +350,7 @@ bool SmpCoordinator::ComputeNextTimerDeadline(HartContext& hart,
     next_timer_out = std::min(next_timer_out, cmp);
   }
 
-  if (isa_.Has(IsaExt::SSTC) && (hart.csrs.Menvcfg() & csr::kMenvcfgStce) != 0ULL &&
+  if (hart.csrs.Isa().Has(IsaExt::SSTC) && (hart.csrs.Menvcfg() & csr::kMenvcfgStce) != 0ULL &&
       (mie & csr::kIrqStip) != 0ULL) {
     const uint64_t cmp = hart.csrs.Stimecmp();
     if (cmp <= now) {

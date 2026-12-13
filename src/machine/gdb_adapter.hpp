@@ -41,7 +41,7 @@ class MachineGdbAdapter final : public GdbTarget {
  public:
   MachineGdbAdapter(std::vector<std::unique_ptr<HartContext>>& harts, const IsaConfig& isa,
                     std::function<void()> on_flush_all_jit,
-                    std::function<void()> on_flush_all_tlb = {});
+                    std::function<void()> on_flush_all_tlb = {}, uint32_t primary_app_hart_id = 0U);
 
   const IsaConfig& Isa() const noexcept override { return isa_; }
   std::span<const GdbCsrEntry> CsrList() const noexcept override { return gdb_csr_list_; }
@@ -81,8 +81,10 @@ class MachineGdbAdapter final : public GdbTarget {
   const IsaConfig& isa_;
   std::function<void()> on_flush_all_jit_;
   std::function<void()> on_flush_all_tlb_;
+  uint32_t primary_app_hart_id_ = 0U;
 
   std::vector<GdbCsrEntry> gdb_csr_list_;
+  std::unordered_set<uint16_t> gdb_csr_addrs_;
   std::unordered_set<Addr> sw_breakpoints_;
   std::unordered_set<Addr> hw_breakpoints_;
   std::unordered_set<Addr> all_breakpoints_;

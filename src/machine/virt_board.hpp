@@ -35,6 +35,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/isa_config.hpp"
@@ -47,6 +48,7 @@
 #include "devices/sifive_test.hpp"
 #include "devices/uart16550.hpp"
 #include "fs/share_config.hpp"
+#include "machine/platform_board.hpp"
 #include "mmu/address_space.hpp"
 
 namespace prism {
@@ -99,41 +101,55 @@ struct VirtBoardConfig {
   std::function<void()> on_irq_wake;
 };
 
-// Resolved boot entry state produced by ELF64 or firmware+Linux image loading.
-struct VirtBootInfo {
-  Addr entry_pc = 0;
-  Addr dtb_addr = 0;
-  Addr fw_dynamic_info_addr = 0;
-  std::optional<Addr> tohost_addr;
-};
+// Resolved boot entry state alias retained for `VirtBoard` unit tests.
+using VirtBootInfo = PlatformBootInfo;
 
 // QEMU `virt`-compatible hardware platform owning physical memory, PCIe ECAM,
 // and MMIO devices.
-class VirtBoard {
+class VirtBoard final : public PlatformBoard {
  public:
   // Builds a complete QEMU `virt` board, attaches configured VirtIO devices,
   // and loads the configured ELF64 or OpenSBI + Linux boot images into DRAM.
   static Result<std::unique_ptr<VirtBoard>> Create(const VirtBoardConfig& cfg);
+  static Result<std::unique_ptr<VirtBoard>> CreateFromPlatformConfig(
+      const PlatformBoardConfig& cfg);
 
   // Out-of-line destructor required because `io_pool_`, `pci_host_`, and
   // `virtio_mmio_slots_` hold `std::unique_ptr` to forward-declared types.
-  ~VirtBoard();
+  ~VirtBoard() override;
 
   VirtBoard(const VirtBoard&) = delete;
   VirtBoard& operator=(const VirtBoard&) = delete;
 
+  BoardKind Kind() const noexcept override { return BoardKind::VIRT; }
+  std::string_view Name() const noexcept override { return "virt"; }
+  uint32_t HartCount() const noexcept override { return num_harts_; }
+  const IsaConfig& HartIsa(uint32_t /*hart_id*/) const noexcept override { return isa_; }
+  uint8_t HartIsaProfile(uint32_t /*hart_id*/) const noexcept override { return 0U; }
+  uint32_t PrimaryAppHartId() const noexcept override { return 0U; }
+  std::string_view DefaultBootCmdline() const noexcept override {
+    return "console=ttyS0 earlycon=sbi";
+  }
+
   // Synchronizes CLINT (`MTIP`/`MSIP`) and PLIC (`MEIP`/`SEIP`) hardware lines
   // into `csrs` for `hart_id`.
-  void SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept;
+  void SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept override;
 
-  AddressSpace& Bus() noexcept { return bus_; }
-  const AddressSpace& Bus() const noexcept { return bus_; }
+  AddressSpace& Bus() noexcept override { return bus_; }
+  const AddressSpace& Bus() const noexcept override { return bus_; }
 
-  Clint& ClintDev() noexcept { return clint_; }
-  const Clint& ClintDev() const noexcept { return clint_; }
+  Clint& ClintDev() noexcept override { return clint_; }
+  const Clint& ClintDev() const noexcept override { return clint_; }
 
-  PlatformIrqController& IrqCtrl() noexcept { return *irq_ctrl_; }
-  const PlatformIrqController& IrqCtrl() const noexcept { return *irq_ctrl_; }
+  PlatformIrqController& IrqCtrl() noexcept override { return *irq_ctrl_; }
+  const PlatformIrqController& IrqCtrl() const noexcept override { return *irq_ctrl_; }
+
+  ConsoleDevice* PrimaryConsole() noexcept override { return &uart_; }
+  const ConsoleDevice* PrimaryConsole() const noexcept override { return &uart_; }
+
+  void AttachEventLoop(IoEventLoop& loop) override;
+  void DetachEventLoop() override;
+  void BindHostBackends(UserNetBackend* user_net, VncServer* vnc_server) override;
 
   // Returns the active `Plic*` when `aia_mode_ == AiaMode::NONE`, or `nullptr`
   // when AIA (`APLIC` / `APLIC_IMSIC`) is selected.
@@ -170,23 +186,23 @@ class VirtBoard {
 
   // Resets all board peripherals to power-on state in deterministic order
   // (PCIe host & VirtIO devices first -> RTC/UART/Test -> PLIC -> CLINT).
-  void ResetDevices();
+  void ResetDevices() override;
 
   // Returns `true` iff any async VirtIO disk or filesystem request is currently
   // reserved, queued, or executing on the board's shared `AsyncIoPool`.
-  bool HasInFlightAsyncIo() const noexcept;
+  bool HasInFlightAsyncIo() const noexcept override;
 
   // Non-destructively waits until all in-flight async VirtIO requests have
   // completed without resetting device state or discarding pending writes.
-  void DrainAsyncIo();
+  void DrainAsyncIo() override;
 
   // Cancels & drains all VirtIO devices and joins the shared `AsyncIoPool`
   // worker threads. Safe to call multiple times (called from `~Machine()`).
-  void ShutdownAsyncIo();
+  void ShutdownAsyncIo() override;
 
   // Zeroes guest DRAM and reloads the configured ELF64 or OpenSBI + Linux +
   // initrd + freshly generated DTB boot images for a clean warm reboot.
-  Status ReloadBootImages();
+  Status ReloadBootImages() override;
 
   VirtioMmioDevice* VirtioSlot(uint32_t slot) noexcept {
     return (slot < virt_map::kVirtioSlotCount) ? virtio_mmio_slots_[slot].get() : nullptr;
@@ -200,10 +216,14 @@ class VirtBoard {
   VirtioBlkBackend* VirtioBlk() noexcept { return virtio_blk_backend_; }
   const VirtioBlkBackend* VirtioBlk() const noexcept { return virtio_blk_backend_; }
 
-  VirtioTransport* VirtioConsoleDev() noexcept { return virtio_console_transport_; }
-  const VirtioTransport* VirtioConsoleDev() const noexcept { return virtio_console_transport_; }
-  VirtioConsoleBackend* VirtioConsole() noexcept { return virtio_console_backend_; }
-  const VirtioConsoleBackend* VirtioConsole() const noexcept { return virtio_console_backend_; }
+  VirtioTransport* VirtioConsoleDev() noexcept override { return virtio_console_transport_; }
+  const VirtioTransport* VirtioConsoleDev() const noexcept override {
+    return virtio_console_transport_;
+  }
+  VirtioConsoleBackend* VirtioConsole() noexcept override { return virtio_console_backend_; }
+  const VirtioConsoleBackend* VirtioConsole() const noexcept override {
+    return virtio_console_backend_;
+  }
 
   VirtioTransport* VirtioNetDev() noexcept { return virtio_net_transport_; }
   const VirtioTransport* VirtioNetDev() const noexcept { return virtio_net_transport_; }
@@ -234,7 +254,7 @@ class VirtBoard {
     return virtio_transports_;
   }
 
-  const VirtBootInfo& BootInfo() const noexcept { return boot_info_; }
+  const PlatformBootInfo& BootInfo() const noexcept override { return boot_info_; }
 
  private:
   VirtBoard(AddressSpace bus, const VirtBoardConfig& cfg);

@@ -451,8 +451,9 @@ target_link_libraries(prism_display
     prism_warnings
 )
 
-# Full-system QEMU `virt` machine orchestration, JIT/IR engines, and SMP runtime.
+# Full-system RISC-V machine orchestration, boards, JIT/IR engines, and SMP runtime.
 add_library(prism_machine STATIC
+  src/machine/board_factory.cpp
   src/machine/execution_engine.cpp
   src/machine/gdb_adapter.cpp
   src/machine/gdb_session_controller.cpp

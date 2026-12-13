@@ -581,7 +581,7 @@ TEST(MachineComponentsTest, SmpCoordinatorSmcQueueAndUnifiedWfiHandling) {
   harts.push_back(std::make_unique<prism::HartContext>(1U, isa, helpers, board.Bus(), nullptr,
                                                        /*smp_mode=*/true));
 
-  prism::SmpCoordinator smp(board, isa, harts, console, /*logger=*/nullptr);
+  prism::SmpCoordinator smp(board, harts, console, /*logger=*/nullptr);
 
   // 1. Mark code page on both harts, broadcast from hart 0: hart 0 invalidates
   //    synchronously while hart 1 receives a queued remote SMC entry.
@@ -1519,7 +1519,7 @@ TEST(MachineComponentsTest, SmpWfiHonorsShortTimerWhenSiblingActive) {
   harts.push_back(std::make_unique<prism::HartContext>(1U, isa, helpers, board.Bus(), nullptr,
                                                        /*smp_mode=*/true));
 
-  prism::SmpCoordinator smp(board, isa, harts, console, /*logger=*/nullptr);
+  prism::SmpCoordinator smp(board, harts, console, /*logger=*/nullptr);
 
   // Hart 0 remains active (not parked in WFI), while Hart 1 arms a short 150 us
   // `MTIP` timer (`1500` ticks at 10 MHz) and enters `HandleWfiIdle`.
@@ -1559,7 +1559,7 @@ TEST(MachineComponentsTest, SafepointUnlocksActionAndWakesSteppedWfiHart) {
   harts.push_back(std::make_unique<prism::HartContext>(1U, isa, helpers, board.Bus(), nullptr,
                                                        /*smp_mode=*/true));
 
-  prism::SmpCoordinator smp(board, isa, harts, console, /*logger=*/nullptr);
+  prism::SmpCoordinator smp(board, harts, console, /*logger=*/nullptr);
   smp.ResetRunState();
 
   // Park Hart 1 in a `RunHartLoop`-style WFI loop (`HandleWfiIdle` returns on

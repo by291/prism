@@ -54,11 +54,13 @@ uint32_t LoadLe32(std::span<const uint8_t> data) noexcept {
 
 MachineGdbAdapter::MachineGdbAdapter(std::vector<std::unique_ptr<HartContext>>& harts,
                                      const IsaConfig& isa, std::function<void()> on_flush_all_jit,
-                                     std::function<void()> on_flush_all_tlb)
+                                     std::function<void()> on_flush_all_tlb,
+                                     uint32_t primary_app_hart_id)
     : harts_(harts),
       isa_(isa),
       on_flush_all_jit_(std::move(on_flush_all_jit)),
-      on_flush_all_tlb_(std::move(on_flush_all_tlb)) {
+      on_flush_all_tlb_(std::move(on_flush_all_tlb)),
+      primary_app_hart_id_(primary_app_hart_id) {
   InitCsrList();
 }
 
@@ -71,25 +73,30 @@ const HartContext* MachineGdbAdapter::HartAt(uint32_t hart_id) const noexcept {
 }
 
 void MachineGdbAdapter::InitCsrList() {
-  // Enumerate Hart 0's active CSR metadata directly from
-  // `CsrBank::ImplementedCsrs()` (homogeneous across all harts). Because this
-  // reads purely static CSR metadata plus any custom descriptors without
-  // invoking live `DebugRead` callbacks, initialization has zero runtime side
-  // effects (such as CLINT `mtime` or interrupt callbacks) and stays
-  // automatically synchronized with `CsrBank`.
+  // Enumerate the primary application hart's active CSR metadata directly from
+  // `CsrBank::ImplementedCsrs()` (`0` on homogeneous `virt`, `1` on
+  // heterogeneous `sifive_u` so Target XML advertises S-mode & FP CSRs).
+  // Because this reads purely static CSR metadata without invoking live
+  // `DebugRead` callbacks, initialization has zero runtime side effects.
   gdb_csr_list_.clear();
-  const HartContext* const hart0 = HartAt(0U);
-  if (hart0 == nullptr) {
+  gdb_csr_addrs_.clear();
+  const HartContext* primary = HartAt(primary_app_hart_id_);
+  if (primary == nullptr) {
+    primary = HartAt(0U);
+  }
+  if (primary == nullptr) {
     return;
   }
 
-  const std::vector<CsrMeta> implemented = hart0->csrs.ImplementedCsrs();
+  const std::vector<CsrMeta> implemented = primary->csrs.ImplementedCsrs();
   gdb_csr_list_.reserve(implemented.size());
+  gdb_csr_addrs_.reserve(implemented.size());
   for (const CsrMeta& meta : implemented) {
     if (meta.name == nullptr || meta.name[0] == '\0') {
       continue;
     }
     gdb_csr_list_.push_back(GdbCsrEntry{meta.addr, meta.name});
+    gdb_csr_addrs_.insert(meta.addr);
   }
 }
 
@@ -124,7 +131,10 @@ bool MachineGdbAdapter::ReadReg(uint32_t hart_id, uint32_t regnum,
     if (!isa_.Has(IsaExt::F)) {
       return false;
     }
-    const uint64_t raw = hart->cpu.fpr[regnum - kGdbRegFprBase];
+    // On heterogeneous boards (e.g., FU540 E51 Hart 0 without F/D), return 0
+    // for Target-XML-advertised FPRs so `info all-registers` never fails.
+    const uint64_t raw =
+        hart->csrs.Isa().Has(IsaExt::F) ? hart->cpu.fpr[regnum - kGdbRegFprBase] : 0ULL;
     if (isa_.Has(IsaExt::D)) {
       StoreLe64(raw, out);
     } else {
@@ -142,6 +152,12 @@ bool MachineGdbAdapter::ReadReg(uint32_t hart_id, uint32_t regnum,
     const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
     const CsrResult res = hart->csrs.DebugRead(addr, hart->cpu);
     if (!res.ok) {
+      // Unavailable-as-zero for CSRs advertised in the shared Target XML
+      // (e.g., S-mode or FP CSRs queried while focused on Hart 0 E51).
+      if (gdb_csr_addrs_.contains(addr)) {
+        StoreLe64(0ULL, out);
+        return true;
+      }
       return false;
     }
     StoreLe64(res.value, out);
@@ -179,7 +195,7 @@ bool MachineGdbAdapter::WriteReg(uint32_t hart_id, uint32_t regnum, std::span<co
   }
 
   if (regnum >= kGdbRegFprBase && regnum < kGdbRegFprBase + kGdbRegCountFpr) {
-    if (!isa_.Has(IsaExt::F)) {
+    if (!isa_.Has(IsaExt::F) || !hart->csrs.Isa().Has(IsaExt::F)) {
       return false;
     }
 
@@ -214,10 +230,10 @@ bool MachineGdbAdapter::WriteReg(uint32_t hart_id, uint32_t regnum, std::span<co
         val != static_cast<uint64_t>(PrivMode::MACHINE)) {
       return false;
     }
-    if (val == static_cast<uint64_t>(PrivMode::SUPERVISOR) && !isa_.HasSupervisor()) {
+    if (val == static_cast<uint64_t>(PrivMode::SUPERVISOR) && !hart->csrs.Isa().HasSupervisor()) {
       return false;
     }
-    if (val == static_cast<uint64_t>(PrivMode::USER) && !isa_.HasUser()) {
+    if (val == static_cast<uint64_t>(PrivMode::USER) && !hart->csrs.Isa().HasUser()) {
       return false;
     }
 

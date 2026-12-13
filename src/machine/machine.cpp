@@ -25,20 +25,23 @@
 #include "core/csr.hpp"
 #include "core/trap.hpp"
 #include "debug/gdb_target.hpp"
+#include "devices/clint.hpp"
+#include "devices/console_device.hpp"
+#include "devices/irq_controller.hpp"
 #include "devices/virtio_console.hpp"
-#include "devices/virtio_input.hpp"
-#include "devices/virtio_net.hpp"
 #include "devices/virtio_transport.hpp"
 #include "display/vnc_config.hpp"
 #include "display/vnc_server.hpp"
 #include "io/io_event_loop.hpp"
 #include "jit/shared_tb_store.hpp"
+#include "machine/board_factory.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/gdb_session_controller.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"
+#include "machine/platform_board.hpp"
 #include "machine/smp_coordinator.hpp"
-#include "machine/virt_board.hpp"
+#include "mmu/address_space.hpp"
 #include "net/user_net_backend.hpp"
 
 namespace prism {
@@ -66,7 +69,7 @@ Machine::~Machine() {
   //    `board_` during teardown.
   if (board_ != nullptr) {
     board_->ShutdownAsyncIo();
-    board_->Rtc().SetAlarmScheduler({}, {});
+    board_->DetachEventLoop();
   }
 
   // 2. Detach all active watchers (`gdb_`, `console_`, `user_net_`,
@@ -119,6 +122,12 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
                          "Machine: --dtb-dump requires --bios (OpenSBI firmware)");
   }
 
+  // Validate board-specific topology and feature compatibility strictly BEFORE
+  // mutating ISA flags or creating host networking/VNC/audio backends.
+  if (const Status board_st = ValidateBoardConfig(cfg); !board_st.IsOk()) {
+    return board_st;
+  }
+
   auto isa_res = IsaConfig::Parse(cfg.platform.isa_str);
   if (!isa_res.IsOk()) {
     return isa_res.GetStatus();
@@ -133,7 +142,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   }
 
   IsaConfig isa = isa_res.Value();
-  if (cfg.platform.aia_mode == virt_map::AiaMode::APLIC_IMSIC) {
+  if (cfg.platform.aia_mode == AiaMode::APLIC_IMSIC) {
     // Matching QEMU `-M virt,aia=aplic-imsic`, enabling IMSIC automatically
     // activates the `Smaia` and `Ssaia` CPU CSR extensions in both CSRs and DTB.
     isa.Enable(IsaExt::SMAIA);
@@ -199,8 +208,10 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     }
   }
 
-  // 3. Assemble the QEMU `virt` board (DRAM, MMIO devices, disk, NIC, display, and boot images).
-  VirtBoardConfig board_cfg{};
+  // 3. Assemble the selected `PlatformBoard` (DRAM, MMIO devices, optional
+  //    VirtIO backends, and boot images) via `CreateBoard()`.
+  PlatformBoardConfig board_cfg{};
+  board_cfg.kind = cfg.platform.board_kind;
   board_cfg.ram_mb = cfg.platform.ram_mb;
   board_cfg.num_harts = cfg.platform.num_harts;
   board_cfg.isa = machine->isa_;
@@ -249,50 +260,15 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     }
   };
 
-  auto board_res = VirtBoard::Create(board_cfg);
+  auto board_res = CreateBoard(board_cfg);
   if (!board_res.IsOk()) {
     return board_res.GetStatus();
   }
   machine->board_ = std::move(board_res).Value();
+  machine->board_->BindHostBackends(machine->user_net_.get(), machine->vnc_server_.get());
 
-  if (machine->user_net_ != nullptr) {
-    machine->user_net_->SetRxCallback([raw = machine.get()](std::span<const uint8_t> frame) {
-      VirtioTransport* vnic_dev = raw->board_->VirtioNetDev();
-      VirtioNetBackend* vnic = raw->board_->VirtioNet();
-      if (vnic_dev == nullptr || vnic == nullptr) {
-        return;
-      }
-      vnic_dev->WithLockedAccess(
-          [&](VirtioTransportAccess& access) { vnic->PushRxFrame(frame, access); });
-    });
-  }
-
-  if (machine->vnc_server_ != nullptr) {
-    machine->vnc_server_->SetKeyboardCallback(
-        [raw = machine.get()](std::span<const InputEvent> events) {
-          VirtioTransport* kbd_dev = raw->board_->VirtioKeyboardDev();
-          VirtioInputBackend* kbd = raw->board_->VirtioKeyboard();
-          if (kbd_dev == nullptr || kbd == nullptr) {
-            return;
-          }
-          kbd_dev->WithLockedAccess(
-              [&](VirtioTransportAccess& access) { kbd->PushEvents(events, access); });
-        });
-
-    machine->vnc_server_->SetPointerCallback(
-        [raw = machine.get()](std::span<const InputEvent> events) {
-          VirtioTransport* tab_dev = raw->board_->VirtioTabletDev();
-          VirtioInputBackend* tab = raw->board_->VirtioTablet();
-          if (tab_dev == nullptr || tab == nullptr) {
-            return;
-          }
-          tab_dev->WithLockedAccess(
-              [&](VirtioTransportAccess& access) { tab->PushEvents(events, access); });
-        });
-  }
-
-  // 3. Create the SMP coordinator and portable host async I/O event loop.
-  machine->smp_ = std::make_unique<SmpCoordinator>(*machine->board_, machine->isa_, machine->harts_,
+  // 3b. Create the SMP coordinator and portable host async I/O event loop.
+  machine->smp_ = std::make_unique<SmpCoordinator>(*machine->board_, machine->harts_,
                                                    *machine->console_, machine->logger_);
 
   auto io_loop_res = IoEventLoop::Create();
@@ -304,7 +280,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   // 4. Construct shared SMP `CodeCache` (when `--smp > 1`), per-hart contexts,
   //    pluggable execution engines, and runtime hooks.
   const bool smp_mode = (cfg.platform.num_harts > 1U);
-  const VirtBootInfo& boot = machine->board_->BootInfo();
+  const PlatformBootInfo& boot = machine->board_->BootInfo();
   const HartBootParams hart_boot{
       .entry_pc = boot.entry_pc,
       .dtb_addr = boot.dtb_addr,
@@ -357,19 +333,22 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       raw->smp_->BroadcastCodePageWrite(paddr, static_cast<int32_t>(h));
     };
 
-    auto hart = std::make_unique<HartContext>(h, machine->isa_, machine->helpers_,
+    const IsaConfig& hart_isa = machine->board_->HartIsa(h);
+    auto hart = std::make_unique<HartContext>(h, hart_isa, machine->helpers_,
                                               machine->board_->Bus(), code_page_cb, smp_mode);
 
+    ExecutionOptions hart_exec_opts = exec_opts;
+    hart_exec_opts.isa_profile = machine->board_->HartIsaProfile(h);
     if (cfg.platform.exec_mode == MachineConfig::ExecMode::JIT) {
       auto eng_res =
-          CreateJitExecutionEngine(*hart, machine->isa_, machine->board_->Bus(), machine->helpers_,
-                                   exec_opts, exec_cbs, machine->shared_tb_store_.get());
+          CreateJitExecutionEngine(*hart, hart_isa, machine->board_->Bus(), machine->helpers_,
+                                   hart_exec_opts, exec_cbs, machine->shared_tb_store_.get());
       if (!eng_res.IsOk()) {
         return eng_res.GetStatus();
       }
       hart->engine = std::move(eng_res).Value();
     } else {
-      hart->engine = CreateIrInterpExecutionEngine(exec_opts);
+      hart->engine = CreateIrInterpExecutionEngine(hart_exec_opts);
     }
 
     hart->csrs.SetMtimeSource([raw = machine.get()]() { return raw->board_->ClintDev().Mtime(); });
@@ -424,10 +403,11 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       }
     };
 
+    const uint32_t primary_app_hart = machine->board_->PrimaryAppHartId();
     auto gdb_res = GdbSessionController::Create(
-        machine->isa_, machine->logger_, machine->harts_, *machine->smp_, *machine->io_loop_,
-        cfg.debug.gdb_listen, cfg.debug.gdb_wait, cfg.platform.no_reboot, cfg.runtime.max_insns,
-        std::move(gdb_hooks));
+        machine->board_->HartIsa(primary_app_hart), machine->logger_, machine->harts_,
+        *machine->smp_, *machine->io_loop_, cfg.debug.gdb_listen, cfg.debug.gdb_wait,
+        cfg.platform.no_reboot, cfg.runtime.max_insns, std::move(gdb_hooks), primary_app_hart);
     if (!gdb_res.IsOk()) {
       return gdb_res.GetStatus();
     }
@@ -449,8 +429,12 @@ uint16_t Machine::VncBoundPort() const noexcept {
   return vnc_server_ ? vnc_server_->BoundPort() : 0U;
 }
 
-Uart16550& Machine::Uart() noexcept {
-  return board_->Uart();
+ConsoleDevice* Machine::PrimaryConsole() noexcept {
+  return board_->PrimaryConsole();
+}
+
+const ConsoleDevice* Machine::PrimaryConsole() const noexcept {
+  return board_->PrimaryConsole();
 }
 
 const CpuState& Machine::Cpu(uint32_t hart_id) const noexcept {
@@ -643,7 +627,7 @@ Status Machine::PerformWarmReboot() {
     shared_tb_store_->FlushAll();
   }
 
-  const VirtBootInfo& boot = board_->BootInfo();
+  const PlatformBootInfo& boot = board_->BootInfo();
   const HartBootParams hart_boot{
       .entry_pc = boot.entry_pc,
       .dtb_addr = boot.dtb_addr,
@@ -816,12 +800,7 @@ Result<int> Machine::Run() {
       sync_console_size(init_cols, init_rows, /*notify_guest=*/false);
     }
 
-    board_->Rtc().SetAlarmScheduler(
-        [this](uint64_t delay_ms, std::function<void()> on_fire) -> uint64_t {
-          return static_cast<uint64_t>(io_loop_->AddTimer(std::chrono::milliseconds(delay_ms),
-                                                          /*repeating=*/false, std::move(on_fire)));
-        },
-        [this](uint64_t timer_id) { io_loop_->RemoveTimer(static_cast<TimerId>(timer_id)); });
+    board_->AttachEventLoop(*io_loop_);
 
     auto route_rx_byte = [this](uint8_t b) {
       VirtioTransport* vcon_dev = board_->VirtioConsoleDev();
@@ -833,8 +812,8 @@ Result<int> Machine::Run() {
       if (use_virtio) {
         vcon_dev->WithLockedAccess(
             [&](VirtioTransportAccess& access) { vcon->PushRxByte(b, access); });
-      } else {
-        board_->Uart().PushRxByte(b);
+      } else if (ConsoleDevice* console = board_->PrimaryConsole(); console != nullptr) {
+        console->PushRxByte(b);
       }
     };
 
@@ -866,7 +845,7 @@ Result<int> Machine::Run() {
       if (user_net_ != nullptr) {
         user_net_->DetachFromEventLoop();
       }
-      board_->Rtc().SetAlarmScheduler({}, {});
+      board_->DetachEventLoop();
       console_->DetachFromEventLoop();
     }
     return io_st;
@@ -889,7 +868,7 @@ Result<int> Machine::Run() {
     if (user_net_ != nullptr) {
       user_net_->DetachFromEventLoop();
     }
-    board_->Rtc().SetAlarmScheduler({}, {});
+    board_->DetachEventLoop();
     console_->DetachFromEventLoop();
     io_loop_->Stop();
     board_->DrainAsyncIo();

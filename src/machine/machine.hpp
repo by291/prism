@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "core/isa_config.hpp"
+#include "core/platform_config.hpp"
 #include "core/runtime_helpers.hpp"
 #include "core/stats.hpp"
 #include "core/status.hpp"
@@ -46,6 +47,7 @@ class logger;
 namespace prism {
 
 class AddressSpace;
+class ConsoleDevice;
 struct CpuState;
 class CsrBank;
 class GdbSessionController;
@@ -53,11 +55,10 @@ struct HartContext;
 class HostAudioBackend;
 class HostConsole;
 class IoEventLoop;
+class PlatformBoard;
 class SharedTbStore;
 class SmpCoordinator;
-class Uart16550;
 class UserNetBackend;
-class VirtBoard;
 class VncServer;
 
 // Configuration parameters controlling `Machine` instantiation and execution,
@@ -93,13 +94,16 @@ struct MachineConfig {
 
   // Virtual hardware topology, ISA profile, execution engine, and host I/O backends.
   struct PlatformConfig {
+    BoardKind board_kind = BoardKind::VIRT;
     std::string isa_str = "rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt";
     size_t ram_mb = 128;
     uint32_t num_harts = 1U;  // Number of guest RISC-V harts (`1..kMaxHarts`, default `1`).
     ExecMode exec_mode = ExecMode::JIT;
-    virt_map::VirtioTransportMode virtio_transport = virt_map::VirtioTransportMode::PCI;
-    virt_map::AiaMode aia_mode = virt_map::AiaMode::NONE;
+    VirtioTransportMode virtio_transport = VirtioTransportMode::PCI;
+    bool virtio_transport_explicit = false;
+    AiaMode aia_mode = AiaMode::NONE;
     ConsoleMode console_mode = ConsoleMode::AUTO;
+    bool console_virtio_explicit = false;
     NetMode net_mode = NetMode::NONE;
     std::vector<HostFwdRule> hostfwd_rules;
     std::vector<ShareConfig> shares;  // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares (`--share`).
@@ -137,11 +141,11 @@ struct MachineConfig {
   } runtime;
 };
 
-// Full-system RV64 machine owning 1..kMaxHarts harts, `VirtBoard`, and runtime orchestration.
+// Full-system RV64 machine owning 1..kMaxHarts harts, `PlatformBoard`, and runtime orchestration.
 class Machine {
  public:
   static constexpr uint64_t kDramBase = virt_map::kDramBase;
-  static constexpr uint32_t kMaxHarts = virt_map::kMaxHarts;
+  static constexpr uint32_t kMaxHarts = prism::kMaxHarts;
 
   // Default shared JIT code cache in SMP mode (`64 MiB`, matching QEMU's
   // `ram_size / 4` sizing for 256 MiB guests while staying inside ARM64 `±128 MiB` `B` range).
@@ -170,7 +174,8 @@ class Machine {
   uint16_t VncBoundPort() const noexcept;
 
   uint32_t HartCount() const noexcept { return static_cast<uint32_t>(harts_.size()); }
-  Uart16550& Uart() noexcept;
+  ConsoleDevice* PrimaryConsole() noexcept;
+  const ConsoleDevice* PrimaryConsole() const noexcept;
   const CpuState& Cpu(uint32_t hart_id = 0U) const noexcept;
   const CsrBank& Csrs(uint32_t hart_id = 0U) const noexcept;
   const AddressSpace& Bus() const noexcept;
@@ -214,7 +219,7 @@ class Machine {
   std::unique_ptr<UserNetBackend> user_net_;
   std::unique_ptr<VncServer> vnc_server_;
   std::unique_ptr<HostAudioBackend> audio_backend_;
-  std::unique_ptr<VirtBoard> board_;
+  std::unique_ptr<PlatformBoard> board_;
   std::unique_ptr<SharedTbStore> shared_tb_store_;
   std::vector<std::unique_ptr<HartContext>> harts_;
   std::unique_ptr<SmpCoordinator> smp_;

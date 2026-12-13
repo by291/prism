@@ -578,7 +578,8 @@ TEST(MachineElfTest, UartRxInterruptViaPlicInSupervisorMode) {
     Machine& machine = *machine_res.Value();
     // Inject byte into UART RX FIFO before starting run(); once guest enables
     // IER.RX + PLIC + SIE, SEIP fires immediately.
-    machine.Uart().PushRxByte('Z');
+    ASSERT_NE(machine.PrimaryConsole(), nullptr);
+    machine.PrimaryConsole()->PushRxByte('Z');
     const auto run_res = machine.Run();
     ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
     EXPECT_EQ(run_res.Value(), 0);
@@ -1309,8 +1310,9 @@ TEST(MachineElfTest, WarmRebootReloadsGuestAndRespectsNoRebootAndMaxInsns) {
       cfg.platform.no_reboot = false;
       cfg.runtime.uart_tx_callback = [&](uint8_t b) {
         tx_log.push_back(static_cast<char>(b));
-        if (tx_log.size() == 2U && raw_machine != nullptr) {
-          raw_machine->Uart().PushRxByte('S');
+        if (tx_log.size() == 2U && raw_machine != nullptr &&
+            raw_machine->PrimaryConsole() != nullptr) {
+          raw_machine->PrimaryConsole()->PushRxByte('S');
         }
       };
 

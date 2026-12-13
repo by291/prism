@@ -25,9 +25,9 @@
 #include <mutex>
 #include <vector>
 
+#include "core/platform_config.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
-#include "core/virt_map.hpp"
 
 namespace spdlog {
 class logger;
@@ -37,9 +37,8 @@ namespace prism {
 
 struct HartContext;
 class HostConsole;
-class IsaConfig;
+class PlatformBoard;
 class SharedTbStore;
-class VirtBoard;
 
 // Outcome of one `WFI` idle pass on a hart.
 struct WfiOutcome {
@@ -50,9 +49,8 @@ struct WfiOutcome {
 // Coordinates cross-hart SMC coherence, `WFI` sleep/wake, and shutdown state.
 class SmpCoordinator {
  public:
-  SmpCoordinator(VirtBoard& board, const IsaConfig& isa,
-                 std::vector<std::unique_ptr<HartContext>>& harts, HostConsole& console,
-                 std::shared_ptr<spdlog::logger> logger);
+  SmpCoordinator(PlatformBoard& board, std::vector<std::unique_ptr<HartContext>>& harts,
+                 HostConsole& console, std::shared_ptr<spdlog::logger> logger);
 
   SmpCoordinator(const SmpCoordinator&) = delete;
   SmpCoordinator& operator=(const SmpCoordinator&) = delete;
@@ -142,8 +140,7 @@ class SmpCoordinator {
   void EnterWfiSafepoint();
   void LeaveWfiSafepoint();
 
-  VirtBoard& board_;
-  const IsaConfig& isa_;
+  PlatformBoard& board_;
   std::vector<std::unique_ptr<HartContext>>& harts_;
   HostConsole& console_;
   std::shared_ptr<spdlog::logger> logger_;
@@ -152,7 +149,7 @@ class SmpCoordinator {
   std::mutex wake_mu_;
   std::condition_variable wake_cv_;
   uint32_t sleeping_harts_ = 0;
-  std::array<uint64_t, virt_map::kMaxHarts> hart_next_timer_{};
+  std::array<uint64_t, kMaxHarts> hart_next_timer_{};
   std::atomic<uint64_t> wfi_wake_epoch_{0ULL};
 
   std::mutex safepoint_mu_;

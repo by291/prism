@@ -5,10 +5,12 @@
 #include "machine/virt_board.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <utility>
 
 #include "core/csr.hpp"
@@ -26,10 +28,13 @@
 #include "devices/virtio_rng.hpp"
 #include "devices/virtio_snd.hpp"
 #include "devices/virtio_transport.hpp"
+#include "display/vnc_server.hpp"
+#include "io/io_event_loop.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/elf_loader.hpp"
 #include "loader/virt_fdt.hpp"
 #include "machine/host_console.hpp"
+#include "net/user_net_backend.hpp"
 #include "pci/pci_host.hpp"
 
 namespace prism {
@@ -491,6 +496,78 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
   }
 
   return board;
+}
+
+Result<std::unique_ptr<VirtBoard>> VirtBoard::CreateFromPlatformConfig(
+    const PlatformBoardConfig& cfg) {
+  VirtBoardConfig virt_cfg{};
+  virt_cfg.ram_mb = cfg.ram_mb;
+  virt_cfg.num_harts = cfg.num_harts;
+  virt_cfg.isa = cfg.isa;
+  virt_cfg.virtio_transport = cfg.virtio_transport;
+  virt_cfg.aia_mode = cfg.aia_mode;
+  virt_cfg.bios_path = cfg.bios_path;
+  virt_cfg.kernel_path = cfg.kernel_path;
+  virt_cfg.initrd_path = cfg.initrd_path;
+  virt_cfg.cmdline = cfg.cmdline;
+  virt_cfg.dtb_dump_path = cfg.dtb_dump_path;
+  virt_cfg.disk_path = cfg.disk_path;
+  virt_cfg.enable_virtio_rng = cfg.enable_virtio_rng;
+  virt_cfg.enable_virtio_console = cfg.enable_virtio_console;
+  virt_cfg.net_backend = cfg.net_backend;
+  virt_cfg.display_sink = cfg.display_sink;
+  virt_cfg.audio_sink = cfg.audio_sink;
+  virt_cfg.shares = cfg.shares;
+  virt_cfg.uart_tx_callback = cfg.uart_tx_callback;
+  virt_cfg.on_poweroff = cfg.on_poweroff;
+  virt_cfg.on_reset = cfg.on_reset;
+  virt_cfg.on_dma_code_page_write = cfg.on_dma_code_page_write;
+  virt_cfg.on_irq_wake = cfg.on_irq_wake;
+  return Create(virt_cfg);
+}
+
+void VirtBoard::AttachEventLoop(IoEventLoop& loop) {
+  rtc_.SetAlarmScheduler(
+      [&loop](uint64_t delay_ms, std::function<void()> on_fire) -> uint64_t {
+        return static_cast<uint64_t>(loop.AddTimer(std::chrono::milliseconds(delay_ms),
+                                                   /*repeating=*/false, std::move(on_fire)));
+      },
+      [&loop](uint64_t timer_id) { loop.RemoveTimer(static_cast<TimerId>(timer_id)); });
+}
+
+void VirtBoard::DetachEventLoop() {
+  rtc_.SetAlarmScheduler({}, {});
+}
+
+void VirtBoard::BindHostBackends(UserNetBackend* user_net, VncServer* vnc_server) {
+  if (user_net != nullptr) {
+    user_net->SetRxCallback([this](std::span<const uint8_t> frame) {
+      if (virtio_net_transport_ == nullptr || virtio_net_backend_ == nullptr) {
+        return;
+      }
+      virtio_net_transport_->WithLockedAccess(
+          [&](VirtioTransportAccess& access) { virtio_net_backend_->PushRxFrame(frame, access); });
+    });
+  }
+
+  if (vnc_server != nullptr) {
+    vnc_server->SetKeyboardCallback([this](std::span<const InputEvent> events) {
+      if (virtio_kbd_transport_ == nullptr || virtio_kbd_backend_ == nullptr) {
+        return;
+      }
+      virtio_kbd_transport_->WithLockedAccess(
+          [&](VirtioTransportAccess& access) { virtio_kbd_backend_->PushEvents(events, access); });
+    });
+
+    vnc_server->SetPointerCallback([this](std::span<const InputEvent> events) {
+      if (virtio_tablet_transport_ == nullptr || virtio_tablet_backend_ == nullptr) {
+        return;
+      }
+      virtio_tablet_transport_->WithLockedAccess([&](VirtioTransportAccess& access) {
+        virtio_tablet_backend_->PushEvents(events, access);
+      });
+    });
+  }
 }
 
 void VirtBoard::SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept {

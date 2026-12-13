@@ -398,4 +398,47 @@ TEST(SharedTbStoreTest, LocalVaddrCacheThreeBankIsolationAndInvalidatedFiltering
   EXPECT_EQ(local.LookupVaddr(kSharedVa), nullptr);
 }
 
+TEST(SharedTbStoreTest, HeterogeneousIsaProfileIsolationAndSharedPageInvalidation) {
+  StoreFixture fx;
+  ASSERT_NE(fx.store, nullptr);
+
+  const Addr pc0 = kDramBase + 0x200ULL;
+  const IrBlock e51_block = fx.MakeDirectExitBlock(pc0, pc0 + 4ULL, /*pcrel=*/false);
+  const IrBlock u54_block = fx.MakeDirectExitBlock(pc0, pc0 + 8ULL, /*pcrel=*/false);
+
+  auto e51_prep = fx.compiler_backend->CompileToBuffer(e51_block);
+  auto u54_prep = fx.compiler_backend->CompileToBuffer(u54_block);
+  ASSERT_TRUE(e51_prep.IsOk());
+  ASSERT_TRUE(u54_prep.IsOk());
+
+  prism::TbSpecFlags e51_spec{};
+  e51_spec.isa_profile = 0U;  // E51 monitor profile
+  prism::TbSpecFlags u54_spec{};
+  u54_spec.isa_profile = 1U;  // U54 application profile
+
+  const TbKey e51_key{pc0, PrivMode::MACHINE, e51_spec.ToRaw()};
+  const TbKey u54_key{pc0, PrivMode::MACHINE, u54_spec.ToRaw()};
+  ASSERT_NE(e51_key, u54_key);
+
+  const uint64_t gen = fx.store->FlushGen();
+  const uint64_t smc_seq = fx.store->SmcWriteSeq();
+
+  const EmitResult e51_res = fx.store->EmitAndInsert(e51_key, e51_prep.Value(), gen, smc_seq);
+  const EmitResult u54_res = fx.store->EmitAndInsert(u54_key, u54_prep.Value(), gen, smc_seq);
+  ASSERT_EQ(e51_res.status, EmitStatus::INSERTED);
+  ASSERT_EQ(u54_res.status, EmitStatus::INSERTED);
+  EXPECT_NE(e51_res.tb, u54_res.tb);
+  EXPECT_EQ(fx.store->LiveTbCount(), 2U);
+
+  // Each profile looks up strictly its own compiled TB at the identical `(paddr, priv)`.
+  EXPECT_EQ(fx.store->LookupPhys(e51_key, pc0, /*allow_pcrel=*/false), e51_res.tb);
+  EXPECT_EQ(fx.store->LookupPhys(u54_key, pc0, /*allow_pcrel=*/false), u54_res.tb);
+
+  // Physical-page SMC invalidation evicts BOTH profiles cleanly in one sweep.
+  EXPECT_EQ(fx.store->InvalidatePhysPage(kDramBase), 2U);
+  EXPECT_EQ(fx.store->LiveTbCount(), 0U);
+  EXPECT_EQ(fx.store->LookupPhys(e51_key, pc0, /*allow_pcrel=*/false), nullptr);
+  EXPECT_EQ(fx.store->LookupPhys(u54_key, pc0, /*allow_pcrel=*/false), nullptr);
+}
+
 }  // namespace

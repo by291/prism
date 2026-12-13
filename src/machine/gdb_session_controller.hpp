@@ -85,7 +85,7 @@ class GdbSessionController {
       const IsaConfig& isa, std::shared_ptr<spdlog::logger> logger,
       std::vector<std::unique_ptr<HartContext>>& harts, SmpCoordinator& smp, IoEventLoop& io_loop,
       std::string_view listen_addr, bool wait_on_start, bool no_reboot, uint64_t max_insns,
-      GdbHostHooks hooks);
+      GdbHostHooks hooks, uint32_t primary_app_hart_id = 0U);
 
   // Detaches any armed fd watch from `io_loop_` and clears watchpoint pointers
   // on all harts strictly BEFORE `stub_` closes its sockets and `adapter_` is
