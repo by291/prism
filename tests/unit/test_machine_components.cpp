@@ -54,13 +54,14 @@
 #include "hw/virtio/virtio_snd.hpp"
 #include "jit/backend/jit_target.hpp"
 #include "jit/ir/ir_op.hpp"
+#include "machine/arch/riscv/riscv_cpu.hpp"
 #include "machine/board_factory.hpp"
 #include "machine/boards/sifive_u/sifive_u_board.hpp"
 #include "machine/boards/virt/virt_board.hpp"
 #include "machine/boards/virt/virt_map.hpp"
+#include "machine/cpu_context.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/gdb_adapter.hpp"
-#include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"
 #include "machine/machine.hpp"
 #include "machine/smp_coordinator.hpp"
@@ -68,6 +69,19 @@
 namespace {
 
 using prism::HostConsole;
+
+// Helper that constructs a `CpuContext` backed by `board.CreateArchCpu(...)`
+// and binds its runtime environment to `board.Bus()` for unit tests.
+std::unique_ptr<prism::CpuContext> MakeTestCpuContext(prism::PlatformBoard& board, uint32_t cpu_id,
+                                                      bool smp_mode) {
+  auto ctx = std::make_unique<prism::CpuContext>(cpu_id);
+  ctx->arch = board.CreateArchCpu(cpu_id, ctx->tlb, nullptr, smp_mode);
+  prism::CpuRuntimeHooks hooks{};
+  hooks.bus = &board.Bus();
+  ctx->arch->BindRuntimeHooks(*ctx, hooks);
+  ctx->cpu.tlb_ptr = ctx->tlb.Data();
+  return ctx;
+}
 
 TEST(MachineComponentsTest, HostConsoleEscapeSequenceAndPassthroughBehavior) {
   HostConsole console(/*enable_stdin=*/true, /*stdin_fd=*/-1);
@@ -517,8 +531,8 @@ TEST(MachineComponentsTest, VirtBoardRegistersVirtMapDevicesAndSyncsIrqLines) {
 
   prism::PlatformBoardConfig cfg{};
   cfg.ram_mb = 4;
-  cfg.num_harts = 2U;
-  cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.num_cpus = 2U;
+  cfg.isa_str = "rv64gc_zicntr_sstc";
   cfg.uart_tx_callback = [&](uint8_t b) { uart_out.push_back(static_cast<char>(b)); };
   cfg.on_poweroff = [&](int code) {
     exit_code = code;
@@ -537,7 +551,7 @@ TEST(MachineComponentsTest, VirtBoardRegistersVirtMapDevicesAndSyncsIrqLines) {
   EXPECT_EQ(uart_out, "Z");
 
   // CLINT `msip[1]` and PLIC S-mode IRQ propagate through `SyncHartIrqLines`.
-  prism::CsrBank csrs(cfg.isa);
+  prism::CsrBank csrs(prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value());
   ASSERT_TRUE(board.Bus().WritePhys(prism::virt_map::kClintBase + 4ULL, 4U, 1ULL));
   board.SyncHartIrqLines(1U, csrs);
   EXPECT_NE(csrs.EffectiveMip() & prism::csr::kIrqMsip, 0ULL);
@@ -566,40 +580,35 @@ TEST(MachineComponentsTest, VirtBoardRegistersVirtMapDevicesAndSyncsIrqLines) {
 }
 
 TEST(MachineComponentsTest, SmpCoordinatorSmcQueueAndUnifiedWfiHandling) {
-  const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
-  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-
   prism::PlatformBoardConfig bcfg{};
   bcfg.ram_mb = 4;
-  bcfg.num_harts = 2U;
-  bcfg.isa = isa;
+  bcfg.num_cpus = 2U;
+  bcfg.isa_str = "rv64gc_zicntr_sstc";
   auto board_res = prism::VirtBoard::Create(bcfg);
   ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
   prism::VirtBoard& board = *board_res.Value();
 
   HostConsole console(/*enable_stdin=*/false, /*stdin_fd=*/-1);
-  std::vector<std::unique_ptr<prism::HartContext>> harts;
-  harts.push_back(std::make_unique<prism::HartContext>(0U, isa, helpers, board.Bus(), nullptr,
-                                                       /*smp_mode=*/true));
-  harts.push_back(std::make_unique<prism::HartContext>(1U, isa, helpers, board.Bus(), nullptr,
-                                                       /*smp_mode=*/true));
+  std::vector<std::unique_ptr<prism::CpuContext>> harts;
+  harts.push_back(MakeTestCpuContext(board, 0U, /*smp_mode=*/true));
+  harts.push_back(MakeTestCpuContext(board, 1U, /*smp_mode=*/true));
 
   prism::SmpCoordinator smp(board, harts, console, /*logger=*/nullptr);
 
-  // 1. Mark code page on both harts, broadcast from hart 0: hart 0 invalidates
-  //    synchronously while hart 1 receives a queued remote SMC entry.
+  // 1. Mark code page on both CPUs, broadcast from CPU 0: CPU 0 invalidates
+  //    synchronously while CPU 1 receives a queued remote SMC entry.
   const prism::Addr code_page = prism::virt_map::kDramBase;
-  smp.MarkHartCodePage(*harts[0], code_page);
-  smp.MarkHartCodePage(*harts[1], code_page);
+  smp.MarkCpuCodePage(*harts[0], code_page);
+  smp.MarkCpuCodePage(*harts[1], code_page);
   EXPECT_EQ(board.Bus().CodePageHartMask(code_page), 0x3U);
 
   harts[0]->cpu.exec_budget = 100;
   harts[1]->cpu.exec_budget = 100;
-  smp.BroadcastCodePageWrite(code_page + 16ULL, /*origin_hart_id=*/0);
+  smp.BroadcastCodePageWrite(code_page + 16ULL, /*origin_cpu_id=*/0);
   EXPECT_EQ(board.Bus().CodePageHartMask(code_page), 0x2U);
   EXPECT_EQ(harts[0]->cpu.exec_budget, 0);
   EXPECT_TRUE(harts[1]->has_pending_smc.load(std::memory_order_acquire));
-  EXPECT_EQ(harts[1]->cpu.exec_budget, 100);  // Remote hart's budget untouched!
+  EXPECT_EQ(harts[1]->cpu.exec_budget, 100);  // Remote CPU's budget untouched!
 
   smp.DrainPendingSmc(*harts[1]);
   EXPECT_FALSE(harts[1]->has_pending_smc.load(std::memory_order_acquire));
@@ -614,31 +623,27 @@ TEST(MachineComponentsTest, SmpCoordinatorSmcQueueAndUnifiedWfiHandling) {
   smp.ResetRunState();
   EXPECT_FALSE(smp.StopRequested());
 
-  // 3. Single-hart unified `HandleWfiIdle`: advances virtual CLINT to armed `mtimecmp`.
+  // 3. Single-CPU unified `HandleWfiIdle`: advances virtual CLINT to armed `mtimecmp`.
   harts.pop_back();
-  harts[0]->env.wfi_requested = true;
+  auto& rv0 = static_cast<prism::RiscvCpu&>(*harts[0]->arch);
+  rv0.Env().wfi_requested = true;
   ASSERT_TRUE(
-      harts[0]
-          ->csrs.DebugWriteWithChanges(prism::csr::kMie, harts[0]->cpu, prism::csr::kIrqMtip)
-          .ok);
+      rv0.Csrs().DebugWriteWithChanges(prism::csr::kMie, harts[0]->cpu, prism::csr::kIrqMtip).ok);
   ASSERT_TRUE(board.Bus().WritePhys(prism::virt_map::kClintBase + prism::Clint::kMtimecmpOffset, 8U,
                                     500ULL));
 
   const prism::WfiOutcome outcome = smp.HandleWfiIdle(*harts[0]);
   EXPECT_TRUE(outcome.keep_running);
   EXPECT_FALSE(outcome.external_wake);
-  EXPECT_FALSE(harts[0]->env.wfi_requested);
+  EXPECT_FALSE(harts[0]->arch->IsWfiRequested());
   EXPECT_GE(board.ClintDev().Mtime(), 500ULL);
 }
 
 TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
-  const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
-  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-
   prism::PlatformBoardConfig bcfg{};
   bcfg.ram_mb = 4;
-  bcfg.num_harts = 1U;
-  bcfg.isa = isa;
+  bcfg.num_cpus = 1U;
+  bcfg.isa_str = "rv64gc_zicntr_sstc";
   auto board_res = prism::VirtBoard::Create(bcfg);
   ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
   prism::VirtBoard& board = *board_res.Value();
@@ -651,19 +656,11 @@ TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
   ASSERT_NE(dram, nullptr);
   std::memcpy(dram, insns.data(), sizeof(insns));
 
-  std::vector<std::unique_ptr<prism::HartContext>> harts;
-  harts.push_back(std::make_unique<prism::HartContext>(0U, isa, helpers, board.Bus(), nullptr,
-                                                       /*smp_mode=*/false));
-  prism::HartContext& hart = *harts[0];
+  std::vector<std::unique_ptr<prism::CpuContext>> harts;
+  harts.push_back(MakeTestCpuContext(board, 0U, /*smp_mode=*/false));
+  prism::CpuContext& hart = *harts[0];
   hart.cpu.pc = prism::virt_map::kDramBase;
   hart.cpu.priv = prism::PrivMode::MACHINE;
-  hart.cpu.tlb_ptr = hart.tlb.Data();
-  hart.cpu.machine_ptr = &hart.env;
-  hart.env.csrs = &hart.csrs;
-  hart.env.mmu = &hart.mmu;
-  hart.env.tlb = &hart.tlb;
-  hart.env.bus = &board.Bus();
-  hart.env.stats = &hart.stats;
 
   prism::ExecutionOptions opts{};
   opts.code_cache_bytes = 2ULL * 1024ULL * 1024ULL;
@@ -679,8 +676,8 @@ TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
     hart.cpu.gpr[11] = 0ULL;
     hart.engine = std::move(engine);
 
-    prism::MachineGdbAdapter gdb_adapter(harts, isa, [&]() { hart.engine->FlushAll(hart); });
-    EXPECT_FALSE(gdb_adapter.CsrList().empty());
+    prism::MachineGdbAdapter gdb_adapter(harts, [&]() { hart.engine->FlushAll(hart); });
+    EXPECT_FALSE(gdb_adapter.BuildTargetXmlMap().empty());
     EXPECT_TRUE(gdb_adapter.AddBreakpoint(prism::virt_map::kDramBase + 4ULL, /*is_hw=*/false));
     EXPECT_EQ(gdb_adapter.BreakpointStopReason(prism::virt_map::kDramBase + 4ULL),
               prism::GdbStopReason::SW_BREAK);
@@ -705,7 +702,7 @@ TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
 
   // Exercise the native JIT execution engine when supported on this host ISA,
   // or verify `CreateJitExecutionEngine` fails cleanly with `UNIMPLEMENTED`.
-  auto jit_res = prism::CreateJitExecutionEngine(hart, isa, board.Bus(), helpers, opts, cbs);
+  auto jit_res = prism::CreateJitExecutionEngine(hart, board.Bus(), opts, cbs);
   if (prism::HostHasJitBackend()) {
     ASSERT_TRUE(jit_res.IsOk()) << jit_res.GetStatus().Message();
     verify_engine(std::move(jit_res).Value(), /*expect_hit_bp=*/true);
@@ -716,13 +713,10 @@ TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
 }
 
 TEST(MachineComponentsTest, IrInterpRunSliceHonorsSliceBudget) {
-  const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
-  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-
   prism::PlatformBoardConfig bcfg{};
   bcfg.ram_mb = 4;
-  bcfg.num_harts = 1U;
-  bcfg.isa = isa;
+  bcfg.num_cpus = 1U;
+  bcfg.isa_str = "rv64gc_zicntr_sstc";
   auto board_res = prism::VirtBoard::Create(bcfg);
   ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
   prism::VirtBoard& board = *board_res.Value();
@@ -740,16 +734,11 @@ TEST(MachineComponentsTest, IrInterpRunSliceHonorsSliceBudget) {
   ASSERT_NE(dram, nullptr);
   std::memcpy(dram, insns.data(), sizeof(insns));
 
-  prism::HartContext hart(0U, isa, helpers, board.Bus(), nullptr, /*smp_mode=*/false);
+  auto hart_ptr = MakeTestCpuContext(board, 0U, /*smp_mode=*/false);
+  prism::CpuContext& hart = *hart_ptr;
+  auto& rv = static_cast<prism::RiscvCpu&>(*hart.arch);
   hart.cpu.pc = prism::virt_map::kDramBase;
   hart.cpu.priv = prism::PrivMode::MACHINE;
-  hart.cpu.tlb_ptr = hart.tlb.Data();
-  hart.cpu.machine_ptr = &hart.env;
-  hart.env.csrs = &hart.csrs;
-  hart.env.mmu = &hart.mmu;
-  hart.env.tlb = &hart.tlb;
-  hart.env.bus = &board.Bus();
-  hart.env.stats = &hart.stats;
 
   prism::ExecutionOptions opts{};
   hart.engine = prism::CreateIrInterpExecutionEngine(opts);
@@ -764,15 +753,15 @@ TEST(MachineComponentsTest, IrInterpRunSliceHonorsSliceBudget) {
 
   // 2. Armed `Sdtrig` `execute=1` trigger on the same 4 KiB page overrides a
   //    larger `slice_budget` down to 1 instruction per slice.
-  ASSERT_TRUE(hart.csrs.WriteWithChanges(prism::csr::kTselect, hart.cpu, 0ULL).ok);
+  ASSERT_TRUE(rv.Csrs().WriteWithChanges(prism::csr::kTselect, hart.cpu, 0ULL).ok);
   const uint64_t exec_mctrl =
       prism::csr::kMcontrol6Type | prism::csr::kMcontrol6M | prism::csr::kMcontrol6Execute;
-  ASSERT_TRUE(hart.csrs.WriteWithChanges(prism::csr::kTdata1, hart.cpu, exec_mctrl).ok);
+  ASSERT_TRUE(rv.Csrs().WriteWithChanges(prism::csr::kTdata1, hart.cpu, exec_mctrl).ok);
   ASSERT_TRUE(
-      hart.csrs
+      rv.Csrs()
           .WriteWithChanges(prism::csr::kTdata2, hart.cpu, prism::virt_map::kDramBase + 0x100ULL)
           .ok);
-  ASSERT_TRUE(hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv));
+  ASSERT_TRUE(rv.Csrs().HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv));
 
   auto slice2 = hart.engine->RunSlice(hart, /*slice_budget=*/4ULL, nullptr);
   ASSERT_TRUE(slice2.IsOk()) << slice2.GetStatus().Message();
@@ -783,12 +772,12 @@ TEST(MachineComponentsTest, IrInterpRunSliceHonorsSliceBudget) {
 
   // Disarm the execute trigger and retire the remaining 7 instructions cleanly
   // with `slice_budget = 0` (unlimited, up to `MaxTbInsns()`).
-  ASSERT_TRUE(hart.csrs.WriteWithChanges(prism::csr::kTdata1, hart.cpu, 0ULL).ok);
-  ASSERT_FALSE(hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv));
+  ASSERT_TRUE(rv.Csrs().WriteWithChanges(prism::csr::kTdata1, hart.cpu, 0ULL).ok);
+  ASSERT_FALSE(rv.Csrs().HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv));
 
   auto slice3 = hart.engine->RunSlice(hart, /*slice_budget=*/0ULL, nullptr);
   ASSERT_TRUE(slice3.IsOk()) << slice3.GetStatus().Message();
-  EXPECT_EQ(slice3.Value().max_expected_insns, hart.translator.MaxTbInsns());
+  EXPECT_EQ(slice3.Value().max_expected_insns, hart.arch->MaxTbInsns());
   EXPECT_EQ(hart.cpu.instret, 10ULL);
   EXPECT_EQ(hart.cpu.gpr[10], 9ULL);
   EXPECT_EQ(hart.cpu.pc, prism::virt_map::kDramBase + 36ULL);
@@ -812,8 +801,8 @@ TEST(MachineComponentsTest, VirtBoardMultiSlotVirtioRegistryAndResetDevices) {
 
   prism::PlatformBoardConfig cfg{};
   cfg.ram_mb = 4;
-  cfg.num_harts = 1U;
-  cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.num_cpus = 1U;
+  cfg.isa_str = "rv64gc_zicntr_sstc";
   cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
 
   auto board_res = prism::VirtBoard::Create(cfg);
@@ -900,8 +889,8 @@ TEST(MachineComponentsTest, VirtBoardPciDefaultMountingWarmResetAndSixShares) {
   {
     prism::PlatformBoardConfig empty_cfg{};
     empty_cfg.ram_mb = 4;
-    empty_cfg.num_harts = 1U;
-    empty_cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+    empty_cfg.num_cpus = 1U;
+    empty_cfg.isa_str = "rv64gc_zicntr_sstc";
     auto res = prism::VirtBoard::Create(empty_cfg);
     ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
     EXPECT_EQ(res.Value()->TransportMode(), vm::VirtioTransportMode::PCI);
@@ -912,8 +901,8 @@ TEST(MachineComponentsTest, VirtBoardPciDefaultMountingWarmResetAndSixShares) {
   // Mount blk + rng + console + 6 VirtIO-fs shares over PCI (exceeding MMIO's 4-share cap).
   prism::PlatformBoardConfig cfg{};
   cfg.ram_mb = 4;
-  cfg.num_harts = 1U;
-  cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.num_cpus = 1U;
+  cfg.isa_str = "rv64gc_zicntr_sstc";
   cfg.disk_path = disk_path.string();
   cfg.enable_virtio_rng = true;
   cfg.enable_virtio_console = true;
@@ -1432,8 +1421,8 @@ TEST(MachineComponentsTest, VirtBoardMountsVirtioNetInSlot3WhenBackendProvided) 
   StubNetBackend stub_net;
   prism::PlatformBoardConfig cfg{};
   cfg.ram_mb = 4;
-  cfg.num_harts = 1U;
-  cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.num_cpus = 1U;
+  cfg.isa_str = "rv64gc_zicntr_sstc";
   cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
   cfg.net_backend = &stub_net;
 
@@ -1476,8 +1465,8 @@ TEST(MachineComponentsTest, VirtBoardMountsVirtioFsInSlots4To7) {
 
   prism::PlatformBoardConfig cfg{};
   cfg.ram_mb = 4;
-  cfg.num_harts = 1U;
-  cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.num_cpus = 1U;
+  cfg.isa_str = "rv64gc_zicntr_sstc";
   cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
   cfg.shares = {
       prism::ShareConfig{tmpl1, "host", false},
@@ -1503,34 +1492,28 @@ TEST(MachineComponentsTest, VirtBoardMountsVirtioFsInSlots4To7) {
 }
 
 TEST(MachineComponentsTest, SmpWfiHonorsShortTimerWhenSiblingActive) {
-  const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
-  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-
   prism::PlatformBoardConfig bcfg{};
   bcfg.ram_mb = 4;
-  bcfg.num_harts = 2U;
-  bcfg.isa = isa;
+  bcfg.num_cpus = 2U;
+  bcfg.isa_str = "rv64gc_zicntr_sstc";
   auto board_res = prism::VirtBoard::Create(bcfg);
   ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
   prism::VirtBoard& board = *board_res.Value();
   board.ClintDev().EnableWallClock(prism::virt_map::kTimebaseHz);
 
   HostConsole console(/*enable_stdin=*/false, /*stdin_fd=*/-1);
-  std::vector<std::unique_ptr<prism::HartContext>> harts;
-  harts.push_back(std::make_unique<prism::HartContext>(0U, isa, helpers, board.Bus(), nullptr,
-                                                       /*smp_mode=*/true));
-  harts.push_back(std::make_unique<prism::HartContext>(1U, isa, helpers, board.Bus(), nullptr,
-                                                       /*smp_mode=*/true));
+  std::vector<std::unique_ptr<prism::CpuContext>> harts;
+  harts.push_back(MakeTestCpuContext(board, 0U, /*smp_mode=*/true));
+  harts.push_back(MakeTestCpuContext(board, 1U, /*smp_mode=*/true));
 
   prism::SmpCoordinator smp(board, harts, console, /*logger=*/nullptr);
 
-  // Hart 0 remains active (not parked in WFI), while Hart 1 arms a short 150 us
+  // CPU 0 remains active (not parked in WFI), while CPU 1 arms a short 150 us
   // `MTIP` timer (`1500` ticks at 10 MHz) and enters `HandleWfiIdle`.
-  harts[1]->env.wfi_requested = true;
+  auto& rv1 = static_cast<prism::RiscvCpu&>(*harts[1]->arch);
+  rv1.Env().wfi_requested = true;
   ASSERT_TRUE(
-      harts[1]
-          ->csrs.DebugWriteWithChanges(prism::csr::kMie, harts[1]->cpu, prism::csr::kIrqMtip)
-          .ok);
+      rv1.Csrs().DebugWriteWithChanges(prism::csr::kMie, harts[1]->cpu, prism::csr::kIrqMtip).ok);
   const uint64_t now = board.ClintDev().Mtime();
   const uint64_t deadline_ticks = now + 1500ULL;  // 150 us at 10 MHz.
   ASSERT_TRUE(board.Bus().WritePhys(
@@ -1538,44 +1521,40 @@ TEST(MachineComponentsTest, SmpWfiHonorsShortTimerWhenSiblingActive) {
 
   const prism::WfiOutcome out = smp.HandleWfiIdle(*harts[1]);
   EXPECT_TRUE(out.keep_running);
-  EXPECT_FALSE(harts[1]->env.wfi_requested);
+  EXPECT_FALSE(harts[1]->arch->IsWfiRequested());
   EXPECT_GE(board.ClintDev().Mtime(), deadline_ticks);
   EXPECT_TRUE(board.ClintDev().MtipPending(1U));
 }
 
 TEST(MachineComponentsTest, SafepointUnlocksActionAndWakesSteppedWfiHart) {
-  const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
-  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-
   prism::PlatformBoardConfig bcfg{};
   bcfg.ram_mb = 4;
-  bcfg.num_harts = 2U;
-  bcfg.isa = isa;
+  bcfg.num_cpus = 2U;
+  bcfg.isa_str = "rv64gc_zicntr_sstc";
   auto board_res = prism::VirtBoard::Create(bcfg);
   ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
   prism::VirtBoard& board = *board_res.Value();
 
   HostConsole console(/*enable_stdin=*/false, /*stdin_fd=*/-1);
-  std::vector<std::unique_ptr<prism::HartContext>> harts;
-  harts.push_back(std::make_unique<prism::HartContext>(0U, isa, helpers, board.Bus(), nullptr,
-                                                       /*smp_mode=*/true));
-  harts.push_back(std::make_unique<prism::HartContext>(1U, isa, helpers, board.Bus(), nullptr,
-                                                       /*smp_mode=*/true));
+  std::vector<std::unique_ptr<prism::CpuContext>> harts;
+  harts.push_back(MakeTestCpuContext(board, 0U, /*smp_mode=*/true));
+  harts.push_back(MakeTestCpuContext(board, 1U, /*smp_mode=*/true));
 
   prism::SmpCoordinator smp(board, harts, console, /*logger=*/nullptr);
   smp.ResetRunState();
 
-  // Park Hart 1 in a `RunHartLoop`-style WFI loop (`HandleWfiIdle` returns on
+  // Park CPU 1 in a `RunCpuLoop`-style WFI loop (`HandleWfiIdle` returns on
   // periodic 2 ms slices while a sibling is active, looping until `wfi_requested`
   // is cleared by an IRQ or by GDB stepping / redirecting PC at a safepoint).
-  harts[1]->env.wfi_requested = true;
+  auto& rv1 = static_cast<prism::RiscvCpu&>(*harts[1]->arch);
+  rv1.Env().wfi_requested = true;
   std::atomic<bool> hart1_entered{false};
   std::atomic<bool> hart1_exited{false};
   std::thread hart1_thread([&]() {
     hart1_entered.store(true, std::memory_order_release);
-    while (harts[1]->env.wfi_requested) {
+    while (harts[1]->arch->IsWfiRequested()) {
       smp.CheckSafepoint();
-      if (!harts[1]->env.wfi_requested) {
+      if (!harts[1]->arch->IsWfiRequested()) {
         break;
       }
       const prism::WfiOutcome out =
@@ -1583,7 +1562,7 @@ TEST(MachineComponentsTest, SafepointUnlocksActionAndWakesSteppedWfiHart) {
       EXPECT_TRUE(out.keep_running);
     }
     hart1_exited.store(true, std::memory_order_release);
-    smp.MarkHartExited();
+    smp.MarkCpuExited();
   });
 
   while (!hart1_entered.load(std::memory_order_acquire)) {
@@ -1591,13 +1570,13 @@ TEST(MachineComponentsTest, SafepointUnlocksActionAndWakesSteppedWfiHart) {
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
-  // Hart 0 runs a GDB-style safepoint (`wake_wfi_after = true`), mutating Hart 1's
-  // `wfi_requested` safely while Hart 1 is parked. Hart 1 must NOT exit early
+  // CPU 0 runs a GDB-style safepoint (`wake_wfi_after = true`), mutating CPU 1's
+  // `wfi_requested` safely while CPU 1 is parked. CPU 1 must NOT exit early
   // during `action()`, and MUST exit promptly once `RunAtSafepoint` completes.
   bool ran = smp.RunAtSafepoint(
       [&]() {
         EXPECT_FALSE(hart1_exited.load(std::memory_order_acquire));
-        harts[1]->env.wfi_requested = false;
+        harts[1]->arch->ClearWfiRequested();
         harts[1]->cpu.pc = prism::virt_map::kDramBase + 0x100ULL;
       },
       /*wake_wfi_after=*/true);
@@ -1606,7 +1585,7 @@ TEST(MachineComponentsTest, SafepointUnlocksActionAndWakesSteppedWfiHart) {
   hart1_thread.join();
   EXPECT_TRUE(hart1_exited.load(std::memory_order_acquire));
   EXPECT_EQ(harts[1]->cpu.pc, prism::virt_map::kDramBase + 0x100ULL);
-  smp.MarkHartExited();
+  smp.MarkCpuExited();
 }
 
 TEST(VirtBoardAsyncIoTest, SharedPoolAttachedAndDrainsCleanlyOnResetAndShutdown) {
@@ -1639,8 +1618,8 @@ TEST(VirtBoardAsyncIoTest, SharedPoolAttachedAndDrainsCleanlyOnResetAndShutdown)
   std::atomic<int> wake_count{0};
   prism::PlatformBoardConfig cfg{};
   cfg.ram_mb = 4;
-  cfg.num_harts = 1U;
-  cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.num_cpus = 1U;
+  cfg.isa_str = "rv64gc_zicntr_sstc";
   cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
   cfg.disk_path = disk_path.string();
   cfg.shares = {prism::ShareConfig{share_dir, "shared", false}};
@@ -1927,7 +1906,7 @@ TEST(VirtBoardTest, MountsVirtioGpuAndInputOnlyWhenDisplaySinkProvided) {
   // 1. Default board with no display sink must mount zero GPU/input devices.
   prism::PlatformBoardConfig headless_cfg{};
   headless_cfg.ram_mb = 16;
-  headless_cfg.num_harts = 1U;
+  headless_cfg.num_cpus = 1U;
   auto headless_res = prism::VirtBoard::Create(headless_cfg);
   ASSERT_TRUE(headless_res.IsOk()) << headless_res.GetStatus().Message();
   EXPECT_EQ(headless_res.Value()->VirtioGpuDev(), nullptr);
@@ -1938,7 +1917,7 @@ TEST(VirtBoardTest, MountsVirtioGpuAndInputOnlyWhenDisplaySinkProvided) {
   StubDisplaySink sink;
   prism::PlatformBoardConfig pci_cfg{};
   pci_cfg.ram_mb = 16;
-  pci_cfg.num_harts = 1U;
+  pci_cfg.num_cpus = 1U;
   pci_cfg.virtio_transport = prism::virt_map::VirtioTransportMode::PCI;
   pci_cfg.display_sink = &sink;
   auto pci_res = prism::VirtBoard::Create(pci_cfg);
@@ -1983,7 +1962,7 @@ TEST(VirtBoardTest, MountsVirtioGpuAndInputOnlyWhenDisplaySinkProvided) {
   // 3. MMIO board with a `DisplaySink` also mounts GPU + Keyboard + Tablet uniformly.
   prism::PlatformBoardConfig mmio_cfg{};
   mmio_cfg.ram_mb = 16;
-  mmio_cfg.num_harts = 1U;
+  mmio_cfg.num_cpus = 1U;
   mmio_cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
   mmio_cfg.display_sink = &sink;
   auto mmio_res = prism::VirtBoard::Create(mmio_cfg);
@@ -2012,7 +1991,7 @@ TEST(VirtBoardTest, MountsVirtioSndOnlyWhenAudioSinkProvided) {
   // 1. Headless board with no audio sink omits VirtIO-snd completely.
   prism::PlatformBoardConfig headless_cfg{};
   headless_cfg.ram_mb = 16;
-  headless_cfg.num_harts = 1U;
+  headless_cfg.num_cpus = 1U;
   auto headless_res = prism::VirtBoard::Create(headless_cfg);
   ASSERT_TRUE(headless_res.IsOk()) << headless_res.GetStatus().Message();
   EXPECT_EQ(headless_res.Value()->VirtioSndDev(), nullptr);
@@ -2022,7 +2001,7 @@ TEST(VirtBoardTest, MountsVirtioSndOnlyWhenAudioSinkProvided) {
   StubAudioSink sink;
   prism::PlatformBoardConfig pci_cfg{};
   pci_cfg.ram_mb = 16;
-  pci_cfg.num_harts = 1U;
+  pci_cfg.num_cpus = 1U;
   pci_cfg.virtio_transport = prism::virt_map::VirtioTransportMode::PCI;
   pci_cfg.audio_sink = &sink;
   auto pci_res = prism::VirtBoard::Create(pci_cfg);
@@ -2066,7 +2045,7 @@ TEST(VirtBoardTest, MountsVirtioSndOnlyWhenAudioSinkProvided) {
   // 3. MMIO board with an `AudioSink` also mounts VirtIO-snd uniformly.
   prism::PlatformBoardConfig mmio_cfg{};
   mmio_cfg.ram_mb = 16;
-  mmio_cfg.num_harts = 1U;
+  mmio_cfg.num_cpus = 1U;
   mmio_cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
   mmio_cfg.audio_sink = &sink;
   auto mmio_res = prism::VirtBoard::Create(mmio_cfg);
@@ -2083,7 +2062,7 @@ TEST(VirtBoardTest, MountsPlicAplicAndAplicImsicPerAiaMode) {
   {
     prism::PlatformBoardConfig cfg{};
     cfg.ram_mb = 16;
-    cfg.num_harts = 2U;
+    cfg.num_cpus = 2U;
     cfg.aia_mode = vm::AiaMode::NONE;
     auto res = prism::VirtBoard::Create(cfg);
     ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
@@ -2096,7 +2075,7 @@ TEST(VirtBoardTest, MountsPlicAplicAndAplicImsicPerAiaMode) {
   {
     prism::PlatformBoardConfig cfg{};
     cfg.ram_mb = 16;
-    cfg.num_harts = 2U;
+    cfg.num_cpus = 2U;
     cfg.aia_mode = vm::AiaMode::APLIC;
     auto res = prism::VirtBoard::Create(cfg);
     ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
@@ -2144,7 +2123,7 @@ TEST(VirtBoardTest, MountsPlicAplicAndAplicImsicPerAiaMode) {
   {
     prism::PlatformBoardConfig cfg{};
     cfg.ram_mb = 16;
-    cfg.num_harts = 2U;
+    cfg.num_cpus = 2U;
     cfg.aia_mode = vm::AiaMode::APLIC_IMSIC;
     auto res = prism::VirtBoard::Create(cfg);
     ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
@@ -2170,26 +2149,33 @@ TEST(VirtBoardTest, MountsPlicAplicAndAplicImsicPerAiaMode) {
 }
 
 TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
-  const prism::IsaConfig default_isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  // 0. Default CPU counts per `(GuestArch, BoardKind)`.
+  EXPECT_EQ(prism::DefaultCpuCountForBoard(prism::GuestArch::RISCV64, prism::BoardKind::VIRT), 1U);
+  EXPECT_EQ(prism::DefaultCpuCountForBoard(prism::GuestArch::RISCV64, prism::BoardKind::SIFIVE_U),
+            2U);
+  EXPECT_EQ(prism::DefaultCpuCountForBoard(prism::GuestArch::AARCH64, prism::BoardKind::VIRT), 1U);
 
   // 1. `CreateBoard(BoardKind::VIRT)` produces a homogeneous `virt` board.
   {
     prism::PlatformBoardConfig cfg{};
+    cfg.arch = prism::GuestArch::RISCV64;
     cfg.kind = prism::BoardKind::VIRT;
     cfg.ram_mb = 16;
-    cfg.num_harts = 2U;
-    cfg.isa = default_isa;
+    cfg.num_cpus = 2U;
+    cfg.isa_str = "rv64gc_zicntr_sstc";
     auto res = prism::CreateBoard(cfg);
     ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
     const prism::PlatformBoard& board = *res.Value();
+    EXPECT_EQ(board.Arch(), prism::GuestArch::RISCV64);
     EXPECT_EQ(board.Kind(), prism::BoardKind::VIRT);
     EXPECT_EQ(board.Name(), "virt");
-    EXPECT_EQ(board.HartCount(), 2U);
-    EXPECT_EQ(board.PrimaryAppHartId(), 0U);
-    EXPECT_EQ(board.HartIsaProfile(0U), 0U);
-    EXPECT_EQ(board.HartIsaProfile(1U), 0U);
-    EXPECT_TRUE(board.HartIsa(0U).HasSupervisor());
-    EXPECT_EQ(board.HartIsa(0U).MaxSatpMode(), 10U);
+    EXPECT_EQ(board.CpuCount(), 2U);
+    EXPECT_EQ(board.PrimaryAppCpuId(), 0U);
+    EXPECT_EQ(board.CpuIsaProfile(0U), 0U);
+    EXPECT_EQ(board.CpuIsaProfile(1U), 0U);
+    const auto& virt_board = static_cast<const prism::VirtBoard&>(board);
+    EXPECT_TRUE(virt_board.HartIsa(0U).HasSupervisor());
+    EXPECT_EQ(virt_board.HartIsa(0U).MaxSatpMode(), 10U);
     EXPECT_NE(board.PrimaryConsole(), nullptr);
   }
 
@@ -2202,10 +2188,11 @@ TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
     std::string uart_out;
 
     prism::PlatformBoardConfig cfg{};
+    cfg.arch = prism::GuestArch::RISCV64;
     cfg.kind = prism::BoardKind::SIFIVE_U;
     cfg.ram_mb = 16;
-    cfg.num_harts = 3U;
-    cfg.isa = default_isa;
+    cfg.num_cpus = 3U;
+    cfg.isa_str = "rv64gc_zicntr_sstc";
     cfg.uart_tx_callback = [&](uint8_t b) { uart_out.push_back(static_cast<char>(b)); };
     cfg.on_reset = [&]() { ++reset_count; };
     cfg.on_poweroff = [&](int code) { poweroff_code = code; };
@@ -2214,23 +2201,25 @@ TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
     ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
     prism::PlatformBoard& board = *res.Value();
 
+    EXPECT_EQ(board.Arch(), prism::GuestArch::RISCV64);
     EXPECT_EQ(board.Kind(), prism::BoardKind::SIFIVE_U);
     EXPECT_EQ(board.Name(), "sifive_u");
-    EXPECT_EQ(board.HartCount(), 3U);
-    EXPECT_EQ(board.PrimaryAppHartId(), 1U);
+    EXPECT_EQ(board.CpuCount(), 3U);
+    EXPECT_EQ(board.PrimaryAppCpuId(), 1U);
     EXPECT_EQ(board.DefaultBootCmdline(), "console=ttySIF0 earlycon=sbi");
     EXPECT_NE(board.PrimaryConsole(), nullptr);
 
     // Heterogeneous ISA profiles: Hart 0 = E51, Harts 1..2 = U54.
-    EXPECT_EQ(board.HartIsaProfile(0U), 0U);
-    EXPECT_EQ(board.HartIsaProfile(1U), 1U);
-    EXPECT_EQ(board.HartIsaProfile(2U), 1U);
-    EXPECT_FALSE(board.HartIsa(0U).HasSupervisor());
-    EXPECT_FALSE(board.HartIsa(0U).Has(prism::IsaExt::F));
-    EXPECT_EQ(board.HartIsa(0U).MaxSatpMode(), 0U);
-    EXPECT_TRUE(board.HartIsa(1U).HasSupervisor());
-    EXPECT_TRUE(board.HartIsa(1U).Has(prism::IsaExt::D));
-    EXPECT_EQ(board.HartIsa(1U).MaxSatpMode(), 8U);  // Sv39 cap.
+    EXPECT_EQ(board.CpuIsaProfile(0U), 0U);
+    EXPECT_EQ(board.CpuIsaProfile(1U), 1U);
+    EXPECT_EQ(board.CpuIsaProfile(2U), 1U);
+    const auto& fu540 = static_cast<const prism::SifiveUBoard&>(board);
+    EXPECT_FALSE(fu540.HartIsa(0U).HasSupervisor());
+    EXPECT_FALSE(fu540.HartIsa(0U).Has(prism::IsaExt::F));
+    EXPECT_EQ(fu540.HartIsa(0U).MaxSatpMode(), 0U);
+    EXPECT_TRUE(fu540.HartIsa(1U).HasSupervisor());
+    EXPECT_TRUE(fu540.HartIsa(1U).Has(prism::IsaExt::D));
+    EXPECT_EQ(fu540.HartIsa(1U).MaxSatpMode(), 8U);  // Sv39 cap.
 
     // Verify MMIO routing to SiFive UART0, CCache, PRCI, and GPIO pin 10/11.
     namespace sm = prism::sifive_u_map;
@@ -2257,35 +2246,32 @@ TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
     ASSERT_TRUE(board.Bus().WritePhys(sm::kGpioBase + prism::SifiveGpio::kRegOutputVal, 4U, pin10));
     EXPECT_EQ(poweroff_code, 0);
 
-    // Heterogeneous GDB adapter: enumerates U54 Hart 1 CSRs and returns 0 on
-    // E51 Hart 0 FPR/S-mode reads while rejecting writes to E51-unimplemented regs.
-    const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-    std::vector<std::unique_ptr<prism::HartContext>> harts;
-    for (uint32_t h = 0U; h < board.HartCount(); ++h) {
-      harts.push_back(std::make_unique<prism::HartContext>(h, board.HartIsa(h), helpers,
-                                                           board.Bus(), nullptr, true));
+    // Heterogeneous GDB adapter: enumerates U54 CPU 1 CSRs and returns 0 on
+    // E51 CPU 0 FPR/S-mode reads while rejecting writes to E51-unimplemented regs.
+    std::vector<std::unique_ptr<prism::CpuContext>> harts;
+    for (uint32_t h = 0U; h < board.CpuCount(); ++h) {
+      harts.push_back(MakeTestCpuContext(board, h, /*smp_mode=*/true));
     }
-    prism::MachineGdbAdapter gdb_adapter(harts, board.HartIsa(board.PrimaryAppHartId()), nullptr,
-                                         nullptr, board.PrimaryAppHartId());
+    prism::MachineGdbAdapter gdb_adapter(harts, nullptr, nullptr, board.PrimaryAppCpuId());
     std::vector<uint8_t> reg_bytes;
-    EXPECT_TRUE(gdb_adapter.ReadReg(/*hart_id=*/0U, prism::kGdbRegFprBase, reg_bytes));
+    EXPECT_TRUE(gdb_adapter.ReadReg(/*cpu_id=*/0U, prism::kGdbRegFprBase, reg_bytes));
     EXPECT_EQ(reg_bytes, std::vector<uint8_t>(8U, 0U));
-    EXPECT_FALSE(gdb_adapter.WriteReg(/*hart_id=*/0U, prism::kGdbRegFprBase, reg_bytes));
+    EXPECT_FALSE(gdb_adapter.WriteReg(/*cpu_id=*/0U, prism::kGdbRegFprBase, reg_bytes));
     EXPECT_TRUE(
-        gdb_adapter.ReadReg(/*hart_id=*/0U, prism::kGdbRegCsrBase + prism::csr::kSatp, reg_bytes));
+        gdb_adapter.ReadReg(/*cpu_id=*/0U, prism::kGdbRegCsrBase + prism::csr::kSatp, reg_bytes));
     EXPECT_EQ(reg_bytes, std::vector<uint8_t>(8U, 0U));
     EXPECT_FALSE(
-        gdb_adapter.WriteReg(/*hart_id=*/0U, prism::kGdbRegCsrBase + prism::csr::kSatp, reg_bytes));
+        gdb_adapter.WriteReg(/*cpu_id=*/0U, prism::kGdbRegCsrBase + prism::csr::kSatp, reg_bytes));
   }
 
   // 3. `ValidateBoardConfig` accepts `--drive`/`--net` on `sifive_u` (wired to
-  //    QSPI2 SD card and Cadence GEM), while rejecting invalid hart counts and
+  //    QSPI2 SD card and Cadence GEM), while rejecting invalid CPU counts and
   //    `virt`-only flags (`--aia`, `--vnc`, `--share`, `--audio`,
   //    `--console virtio`, explicit `--virtio-transport`).
   {
     prism::MachineConfig base{};
     base.platform.board_kind = prism::BoardKind::SIFIVE_U;
-    base.platform.num_harts = 2U;
+    base.platform.num_cpus = 2U;
     EXPECT_TRUE(prism::ValidateBoardConfig(base).IsOk());
 
     auto with_disk_and_net = base;
@@ -2300,11 +2286,11 @@ TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
     };
 
     auto bad_smp1 = base;
-    bad_smp1.platform.num_harts = 1U;
+    bad_smp1.platform.num_cpus = 1U;
     expect_invalid(bad_smp1);
 
     auto bad_smp6 = base;
-    bad_smp6.platform.num_harts = 6U;
+    bad_smp6.platform.num_cpus = 6U;
     expect_invalid(bad_smp6);
 
     auto bad_aia = base;
@@ -2326,6 +2312,43 @@ TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
     auto bad_vt = base;
     bad_vt.platform.virtio_transport_explicit = true;
     expect_invalid(bad_vt);
+  }
+
+  // 4. Multi-arch `(GuestArch, BoardKind)` routing for `AARCH64`:
+  //    `(AARCH64, VIRT)` returns `UNIMPLEMENTED`, while `(AARCH64, SIFIVE_U)`
+  //    returns `INVALID_ARGUMENT` in both `ValidateBoardConfig` and `CreateBoard`.
+  {
+    prism::MachineConfig arm_virt{};
+    arm_virt.platform.arch = prism::GuestArch::AARCH64;
+    arm_virt.platform.board_kind = prism::BoardKind::VIRT;
+    arm_virt.platform.num_cpus = 1U;
+    const prism::Status st_virt = prism::ValidateBoardConfig(arm_virt);
+    EXPECT_FALSE(st_virt.IsOk());
+    EXPECT_EQ(st_virt.Code(), prism::ErrorCode::UNIMPLEMENTED);
+
+    prism::PlatformBoardConfig bcfg_virt{};
+    bcfg_virt.arch = prism::GuestArch::AARCH64;
+    bcfg_virt.kind = prism::BoardKind::VIRT;
+    bcfg_virt.num_cpus = 1U;
+    auto res_virt = prism::CreateBoard(bcfg_virt);
+    EXPECT_FALSE(res_virt.IsOk());
+    EXPECT_EQ(res_virt.GetStatus().Code(), prism::ErrorCode::UNIMPLEMENTED);
+
+    prism::MachineConfig arm_fu540{};
+    arm_fu540.platform.arch = prism::GuestArch::AARCH64;
+    arm_fu540.platform.board_kind = prism::BoardKind::SIFIVE_U;
+    arm_fu540.platform.num_cpus = 2U;
+    const prism::Status st_fu540 = prism::ValidateBoardConfig(arm_fu540);
+    EXPECT_FALSE(st_fu540.IsOk());
+    EXPECT_EQ(st_fu540.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+
+    prism::PlatformBoardConfig bcfg_fu540{};
+    bcfg_fu540.arch = prism::GuestArch::AARCH64;
+    bcfg_fu540.kind = prism::BoardKind::SIFIVE_U;
+    bcfg_fu540.num_cpus = 2U;
+    auto res_fu540 = prism::CreateBoard(bcfg_fu540);
+    EXPECT_FALSE(res_fu540.IsOk());
+    EXPECT_EQ(res_fu540.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
   }
 }
 

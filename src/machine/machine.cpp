@@ -1,5 +1,5 @@
 // =============================================================================
-// machine/machine.cpp — Full-System Multi-Hart RISC-V Machine Orchestrator
+// machine/machine.cpp — Arch-Neutral Full-System Multi-CPU Machine Orchestrator
 // =============================================================================
 
 #include "machine/machine.hpp"
@@ -20,8 +20,6 @@
 #include <spdlog/logger.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
-#include "core/arch/riscv/csr.hpp"
-#include "core/arch/riscv/trap.hpp"
 #include "core/mmu/address_space.hpp"
 #include "debug/gdb_target.hpp"
 #include "host/audio/audio_config.hpp"
@@ -30,16 +28,15 @@
 #include "host/display/vnc_server.hpp"
 #include "host/io/io_event_loop.hpp"
 #include "host/net/user_net_backend.hpp"
-#include "hw/intc/clint.hpp"
-#include "hw/intc/irq_controller.hpp"
 #include "hw/misc/console_device.hpp"
 #include "hw/virtio/virtio_console.hpp"
 #include "hw/virtio/virtio_transport.hpp"
 #include "jit/backend/shared_tb_store.hpp"
+#include "machine/arch_cpu.hpp"
 #include "machine/board_factory.hpp"
+#include "machine/cpu_context.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/gdb_session_controller.hpp"
-#include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"
 #include "machine/platform_board.hpp"
 #include "machine/smp_coordinator.hpp"
@@ -52,29 +49,26 @@ constexpr uint64_t kHtifSliceBudget = 256ULL;
 
 }  // namespace
 
-Machine::Machine(const MachineConfig& cfg, const IsaConfig& isa)
+Machine::Machine(const MachineConfig& cfg)
     : cfg_(cfg),
       logger_(std::make_shared<spdlog::logger>(
           "prism", std::make_shared<spdlog::sinks::stderr_color_sink_mt>())),
-      isa_(isa),
-      helpers_(MakeDefaultRuntimeHelpers()),
       console_(std::make_unique<HostConsole>(cfg.runtime.enable_stdin)),
       insns_per_tick_(std::max<uint64_t>(1ULL, cfg.runtime.insns_per_tick)) {}
 
 Machine::~Machine() {
-  // 1. Shut down `VirtBoard`'s async VirtIO worker pool strictly BEFORE `smp_`,
-  //    `harts_`, and `shared_tb_store_` are destroyed so background workers
+  // 1. Shut down the board's async VirtIO worker pool strictly BEFORE `smp_`,
+  //    `cpus_`, and `shared_tb_store_` are destroyed so background workers
   //    cannot invoke `on_dma_code_page_write` or `on_irq_wake` on destroyed
-  //    members, and clear RTC alarm hooks so no live timer can fire into
-  //    `board_` during teardown.
+  //    members, and clear board timers so no live callback fires during teardown.
   if (board_ != nullptr) {
     board_->ShutdownAsyncIo();
     board_->DetachEventLoop();
   }
 
   // 2. Detach all active watchers (`gdb_`, `console_`, `user_net_`,
-  //    `vnc_server_`) from `io_loop_` before stopping the host I/O thread so
-  //    abnormal exits or never-run machines still unwind cleanly.
+  //    `vnc_server_`, `audio_backend_`) from `io_loop_` before stopping the
+  //    host I/O thread so abnormal exits or never-run machines unwind cleanly.
   if (gdb_ != nullptr) {
     gdb_->SyncWatch(false);
   }
@@ -92,8 +86,8 @@ Machine::~Machine() {
   }
 
   // 3. Join the host I/O loop thread before reverse member destruction tears
-  //    down `gdb_` -> `smp_` -> `harts_` -> `shared_tb_store_` -> `board_` ->
-  //    `user_net_` -> `console_` -> `io_loop_`.
+  //    down `gdb_` -> `smp_` -> `cpus_` -> `shared_tb_store_` -> `board_` ->
+  //    `audio_backend_` -> `vnc_server_` -> `user_net_` -> `console_` -> `io_loop_`.
   if (io_loop_ != nullptr) {
     io_loop_->Stop();
   }
@@ -106,50 +100,31 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
                          "MachineConfig::boot.kernel_path must not be empty");
   }
 
-  if (cfg.platform.num_harts == 0U || cfg.platform.num_harts > kMaxHarts) {
+  if (cfg.platform.num_cpus == 0U || cfg.platform.num_cpus > kMaxCpus) {
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "MachineConfig::platform.num_harts must be in range 1..{} (got {})",
-                          kMaxHarts, cfg.platform.num_harts);
+                          "MachineConfig::platform.num_cpus must be in range 1..{} (got {})",
+                          kMaxCpus, cfg.platform.num_cpus);
   }
 
-  if (cfg.boot.bios_path.empty() && !cfg.boot.initrd_path.empty()) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "Machine: --initrd requires --bios (OpenSBI firmware)");
-  }
-
-  if (cfg.boot.bios_path.empty() && !cfg.boot.dtb_dump_path.empty()) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "Machine: --dtb-dump requires --bios (OpenSBI firmware)");
-  }
-
-  // Validate board-specific topology and feature compatibility strictly BEFORE
-  // mutating ISA flags or creating host networking/VNC/audio backends.
+  // Validate architecture, board topology, ISA profile, and feature
+  // compatibility strictly BEFORE creating host networking/VNC/audio backends.
   if (const Status board_st = ValidateBoardConfig(cfg); !board_st.IsOk()) {
     return board_st;
   }
 
-  auto isa_res = IsaConfig::Parse(cfg.platform.isa_str);
-  if (!isa_res.IsOk()) {
-    return isa_res.GetStatus();
+  if (cfg.platform.arch == GuestArch::RISCV64) {
+    if (cfg.boot.bios_path.empty() && !cfg.boot.initrd_path.empty()) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "Machine: --initrd requires --bios (OpenSBI firmware)");
+    }
+
+    if (cfg.boot.bios_path.empty() && !cfg.boot.dtb_dump_path.empty()) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "Machine: --dtb-dump requires --bios (OpenSBI firmware)");
+    }
   }
 
-  // Reject reserved but unimplemented extensions (e.g. `V`) before booting so
-  // the guest never receives false hardware capabilities in `misa` or the DTB.
-  if (isa_res.Value().UnimplementedMask() != 0ULL) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "Machine: unimplemented RV64 ISA extension(s) requested: {}",
-                          isa_res.Value().FormatUnimplemented());
-  }
-
-  IsaConfig isa = isa_res.Value();
-  if (cfg.platform.aia_mode == AiaMode::APLIC_IMSIC) {
-    // Matching QEMU `-M virt,aia=aplic-imsic`, enabling IMSIC automatically
-    // activates the `Smaia` and `Ssaia` CPU CSR extensions in both CSRs and DTB.
-    isa.Enable(IsaExt::SMAIA);
-    isa.Enable(IsaExt::SSAIA);
-  }
-
-  std::unique_ptr<Machine> machine(new Machine(cfg, isa));
+  std::unique_ptr<Machine> machine(new Machine(cfg));
   machine->logger_->set_pattern("%v");
   if (const Status trace_st = machine->ConfigureTracing(); !trace_st.IsOk()) {
     return trace_st;
@@ -211,10 +186,11 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   // 3. Assemble the selected `PlatformBoard` (DRAM, MMIO devices, optional
   //    VirtIO backends, and boot images) via `CreateBoard()`.
   PlatformBoardConfig board_cfg{};
+  board_cfg.arch = cfg.platform.arch;
   board_cfg.kind = cfg.platform.board_kind;
   board_cfg.ram_mb = cfg.platform.ram_mb;
-  board_cfg.num_harts = cfg.platform.num_harts;
-  board_cfg.isa = machine->isa_;
+  board_cfg.num_cpus = cfg.platform.num_cpus;
+  board_cfg.isa_str = cfg.platform.isa_str;
   board_cfg.virtio_transport = cfg.platform.virtio_transport;
   board_cfg.aia_mode = cfg.platform.aia_mode;
   board_cfg.bios_path = cfg.boot.bios_path;
@@ -248,14 +224,14 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   };
   board_cfg.on_dma_code_page_write = [raw = machine.get()](uint64_t paddr) {
     if (raw->smp_ != nullptr) {
-      // VirtIO DMA broadcasts with `origin_hart_id = -1`; the initiating hart
-      // drains its own SMC queue immediately on return from `HelperStoreSlow`.
-      raw->smp_->BroadcastCodePageWrite(paddr, /*origin_hart_id=*/-1);
+      // VirtIO DMA broadcasts with `origin_cpu_id = -1`; the initiating CPU
+      // drains its own SMC queue immediately on return from slow store.
+      raw->smp_->BroadcastCodePageWrite(paddr, /*origin_cpu_id=*/-1);
     }
   };
   // Wire `on_irq_wake` unconditionally for both `--smp 1` and `--smp N` so
   // async host I/O events (UART RX, VirtIO-net/console/blk/fs, RTC alarms) wake
-  // parked WFI harts immediately on a single unified path.
+  // parked WFI CPUs immediately on a single unified path.
   board_cfg.on_irq_wake = [raw = machine.get()]() {
     if (raw->smp_ != nullptr) {
       raw->smp_->NotifyWakeAll();
@@ -270,7 +246,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   machine->board_->BindHostBackends(machine->user_net_.get(), machine->vnc_server_.get());
 
   // 3b. Create the SMP coordinator and portable host async I/O event loop.
-  machine->smp_ = std::make_unique<SmpCoordinator>(*machine->board_, machine->harts_,
+  machine->smp_ = std::make_unique<SmpCoordinator>(*machine->board_, machine->cpus_,
                                                    *machine->console_, machine->logger_);
 
   auto io_loop_res = IoEventLoop::Create();
@@ -279,21 +255,33 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   }
   machine->io_loop_ = std::move(io_loop_res).Value();
 
-  // 4. Construct shared SMP `CodeCache` (when `--smp > 1`), per-hart contexts,
-  //    pluggable execution engines, and runtime hooks.
-  const bool smp_mode = (cfg.platform.num_harts > 1U);
+  // 4. Construct per-CPU contexts + `ArchCpu` plugins, optional shared SMP
+  //    `CodeCache`, pluggable execution engines, and runtime hooks.
+  const bool smp_mode = (cfg.platform.num_cpus > 1U);
   const PlatformBootInfo& boot = machine->board_->BootInfo();
-  const HartBootParams hart_boot{
+  const CpuBootParams cpu_boot{
       .entry_pc = boot.entry_pc,
       .dtb_addr = boot.dtb_addr,
       .fw_dynamic_info_addr = boot.fw_dynamic_info_addr,
   };
 
+  machine->cpus_.reserve(cfg.platform.num_cpus);
+  for (uint32_t c = 0U; c < cfg.platform.num_cpus; ++c) {
+    auto code_page_cb = [raw = machine.get(), c](uint64_t paddr) {
+      raw->smp_->BroadcastCodePageWrite(paddr, static_cast<int32_t>(c));
+    };
+
+    auto ctx = std::make_unique<CpuContext>(c);
+    ctx->arch = machine->board_->CreateArchCpu(c, ctx->tlb, code_page_cb, smp_mode);
+    machine->cpus_.push_back(std::move(ctx));
+  }
+
   if (smp_mode && cfg.platform.exec_mode == MachineConfig::ExecMode::JIT) {
     const size_t shared_bytes = (cfg.runtime.shared_code_cache_bytes > 0U)
                                     ? cfg.runtime.shared_code_cache_bytes
                                     : kSmpCodeCacheBytes;
-    auto shared_res = CreateSharedTbStore(shared_bytes, machine->board_->Bus(), machine->helpers_,
+    auto shared_res = CreateSharedTbStore(shared_bytes, machine->board_->Bus(),
+                                          machine->cpus_[0]->arch->SlowPathHelpers(),
                                           cfg.debug.enable_inline_stats);
     if (!shared_res.IsOk()) {
       return shared_res.GetStatus();
@@ -316,109 +304,95 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   exec_cbs.safepoint_requested = [raw = machine.get()]() {
     return raw->smp_->SafepointRequested();
   };
-  exec_cbs.drain_pending_smc = [raw = machine.get()](HartContext& h) {
-    raw->smp_->DrainPendingSmc(h);
+  exec_cbs.drain_pending_smc = [raw = machine.get()](CpuContext& ctx) {
+    raw->smp_->DrainPendingSmc(ctx);
   };
-  exec_cbs.mark_code_page = [raw = machine.get()](HartContext& h, Addr paddr) {
-    raw->smp_->MarkHartCodePage(h, paddr);
+  exec_cbs.mark_code_page = [raw = machine.get()](CpuContext& ctx, Addr paddr) {
+    raw->smp_->MarkCpuCodePage(ctx, paddr);
   };
-  exec_cbs.clear_all_code_pages = [raw = machine.get()](HartContext& h) {
-    raw->board_->Bus().ClearAllCodePages(h.hart_id);
+  exec_cbs.clear_all_code_pages = [raw = machine.get()](CpuContext& ctx) {
+    raw->board_->Bus().ClearAllCodePages(ctx.cpu_id);
   };
-  exec_cbs.request_shared_flush = [raw = machine.get()](HartContext&) {
+  exec_cbs.request_shared_flush = [raw = machine.get()](CpuContext&) {
     raw->smp_->RequestSharedFlush();
   };
 
-  machine->harts_.reserve(cfg.platform.num_harts);
-  for (uint32_t h = 0; h < cfg.platform.num_harts; ++h) {
-    auto code_page_cb = [raw = machine.get(), h](uint64_t paddr) {
-      raw->smp_->BroadcastCodePageWrite(paddr, static_cast<int32_t>(h));
+  for (uint32_t c = 0U; c < cfg.platform.num_cpus; ++c) {
+    CpuContext& ctx = *machine->cpus_[c];
+    auto code_page_cb = [raw = machine.get(), c](uint64_t paddr) {
+      raw->smp_->BroadcastCodePageWrite(paddr, static_cast<int32_t>(c));
     };
 
-    const IsaConfig& hart_isa = machine->board_->HartIsa(h);
-    auto hart = std::make_unique<HartContext>(h, hart_isa, machine->helpers_,
-                                              machine->board_->Bus(), code_page_cb, smp_mode);
-
-    ExecutionOptions hart_exec_opts = exec_opts;
-    hart_exec_opts.isa_profile = machine->board_->HartIsaProfile(h);
+    ExecutionOptions cpu_exec_opts = exec_opts;
+    cpu_exec_opts.isa_profile = machine->board_->CpuIsaProfile(c);
     if (cfg.platform.exec_mode == MachineConfig::ExecMode::JIT) {
-      auto eng_res =
-          CreateJitExecutionEngine(*hart, hart_isa, machine->board_->Bus(), machine->helpers_,
-                                   hart_exec_opts, exec_cbs, machine->shared_tb_store_.get());
+      auto eng_res = CreateJitExecutionEngine(ctx, machine->board_->Bus(), cpu_exec_opts, exec_cbs,
+                                              machine->shared_tb_store_.get());
       if (!eng_res.IsOk()) {
         return eng_res.GetStatus();
       }
-      hart->engine = std::move(eng_res).Value();
+      ctx.engine = std::move(eng_res).Value();
     } else {
-      hart->engine = CreateIrInterpExecutionEngine(hart_exec_opts);
+      ctx.engine = CreateIrInterpExecutionEngine(cpu_exec_opts);
     }
 
-    hart->csrs.SetMtimeSource([raw = machine.get()]() { return raw->board_->ClintDev().Mtime(); });
-    hart->csrs.SetImsicTarget(machine->board_->IrqCtrl().HartImsicTarget(h));
-
-    hart->env.csrs = &hart->csrs;
-    hart->env.mmu = &hart->mmu;
-    hart->env.tlb = &hart->tlb;
-    hart->env.bus = &machine->board_->Bus();
-    hart->env.mmio_amo_mutex = &machine->mmio_amo_mutex_;
-    hart->env.stats = &hart->stats;
-    hart->env.stop_requested = machine->smp_->StopRequestedFlag();
-    hart->env.on_flush_vaddr_cache = [raw = machine.get(), h]() {
-      HartContext& target = *raw->harts_[h];
+    CpuRuntimeHooks hooks{};
+    hooks.bus = &machine->board_->Bus();
+    hooks.mmio_amo_mutex = &machine->mmio_amo_mutex_;
+    hooks.stop_requested = machine->smp_->StopRequestedFlag();
+    hooks.on_flush_vaddr_cache = [raw = machine.get(), c]() {
+      CpuContext& target = *raw->cpus_[c];
       target.engine->FlushVaddr(target);
     };
-    hart->env.on_flush_non_global_vaddr = [raw = machine.get(), h]() {
-      HartContext& target = *raw->harts_[h];
+    hooks.on_flush_non_global_vaddr = [raw = machine.get(), c]() {
+      CpuContext& target = *raw->cpus_[c];
       target.engine->FlushNonGlobalVaddr(target);
     };
-    hart->env.on_flush_vaddr_page = [raw = machine.get(), h](uint64_t vaddr, bool napot_active,
-                                                             bool asid_scoped) {
-      HartContext& target = *raw->harts_[h];
+    hooks.on_flush_vaddr_page = [raw = machine.get(), c](uint64_t vaddr, bool napot_active,
+                                                         bool asid_scoped) {
+      CpuContext& target = *raw->cpus_[c];
       target.engine->FlushVaddrPage(target, vaddr, napot_active, asid_scoped);
     };
-    hart->env.on_priv_change = [raw = machine.get(), h](PrivMode priv) {
-      HartContext& target = *raw->harts_[h];
-      target.engine->SyncPriv(target, priv);
+    hooks.on_priv_change = [raw = machine.get(), c](uint8_t priv_bank) {
+      CpuContext& target = *raw->cpus_[c];
+      target.engine->SyncPriv(target, priv_bank);
     };
-    hart->env.on_code_page_write = code_page_cb;
-    hart->env.on_drain_smc = [raw = machine.get(), h]() {
-      raw->smp_->DrainPendingSmc(*raw->harts_[h]);
-    };
+    hooks.on_code_page_write = code_page_cb;
+    hooks.on_drain_smc = [raw = machine.get(), c]() { raw->smp_->DrainPendingSmc(*raw->cpus_[c]); };
 
-    hart->ResetToBoot(hart_boot, /*is_warm_reboot=*/false);
-
-    machine->harts_.push_back(std::move(hart));
+    ctx.arch->BindRuntimeHooks(ctx, hooks);
+    ctx.ResetToBoot(cpu_boot, /*is_warm_reboot=*/false);
   }
 
-  // 5. Optionally bind the all-stop multi-hart GDB RSP server across all harts.
+  // 5. Optionally bind the all-stop multi-CPU GDB RSP server across all CPUs.
   if (!cfg.debug.gdb_listen.empty()) {
     GdbHostHooks gdb_hooks{};
-    gdb_hooks.step_one = [raw = machine.get()](HartContext& h, int& exit_code,
+    gdb_hooks.step_one = [raw = machine.get()](CpuContext& ctx, int& exit_code,
                                                bool& hit_watchpoint) {
-      return raw->StepOneInstruction(h, exit_code, hit_watchpoint);
+      return raw->StepOneInstruction(ctx, exit_code, hit_watchpoint);
     };
-    gdb_hooks.sync_irq_and_deliver = [raw = machine.get()](HartContext& h) {
-      raw->board_->SyncHartIrqLines(h.hart_id, h.csrs);
-      return raw->DeliverPendingIrq(h);
+    gdb_hooks.sync_irq_and_deliver = [raw = machine.get()](CpuContext& ctx) {
+      raw->board_->SyncCpuIrqLines(ctx.cpu_id, *ctx.arch);
+      return raw->DeliverPendingIrq(ctx);
     };
     gdb_hooks.sigint_received = [raw = machine.get()]() { return raw->console_->SigintReceived(); };
     gdb_hooks.flush_all_jit = [raw = machine.get()]() {
-      // Always invoked while all harts are parked at GDB's all-stop safepoint
+      // Always invoked while all CPUs are parked at GDB's all-stop safepoint
       // (or before worker threads spawn), so flush `shared_tb_store_` directly
       // without re-entering `RunAtSafepoint`.
       if (raw->shared_tb_store_ != nullptr) {
         raw->shared_tb_store_->FlushAll();
       }
-      for (auto& h : raw->harts_) {
-        raw->smp_->FlushAllHartJit(*h);
+      for (auto& ctx : raw->cpus_) {
+        raw->smp_->FlushAllCpuJit(*ctx);
       }
     };
 
-    const uint32_t primary_app_hart = machine->board_->PrimaryAppHartId();
+    const uint32_t primary_app_cpu = machine->board_->PrimaryAppCpuId();
     auto gdb_res = GdbSessionController::Create(
-        machine->board_->HartIsa(primary_app_hart), machine->logger_, machine->harts_,
-        *machine->smp_, *machine->io_loop_, cfg.debug.gdb_listen, cfg.debug.gdb_wait,
-        cfg.platform.no_reboot, cfg.runtime.max_insns, std::move(gdb_hooks), primary_app_hart);
+        machine->logger_, machine->cpus_, *machine->smp_, *machine->io_loop_, cfg.debug.gdb_listen,
+        cfg.debug.gdb_wait, cfg.platform.no_reboot, cfg.runtime.max_insns, std::move(gdb_hooks),
+        primary_app_cpu);
     if (!gdb_res.IsOk()) {
       return gdb_res.GetStatus();
     }
@@ -448,12 +422,12 @@ const ConsoleDevice* Machine::PrimaryConsole() const noexcept {
   return board_->PrimaryConsole();
 }
 
-const CpuState& Machine::Cpu(uint32_t hart_id) const noexcept {
-  return harts_[hart_id]->cpu;
+const CpuState& Machine::Cpu(uint32_t cpu_id) const noexcept {
+  return cpus_[cpu_id]->cpu;
 }
 
-const CsrBank& Machine::Csrs(uint32_t hart_id) const noexcept {
-  return harts_[hart_id]->csrs;
+const CsrBank& Machine::Csrs(uint32_t cpu_id) const noexcept {
+  return RiscvCsrsFromArchCpu(*cpus_[cpu_id]->arch);
 }
 
 const AddressSpace& Machine::Bus() const noexcept {
@@ -502,57 +476,45 @@ Status Machine::ConfigureTracing() {
   return Status::Ok();
 }
 
-void Machine::AdvanceClintFromRetired(HartContext& hart, uint64_t max_expected_delta) {
+void Machine::AdvanceTimerFromRetired(CpuContext& ctx, uint64_t max_expected_delta) {
   uint64_t delta = 0;
-  if (hart.cpu.instret >= hart.last_instret &&
-      (hart.cpu.instret - hart.last_instret) <= max_expected_delta) {
-    delta = hart.cpu.instret - hart.last_instret;
+  if (ctx.cpu.instret >= ctx.last_instret &&
+      (ctx.cpu.instret - ctx.last_instret) <= max_expected_delta) {
+    delta = ctx.cpu.instret - ctx.last_instret;
   } else {
-    // Guest wrote `minstret` explicitly during the previous slice; count the
-    // instruction itself without letting CLINT jump or underflow.
+    // Guest wrote its retired-instruction counter explicitly during the
+    // previous slice; count the instruction itself without jumping or underflowing.
     delta = 1ULL;
   }
 
-  hart.last_instret = hart.cpu.instret;
-  smp_->AddRetiredInsns(hart, delta);
+  ctx.last_instret = ctx.cpu.instret;
+  smp_->AddRetiredInsns(ctx, delta);
 
-  // Scale ticks by `num_harts` so aggregate `mtime` progression stays steady
-  // across SMP core counts while still advancing whenever any single hart runs.
-  const uint64_t effective_insns_per_tick = insns_per_tick_ * static_cast<uint64_t>(harts_.size());
-  const uint64_t total = hart.tick_remainder + delta;
+  // Scale ticks by `num_cpus` so aggregate timer progression stays steady
+  // across SMP core counts while still advancing whenever any single CPU runs.
+  const uint64_t effective_insns_per_tick = insns_per_tick_ * static_cast<uint64_t>(cpus_.size());
+  const uint64_t total = ctx.tick_remainder + delta;
   const uint64_t ticks = total / effective_insns_per_tick;
-  hart.tick_remainder = total % effective_insns_per_tick;
+  ctx.tick_remainder = total % effective_insns_per_tick;
   if (ticks > 0ULL) {
-    board_->ClintDev().AdvanceTicks(ticks);
+    board_->AdvanceTimerTicks(ticks);
   }
 }
 
-bool Machine::DeliverPendingIrq(HartContext& hart) {
-  const auto irq = CheckPendingInterrupt(hart.cpu, hart.csrs);
-  if (!irq.has_value()) {
-    return false;
-  }
-
-  hart.env.wfi_requested = false;
-  if (trace_irq_) {
-    logger_->info("[irq] hart={} deliver code={} priv={} pc=0x{:x}", hart.hart_id, irq->code,
-                  PrivModeName(hart.cpu.priv), hart.cpu.pc);
-  }
-
-  DeliverTrapToHart(hart, *irq, /*trace_trap=*/false, logger_.get());
-  return true;
+bool Machine::DeliverPendingIrq(CpuContext& ctx) {
+  return ctx.arch->DeliverPendingIrq(ctx, trace_irq_, logger_.get());
 }
 
-bool Machine::StepOneInstruction(HartContext& hart, int& exit_code, bool& hit_watchpoint) {
+bool Machine::StepOneInstruction(CpuContext& ctx, int& exit_code, bool& hit_watchpoint) {
   const auto* bps = gdb_ ? gdb_->ActiveBreakpoints() : nullptr;
-  hit_watchpoint = hart.engine->StepOne(hart, bps);
-  return SyncAfterSlice(hart, 1ULL, exit_code);
+  hit_watchpoint = ctx.engine->StepOne(ctx, bps);
+  return SyncAfterSlice(ctx, 1ULL, exit_code);
 }
 
-bool Machine::SyncAfterSlice(HartContext& hart, uint64_t max_expected_delta, int& exit_code) {
-  hart.stats.tlb_hits = hart.cpu.tlb_hits;
-  hart.stats.indirect_cache_hits = hart.cpu.indirect_cache_hits;
-  AdvanceClintFromRetired(hart, max_expected_delta);
+bool Machine::SyncAfterSlice(CpuContext& ctx, uint64_t max_expected_delta, int& exit_code) {
+  ctx.stats.tlb_hits = ctx.cpu.tlb_hits;
+  ctx.stats.indirect_cache_hits = ctx.cpu.indirect_cache_hits;
+  AdvanceTimerFromRetired(ctx, max_expected_delta);
 
   if (smp_->StopRequested()) {
     exit_code = smp_->FinalExitCode();
@@ -614,9 +576,9 @@ void Machine::PrintStatsSummary() const {
 }
 
 Status Machine::PerformWarmReboot() {
-  // All hart worker threads and `IoEventLoop` are guaranteed stopped here, so
+  // All CPU worker threads and `IoEventLoop` are guaranteed stopped here, so
   // we can reset peripherals, tear down active guest NAT flows, reload DRAM +
-  // boot images, and reinitialize every hart cleanly without data races.
+  // boot images, and reinitialize every CPU cleanly without data races.
   board_->ResetDevices();
   if (user_net_ != nullptr) {
     user_net_->Reset();
@@ -633,20 +595,20 @@ Status Machine::PerformWarmReboot() {
   }
 
   // All worker threads are joined here, so resetting the shared `CodeCache`
-  // directly is race-free before reinitializing each hart's local cache.
+  // directly is race-free before reinitializing each CPU's local cache.
   if (shared_tb_store_ != nullptr) {
     shared_tb_store_->FlushAll();
   }
 
   const PlatformBootInfo& boot = board_->BootInfo();
-  const HartBootParams hart_boot{
+  const CpuBootParams cpu_boot{
       .entry_pc = boot.entry_pc,
       .dtb_addr = boot.dtb_addr,
       .fw_dynamic_info_addr = boot.fw_dynamic_info_addr,
   };
-  for (auto& hart : harts_) {
-    smp_->FlushAllHartJit(*hart);
-    hart->ResetToBoot(hart_boot, /*is_warm_reboot=*/true);
+  for (auto& ctx : cpus_) {
+    smp_->FlushAllCpuJit(*ctx);
+    ctx->ResetToBoot(cpu_boot, /*is_warm_reboot=*/true);
   }
 
   if (gdb_ != nullptr) {
@@ -656,16 +618,16 @@ Status Machine::PerformWarmReboot() {
   return Status::Ok();
 }
 
-Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
-  // Always deregister this hart from the global safepoint barrier on ANY exit
-  // path (normal shutdown, WFI halt, or error) so a sibling hart leading a
+Status Machine::RunCpuLoop(CpuContext& ctx, bool is_primary) {
+  // Always deregister this CPU from the global safepoint barrier on ANY exit
+  // path (normal shutdown, WFI halt, or error) so a sibling CPU leading a
   // shared `CodeCache` flush or GDB stop can never stall waiting for an exited worker.
-  struct HartExitGuard {
+  struct CpuExitGuard {
     SmpCoordinator& smp;
-    explicit HartExitGuard(SmpCoordinator& s) : smp(s) {}
-    ~HartExitGuard() { smp.MarkHartExited(); }
+    explicit CpuExitGuard(SmpCoordinator& s) : smp(s) {}
+    ~CpuExitGuard() { smp.MarkCpuExited(); }
   };
-  HartExitGuard exit_guard(*smp_);
+  CpuExitGuard exit_guard(*smp_);
 
   int exit_code = 0;
   const uint64_t base_slice_budget =
@@ -673,8 +635,8 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
           ? kHtifSliceBudget
           : kDefaultSliceBudget;
 
-  // `ActiveBreakpoints()` is mutated strictly while all harts are parked at
-  // GDB's all-stop safepoint, so every hart can probe it lock-free while running.
+  // `ActiveBreakpoints()` is mutated strictly while all CPUs are parked at
+  // GDB's all-stop safepoint, so every CPU can probe it lock-free while running.
   const auto* const active_bps = (gdb_ != nullptr) ? gdb_->ActiveBreakpoints() : nullptr;
 
   auto has_external_wake_sources = [this]() -> bool {
@@ -700,30 +662,30 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
     }
 
     smp_->CheckSafepoint();
-    smp_->DrainPendingSmc(hart);
+    smp_->DrainPendingSmc(ctx);
 
-    // Primary-hart GDB socket event servicing (`Ctrl-C`, late attach, disconnect).
-    if (is_primary && gdb_ != nullptr && gdb_->PollPrimarySocket(hart)) {
+    // Primary-CPU GDB socket event servicing (`Ctrl-C`, late attach, disconnect).
+    if (is_primary && gdb_ != nullptr && gdb_->PollPrimarySocket(ctx)) {
       continue;
     }
 
-    board_->SyncHartIrqLines(hart.hart_id, hart.csrs);
-    (void)DeliverPendingIrq(hart);
+    board_->SyncCpuIrqLines(ctx.cpu_id, *ctx.arch);
+    (void)DeliverPendingIrq(ctx);
 
-    if (gdb_ != nullptr && active_bps != nullptr && active_bps->contains(hart.cpu.pc)) {
-      if (const auto bp_reason = gdb_->BreakpointStopReason(hart.cpu.pc); bp_reason.has_value()) {
-        gdb_->EnterStop(hart.hart_id, *bp_reason);
+    if (gdb_ != nullptr && active_bps != nullptr && active_bps->contains(ctx.cpu.pc)) {
+      if (const auto bp_reason = gdb_->BreakpointStopReason(ctx.cpu.pc); bp_reason.has_value()) {
+        gdb_->EnterStop(ctx.cpu_id, *bp_reason);
         continue;
       }
     }
 
-    if (hart.env.wfi_requested) {
-      const WfiOutcome wfi = smp_->HandleWfiIdle(hart, has_external_wake_sources, extra_wake_ready);
+    if (ctx.arch->IsWfiRequested()) {
+      const WfiOutcome wfi = smp_->HandleWfiIdle(ctx, has_external_wake_sources, extra_wake_ready);
       if (wfi.external_wake && gdb_ != nullptr) {
         gdb_->MarkWfiInterrupted();
       }
       if (!wfi.keep_running) {
-        if (harts_.size() == 1U) {
+        if (cpus_.size() == 1U) {
           smp_->RequestStop(0);
         }
         break;
@@ -743,23 +705,23 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
 
     const uint64_t slice_stop_epoch = (gdb_ != nullptr) ? gdb_->StopEpoch() : 0ULL;
 
-    auto slice_res = hart.engine->RunSlice(hart, slice_budget, active_bps);
+    auto slice_res = ctx.engine->RunSlice(ctx, slice_budget, active_bps);
     if (!slice_res.IsOk()) {
       smp_->RequestStop(1);
       return slice_res.GetStatus();
     }
 
-    // Park immediately if a sibling hart requested a shared `CodeCache` flush
-    // or GDB all-stop pause while this hart was exiting `RunSlice`.
+    // Park immediately if a sibling CPU requested a shared `CodeCache` flush
+    // or GDB all-stop pause while this CPU was exiting `RunSlice`.
     smp_->CheckSafepoint();
 
-    if (SyncAfterSlice(hart, slice_res.Value().max_expected_insns, exit_code)) {
+    if (SyncAfterSlice(ctx, slice_res.Value().max_expected_insns, exit_code)) {
       break;
     }
 
     if (gdb_ != nullptr && slice_res.Value().hit_watchpoint) {
-      const WatchpointHit hit = hart.env.gdb_watch_info;
-      // If a sibling hart ran a GDB session while we were parked at
+      const WatchpointHit hit = ctx.arch->LastWatchpointHit();
+      // If a sibling CPU ran a GDB session while we were parked at
       // `CheckSafepoint()`, drop this potentially stale hit and let `pc`
       // re-execute cleanly on the next loop iteration.
       if (gdb_->StopEpoch() == slice_stop_epoch) {
@@ -767,14 +729,14 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
             (hit.type == WatchpointType::WRITE)  ? GdbStopReason::WATCH_WRITE
             : (hit.type == WatchpointType::READ) ? GdbStopReason::WATCH_READ
                                                  : GdbStopReason::WATCH_ACCESS;
-        gdb_->EnterStop(hart.hart_id, wp_reason, hit.addr, slice_stop_epoch);
+        gdb_->EnterStop(ctx.cpu_id, wp_reason, hit.addr, slice_stop_epoch);
       }
       continue;
     }
 
     if (gdb_ != nullptr && slice_res.Value().hit_breakpoint) {
-      if (const auto bp_reason = gdb_->BreakpointStopReason(hart.cpu.pc); bp_reason.has_value()) {
-        gdb_->EnterStop(hart.hart_id, *bp_reason);
+      if (const auto bp_reason = gdb_->BreakpointStopReason(ctx.cpu.pc); bp_reason.has_value()) {
+        gdb_->EnterStop(ctx.cpu_id, *bp_reason);
       }
     }
   }
@@ -789,7 +751,7 @@ Result<int> Machine::Run() {
   }
 
   // Activate raw TTY mode (if interactive) and `SIGINT`/`SIGWINCH` capture for
-  // this run, seed initial VirtIO-console dimensions, wire RTC alarms, attach
+  // this run, seed initial VirtIO-console dimensions, wire board timers, attach
   // stdin/resize watches to `IoEventLoop`, and start the host I/O thread.
   auto console_session = console_->BeginSession();
 
@@ -863,7 +825,7 @@ Result<int> Machine::Run() {
   };
 
   auto detach_io_and_stop = [&]() {
-    // Tear down all host I/O watches, networking, VNC, audio, and RTC timers,
+    // Tear down all host I/O watches, networking, VNC, audio, and board timers,
     // join the I/O thread, and drain any in-flight async VirtIO requests
     // strictly BEFORE `PerformWarmReboot()`, `console_session` teardown, or
     // returning.
@@ -893,8 +855,8 @@ Result<int> Machine::Run() {
 
   Status primary_st = Status::Ok();
   for (size_t boot_idx = 0;; ++boot_idx) {
-    // Serve initial `--gdb` entry pause strictly BEFORE spawning secondary hart
-    // threads so all harts start deterministically frozen at the entry PC.
+    // Serve initial `--gdb` entry pause strictly BEFORE spawning secondary CPU
+    // threads so all CPUs start deterministically frozen at the entry PC.
     if (gdb_ != nullptr) {
       if (boot_idx == 0U && gdb_->WaitOnStart()) {
         gdb_->EnterInitialPause();
@@ -904,21 +866,21 @@ Result<int> Machine::Run() {
     }
 
     if (!smp_->StopRequested()) {
-      if (harts_.size() == 1U) {
-        primary_st = RunHartLoop(*harts_[0], /*is_primary=*/true);
+      if (cpus_.size() == 1U) {
+        primary_st = RunCpuLoop(*cpus_[0], /*is_primary=*/true);
       } else {
         std::vector<std::thread> workers;
-        workers.reserve(harts_.size() - 1U);
-        for (size_t h = 1; h < harts_.size(); ++h) {
-          workers.emplace_back([this, h]() {
-            const Status st = RunHartLoop(*harts_[h], /*is_primary=*/false);
+        workers.reserve(cpus_.size() - 1U);
+        for (size_t c = 1; c < cpus_.size(); ++c) {
+          workers.emplace_back([this, c]() {
+            const Status st = RunCpuLoop(*cpus_[c], /*is_primary=*/false);
             if (!st.IsOk()) {
               smp_->RecordWorkerError(st);
             }
           });
         }
 
-        primary_st = RunHartLoop(*harts_[0], /*is_primary=*/true);
+        primary_st = RunCpuLoop(*cpus_[0], /*is_primary=*/true);
 
         // Ensure all worker threads observe termination and wake from WFI cleanly.
         smp_->RequestStop(smp_->FinalExitCode());
@@ -958,17 +920,17 @@ Result<int> Machine::Run() {
   const auto t_end = std::chrono::steady_clock::now();
   wall_seconds_ = std::chrono::duration<double>(t_end - t_start).count();
 
-  // Aggregate execution statistics across all harts (plus shared SMP store counters).
+  // Aggregate execution statistics across all CPUs (plus shared SMP store counters).
   stats_ = ExecStats{};
-  for (const auto& hart : harts_) {
-    stats_.guest_insns += hart->stats.guest_insns;
-    stats_.tbs_compiled += hart->stats.tbs_compiled;
-    stats_.tlb_hits += hart->stats.tlb_hits;
-    stats_.tlb_misses += hart->stats.tlb_misses;
-    stats_.direct_chain_hits += hart->stats.direct_chain_hits;
-    stats_.indirect_cache_hits += hart->stats.indirect_cache_hits;
-    stats_.code_cache_flushes += hart->stats.code_cache_flushes;
-    stats_.page_invalidations += hart->stats.page_invalidations;
+  for (const auto& ctx : cpus_) {
+    stats_.guest_insns += ctx->stats.guest_insns;
+    stats_.tbs_compiled += ctx->stats.tbs_compiled;
+    stats_.tlb_hits += ctx->stats.tlb_hits;
+    stats_.tlb_misses += ctx->stats.tlb_misses;
+    stats_.direct_chain_hits += ctx->stats.direct_chain_hits;
+    stats_.indirect_cache_hits += ctx->stats.indirect_cache_hits;
+    stats_.code_cache_flushes += ctx->stats.code_cache_flushes;
+    stats_.page_invalidations += ctx->stats.page_invalidations;
   }
   if (shared_tb_store_ != nullptr) {
     stats_.direct_chain_hits += shared_tb_store_->ChainCount();

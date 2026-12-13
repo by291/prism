@@ -91,28 +91,45 @@ class VirtBoard final : public PlatformBoard {
   VirtBoard(const VirtBoard&) = delete;
   VirtBoard& operator=(const VirtBoard&) = delete;
 
+  GuestArch Arch() const noexcept override { return GuestArch::RISCV64; }
   BoardKind Kind() const noexcept override { return BoardKind::VIRT; }
   std::string_view Name() const noexcept override { return "virt"; }
-  uint32_t HartCount() const noexcept override { return num_harts_; }
-  const IsaConfig& HartIsa(uint32_t /*hart_id*/) const noexcept override { return isa_; }
-  uint8_t HartIsaProfile(uint32_t /*hart_id*/) const noexcept override { return 0U; }
-  uint32_t PrimaryAppHartId() const noexcept override { return 0U; }
+  uint32_t CpuCount() const noexcept override { return num_harts_; }
+  uint8_t CpuIsaProfile(uint32_t /*cpu_id*/) const noexcept override { return 0U; }
+  uint32_t PrimaryAppCpuId() const noexcept override { return 0U; }
   std::string_view DefaultBootCmdline() const noexcept override {
     return "console=ttyS0 earlycon=sbi";
   }
 
-  // Synchronizes CLINT (`MTIP`/`MSIP`) and PLIC (`MEIP`/`SEIP`) hardware lines
-  // into `csrs` for `hart_id`.
-  void SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept override;
+  std::unique_ptr<ArchCpu> CreateArchCpu(uint32_t cpu_id, SoftTlb& tlb,
+                                         std::function<void(uint64_t)> on_code_page_write,
+                                         bool smp_mode) override;
+  void SyncCpuIrqLines(uint32_t cpu_id, ArchCpu& arch_cpu) const noexcept override;
+
+  uint64_t TimerNow() const noexcept override { return clint_.Mtime(); }
+  uint64_t TimerFreqHz() const noexcept override { return clint_.WallClockHz(); }
+  bool TimerIsWallClock() const noexcept override { return clint_.WallClockEnabled(); }
+  void AdvanceTimerTicks(uint64_t ticks) noexcept override { clint_.AdvanceTicks(ticks); }
+  void AdvanceTimerTo(uint64_t target) noexcept override { clint_.AdvanceTo(target); }
+  bool CpuTimerCompare(uint32_t cpu_id, uint64_t& cmp_out) const noexcept override {
+    cmp_out = clint_.Mtimecmp(cpu_id);
+    return true;
+  }
+  bool HasPendingWfiIrq(uint32_t cpu_id, uint64_t wake_mask,
+                        uint64_t cpu_timer_deadline) const noexcept override;
+
+  // Concrete RISC-V accessors retained for board unit tests.
+  const IsaConfig& HartIsa(uint32_t /*hart_id*/) const noexcept { return isa_; }
+  void SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept;
 
   AddressSpace& Bus() noexcept override { return bus_; }
   const AddressSpace& Bus() const noexcept override { return bus_; }
 
-  Clint& ClintDev() noexcept override { return clint_; }
-  const Clint& ClintDev() const noexcept override { return clint_; }
+  Clint& ClintDev() noexcept { return clint_; }
+  const Clint& ClintDev() const noexcept { return clint_; }
 
-  PlatformIrqController& IrqCtrl() noexcept override { return *irq_ctrl_; }
-  const PlatformIrqController& IrqCtrl() const noexcept override { return *irq_ctrl_; }
+  PlatformIrqController& IrqCtrl() noexcept { return *irq_ctrl_; }
+  const PlatformIrqController& IrqCtrl() const noexcept { return *irq_ctrl_; }
 
   ConsoleDevice* PrimaryConsole() noexcept override { return &uart_; }
   const ConsoleDevice* PrimaryConsole() const noexcept override { return &uart_; }
@@ -227,7 +244,7 @@ class VirtBoard final : public PlatformBoard {
   const PlatformBootInfo& BootInfo() const noexcept override { return boot_info_; }
 
  private:
-  VirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg);
+  VirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg, IsaConfig isa);
   Result<VirtioTransport*> AttachVirtioMmioSlot(uint32_t slot,
                                                 std::unique_ptr<VirtioDeviceBackend> backend);
   Status LoadConfiguredBootImages();

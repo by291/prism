@@ -1,12 +1,14 @@
 // =============================================================================
-// machine/board_factory.cpp — Board Validation & Polymorphic Instantiation
+// machine/board_factory.cpp — Multi-Arch Board Validation & Instantiation
 // =============================================================================
 
 #include "machine/board_factory.hpp"
 
 #include <memory>
+#include <string_view>
 #include <utility>
 
+#include "core/arch/riscv/isa_config.hpp"
 #include "machine/boards/sifive_u/sifive_u_board.hpp"
 #include "machine/boards/sifive_u/sifive_u_map.hpp"
 #include "machine/boards/virt/virt_board.hpp"
@@ -15,35 +17,52 @@
 
 namespace prism {
 
-uint32_t DefaultHartCountForBoard(BoardKind kind) noexcept {
-  switch (kind) {
-    case BoardKind::VIRT:
-      return 1U;
-    case BoardKind::SIFIVE_U:
-      return sifive_u_map::kDefaultHarts;
+uint32_t DefaultCpuCountForBoard(GuestArch arch, BoardKind kind) noexcept {
+  if (arch == GuestArch::RISCV64 && kind == BoardKind::SIFIVE_U) {
+    return sifive_u_map::kDefaultHarts;
   }
 
   return 1U;
 }
 
 Status ValidateBoardConfig(const MachineConfig& cfg) {
+  if (cfg.platform.arch == GuestArch::AARCH64) {
+    switch (cfg.platform.board_kind) {
+      case BoardKind::SIFIVE_U:
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "aarch64: board 'sifive_u' is only supported for --arch riscv64");
+      case BoardKind::VIRT:
+        return Status::Error(
+            ErrorCode::UNIMPLEMENTED,
+            "aarch64: ARM64 virt platform is not yet implemented (planned in Projects 2-3)");
+    }
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",
+                          static_cast<int>(cfg.platform.board_kind));
+  }
+
+  if (cfg.platform.arch != GuestArch::RISCV64) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown guest architecture ({})",
+                          static_cast<int>(cfg.platform.arch));
+  }
+
+  // Validate RV64 board constraints before parsing ISA or allocating host I/O.
   switch (cfg.platform.board_kind) {
     case BoardKind::VIRT: {
-      if (cfg.platform.num_harts == 0U || cfg.platform.num_harts > kMaxCpus) {
+      if (cfg.platform.num_cpus == 0U || cfg.platform.num_cpus > kMaxCpus) {
         return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                              "MachineConfig::platform.num_harts must be in range 1..{} (got {})",
-                              kMaxCpus, cfg.platform.num_harts);
+                              "MachineConfig::platform.num_cpus must be in range 1..{} (got {})",
+                              kMaxCpus, cfg.platform.num_cpus);
       }
-      return Status::Ok();
+      break;
     }
 
     case BoardKind::SIFIVE_U: {
-      if (cfg.platform.num_harts < sifive_u_map::kMinHarts ||
-          cfg.platform.num_harts > sifive_u_map::kMaxHarts) {
+      if (cfg.platform.num_cpus < sifive_u_map::kMinHarts ||
+          cfg.platform.num_cpus > sifive_u_map::kMaxHarts) {
         return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
                               "sifive_u: invalid --smp {} (supported range is {}..{}, "
                               "Hart 0 = E51 monitor, Harts 1..N-1 = U54)",
-                              cfg.platform.num_harts, sifive_u_map::kMinHarts,
+                              cfg.platform.num_cpus, sifive_u_map::kMinHarts,
                               sifive_u_map::kMaxHarts);
       }
       if (cfg.platform.aia_mode != AiaMode::NONE) {
@@ -71,15 +90,51 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
         return Status::Error(ErrorCode::INVALID_ARGUMENT,
                              "sifive_u: --virtio-transport is not supported on this board");
       }
-      return Status::Ok();
+      break;
     }
+
+    default:
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",
+                            static_cast<int>(cfg.platform.board_kind));
   }
 
-  return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",
-                        static_cast<int>(cfg.platform.board_kind));
+  // Validate RV64 ISA string upfront so invalid or unimplemented extensions
+  // (e.g. `V`) fail fast before creating host sockets/VNC/audio backends.
+  const std::string_view isa_text =
+      cfg.platform.isa_str.empty() ? kDefaultRiscv64Isa : std::string_view(cfg.platform.isa_str);
+  auto isa_res = IsaConfig::Parse(isa_text);
+  if (!isa_res.IsOk()) {
+    return isa_res.GetStatus();
+  }
+  if (isa_res.Value().UnimplementedMask() != 0ULL) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "Machine: unimplemented RV64 ISA extension(s) requested: {}",
+                          isa_res.Value().FormatUnimplemented());
+  }
+
+  return Status::Ok();
 }
 
 Result<std::unique_ptr<PlatformBoard>> CreateBoard(const PlatformBoardConfig& cfg) {
+  if (cfg.arch == GuestArch::AARCH64) {
+    switch (cfg.kind) {
+      case BoardKind::SIFIVE_U:
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "aarch64: board 'sifive_u' is only supported for --arch riscv64");
+      case BoardKind::VIRT:
+        return Status::Error(
+            ErrorCode::UNIMPLEMENTED,
+            "aarch64: ARM64 virt platform is not yet implemented (planned in Projects 2-3)");
+    }
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",
+                          static_cast<int>(cfg.kind));
+  }
+
+  if (cfg.arch != GuestArch::RISCV64) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown guest architecture ({})",
+                          static_cast<int>(cfg.arch));
+  }
+
   switch (cfg.kind) {
     case BoardKind::VIRT: {
       auto res = VirtBoard::Create(cfg);

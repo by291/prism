@@ -43,9 +43,10 @@
 #include "jit/backend/jit_target.hpp"
 #include "jit/ir/ir_builder.hpp"
 #include "jit/ir/ir_interpreter.hpp"
+#include "machine/arch/riscv/riscv_cpu.hpp"
+#include "machine/cpu_context.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/gdb_adapter.hpp"
-#include "machine/hart_context.hpp"
 #include "machine/machine.hpp"
 
 namespace {
@@ -1062,7 +1063,7 @@ TEST_P(GdbMachineTest, SmpEntryFreezeSecondaryBreakpointCrossHartStepAndContinue
   prism::MachineConfig cfg;
   cfg.boot.kernel_path = elf_path;
   cfg.platform.ram_mb = 8;
-  cfg.platform.num_harts = 2U;
+  cfg.platform.num_cpus = 2U;
   cfg.platform.exec_mode = GetParam();
   cfg.runtime.enable_stdin = false;
   cfg.debug.gdb_listen = "127.0.0.1:0";
@@ -1165,7 +1166,7 @@ TEST_P(GdbMachineTest, SmpCtrlCInterruptsWfiAndSpinningHartsAndAbruptDisconnectC
   prism::MachineConfig cfg;
   cfg.boot.kernel_path = elf_path;
   cfg.platform.ram_mb = 8;
-  cfg.platform.num_harts = 2U;
+  cfg.platform.num_cpus = 2U;
   cfg.platform.exec_mode = GetParam();
   cfg.runtime.enable_stdin = false;
   cfg.debug.gdb_listen = "127.0.0.1:0";
@@ -1418,7 +1419,7 @@ TEST_P(GdbMachineTest, SmpSecondaryHartWatchpointLrScReservationAndAbruptDisconn
   prism::MachineConfig cfg;
   cfg.boot.kernel_path = elf_path;
   cfg.platform.ram_mb = 8;
-  cfg.platform.num_harts = 2U;
+  cfg.platform.num_cpus = 2U;
   cfg.platform.exec_mode = GetParam();
   cfg.runtime.enable_stdin = false;
   cfg.debug.gdb_listen = "127.0.0.1:0";
@@ -2074,7 +2075,7 @@ TEST(GdbMachineReviewFixesTest, WatchpointFiresAcrossSubPagePmpExecuteBoundaryIn
     prism::MachineConfig cfg;
     cfg.boot.kernel_path = elf_path;
     cfg.platform.ram_mb = 8;
-    cfg.platform.num_harts = num_harts;
+    cfg.platform.num_cpus = num_harts;
     cfg.platform.exec_mode = prism::MachineConfig::ExecMode::JIT;
     cfg.runtime.enable_stdin = false;
     cfg.debug.gdb_listen = "127.0.0.1:0";
@@ -2176,7 +2177,7 @@ TEST(GdbMachineReviewFixesTest, MultiHartContinueStepsOverWatchpointOnNonCurrent
     prism::MachineConfig cfg;
     cfg.boot.kernel_path = elf_path;
     cfg.platform.ram_mb = 8;
-    cfg.platform.num_harts = 2U;
+    cfg.platform.num_cpus = 2U;
     cfg.platform.exec_mode = mode;
     cfg.runtime.enable_stdin = false;
     cfg.debug.gdb_listen = "127.0.0.1:0";
@@ -2339,35 +2340,29 @@ TEST(GdbTargetXmlTest, BuildGdbTargetXmlMapCoversFpuVariantsAndCsrRegnums) {
 TEST(GdbTargetXmlTest, MachineGdbAdapterInitCsrListAvoidsLiveDebugReadCallbacks) {
   const auto isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
   prism::AddressSpace bus(0x8000'0000ULL, 4096U);
-  prism::RuntimeHelperTable helpers{};
-
-  std::vector<std::unique_ptr<prism::HartContext>> harts;
-  harts.push_back(std::make_unique<prism::HartContext>(0U, isa, helpers, bus, nullptr,
-                                                       /*smp_mode=*/false));
 
   uint64_t mtime_calls = 0ULL;
-  harts[0]->csrs.SetMtimeSource([&]() -> uint64_t {
-    ++mtime_calls;
-    return 0x1234'5678ULL;
-  });
+  std::vector<std::unique_ptr<prism::CpuContext>> cpus;
+  auto ctx = std::make_unique<prism::CpuContext>(0U);
+  ctx->arch = std::make_unique<prism::RiscvCpu>(isa, bus, ctx->tlb, nullptr, /*smp_mode=*/false,
+                                                [&]() -> uint64_t {
+                                                  ++mtime_calls;
+                                                  return 0x1234'5678ULL;
+                                                });
+  cpus.push_back(std::move(ctx));
 
-  // Constructing `MachineGdbAdapter` runs `InitCsrList()` purely from static
+  // Constructing `MachineGdbAdapter` and building Target XML enumerates static
   // CSR metadata and must not trigger any live `mtime` / `DebugRead` callbacks.
-  prism::MachineGdbAdapter adapter(harts, isa, nullptr);
+  prism::MachineGdbAdapter adapter(cpus, nullptr);
+  const auto xml_docs = adapter.BuildTargetXmlMap();
   EXPECT_EQ(mtime_calls, 0ULL);
 
-  const std::span<const prism::GdbCsrEntry> csrs = adapter.CsrList();
-  EXPECT_EQ(csrs.size(), 62U);
-
-  auto contains_name = [&](std::string_view name) -> bool {
-    return std::any_of(csrs.begin(), csrs.end(), [&](const prism::GdbCsrEntry& entry) {
-      return entry.name != nullptr && std::string_view(entry.name) == name;
-    });
-  };
-  EXPECT_TRUE(contains_name("time"));
-  EXPECT_TRUE(contains_name("stimecmp"));
-  EXPECT_TRUE(contains_name("satp"));
-  EXPECT_TRUE(contains_name("mstatus"));
+  const auto csr_xml_it = xml_docs.find("riscv-64bit-csr.xml");
+  ASSERT_NE(csr_xml_it, xml_docs.end());
+  EXPECT_NE(csr_xml_it->second.find("name=\"time\""), std::string::npos);
+  EXPECT_NE(csr_xml_it->second.find("name=\"stimecmp\""), std::string::npos);
+  EXPECT_NE(csr_xml_it->second.find("name=\"satp\""), std::string::npos);
+  EXPECT_NE(csr_xml_it->second.find("name=\"mstatus\""), std::string::npos);
 
   // Sanity check: an explicit debugger read of `time` DOES invoke `mtime_source`.
   std::vector<uint8_t> time_bytes;
@@ -2552,22 +2547,24 @@ TEST(GdbWatchpointTest, WatchpointSetsDebugExitPendingWithoutTouchingTrapOrReser
   //    `StepOne` and `RunSlice` report `hit_watchpoint == true`, unconditionally
   //    clear `cpu.debug_exit_pending == false`, and preserve `trap_pending == false`,
   //    `pending_trap == kSentinelTrap`, and `reservation_valid == true`.
-  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
   const uint32_t ld_insn = Ld(10U, 11U, 0);  // `ld a0, 0(a1)`
   ASSERT_TRUE(bus.WritePhys(kTestPc, 4U, ld_insn));
 
   for (const bool use_jit : {false, true}) {
-    prism::HartContext hart(0U, isa, helpers, bus, nullptr, /*smp_mode=*/false);
-    hart.env.csrs = &hart.csrs;
-    hart.env.mmu = &hart.mmu;
-    hart.env.tlb = &hart.tlb;
-    hart.env.bus = &bus;
-    hart.mmu.SetWatchpoints(&watchpoints);
-    hart.env.gdb_watchpoints = &watchpoints;
+    prism::CpuContext hart(0U);
+    auto rv_cpu = std::make_unique<prism::RiscvCpu>(isa, bus, hart.tlb, nullptr,
+                                                    /*smp_mode=*/false);
+    prism::RiscvCpu& rv = *rv_cpu;
+    hart.arch = std::move(rv_cpu);
+
+    prism::CpuRuntimeHooks rhooks{};
+    rhooks.bus = &bus;
+    hart.arch->BindRuntimeHooks(hart, rhooks);
+    hart.arch->SetGdbWatchpoints(&watchpoints);
 
     if (use_jit) {
-      auto eng_res = prism::CreateJitExecutionEngine(
-          hart, isa, bus, helpers, prism::ExecutionOptions{}, prism::ExecutionCallbacks{});
+      auto eng_res = prism::CreateJitExecutionEngine(hart, bus, prism::ExecutionOptions{},
+                                                     prism::ExecutionCallbacks{});
       ASSERT_TRUE(eng_res.IsOk()) << eng_res.GetStatus().Message();
       hart.engine = std::move(eng_res).Value();
     } else {
@@ -2580,7 +2577,7 @@ TEST(GdbWatchpointTest, WatchpointSetsDebugExitPendingWithoutTouchingTrapOrReser
       hart.cpu.gpr[10] = 0x5555ULL;
       hart.cpu.gpr[11] = kWatchedAddr;
       hart.cpu.tlb_ptr = hart.tlb.Data();
-      hart.cpu.machine_ptr = &hart.env;
+      hart.cpu.machine_ptr = &rv.Env();
       hart.cpu.trap_pending = false;
       hart.cpu.debug_exit_pending = false;
       hart.cpu.pending_trap = kSentinelTrap;

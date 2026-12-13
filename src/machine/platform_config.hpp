@@ -5,10 +5,9 @@
 // =============================================================================
 //
 // Centralizes emulator-wide architectural limits and CLI/machine configuration
-// enums shared across all layers (Layer 0..5) without pulling in any
-// board-specific physical memory map (`virt_map.hpp` or `sifive_u_map.hpp`):
-//   - `kMaxHarts`:           Hard upper bound on simultaneous SMP harts (`8`,
-//                            bounded by `AddressSpace::kMaxHartBits = 31`).
+// enums shared across all layers without pulling in any board-specific
+// physical memory map (`virt_map.hpp` or `sifive_u_map.hpp`) or arch headers:
+//   - `kDefaultRiscv64Isa`:  Canonical default RV64 ISA profile string.
 //   - `BoardKind`:           Target hardware platform (`VIRT`, `SIFIVE_U`).
 //   - `VirtioTransportMode`: VirtIO bus transport (`PCI`, `MMIO`).
 //   - `AiaMode`:             Interrupt controller mode (`NONE`, `APLIC`, `APLIC_IMSIC`).
@@ -18,12 +17,15 @@
 #include <optional>
 #include <string_view>
 
-#include "core/arch/riscv/aia_interface.hpp"
 #include "core/types.hpp"
 
 namespace prism {
 
-// Target emulated RISC-V hardware platform (`--machine` / `-M`).
+// Canonical default RISC-V RV64 ISA profile string used when `--isa` is omitted.
+inline constexpr std::string_view kDefaultRiscv64Isa =
+    "rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt";
+
+// Target emulated hardware platform (`--machine` / `-M`).
 enum class BoardKind : uint8_t {
   VIRT = 0,      // QEMU `virt` generic VirtIO/PCIe platform (default).
   SIFIVE_U = 1,  // SiFive HiFive Unleashed (FU540) heterogeneous SoC.

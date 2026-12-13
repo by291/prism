@@ -13,6 +13,7 @@
 
 #include "core/arch/riscv/csr.hpp"
 #include "host/net/net_backend.hpp"
+#include "machine/arch/riscv/riscv_cpu.hpp"
 #include "machine/boards/sifive_u/sifive_u_fdt.hpp"
 #include "machine/boot/boot_loader.hpp"
 #include "machine/boot/elf_loader.hpp"
@@ -68,8 +69,8 @@ IsaConfig BuildU54Isa(const IsaConfig& base_isa) {
 SifiveUBoard::SifiveUBoard(AddressSpace bus, const PlatformBoardConfig& cfg, IsaConfig e51_isa,
                            IsaConfig u54_isa, std::unique_ptr<SdSpiCard> sd_card)
     : bus_(std::move(bus)),
-      clint_(cfg.num_harts, {}, sifive_u_map::kClintSize),
-      plic_(cfg.num_harts, {}, sifive_u_map::kPlicNumSources, sifive_u_map::kPlicBase,
+      clint_(cfg.num_cpus, {}, sifive_u_map::kClintSize),
+      plic_(cfg.num_cpus, {}, sifive_u_map::kPlicNumSources, sifive_u_map::kPlicBase,
             sifive_u_map::kPlicSize, PlicContextLayout::HART0_M_ONLY),
       lim_sram_(sifive_u_map::kL2LimSize),
       pdma_(bus_, plic_, sifive_u_map::kPdmaIrqBase, cfg.on_dma_code_page_write),
@@ -83,7 +84,7 @@ SifiveUBoard::SifiveUBoard(AddressSpace bus, const PlatformBoardConfig& cfg, Isa
       gpio_(plic_, sifive_u_map::kGpioIrqBase, kFu540GpioPullupMask),
       otp_(SifiveOtp::kDefaultSerial),
       gem_(bus_, plic_, sifive_u_map::kGemIrq, cfg.net_backend, cfg.on_dma_code_page_write),
-      num_harts_(cfg.num_harts),
+      num_harts_(cfg.num_cpus),
       e51_isa_(std::move(e51_isa)),
       u54_isa_(std::move(u54_isa)),
       bios_path_(cfg.bios_path),
@@ -91,6 +92,42 @@ SifiveUBoard::SifiveUBoard(AddressSpace bus, const PlatformBoardConfig& cfg, Isa
       initrd_path_(cfg.initrd_path),
       cmdline_(cfg.cmdline),
       dtb_dump_path_(cfg.dtb_dump_path) {}
+
+std::unique_ptr<ArchCpu> SifiveUBoard::CreateArchCpu(
+    uint32_t cpu_id, SoftTlb& tlb, std::function<void(uint64_t)> on_code_page_write,
+    bool smp_mode) {
+  return std::make_unique<RiscvCpu>(
+      HartIsa(cpu_id), bus_, tlb, std::move(on_code_page_write), smp_mode,
+      [this]() { return clint_.Mtime(); }, plic_.HartImsicTarget(cpu_id));
+}
+
+void SifiveUBoard::SyncCpuIrqLines(uint32_t cpu_id, ArchCpu& arch_cpu) const noexcept {
+  if (arch_cpu.Arch() != GuestArch::RISCV64) {
+    return;
+  }
+  SyncHartIrqLines(cpu_id, static_cast<RiscvCpu&>(arch_cpu).Csrs());
+}
+
+bool SifiveUBoard::HasPendingWfiIrq(uint32_t cpu_id, uint64_t wake_mask,
+                                    uint64_t cpu_timer_deadline) const noexcept {
+  if ((wake_mask & kRiscvWfiWakeMsip) != 0ULL && clint_.MsipPending(cpu_id)) {
+    return true;
+  }
+  if ((wake_mask & kRiscvWfiWakeMtip) != 0ULL && clint_.MtipPending(cpu_id)) {
+    return true;
+  }
+  if ((wake_mask & kRiscvWfiWakeMeip) != 0ULL && plic_.MeipPending(cpu_id)) {
+    return true;
+  }
+  if ((wake_mask & kRiscvWfiWakeSeip) != 0ULL && plic_.SeipPending(cpu_id)) {
+    return true;
+  }
+  if (cpu_timer_deadline != std::numeric_limits<uint64_t>::max() &&
+      clint_.Mtime() >= cpu_timer_deadline) {
+    return true;
+  }
+  return false;
+}
 
 void SifiveUBoard::SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept {
   csrs.SetIrqBits(csr::kIrqMtip, clint_.MtipPending(hart_id));
@@ -195,10 +232,22 @@ Status SifiveUBoard::ReloadBootImages() {
 Result<std::unique_ptr<SifiveUBoard>> SifiveUBoard::Create(const PlatformBoardConfig& cfg) {
   namespace sm = sifive_u_map;
 
-  if (cfg.num_harts < sm::kMinHarts || cfg.num_harts > sm::kMaxHarts) {
+  if (cfg.num_cpus < sm::kMinHarts || cfg.num_cpus > sm::kMaxHarts) {
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "SifiveUBoard: num_harts must be in range {}..{} (got {})", sm::kMinHarts,
-                          sm::kMaxHarts, cfg.num_harts);
+                          "SifiveUBoard: num_cpus must be in range {}..{} (got {})", sm::kMinHarts,
+                          sm::kMaxHarts, cfg.num_cpus);
+  }
+
+  const std::string_view isa_text =
+      cfg.isa_str.empty() ? kDefaultRiscv64Isa : std::string_view(cfg.isa_str);
+  auto base_isa_res = IsaConfig::Parse(isa_text);
+  if (!base_isa_res.IsOk()) {
+    return base_isa_res.GetStatus();
+  }
+  if (base_isa_res.Value().UnimplementedMask() != 0ULL) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "SifiveUBoard: unimplemented RV64 ISA extension(s) requested: {}",
+                          base_isa_res.Value().FormatUnimplemented());
   }
 
   auto dram_bytes_res = ComputeDramBytes(cfg.ram_mb);
@@ -221,7 +270,7 @@ Result<std::unique_ptr<SifiveUBoard>> SifiveUBoard::Create(const PlatformBoardCo
   }
 
   IsaConfig e51_isa = BuildE51Isa();
-  IsaConfig u54_isa = BuildU54Isa(cfg.isa);
+  IsaConfig u54_isa = BuildU54Isa(base_isa_res.Value());
 
   std::unique_ptr<SifiveUBoard> board(new SifiveUBoard(
       std::move(bus_res).Value(), cfg, std::move(e51_isa), std::move(u54_isa), std::move(sd_card)));

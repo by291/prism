@@ -21,6 +21,7 @@ int main(int argc, char** argv) {
   CLI::App app{"prism — Full-system multi-architecture QEMU-inspired JIT emulator", "prism"};
 
   prism::MachineConfig cfg;
+  std::string arch_name = "riscv64";
   std::string machine_name = "virt";
   std::string exec_mode = "jit";
   std::string virtio_transport = "pci";
@@ -31,35 +32,37 @@ int main(int argc, char** argv) {
   std::vector<std::string> hostfwd_specs;
   std::vector<std::string> share_specs;
 
+  app.add_option("--arch", arch_name, "Guest ISA architecture: riscv64 (default) or aarch64")
+      ->default_val("riscv64")
+      ->check(CLI::IsMember({"riscv64", "aarch64"}));
   app.add_option("-M,--machine", machine_name,
                  "Target hardware board: virt (default, QEMU virt) or sifive_u (FU540)")
       ->default_val("virt")
       ->check(CLI::IsMember({"virt", "sifive_u"}));
   app.add_option("--bios", cfg.boot.bios_path,
-                 "Path to M-mode firmware (OpenSBI fw_dynamic.bin / fw_jump.bin)")
+                 "Path to firmware (e.g. OpenSBI fw_dynamic.bin / fw_jump.bin)")
       ->check(CLI::ExistingFile);
-  app.add_option("--kernel", cfg.boot.kernel_path,
-                 "Path to RV64 ELF64 binary or raw Linux Image (with --bios)")
+  app.add_option("--kernel", cfg.boot.kernel_path, "Path to guest ELF64 binary or raw Linux Image")
       ->required()
       ->check(CLI::ExistingFile);
   app.add_option("--initrd", cfg.boot.initrd_path,
-                 "Path to Linux initramfs archive (cpio / cpio.gz, requires --bios)")
+                 "Path to Linux initramfs archive (cpio / cpio.gz)")
       ->check(CLI::ExistingFile);
   app.add_option("--cmdline", cfg.boot.cmdline,
                  "Kernel command line for DTB /chosen/bootargs (default: board serial console)");
   app.add_option("--dtb-dump", cfg.boot.dtb_dump_path,
                  "Optional output path to dump generated DTB binary for inspection");
-  app.add_option("--drive", cfg.boot.disk_path, "Path to VirtIO-blk raw disk image")
+  app.add_option("--drive", cfg.boot.disk_path, "Path to VirtIO-blk / SD raw disk image")
       ->check(CLI::ExistingFile);
   app.add_option("--ram-mb", cfg.platform.ram_mb, "Guest DRAM size in MiB (default: 128)")
       ->default_val(128)
       ->check(CLI::PositiveNumber);
   auto* smp_opt =
-      app.add_option("--smp", cfg.platform.num_harts,
-                     "Number of RISC-V harts (virt: 1..8 default 1; sifive_u: 2..5 default 2)");
-  smp_opt->default_val(1U)->check(CLI::Range(1U, prism::Machine::kMaxHarts));
-  app.add_option("--isa", cfg.platform.isa_str, "RV64 ISA string")
-      ->default_val("rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt");
+      app.add_option("--smp", cfg.platform.num_cpus,
+                     "Number of guest CPUs (virt: 1..8 default 1; sifive_u: 2..5 default 2)");
+  smp_opt->default_val(1U)->check(CLI::Range(1U, prism::Machine::kMaxCpus));
+  app.add_option("--isa", cfg.platform.isa_str, "Guest ISA / CPU profile string")
+      ->default_val(std::string(prism::kDefaultRiscv64Isa));
   app.add_option("--exec", exec_mode, "Execution mode: jit or ir-interp")
       ->default_val("jit")
       ->check(CLI::IsMember({"jit", "ir-interp"}));
@@ -132,6 +135,13 @@ int main(int argc, char** argv) {
     cfg.debug.print_stats = true;
   }
 
+  const auto parsed_arch = prism::ParseGuestArch(arch_name);
+  if (!parsed_arch.has_value()) {
+    fmt::print(stderr, "Error: unknown --arch '{}'\n", arch_name);
+    return 1;
+  }
+  cfg.platform.arch = *parsed_arch;
+
   const auto parsed_board = prism::ParseBoardKind(machine_name);
   if (!parsed_board.has_value()) {
     fmt::print(stderr, "Error: unknown --machine '{}'\n", machine_name);
@@ -139,10 +149,11 @@ int main(int argc, char** argv) {
   }
   cfg.platform.board_kind = *parsed_board;
 
-  // Apply the selected board's default SMP hart count (`1` on `virt`, `2` on
+  // Apply the selected board's default SMP CPU count (`1` on `virt`, `2` on
   // heterogeneous `sifive_u`) whenever `--smp` was not passed explicitly.
   if (smp_opt->count() == 0U) {
-    cfg.platform.num_harts = prism::DefaultHartCountForBoard(cfg.platform.board_kind);
+    cfg.platform.num_cpus =
+        prism::DefaultCpuCountForBoard(cfg.platform.arch, cfg.platform.board_kind);
   }
 
   cfg.platform.virtio_transport_explicit = (virtio_transport_opt->count() > 0U);

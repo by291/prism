@@ -1,25 +1,24 @@
 #pragma once
 
 // =============================================================================
-// machine/machine.hpp — Full-System Multi-Hart RISC-V Machine Orchestrator
+// machine/machine.hpp — Arch-Neutral Full-System Multi-CPU Machine Orchestrator
 // =============================================================================
 //
-// Thin top-level orchestrator composing the QEMU `virt`-compatible RV64
-// full-system emulator from focused sub-components under `src/machine/`:
-//   - `VirtBoard`:            Physical `AddressSpace`, QEMU `virt` peripherals,
-//                             and ELF64 / OpenSBI+Linux boot image loading.
+// Thin top-level orchestrator composing the full-system emulator from focused
+// arch-neutral sub-components under `src/machine/`:
+//   - `PlatformBoard`:        Physical `AddressSpace`, board peripherals, timer,
+//                             IRQ routing, `ArchCpu` factory, and boot loaders.
 //   - `HostConsole`:          POSIX raw TTY session, `SIGINT`, `Ctrl-A` escapes,
 //                             and multiplexed `stdin` polling.
-//   - `HartContext`:          Cache-line-isolated per-hart architectural state.
-//   - `ExecutionEngine`:      Pluggable per-hart `JIT` or `IR_INTERP` backend.
-//   - `SmpCoordinator`:       Dekker cross-hart SMC coherence, unified `WFI`
+//   - `CpuContext`:           Cache-line-isolated per-CPU state + `ArchCpu`.
+//   - `ExecutionEngine`:      Pluggable per-CPU `JIT` or `IR_INTERP` backend.
+//   - `SmpCoordinator`:       Dekker cross-CPU SMC coherence, unified `WFI`
 //                             idle scheduling, and shutdown/error coordination.
-//   - `GdbSessionController`: All-stop multi-hart GDB RSP server, breakpoints,
+//   - `GdbSessionController`: All-stop multi-CPU GDB RSP server, breakpoints,
 //                             watchpoints, and `IoEventLoop` socket wakeups.
 //
-// HEADER HYGIENE: forward-declares all internal subsystems so `main.cpp` and
-// top-level callers incur zero transitive dependency on peripheral headers,
-// host JIT backends/trampolines, or `AsmJit`.
+// HEADER HYGIENE: strictly arch-neutral — forward-declares all internal
+// subsystems and never includes `core/arch/*`, `hw/intc/*`, `jit/*`, or `AsmJit`.
 // =============================================================================
 
 #include <cstddef>
@@ -30,8 +29,6 @@
 #include <string>
 #include <vector>
 
-#include "core/arch/riscv/isa_config.hpp"
-#include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/stats.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
@@ -47,10 +44,10 @@ namespace prism {
 
 class AddressSpace;
 class ConsoleDevice;
+struct CpuContext;
 struct CpuState;
 class CsrBank;
 class GdbSessionController;
-struct HartContext;
 class HostAudioBackend;
 class HostConsole;
 class IoEventLoop;
@@ -71,32 +68,33 @@ struct MachineConfig {
 
   enum class ConsoleMode {
     AUTO,    // Mount VirtIO-console; route stdin to UART until guest activates hvc0.
-    UART,    // Omit VirtIO-console; keep 100% of stdin/stdout on NS16550A UART.
+    UART,    // Omit VirtIO-console; keep 100% of stdin/stdout on primary UART.
     VIRTIO,  // Mount VirtIO-console; route all host stdin unconditionally to hvc0.
   };
 
   enum class NetMode {
-    NONE,  // Omit VirtIO-net (zero extra sockets/timers for bare-metal / xv6 / riscv-tests).
-    USER,  // Mount VirtIO-net (Slot 3) backed by rootless `libslirp` user-mode NAT & `hostfwd`.
+    NONE,  // Omit VirtIO-net (zero extra sockets/timers for bare-metal / unit tests).
+    USER,  // Mount VirtIO-net backed by rootless `libslirp` user-mode NAT & `hostfwd`.
   };
 
   // Boot images, guest command line, DTB dump path, and backing disk image.
   struct BootConfig {
-    std::string bios_path;  // Optional M-mode firmware (`opensbi-...-fw_dynamic.bin` / `fw_jump`).
-    std::string kernel_path;  // RV64 ELF64 executable or raw Linux `Image` (with `--bios`).
-    std::string initrd_path;  // Optional Linux `initramfs` (`cpio` / `cpio.gz`, requires `--bios`).
-    std::string
-        cmdline;  // Optional Linux `/chosen/bootargs` (default: `console=ttyS0 earlycon=sbi`).
+    std::string bios_path;      // Optional firmware (e.g., OpenSBI fw_dynamic.bin / fw_jump.bin).
+    std::string kernel_path;    // Guest ELF64 executable or raw Linux `Image`.
+    std::string initrd_path;    // Optional Linux `initramfs` (`cpio` / `cpio.gz`).
+    std::string cmdline;        // Optional Linux `/chosen/bootargs`.
     std::string dtb_dump_path;  // Optional path to write the generated DTB for inspection.
-    std::string disk_path;      // Optional raw disk image backing VirtIO-blk.
+    std::string disk_path;      // Optional raw disk image backing VirtIO-blk / SD.
   } boot;
 
-  // Virtual hardware topology, ISA profile, execution engine, and host I/O backends.
+  // Virtual hardware topology, guest architecture, ISA profile, execution
+  // engine, and host I/O backends.
   struct PlatformConfig {
+    GuestArch arch = GuestArch::RISCV64;
     BoardKind board_kind = BoardKind::VIRT;
-    std::string isa_str = "rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt";
+    std::string isa_str = std::string(kDefaultRiscv64Isa);
     size_t ram_mb = 128;
-    uint32_t num_harts = 1U;  // Number of guest RISC-V harts (`1..kMaxHarts`, default `1`).
+    uint32_t num_cpus = 1U;  // Number of guest CPUs (`1..kMaxCpus`, default `1`).
     ExecMode exec_mode = ExecMode::JIT;
     VirtioTransportMode virtio_transport = VirtioTransportMode::PCI;
     bool virtio_transport_explicit = false;
@@ -106,20 +104,20 @@ struct MachineConfig {
     NetMode net_mode = NetMode::NONE;
     std::vector<HostFwdRule> hostfwd_rules;
     std::vector<ShareConfig> shares;  // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares (`--share`).
-    uint32_t virtio_fs_queues = 0U;   // 0 = auto (`clamp(num_harts, 1, 4)`), else `1..16`.
+    uint32_t virtio_fs_queues = 0U;   // 0 = auto (`clamp(num_cpus, 1, 4)`), else `1..16`.
     uint32_t virtio_fs_dax_mb = kVirtioFsDefaultDaxMb;  // PCI DAX window size in MiB.
     std::string vnc_listen;           // Non-empty enables VNC server + VirtIO-GPU + VirtIO-Input.
     uint32_t display_width = 1024U;   // Initial VirtIO-GPU scanout width (`--display`).
     uint32_t display_height = 768U;   // Initial VirtIO-GPU scanout height (`--display`).
     std::string audio_spec = "none";  // Host audio backend (`--audio`).
     bool enable_virtio_rng = true;
-    bool no_reboot = false;  // Treat `SifiveTest` reset (`0x7777`) as clean poweroff (`exit 0`).
+    bool no_reboot = false;           // Treat guest reset as clean poweroff (`exit 0`).
   } platform;
 
   // GDB Remote Serial Protocol (RSP) stub, IR/ASM dumps, stats, and tracing channels.
   struct DebugConfig {
     // Non-empty `gdb_listen` (`<port>` or `<host>:<port>`) enables the all-stop
-    // multi-hart GDB stub; `gdb_wait` pauses all harts at the entry PC until a
+    // multi-CPU GDB stub; `gdb_wait` pauses all CPUs at the entry PC until a
     // debugger attaches.
     std::string gdb_listen;
     bool gdb_wait = true;
@@ -142,15 +140,16 @@ struct MachineConfig {
   } runtime;
 };
 
-// Returns the default SMP hart count for `kind` when `--smp` is omitted
+// Returns the default SMP CPU count for `(arch, kind)` when `--smp` is omitted
 // (`1` for `virt`, `2` for heterogeneous `sifive_u`).
-uint32_t DefaultHartCountForBoard(BoardKind kind) noexcept;
+uint32_t DefaultCpuCountForBoard(GuestArch arch, BoardKind kind) noexcept;
 
-// Full-system RV64 machine owning 1..kMaxHarts harts, `PlatformBoard`, and runtime orchestration.
+// Full-system multi-architecture machine owning 1..kMaxCpus CPUs,
+// `PlatformBoard`, and runtime orchestration.
 class Machine {
  public:
   static constexpr uint64_t kDramBase = 0x8000'0000ULL;
-  static constexpr uint32_t kMaxHarts = prism::kMaxCpus;
+  static constexpr uint32_t kMaxCpus = prism::kMaxCpus;
 
   // Default shared JIT code cache in SMP mode (`64 MiB`, matching QEMU's
   // `ram_size / 4` sizing for 256 MiB guests while staying inside ARM64 `±128 MiB` `B` range).
@@ -162,8 +161,8 @@ class Machine {
   Machine(const Machine&) = delete;
   Machine& operator=(const Machine&) = delete;
 
-  // Executes until `SifiveTest` poweroff, HTIF `tohost`, `--max-insns`,
-  // interactive `Ctrl-A x` / `SIGINT`, or an unrecoverable `WFI` halt.
+  // Executes until guest poweroff, HTIF `tohost`, `--max-insns`, interactive
+  // `Ctrl-A x` / `SIGINT`, or an unrecoverable `WFI` halt.
   Result<int> Run();
 
   const ExecStats& Stats() const noexcept { return stats_; }
@@ -178,39 +177,38 @@ class Machine {
   // Returns the bound TCP port of the active VNC server, or `0` if `--vnc` is disabled.
   uint16_t VncBoundPort() const noexcept;
 
-  uint32_t HartCount() const noexcept { return static_cast<uint32_t>(harts_.size()); }
+  uint32_t CpuCount() const noexcept { return static_cast<uint32_t>(cpus_.size()); }
   ConsoleDevice* PrimaryConsole() noexcept;
   const ConsoleDevice* PrimaryConsole() const noexcept;
-  const CpuState& Cpu(uint32_t hart_id = 0U) const noexcept;
-  const CsrBank& Csrs(uint32_t hart_id = 0U) const noexcept;
+  const CpuState& Cpu(uint32_t cpu_id = 0U) const noexcept;
+  // RISC-V convenience accessor for unit tests (requires `GuestArch::RISCV64`).
+  const CsrBank& Csrs(uint32_t cpu_id = 0U) const noexcept;
   const AddressSpace& Bus() const noexcept;
   AddressSpace& Bus() noexcept;
 
  private:
-  Machine(const MachineConfig& cfg, const IsaConfig& isa);
+  explicit Machine(const MachineConfig& cfg);
 
   Status ConfigureTracing();
   Status PerformWarmReboot();
-  Status RunHartLoop(HartContext& hart, bool is_primary);
-  bool SyncAfterSlice(HartContext& hart, uint64_t max_expected_delta, int& exit_code);
-  void AdvanceClintFromRetired(HartContext& hart, uint64_t max_expected_delta);
-  bool DeliverPendingIrq(HartContext& hart);
-  bool StepOneInstruction(HartContext& hart, int& exit_code, bool& hit_watchpoint);
+  Status RunCpuLoop(CpuContext& ctx, bool is_primary);
+  bool SyncAfterSlice(CpuContext& ctx, uint64_t max_expected_delta, int& exit_code);
+  void AdvanceTimerFromRetired(CpuContext& ctx, uint64_t max_expected_delta);
+  bool DeliverPendingIrq(CpuContext& ctx);
+  bool StepOneInstruction(CpuContext& ctx, int& exit_code, bool& hit_watchpoint);
   void PrintStatsSummary() const;
 
   MachineConfig cfg_;
   std::shared_ptr<spdlog::logger> logger_;
-  IsaConfig isa_;
-  RuntimeHelperTable helpers_;
   std::mutex mmio_amo_mutex_;
 
   // Destruction order (exact reverse of declaration, after `~Machine()` runs
-  // `board_->ShutdownAsyncIo()`, clears RTC alarm hooks, detaches
+  // `board_->ShutdownAsyncIo()`, clears board timers, detaches
   // `gdb_`/`console_`/`user_net_`/`vnc_server_`/`audio_backend_`, and stops
   // `io_loop_`):
   //   1. `gdb_` (`~GdbSessionController` unwatches fd on `io_loop_` then closes stub)
-  //   2. `smp_` (stops any worker coordination referencing `harts_`/`board_`)
-  //   3. `harts_` (engines, MMUs, SoftTLBs referencing `shared_tb_store_`/`board_`)
+  //   2. `smp_` (stops any worker coordination referencing `cpus_`/`board_`)
+  //   3. `cpus_` (engines, `ArchCpu`s, SoftTLBs referencing `shared_tb_store_`/`board_`)
   //   4. `shared_tb_store_` (code-page invalidation hooks into `board_->Bus()`)
   //   5. `board_` (VirtIO-snd holds `audio_backend_.get()`; GPU holds `vnc_server_.get()`;
   //      VirtIO-net holds `user_net_.get()`)
@@ -226,7 +224,7 @@ class Machine {
   std::unique_ptr<HostAudioBackend> audio_backend_;
   std::unique_ptr<PlatformBoard> board_;
   std::unique_ptr<SharedTbStore> shared_tb_store_;
-  std::vector<std::unique_ptr<HartContext>> harts_;
+  std::vector<std::unique_ptr<CpuContext>> cpus_;
   std::unique_ptr<SmpCoordinator> smp_;
   std::unique_ptr<GdbSessionController> gdb_;
 

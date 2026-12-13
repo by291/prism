@@ -126,7 +126,7 @@ TEST(SmpTest, ConfigValidationRejectsOutOfRangeHarts) {
     MachineConfig cfg{};
     cfg.boot.kernel_path = elf.Path();
     cfg.platform.ram_mb = 4;
-    cfg.platform.num_harts = 0;
+    cfg.platform.num_cpus = 0;
     cfg.runtime.enable_stdin = false;
     auto res = Machine::Create(cfg);
     ASSERT_FALSE(res.IsOk());
@@ -138,7 +138,7 @@ TEST(SmpTest, ConfigValidationRejectsOutOfRangeHarts) {
     MachineConfig cfg{};
     cfg.boot.kernel_path = elf.Path();
     cfg.platform.ram_mb = 4;
-    cfg.platform.num_harts = 9;
+    cfg.platform.num_cpus = 9;
     cfg.runtime.enable_stdin = false;
     auto res = Machine::Create(cfg);
     ASSERT_FALSE(res.IsOk());
@@ -228,14 +228,14 @@ TEST_P(SmpModeTest, FourHartAtomicContentionExactness) {
   MachineConfig cfg{};
   cfg.boot.kernel_path = elf.Path();
   cfg.platform.ram_mb = 4;
-  cfg.platform.num_harts = kNumHarts;
+  cfg.platform.num_cpus = kNumHarts;
   cfg.platform.exec_mode = GetParam();
   cfg.runtime.enable_stdin = false;
 
   auto machine_res = Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
   auto machine = std::move(machine_res).Value();
-  ASSERT_EQ(machine->HartCount(), kNumHarts);
+  ASSERT_EQ(machine->CpuCount(), kNumHarts);
 
   auto rc = machine->Run();
   ASSERT_TRUE(rc.IsOk()) << rc.GetStatus().Message();
@@ -335,7 +335,7 @@ TEST_P(SmpModeTest, ThreeHartClintIpiWakesWfiHarts) {
   MachineConfig cfg{};
   cfg.boot.kernel_path = elf.Path();
   cfg.platform.ram_mb = 4;
-  cfg.platform.num_harts = kNumHarts;
+  cfg.platform.num_cpus = kNumHarts;
   cfg.platform.exec_mode = GetParam();
   cfg.runtime.enable_stdin = false;
 
@@ -436,7 +436,7 @@ TEST(SmpTest, CrossHartLiveSmcInvalidatesHotLoop) {
   MachineConfig cfg{};
   cfg.boot.kernel_path = elf.Path();
   cfg.platform.ram_mb = 4;
-  cfg.platform.num_harts = 2;
+  cfg.platform.num_cpus = 2;
   cfg.platform.exec_mode = MachineConfig::ExecMode::JIT;
   cfg.runtime.enable_stdin = false;
 
@@ -534,7 +534,7 @@ TEST(SmpTest, Hart0WfiPollsStdinWhileSiblingHartRemainsActive) {
   MachineConfig cfg{};
   cfg.boot.kernel_path = elf.Path();
   cfg.platform.ram_mb = 4;
-  cfg.platform.num_harts = 2;
+  cfg.platform.num_cpus = 2;
   cfg.platform.exec_mode = prism::HostHasJitBackend() ? MachineConfig::ExecMode::JIT
                                                       : MachineConfig::ExecMode::IR_INTERP;
   cfg.runtime.enable_stdin = true;
@@ -764,7 +764,7 @@ TEST(SmpTest, SharedTinyCodeCacheSafepointFlushWfiAndSmcStress) {
   MachineConfig cfg{};
   cfg.boot.kernel_path = elf.Path();
   cfg.platform.ram_mb = 8;
-  cfg.platform.num_harts = 4;
+  cfg.platform.num_cpus = 4;
   cfg.platform.exec_mode = MachineConfig::ExecMode::JIT;
   cfg.runtime.enable_stdin = false;
   cfg.runtime.shared_code_cache_bytes = kTinySharedCacheBytes;
@@ -889,7 +889,7 @@ TEST(SmpTest, SdtrigPerHartIsolationAcrossSharedCodeAndDataPages) {
   MachineConfig cfg{};
   cfg.boot.kernel_path = elf.Path();
   cfg.platform.ram_mb = 4;
-  cfg.platform.num_harts = 2;
+  cfg.platform.num_cpus = 2;
   cfg.platform.exec_mode = MachineConfig::ExecMode::JIT;
   cfg.runtime.enable_stdin = false;
 

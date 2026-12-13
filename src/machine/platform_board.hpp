@@ -1,37 +1,35 @@
 #pragma once
 
 // =============================================================================
-// machine/platform_board.hpp — Abstract Hardware Platform Board Contract
+// machine/platform_board.hpp — Arch-Neutral Hardware Platform Board Contract
 // =============================================================================
 //
-// Decouples `Machine`, `SmpCoordinator`, and `GdbSessionController` from any
-// concrete board topology (`VirtBoard`, `SifiveUBoard`, and future RISC-V
-// platforms). Each board owns:
+// Decouples `Machine`, `SmpCoordinator`, and `GdbSessionController` from both
+// concrete board topologies (`VirtBoard`, `SifiveUBoard`, future `ArmVirtBoard`)
+// and guest-ISA-specific interrupt/timer controllers (`Clint`, `Plic`,
+// `AiaController`, future `Gicv3`). Each board owns:
 //   - Physical `AddressSpace` (DRAM + board-specific MMIO layout).
-//   - Homogeneous or heterogeneous per-hart `IsaConfig` and `isa_profile` ID
-//     (packed into `TbSpecFlags::isa_profile` so `SharedTbStore` stays active
-//     across both homogeneous and heterogeneous SMP topologies).
-//   - Core timer (`Clint`), interrupt controller (`PlatformIrqController`),
-//     and primary serial console (`ConsoleDevice`).
-//   - Boot image loading / warm-reboot DRAM reloading (`ReloadBootImages`).
-//   - Board-specific host I/O backend bindings (`BindHostBackends`) and
-//     `IoEventLoop` timers (`AttachEventLoop` / `DetachEventLoop`).
+//   - Per-CPU `ArchCpu` factory (`CreateArchCpu`) and `isa_profile` ID so
+//     `SharedTbStore` isolates heterogeneous cores cleanly.
+//   - Arch-neutral timer & lock-free WFI wake hooks (`TimerNow`, `TimerFreqHz`,
+//     `TimerIsWallClock`, `AdvanceTimerTicks`, `AdvanceTimerTo`,
+//     `CpuTimerCompare`, `HasPendingWfiIrq`).
+//   - Primary serial console (`ConsoleDevice`), boot image loading / warm
+//     reboot DRAM reloading (`ReloadBootImages`), and host I/O backend bindings.
 //
-// LIFETIME INVARIANT:
-//   `HartIsa(hart_id)` MUST return a reference to a persistent `IsaConfig`
-//   member owned by the `PlatformBoard` for the full lifetime of the board,
-//   because `JitExecutionEngine` binds `const IsaConfig&`.
+// HEADER HYGIENE: strictly arch-neutral — never includes `core/arch/*` or
+// `hw/intc/*`.
 // =============================================================================
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "core/arch/riscv/isa_config.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "host/fs/share_config.hpp"
@@ -40,14 +38,13 @@
 namespace prism {
 
 class AddressSpace;
+class ArchCpu;
 class AudioSink;
-class Clint;
 class ConsoleDevice;
-class CsrBank;
 class DisplaySink;
 class IoEventLoop;
 class NetBackend;
-class PlatformIrqController;
+class SoftTlb;
 class VirtioConsoleBackend;
 class VirtioTransport;
 
@@ -61,10 +58,12 @@ struct PlatformBootInfo {
 
 // Board-neutral assembly parameters passed from `Machine` into `CreateBoard()`.
 struct PlatformBoardConfig {
+  GuestArch arch = GuestArch::RISCV64;
   BoardKind kind = BoardKind::VIRT;
   size_t ram_mb = 128;
-  uint32_t num_harts = 1U;
-  IsaConfig isa;
+  uint32_t num_cpus = 1U;
+  // Optional guest ISA / CPU profile string (empty selects the board's default).
+  std::string isa_str;
   VirtioTransportMode virtio_transport = VirtioTransportMode::PCI;
   AiaMode aia_mode = AiaMode::NONE;
 
@@ -80,7 +79,7 @@ struct PlatformBoardConfig {
   DisplaySink* display_sink = nullptr;
   AudioSink* audio_sink = nullptr;
   std::vector<ShareConfig> shares;
-  uint32_t virtio_fs_queues = 0U;  // 0 = auto (`clamp(num_harts, 1, 4)`), else `1..16`.
+  uint32_t virtio_fs_queues = 0U;  // 0 = auto (`clamp(num_cpus, 1, 4)`), else `1..16`.
   uint32_t virtio_fs_dax_mb = kVirtioFsDefaultDaxMb;  // 0 = disable, else power of 2 in `2..1024`.
 
   std::function<void(uint8_t)> uart_tx_callback;
@@ -90,7 +89,7 @@ struct PlatformBoardConfig {
   std::function<void()> on_irq_wake;
 };
 
-// Abstract interface implemented by every supported RISC-V hardware platform.
+// Abstract interface implemented by every supported hardware platform board.
 class PlatformBoard {
  public:
   virtual ~PlatformBoard() = default;
@@ -98,43 +97,58 @@ class PlatformBoard {
   PlatformBoard(const PlatformBoard&) = delete;
   PlatformBoard& operator=(const PlatformBoard&) = delete;
 
-  // Board identity, hart topology, and per-hart ISA profile metadata.
+  // Board identity, guest architecture, CPU topology, and ISA profile metadata.
+  virtual GuestArch Arch() const noexcept = 0;
   virtual BoardKind Kind() const noexcept = 0;
   virtual std::string_view Name() const noexcept = 0;
-  virtual uint32_t HartCount() const noexcept = 0;
-
-  // Returns a stable reference to a persistent per-hart `IsaConfig` owned by
-  // this board (safe to store by `const IsaConfig&` inside `ExecutionEngine`).
-  virtual const IsaConfig& HartIsa(uint32_t hart_id) const noexcept = 0;
+  virtual uint32_t CpuCount() const noexcept = 0;
 
   // Returns a board-assigned ISA profile ID (`0..255`) packed into
-  // `TbSpecFlags::isa_profile` so heterogeneous harts isolate compiled TBs
-  // cleanly inside the machine-wide `SharedTbStore`.
-  virtual uint8_t HartIsaProfile(uint32_t hart_id) const noexcept = 0;
+  // `TbKey::flags` so heterogeneous CPUs isolate compiled TBs cleanly inside
+  // the machine-wide `SharedTbStore`.
+  virtual uint8_t CpuIsaProfile(uint32_t cpu_id) const noexcept = 0;
 
-  // First S-mode application hart (used for GDB Target XML and CSR list
-  // enumeration): `0` on homogeneous `virt`, `1` (first U54) on `sifive_u`.
-  virtual uint32_t PrimaryAppHartId() const noexcept = 0;
+  // First supervisor/application CPU (used for GDB Target XML schema):
+  // `0` on homogeneous `virt`, `1` (first U54) on heterogeneous `sifive_u`.
+  virtual uint32_t PrimaryAppCpuId() const noexcept = 0;
 
   // Default Linux `/chosen/bootargs` when `--cmdline` is omitted.
   virtual std::string_view DefaultBootCmdline() const noexcept = 0;
 
-  // Physical memory bus, CLINT timer, IRQ controller, and primary serial port.
+  // Physical memory bus and primary serial console.
   virtual AddressSpace& Bus() noexcept = 0;
   virtual const AddressSpace& Bus() const noexcept = 0;
-
-  virtual Clint& ClintDev() noexcept = 0;
-  virtual const Clint& ClintDev() const noexcept = 0;
-
-  virtual PlatformIrqController& IrqCtrl() noexcept = 0;
-  virtual const PlatformIrqController& IrqCtrl() const noexcept = 0;
 
   virtual ConsoleDevice* PrimaryConsole() noexcept = 0;
   virtual const ConsoleDevice* PrimaryConsole() const noexcept = 0;
 
-  // Synchronizes CLINT (`MTIP`/`MSIP`) and IRQ controller (`MEIP`/`SEIP`)
-  // hardware lines into `csrs` for `hart_id`.
-  virtual void SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept = 0;
+  // Instantiates the concrete per-CPU `ArchCpu` plugin for `cpu_id`, wired to
+  // this board's physical bus, `tlb`, timer counter source, and interrupt target.
+  virtual std::unique_ptr<ArchCpu> CreateArchCpu(uint32_t cpu_id, SoftTlb& tlb,
+                                                 std::function<void(uint64_t)> on_code_page_write,
+                                                 bool smp_mode) = 0;
+
+  // Synchronizes board-owned hardware interrupt lines into `arch_cpu` for `cpu_id`.
+  virtual void SyncCpuIrqLines(uint32_t cpu_id, ArchCpu& arch_cpu) const noexcept = 0;
+
+  // Arch-neutral platform timer & lock-free WFI wake contracts consumed by
+  // `Machine` and `SmpCoordinator`.
+  virtual uint64_t TimerNow() const noexcept = 0;
+  virtual uint64_t TimerFreqHz() const noexcept = 0;
+  virtual bool TimerIsWallClock() const noexcept = 0;
+  virtual void AdvanceTimerTicks(uint64_t ticks) noexcept = 0;
+  // Monotonically advances the platform counter to at least `target`
+  // (no-op in wall-clock mode).
+  virtual void AdvanceTimerTo(uint64_t target) noexcept = 0;
+  // Populates `cmp_out` with `cpu_id`'s board-owned timer comparator when the
+  // architecture keeps timer compare registers on the board (e.g., RV64 CLINT
+  // `mtimecmp`), or returns `false` when timers are CPU-local (e.g., AArch64).
+  virtual bool CpuTimerCompare(uint32_t cpu_id, uint64_t& cmp_out) const noexcept = 0;
+  // Strictly lock-free WFI wake check invoked inside `SmpCoordinator`'s
+  // `WfiSafepointGuard` / `wake_cv_.wait_for()` predicate using the opaque
+  // `wake_mask` and `cpu_timer_deadline` captured before entering the safepoint.
+  virtual bool HasPendingWfiIrq(uint32_t cpu_id, uint64_t wake_mask,
+                                uint64_t cpu_timer_deadline) const noexcept = 0;
 
   // Attaches/detaches board-owned timers or watchers on `IoEventLoop` (for
   // example, Goldfish RTC alarms on `virt`; no-op on boards without them).

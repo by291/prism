@@ -1,21 +1,19 @@
 #pragma once
 
 // =============================================================================
-// machine/gdb_adapter.hpp — Multi-Hart `GdbTarget` Adapter & Breakpoint Table
+// machine/gdb_adapter.hpp — Arch-Neutral Multi-CPU `GdbTarget` Adapter
 // =============================================================================
 //
-// Bridges `GdbStub` to all guest `HartContext` instances (per-hart registers,
-// descriptor-driven CSR XML table, side-effect-free MMU reads/writes, thread
-// extra info, and shared SW/HW breakpoint sets) without coupling `GdbStub` to
-// `Machine` internals or needing `friend` access.
+// Bridges `GdbStub` to all guest `CpuContext` instances (delegating XML target
+// descriptions, core register sizing, per-CPU register/memory reads/writes, and
+// thread summaries to `ArchCpu`) while managing shared SW/HW breakpoint and
+// host watchpoint sets across all CPUs.
 //
 // CONCURRENCY CONTRACT:
-//   - All `GdbTarget` methods (`ReadReg`, `WriteReg`, `ReadMemory`,
-//     `WriteMemory`, `AddBreakpoint`, `RemoveBreakpoint`, `ClearAllBreakpoints`,
-//     `ThreadExtraInfo`) are invoked strictly while ALL guest harts are parked
-//     inside GDB's all-stop safepoint (or before worker threads spawn).
-//   - While harts are running, `AllBreakpoints()` is strictly read-only, so
-//     every hart's `RunSlice()` can probe it lock-free without data races.
+//   - All `GdbTarget` methods are invoked strictly while ALL guest CPUs are
+//     parked inside GDB's all-stop safepoint (or before worker threads spawn).
+//   - While CPUs are running, `AllBreakpoints()` and `Watchpoints()` are
+//     strictly read-only, so every CPU's `RunSlice()` can probe them lock-free.
 // =============================================================================
 
 #include <cstddef>
@@ -30,37 +28,33 @@
 
 #include "core/types.hpp"
 #include "debug/gdb_target.hpp"
-#include "debug/gdb_target_xml.hpp"
 
 namespace prism {
 
-struct HartContext;
-class IsaConfig;
+struct CpuContext;
 
-// Adapts all guest `HartContext`s to `GdbTarget` and manages active breakpoints
+// Adapts all guest `CpuContext`s to `GdbTarget` and manages active breakpoints
 // and host watchpoints.
 class MachineGdbAdapter final : public GdbTarget {
  public:
-  MachineGdbAdapter(std::vector<std::unique_ptr<HartContext>>& harts, const IsaConfig& isa,
+  MachineGdbAdapter(std::vector<std::unique_ptr<CpuContext>>& cpus,
                     std::function<void()> on_flush_all_jit,
-                    std::function<void()> on_flush_all_tlb = {}, uint32_t primary_app_hart_id = 0U);
+                    std::function<void()> on_flush_all_tlb = {}, uint32_t primary_app_cpu_id = 0U);
 
   std::unordered_map<std::string, std::string> BuildTargetXmlMap() const override;
-  uint32_t CoreRegCount() const noexcept override { return kGdbRegCountCore; }
-  size_t CoreRegByteSize(uint32_t /*regnum*/) const noexcept override { return 8U; }
-  uint32_t PcRegNum() const noexcept override { return kGdbRegPc; }
+  uint32_t CoreRegCount() const noexcept override;
+  size_t CoreRegByteSize(uint32_t regnum) const noexcept override;
+  uint32_t PcRegNum() const noexcept override;
 
-  std::span<const GdbCsrEntry> CsrList() const noexcept { return gdb_csr_list_; }
-
-  uint32_t CpuCount() const noexcept override { return static_cast<uint32_t>(harts_.size()); }
+  uint32_t CpuCount() const noexcept override { return static_cast<uint32_t>(cpus_.size()); }
   std::string ThreadExtraInfo(uint32_t cpu_id) const override;
 
-  bool ReadReg(uint32_t hart_id, uint32_t regnum, std::vector<uint8_t>& out) const override;
-  bool WriteReg(uint32_t hart_id, uint32_t regnum, std::span<const uint8_t> data) override;
+  bool ReadReg(uint32_t cpu_id, uint32_t regnum, std::vector<uint8_t>& out) const override;
+  bool WriteReg(uint32_t cpu_id, uint32_t regnum, std::span<const uint8_t> data) override;
 
-  bool ReadMemory(uint32_t hart_id, Addr vaddr, size_t len,
+  bool ReadMemory(uint32_t cpu_id, Addr vaddr, size_t len,
                   std::vector<uint8_t>& out) const override;
-  bool WriteMemory(uint32_t hart_id, Addr vaddr, std::span<const uint8_t> data) override;
+  bool WriteMemory(uint32_t cpu_id, Addr vaddr, std::span<const uint8_t> data) override;
 
   bool AddBreakpoint(Addr vaddr, bool is_hw) override;
   bool RemoveBreakpoint(Addr vaddr, bool is_hw) override;
@@ -72,25 +66,22 @@ class MachineGdbAdapter final : public GdbTarget {
   const std::unordered_set<Addr>& AllBreakpoints() const noexcept { return all_breakpoints_; }
 
   // Returns the active host GDB watchpoints (mutated strictly at safepoints,
-  // read lock-free across all harts while running).
+  // read lock-free across all CPUs while running).
   const std::vector<Watchpoint>& Watchpoints() const noexcept { return watchpoints_; }
 
   // Classifies an active breakpoint at `pc` as `SW_BREAK`, `HW_BREAK`, or `TRAP`.
   GdbStopReason BreakpointStopReason(Addr pc) const noexcept;
 
  private:
-  void InitCsrList();
-  HartContext* HartAt(uint32_t hart_id) noexcept;
-  const HartContext* HartAt(uint32_t hart_id) const noexcept;
+  CpuContext* CpuAt(uint32_t cpu_id) noexcept;
+  const CpuContext* CpuAt(uint32_t cpu_id) const noexcept;
+  const CpuContext* PrimaryCpu() const noexcept;
 
-  std::vector<std::unique_ptr<HartContext>>& harts_;
-  const IsaConfig& isa_;
+  std::vector<std::unique_ptr<CpuContext>>& cpus_;
   std::function<void()> on_flush_all_jit_;
   std::function<void()> on_flush_all_tlb_;
-  uint32_t primary_app_hart_id_ = 0U;
+  uint32_t primary_app_cpu_id_ = 0U;
 
-  std::vector<GdbCsrEntry> gdb_csr_list_;
-  std::unordered_set<uint16_t> gdb_csr_addrs_;
   std::unordered_set<Addr> sw_breakpoints_;
   std::unordered_set<Addr> hw_breakpoints_;
   std::unordered_set<Addr> all_breakpoints_;

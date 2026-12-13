@@ -35,6 +35,7 @@
 #include "hw/virtio/virtio_rng.hpp"
 #include "hw/virtio/virtio_snd.hpp"
 #include "hw/virtio/virtio_transport.hpp"
+#include "machine/arch/riscv/riscv_cpu.hpp"
 #include "machine/boards/virt/virt_fdt.hpp"
 #include "machine/boot/boot_loader.hpp"
 #include "machine/boot/elf_loader.hpp"
@@ -71,18 +72,18 @@ std::unique_ptr<PlatformIrqController> MakeIrqController(virt_map::AiaMode mode,
 
 }  // namespace
 
-VirtBoard::VirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg)
+VirtBoard::VirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg, IsaConfig isa)
     : bus_(std::move(bus)),
-      clint_(cfg.num_harts),
-      irq_ctrl_(MakeIrqController(cfg.aia_mode, cfg.num_harts)),
+      clint_(cfg.num_cpus),
+      irq_ctrl_(MakeIrqController(cfg.aia_mode, cfg.num_cpus)),
       sifive_test_(cfg.on_poweroff, cfg.on_reset),
       rtc_(*irq_ctrl_, virt_map::kGoldfishRtcIrq),
       uart_(*irq_ctrl_, virt_map::kUartIrq),
       on_dma_code_page_write_(cfg.on_dma_code_page_write),
       virtio_transport_(cfg.virtio_transport),
       aia_mode_(cfg.aia_mode),
-      num_harts_(cfg.num_harts),
-      isa_(cfg.isa),
+      num_harts_(cfg.num_cpus),
+      isa_(std::move(isa)),
       bios_path_(cfg.bios_path),
       kernel_path_(cfg.kernel_path),
       initrd_path_(cfg.initrd_path),
@@ -294,10 +295,29 @@ Status VirtBoard::ReloadBootImages() {
 }
 
 Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const PlatformBoardConfig& cfg) {
-  if (cfg.num_harts == 0U || cfg.num_harts > virt_map::kMaxHarts) {
+  if (cfg.num_cpus == 0U || cfg.num_cpus > virt_map::kMaxHarts) {
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "VirtBoard: num_harts must be in range 1..{} (got {})",
-                          virt_map::kMaxHarts, cfg.num_harts);
+                          "VirtBoard: num_cpus must be in range 1..{} (got {})",
+                          virt_map::kMaxHarts, cfg.num_cpus);
+  }
+
+  const std::string_view isa_text =
+      cfg.isa_str.empty() ? kDefaultRiscv64Isa : std::string_view(cfg.isa_str);
+  auto isa_res = IsaConfig::Parse(isa_text);
+  if (!isa_res.IsOk()) {
+    return isa_res.GetStatus();
+  }
+  if (isa_res.Value().UnimplementedMask() != 0ULL) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "VirtBoard: unimplemented RV64 ISA extension(s) requested: {}",
+                          isa_res.Value().FormatUnimplemented());
+  }
+  IsaConfig isa = isa_res.Value();
+  if (cfg.aia_mode == AiaMode::APLIC_IMSIC) {
+    // Matching QEMU `-M virt,aia=aplic-imsic`, enabling IMSIC automatically
+    // activates `Smaia` and `Ssaia` CPU CSR extensions in both CSRs and DTB.
+    isa.Enable(IsaExt::SMAIA);
+    isa.Enable(IsaExt::SSAIA);
   }
 
   auto dram_bytes_res = ComputeDramBytes(cfg.ram_mb);
@@ -311,7 +331,7 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const PlatformBoardConfig& 
     return bus_res.GetStatus();
   }
 
-  std::unique_ptr<VirtBoard> board(new VirtBoard(std::move(bus_res).Value(), cfg));
+  std::unique_ptr<VirtBoard> board(new VirtBoard(std::move(bus_res).Value(), cfg, std::move(isa)));
 
   // Wire multi-hart WFI wakeup callbacks on CLINT IPIs and external IRQs when requested.
   if (cfg.on_irq_wake) {
@@ -491,7 +511,7 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const PlatformBoardConfig& 
     }
 
     const uint32_t num_request_queues = (cfg.virtio_fs_queues == 0U)
-                                            ? std::clamp(cfg.num_harts, 1U, kVirtioFsAutoMaxQueues)
+                                            ? std::clamp(cfg.num_cpus, 1U, kVirtioFsAutoMaxQueues)
                                             : cfg.virtio_fs_queues;
     const uint64_t dax_bytes =
         (cfg.virtio_transport == virt_map::VirtioTransportMode::PCI && cfg.virtio_fs_dax_mb > 0U)
@@ -575,6 +595,42 @@ void VirtBoard::BindHostBackends(NetBackend* net_backend, DisplaySink* display_s
       });
     });
   }
+}
+
+std::unique_ptr<ArchCpu> VirtBoard::CreateArchCpu(uint32_t cpu_id, SoftTlb& tlb,
+                                                  std::function<void(uint64_t)> on_code_page_write,
+                                                  bool smp_mode) {
+  return std::make_unique<RiscvCpu>(
+      isa_, bus_, tlb, std::move(on_code_page_write), smp_mode, [this]() { return clint_.Mtime(); },
+      irq_ctrl_->HartImsicTarget(cpu_id));
+}
+
+void VirtBoard::SyncCpuIrqLines(uint32_t cpu_id, ArchCpu& arch_cpu) const noexcept {
+  if (arch_cpu.Arch() != GuestArch::RISCV64) {
+    return;
+  }
+  SyncHartIrqLines(cpu_id, static_cast<RiscvCpu&>(arch_cpu).Csrs());
+}
+
+bool VirtBoard::HasPendingWfiIrq(uint32_t cpu_id, uint64_t wake_mask,
+                                 uint64_t cpu_timer_deadline) const noexcept {
+  if ((wake_mask & kRiscvWfiWakeMsip) != 0ULL && clint_.MsipPending(cpu_id)) {
+    return true;
+  }
+  if ((wake_mask & kRiscvWfiWakeMtip) != 0ULL && clint_.MtipPending(cpu_id)) {
+    return true;
+  }
+  if ((wake_mask & kRiscvWfiWakeMeip) != 0ULL && irq_ctrl_->MeipPending(cpu_id)) {
+    return true;
+  }
+  if ((wake_mask & kRiscvWfiWakeSeip) != 0ULL && irq_ctrl_->SeipPending(cpu_id)) {
+    return true;
+  }
+  if (cpu_timer_deadline != std::numeric_limits<uint64_t>::max() &&
+      clint_.Mtime() >= cpu_timer_deadline) {
+    return true;
+  }
+  return false;
 }
 
 void VirtBoard::SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept {

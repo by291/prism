@@ -620,7 +620,7 @@ TEST(FdtBootTest, MachineFirmwareBootHandsOffA0A1A2AndExecutesKernel) {
     cfg.boot.initrd_path = initrd_path.string();
     cfg.boot.cmdline = "console=ttyS0";
     cfg.platform.ram_mb = 16;
-    cfg.platform.num_harts = 2U;
+    cfg.platform.num_cpus = 2U;
     cfg.platform.exec_mode = prism::HostHasJitBackend() ? prism::MachineConfig::ExecMode::JIT
                                                         : prism::MachineConfig::ExecMode::IR_INTERP;
     cfg.runtime.enable_stdin = false;

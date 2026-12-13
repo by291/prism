@@ -1,13 +1,12 @@
 #pragma once
 
 // =============================================================================
-// machine/gdb_session_controller.hpp — Multi-Hart All-Stop GDB Session Control
+// machine/gdb_session_controller.hpp — Multi-CPU All-Stop GDB Session Control
 // =============================================================================
 //
-// Owns the GDB Remote Serial Protocol (RSP) server (`GdbStub`), multi-hart
+// Owns the GDB Remote Serial Protocol (RSP) server (`GdbStub`), multi-CPU
 // target adapter (`MachineGdbAdapter`), `IoEventLoop` socket readiness watch,
-// and cross-hart all-stop safepoint coordination previously embedded in
-// `Machine`.
+// and cross-CPU all-stop safepoint coordination.
 //
 // CONCURRENCY & LIFETIME INVARIANTS:
 // 1. RAII watch detachment: `~GdbSessionController()` calls `SyncWatch(false)`
@@ -18,14 +17,13 @@
 //    condition-variable predicate; only `PollPrimarySocket()` consumes the flag
 //    via `ConsumeWakeRequested()`.
 // 3. Safepoint-only mutation: breakpoints, watchpoints, and stop-session state
-//    mutate strictly while all harts are parked at `SmpCoordinator`'s global
-//    safepoint (or before worker threads spawn), allowing running harts to
+//    mutate strictly while all CPUs are parked at `SmpCoordinator`'s global
+//    safepoint (or before worker threads spawn), allowing running CPUs to
 //    probe `ActiveBreakpoints()` lock-free.
 //
-// HEADER HYGIENE: forward-declares `spdlog::logger`, `IoEventLoop`, `GdbStub`,
-// `MachineGdbAdapter`, `SmpCoordinator`, and `HartContext` — never pulls
-// `<spdlog/...>`, `VirtBoard`, `HostConsole`, `SharedTbStore`, or
-// `MachineConfig` into callers.
+// HEADER HYGIENE: strictly arch-neutral — forward-declares `spdlog::logger`,
+// `IoEventLoop`, `GdbStub`, `MachineGdbAdapter`, `SmpCoordinator`, and
+// `CpuContext`.
 // =============================================================================
 
 #include <atomic>
@@ -47,48 +45,46 @@ class logger;
 
 namespace prism {
 
+struct CpuContext;
 class GdbStub;
-struct HartContext;
 class IoEventLoop;
-class IsaConfig;
 class MachineGdbAdapter;
 class SmpCoordinator;
 
 // Narrow host callbacks isolating `GdbSessionController` from `Machine`,
-// `VirtBoard`, `HostConsole`, and `SharedTbStore`.
+// `PlatformBoard`, `HostConsole`, and `SharedTbStore`.
 struct GdbHostHooks {
-  // Executes one instruction on `hart`, populating `exit_code` and
+  // Executes one instruction on `ctx`, populating `exit_code` and
   // `hit_watchpoint`. Returns `true` when the machine should terminate.
-  std::function<bool(HartContext&, int& exit_code, bool& hit_watchpoint)> step_one;
+  std::function<bool(CpuContext&, int& exit_code, bool& hit_watchpoint)> step_one;
 
-  // Synchronizes CLINT/PLIC IRQ lines into `hart` and delivers any pending
-  // interrupt, returning `true` iff a trap was taken (checked before `STEP`
-  // when not stepping over a reported pre-access watchpoint).
-  std::function<bool(HartContext&)> sync_irq_and_deliver;
+  // Synchronizes board IRQ lines into `ctx` and delivers any pending interrupt,
+  // returning `true` iff a trap was taken (checked before `STEP` when not
+  // stepping over a reported pre-access watchpoint).
+  std::function<bool(CpuContext&)> sync_irq_and_deliver;
 
   // Returns `true` if host `SIGINT` has been observed so blocking RSP waits abort.
   std::function<bool()> sigint_received;
 
-  // Flushes `SharedTbStore` and every hart's JIT cache (invoked strictly inside
+  // Flushes `SharedTbStore` and every CPU's JIT cache (invoked strictly inside
   // GDB's global safepoint or initial entry pause on breakpoint mutations).
   std::function<void()> flush_all_jit;
 };
 
-// Coordinates multi-hart GDB all-stop debugging sessions, socket wakeups,
+// Coordinates multi-CPU GDB all-stop debugging sessions, socket wakeups,
 // breakpoints/watchpoints, and exit notifications for a `Machine`.
 class GdbSessionController {
  public:
-  // Creates the multi-hart `MachineGdbAdapter`, binds `GdbStub` on
+  // Creates the multi-CPU `MachineGdbAdapter`, binds `GdbStub` on
   // `listen_addr`, and wires read-only watchpoint vector pointers into every
-  // `HartContext::{mmu,env}`.
+  // `CpuContext::arch`.
   static Result<std::unique_ptr<GdbSessionController>> Create(
-      const IsaConfig& isa, std::shared_ptr<spdlog::logger> logger,
-      std::vector<std::unique_ptr<HartContext>>& harts, SmpCoordinator& smp, IoEventLoop& io_loop,
-      std::string_view listen_addr, bool wait_on_start, bool no_reboot, uint64_t max_insns,
-      GdbHostHooks hooks, uint32_t primary_app_hart_id = 0U);
+      std::shared_ptr<spdlog::logger> logger, std::vector<std::unique_ptr<CpuContext>>& cpus,
+      SmpCoordinator& smp, IoEventLoop& io_loop, std::string_view listen_addr, bool wait_on_start,
+      bool no_reboot, uint64_t max_insns, GdbHostHooks hooks, uint32_t primary_app_cpu_id = 0U);
 
   // Detaches any armed fd watch from `io_loop_` and clears watchpoint pointers
-  // on all harts strictly BEFORE `stub_` closes its sockets and `adapter_` is
+  // on all CPUs strictly BEFORE `stub_` closes its sockets and `adapter_` is
   // destroyed.
   ~GdbSessionController();
 
@@ -98,7 +94,7 @@ class GdbSessionController {
   // Returns the bound TCP port (useful when `listen_addr` requested port `0`).
   uint16_t BoundPort() const noexcept;
 
-  // Returns `true` when `--gdb` should pause all harts at the entry PC on boot.
+  // Returns `true` when `--gdb` should pause all CPUs at the entry PC on boot.
   bool WaitOnStart() const noexcept { return wait_on_start_; }
 
   // Resets per-run wake, WFI-interrupt, stop-epoch, and exit-notification state.
@@ -129,12 +125,12 @@ class GdbSessionController {
     return gdb_wake_requested_.load(std::memory_order_acquire);
   }
 
-  // Atomically consumes a pending socket wake notification on the primary hart.
+  // Atomically consumes a pending socket wake notification on the primary CPU.
   bool ConsumeWakeRequested() noexcept {
     return gdb_wake_requested_.exchange(false, std::memory_order_acq_rel);
   }
 
-  // Atomically consumes or records an external WFI interruption on the primary hart.
+  // Atomically consumes or records an external WFI interruption on the primary CPU.
   bool ConsumeWfiInterrupted() noexcept {
     return gdb_wfi_interrupted_.exchange(false, std::memory_order_acq_rel);
   }
@@ -143,7 +139,7 @@ class GdbSessionController {
   }
 
   // Monotonically increasing epoch bumped on every interactive GDB stop so
-  // sibling harts drop stale pre-safepoint watchpoint or `Ctrl-C` wakeups.
+  // sibling CPUs drop stale pre-safepoint watchpoint or `Ctrl-C` wakeups.
   uint64_t StopEpoch() const noexcept { return gdb_stop_epoch_.load(std::memory_order_acquire); }
 
   // Returns `true` when machine exit should emit a `W<exit_code>` packet
@@ -153,37 +149,36 @@ class GdbSessionController {
   // Sends `W<exit_code>` to a connected client at most once per boot pass.
   void NotifyExit(int exit_code);
 
-  // Serves the initial `--gdb` entry pause on Hart 0 before spawning workers.
+  // Serves the initial `--gdb` entry pause on CPU 0 before spawning workers.
   void EnterInitialPause();
 
   // Services pending GDB socket readiness (`Ctrl-C`, late attach, or abrupt
-  // disconnect) on the primary hart. Returns `true` when a stop or disconnect
-  // was handled and the caller should restart its hart loop iteration.
-  bool PollPrimarySocket(HartContext& hart);
+  // disconnect) on the primary CPU. Returns `true` when a stop or disconnect
+  // was handled and the caller should restart its CPU loop iteration.
+  bool PollPrimarySocket(CpuContext& ctx);
 
   // Coordinates an all-stop global safepoint for a GDB interrupt, watchpoint,
-  // or breakpoint stop originating on `hart_id`.
-  void EnterStop(uint32_t hart_id, GdbStopReason reason, Addr watch_addr = 0ULL,
+  // or breakpoint stop originating on `cpu_id`.
+  void EnterStop(uint32_t cpu_id, GdbStopReason reason, Addr watch_addr = 0ULL,
                  uint64_t expected_stop_epoch = 0ULL);
 
-  // Runs the interactive RSP stop/step/continue loop while all harts are parked
+  // Runs the interactive RSP stop/step/continue loop while all CPUs are parked
   // inside GDB's global safepoint (or initial entry pause).
-  void ServeSession(uint32_t initial_stop_hart, GdbStopReason initial_reason,
+  void ServeSession(uint32_t initial_stop_cpu, GdbStopReason initial_reason,
                     Addr initial_watch_addr = 0ULL);
 
   // Clears breakpoints/watchpoints and re-arms `listen_fd_` inside a global
-  // safepoint after an abrupt client disconnect while harts were running.
+  // safepoint after an abrupt client disconnect while CPUs were running.
   void ClearBreakpointsAtSafepoint();
 
  private:
-  GdbSessionController(const IsaConfig& isa, std::shared_ptr<spdlog::logger> logger,
-                       std::vector<std::unique_ptr<HartContext>>& harts, SmpCoordinator& smp,
+  GdbSessionController(std::shared_ptr<spdlog::logger> logger,
+                       std::vector<std::unique_ptr<CpuContext>>& cpus, SmpCoordinator& smp,
                        IoEventLoop& io_loop, bool wait_on_start, bool no_reboot, uint64_t max_insns,
                        GdbHostHooks hooks);
 
-  const IsaConfig& isa_;
   std::shared_ptr<spdlog::logger> logger_;
-  std::vector<std::unique_ptr<HartContext>>& harts_;
+  std::vector<std::unique_ptr<CpuContext>>& cpus_;
   SmpCoordinator& smp_;
   IoEventLoop& io_loop_;
   bool wait_on_start_ = true;

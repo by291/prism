@@ -10,15 +10,18 @@
 # =============================================================================
 
 add_library(prism_machine STATIC
-  # Machine orchestration, execution engines, SMP, console, and GDB control.
+  # Arch-neutral machine orchestration, execution engines, SMP, console, and GDB.
   board_factory.cpp
+  cpu_context.cpp
   execution_engine.cpp
   gdb_adapter.cpp
   gdb_session_controller.cpp
-  hart_context.cpp
   host_console.cpp
   machine.cpp
   smp_coordinator.cpp
+
+  # Guest architecture CPU plugins (`ArchCpu` implementations).
+  arch/riscv/riscv_cpu.cpp
 
   # Firmware/ELF64 boot image loaders and generic `libfdt` v17 builder.
   boot/boot_loader.cpp

@@ -58,6 +58,8 @@
 
 namespace prism {
 
+class CsrBank;
+
 // SiFive HiFive Unleashed (`sifive_u` / FU540-C000) hardware platform board.
 class SifiveUBoard final : public PlatformBoard {
  public:
@@ -70,18 +72,14 @@ class SifiveUBoard final : public PlatformBoard {
   SifiveUBoard(const SifiveUBoard&) = delete;
   SifiveUBoard& operator=(const SifiveUBoard&) = delete;
 
+  GuestArch Arch() const noexcept override { return GuestArch::RISCV64; }
   BoardKind Kind() const noexcept override { return BoardKind::SIFIVE_U; }
   std::string_view Name() const noexcept override { return "sifive_u"; }
-  uint32_t HartCount() const noexcept override { return num_harts_; }
-
-  // Persistent per-hart ISA profiles: Hart 0 = E51 M-only, Harts 1..N-1 = U54 Sv39.
-  const IsaConfig& HartIsa(uint32_t hart_id) const noexcept override {
-    return (hart_id == sifive_u_map::kMonitorHartId) ? e51_isa_ : u54_isa_;
+  uint32_t CpuCount() const noexcept override { return num_harts_; }
+  uint8_t CpuIsaProfile(uint32_t cpu_id) const noexcept override {
+    return (cpu_id == sifive_u_map::kMonitorHartId) ? 0U : 1U;
   }
-  uint8_t HartIsaProfile(uint32_t hart_id) const noexcept override {
-    return (hart_id == sifive_u_map::kMonitorHartId) ? 0U : 1U;
-  }
-  uint32_t PrimaryAppHartId() const noexcept override { return sifive_u_map::kFirstAppHartId; }
+  uint32_t PrimaryAppCpuId() const noexcept override { return sifive_u_map::kFirstAppHartId; }
   std::string_view DefaultBootCmdline() const noexcept override {
     return "console=ttySIF0 earlycon=sbi";
   }
@@ -89,16 +87,35 @@ class SifiveUBoard final : public PlatformBoard {
   AddressSpace& Bus() noexcept override { return bus_; }
   const AddressSpace& Bus() const noexcept override { return bus_; }
 
-  Clint& ClintDev() noexcept override { return clint_; }
-  const Clint& ClintDev() const noexcept override { return clint_; }
-
-  PlatformIrqController& IrqCtrl() noexcept override { return plic_; }
-  const PlatformIrqController& IrqCtrl() const noexcept override { return plic_; }
-
   ConsoleDevice* PrimaryConsole() noexcept override { return &uart0_; }
   const ConsoleDevice* PrimaryConsole() const noexcept override { return &uart0_; }
 
-  void SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept override;
+  std::unique_ptr<ArchCpu> CreateArchCpu(uint32_t cpu_id, SoftTlb& tlb,
+                                         std::function<void(uint64_t)> on_code_page_write,
+                                         bool smp_mode) override;
+  void SyncCpuIrqLines(uint32_t cpu_id, ArchCpu& arch_cpu) const noexcept override;
+
+  uint64_t TimerNow() const noexcept override { return clint_.Mtime(); }
+  uint64_t TimerFreqHz() const noexcept override { return clint_.WallClockHz(); }
+  bool TimerIsWallClock() const noexcept override { return clint_.WallClockEnabled(); }
+  void AdvanceTimerTicks(uint64_t ticks) noexcept override { clint_.AdvanceTicks(ticks); }
+  void AdvanceTimerTo(uint64_t target) noexcept override { clint_.AdvanceTo(target); }
+  bool CpuTimerCompare(uint32_t cpu_id, uint64_t& cmp_out) const noexcept override {
+    cmp_out = clint_.Mtimecmp(cpu_id);
+    return true;
+  }
+  bool HasPendingWfiIrq(uint32_t cpu_id, uint64_t wake_mask,
+                        uint64_t cpu_timer_deadline) const noexcept override;
+
+  // Concrete RISC-V accessors retained for board unit tests.
+  const IsaConfig& HartIsa(uint32_t hart_id) const noexcept {
+    return (hart_id == sifive_u_map::kMonitorHartId) ? e51_isa_ : u54_isa_;
+  }
+  Clint& ClintDev() noexcept { return clint_; }
+  const Clint& ClintDev() const noexcept { return clint_; }
+  PlatformIrqController& IrqCtrl() noexcept { return plic_; }
+  const PlatformIrqController& IrqCtrl() const noexcept { return plic_; }
+  void SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept;
   void BindHostBackends(NetBackend* net_backend, DisplaySink* display_sink) override;
 
   void ResetDevices() override;

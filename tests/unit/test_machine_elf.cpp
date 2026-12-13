@@ -29,8 +29,9 @@
 #include "core/types.hpp"
 #include "hw/misc/uart16550.hpp"
 #include "jit/backend/jit_target.hpp"
+#include "machine/arch/riscv/riscv_cpu.hpp"
 #include "machine/boot/elf_loader.hpp"
-#include "machine/hart_context.hpp"
+#include "machine/cpu_context.hpp"
 #include "machine/machine.hpp"
 
 namespace {
@@ -1751,16 +1752,18 @@ TEST(MachineElfTest, SdtrigExecLoadStoreAmoCboZeroAndMedelegInIrAndJit) {
   }
 }
 
-TEST(MachineElfTest, HartContextResetToBootWarmRebootFlushesMmuBankAndNapotState) {
+TEST(MachineElfTest, CpuContextResetToBootWarmRebootFlushesMmuBankAndNapotState) {
   constexpr size_t kTestDramSize = 512ULL * 1024ULL;
   AddressSpace bus(kDramBase, kTestDramSize);
 
   const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc_svnapot_svpbmt").Value();
-  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
 
   constexpr uint32_t kHartId = 2U;
-  prism::HartContext hart(kHartId, isa, helpers, bus, /*on_code_page_write=*/{},
-                          /*smp_mode=*/false);
+  prism::CpuContext hart(kHartId);
+  auto rv_cpu = std::make_unique<prism::RiscvCpu>(
+      isa, bus, hart.tlb, /*on_code_page_write=*/nullptr, /*smp_mode=*/false);
+  prism::RiscvCpu& rv = *rv_cpu;
+  hart.arch = std::move(rv_cpu);
 
   // Page tables at `+0x0000..+0x2FFF` and two 64 KiB-aligned physical blocks at
   // `+0x10000` (pre-reboot NAPOT target) and `+0x20000` (post-reboot remapped target).
@@ -1798,7 +1801,7 @@ TEST(MachineElfTest, HartContextResetToBootWarmRebootFlushesMmuBankAndNapotState
   write_u64(kNewPhysBase + prism::kPageSize, kNewValue1);
 
   // 1. Cold boot, then switch to S-mode Sv39 and populate a 64 KiB `Svnapot` SoftTLB entry.
-  const prism::HartBootParams boot_params{
+  const prism::CpuBootParams boot_params{
       .entry_pc = kDramBase + 0x4000ULL,
       .dtb_addr = kDramBase + 0x8000ULL,
       .fw_dynamic_info_addr = kDramBase + 0x9000ULL,
@@ -1809,10 +1812,10 @@ TEST(MachineElfTest, HartContextResetToBootWarmRebootFlushesMmuBankAndNapotState
   const uint64_t sv39_satp =
       (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) | (kL2Pt >> 12);
   hart.cpu.priv = PrivMode::SUPERVISOR;
-  ASSERT_TRUE(hart.csrs.WriteWithChanges(prism::csr::kSatp, hart.cpu, sv39_satp).ok);
+  ASSERT_TRUE(rv.Csrs().WriteWithChanges(prism::csr::kSatp, hart.cpu, sv39_satp).ok);
 
   uint64_t loaded = 0ULL;
-  ASSERT_TRUE(hart.mmu.Load(hart.cpu, hart.csrs, kVaBase, 8U, loaded));
+  ASSERT_TRUE(rv.MmuDev().Load(hart.cpu, rv.Csrs(), kVaBase, 8U, loaded));
   EXPECT_EQ(loaded, kOldValue);
   EXPECT_EQ(hart.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
   EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase).read_tag, kVaBase);
@@ -1824,9 +1827,9 @@ TEST(MachineElfTest, HartContextResetToBootWarmRebootFlushesMmuBankAndNapotState
   hart.cpu.jump_cache_ptr = &jump_cache_sentinel;
   hart.cpu.trap_pending = true;
   hart.cpu.debug_exit_pending = true;
-  hart.env.wfi_requested = true;
-  hart.env.suppress_gdb_watchpoints_once = true;
-  hart.env.gdb_watch_info = prism::WatchpointHit{prism::WatchpointType::WRITE, kVaBase};
+  rv.Env().wfi_requested = true;
+  rv.Env().suppress_gdb_watchpoints_once = true;
+  rv.Env().gdb_watch_info = prism::WatchpointHit{prism::WatchpointType::WRITE, kVaBase};
   hart.last_instret = 1234ULL;
   hart.tick_remainder = 9ULL;
   {
@@ -1847,20 +1850,20 @@ TEST(MachineElfTest, HartContextResetToBootWarmRebootFlushesMmuBankAndNapotState
   EXPECT_EQ(hart.cpu.gpr[11], boot_params.dtb_addr);
   EXPECT_EQ(hart.cpu.gpr[12], boot_params.fw_dynamic_info_addr);
   EXPECT_EQ(hart.cpu.tlb_ptr, hart.tlb.Data());
-  EXPECT_EQ(hart.cpu.machine_ptr, &hart.env);
+  EXPECT_EQ(hart.cpu.machine_ptr, &rv.Env());
   EXPECT_EQ(hart.cpu.tlb_hits, 42ULL);
   EXPECT_EQ(hart.cpu.indirect_cache_hits, 77ULL);
   EXPECT_EQ(hart.cpu.jump_cache_ptr, &jump_cache_sentinel);
   EXPECT_FALSE(hart.cpu.trap_pending);
   EXPECT_FALSE(hart.cpu.debug_exit_pending);
-  EXPECT_FALSE(hart.env.wfi_requested);
-  EXPECT_FALSE(hart.env.suppress_gdb_watchpoints_once);
-  EXPECT_EQ(hart.env.gdb_watch_info.addr, 0ULL);
+  EXPECT_FALSE(rv.Env().wfi_requested);
+  EXPECT_FALSE(rv.Env().suppress_gdb_watchpoints_once);
+  EXPECT_EQ(rv.Env().gdb_watch_info.addr, 0ULL);
   EXPECT_EQ(hart.last_instret, 0ULL);
   EXPECT_EQ(hart.tick_remainder, 0ULL);
   EXPECT_FALSE(hart.has_pending_smc.load(std::memory_order_acquire));
   EXPECT_TRUE(hart.pending_smc_pages.empty());
-  EXPECT_EQ(hart.csrs.Satp(), 0ULL);
+  EXPECT_EQ(rv.Csrs().Satp(), 0ULL);
   EXPECT_EQ(hart.tlb.ActiveBank(), prism::TlbBank::MACHINE);
   EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase).read_tag, prism::kInvalidTlbTag);
 
@@ -1874,18 +1877,18 @@ TEST(MachineElfTest, HartContextResetToBootWarmRebootFlushesMmuBankAndNapotState
   write_u64(kL0Pt + (vpn0_page1 * 8ULL), (((kNewPhysBase + prism::kPageSize) >> 12) << 10) | kRwAd);
 
   hart.cpu.priv = PrivMode::SUPERVISOR;
-  ASSERT_TRUE(hart.csrs.WriteWithChanges(prism::csr::kSatp, hart.cpu, sv39_satp).ok);
+  ASSERT_TRUE(rv.Csrs().WriteWithChanges(prism::csr::kSatp, hart.cpu, sv39_satp).ok);
 
   loaded = 0ULL;
-  ASSERT_TRUE(hart.mmu.Load(hart.cpu, hart.csrs, kVaBase, 8U, loaded));
+  ASSERT_TRUE(rv.MmuDev().Load(hart.cpu, rv.Csrs(), kVaBase, 8U, loaded));
   EXPECT_EQ(loaded, kNewValue0);
-  ASSERT_TRUE(hart.mmu.Load(hart.cpu, hart.csrs, kVaBase + prism::kPageSize, 8U, loaded));
+  ASSERT_TRUE(rv.MmuDev().Load(hart.cpu, rv.Csrs(), kVaBase + prism::kPageSize, 8U, loaded));
   EXPECT_EQ(loaded, kNewValue1);
   EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase).read_tag, kVaBase);
   EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase + prism::kPageSize).read_tag,
             kVaBase + prism::kPageSize);
 
-  hart.mmu.FlushTlbVaddr(kVaBase);
+  rv.MmuDev().FlushTlbVaddr(kVaBase);
   EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase).read_tag, prism::kInvalidTlbTag);
   EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase + prism::kPageSize).read_tag,
             kVaBase + prism::kPageSize);

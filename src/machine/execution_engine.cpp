@@ -1,5 +1,5 @@
 // =============================================================================
-// machine/execution_engine.cpp — Host JIT & Reference IR Execution Engines
+// machine/execution_engine.cpp — Arch-Neutral Host JIT & IR Execution Engines
 // =============================================================================
 
 #include "machine/execution_engine.hpp"
@@ -11,16 +11,10 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <utility>
 
 #include <spdlog/logger.h>
 
-#include "core/arch/riscv/csr.hpp"
-#include "core/arch/riscv/isa_config.hpp"
-#include "core/arch/riscv/runtime_helpers.hpp"
-#include "core/arch/riscv/tb_spec_flags.hpp"
-#include "core/arch/riscv/trap.hpp"
 #include "core/mmu/address_space.hpp"
 #include "debug/disassembler.hpp"
 #include "jit/backend/code_cache.hpp"
@@ -33,79 +27,54 @@
 #include "jit/backend/tb_types.hpp"
 #include "jit/ir/ir_interpreter.hpp"
 #include "jit/ir/ir_printer.hpp"
-#include "machine/hart_context.hpp"
+#include "machine/arch_cpu.hpp"
+#include "machine/cpu_context.hpp"
 
 namespace prism {
 namespace {
 
 constexpr uint32_t kMaxJitHopsPerSlice = 256U;
 
-const IrRuntimeHooks& SharedIrRuntimeHooks() {
-  static const IrRuntimeHooks kHooks = []() {
-    IrRuntimeHooks h{};
-    h.guest_load = [](CpuState& cpu, Addr vaddr, MemWidth width, Addr pc, uint16_t insns,
-                      uint64_t& out) -> bool {
-      out = HelperLoadSlow(&cpu, vaddr, PackMemArg(width, insns), pc, 0);
-      return !cpu.HasPendingExit();
-    };
-    h.guest_store = [](CpuState& cpu, Addr vaddr, uint64_t val, MemWidth width, Addr pc,
-                       uint16_t insns) -> bool {
-      (void)HelperStoreSlow(&cpu, vaddr, val, PackMemArg(width, insns), pc);
-      return !cpu.HasPendingExit();
-    };
-    h.cbo_zero = [](CpuState& cpu, Addr vaddr, uint16_t insns, Addr pc) -> bool {
-      (void)HelperCboZero(&cpu, vaddr, insns, pc, 0);
-      return !cpu.HasPendingExit();
-    };
-    return h;
-  }();
-  return kHooks;
-}
-
-// Translates and executes one flat-IR block on `hart`, checking any armed
-// `Sdtrig` `execute=1` trigger BEFORE fetching/translating `pc` (RISC-V
-// Privileged Spec Table 3.7 priority) and delivering any pending architectural
-// trap via `DeliverTrapToHart`. Returns `true` if a host GDB watchpoint stopped
-// the block (consuming `cpu.debug_exit_pending` without touching `trap_pending`
-// or delivering a guest trap).
-bool RunIrInterpBlock(HartContext& hart, const ExecutionOptions& opts,
+// Translates and executes one flat-IR block on `ctx`, checking any armed
+// architectural execute trigger BEFORE fetching/translating `pc` and delivering
+// any pending synchronous trap via `ctx.arch->DeliverPendingTrap`.
+// Returns `true` if a host GDB watchpoint stopped the block (consuming
+// `cpu.debug_exit_pending` without touching `trap_pending`).
+bool RunIrInterpBlock(CpuContext& ctx, const ExecutionOptions& opts,
                       const std::unordered_set<Addr>* breakpoints, uint32_t max_insns_override) {
-  Addr trigger_tval = 0;
-  if (hart.csrs.MatchExecTrigger(hart.cpu.pc, hart.cpu.priv, trigger_tval)) {
-    DeliverTrapToHart(hart, TrapCause::Exception(ExceptionCode::BREAKPOINT, trigger_tval),
-                      opts.trace_trap, opts.logger.get());
+  if (ctx.arch->CheckAndDeliverExecTrigger(ctx, opts.trace_trap, opts.logger.get())) {
     return false;
   }
 
   const auto* active_bps =
       (breakpoints != nullptr && !breakpoints->empty()) ? breakpoints : nullptr;
-  const IrBlock block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, hart.cpu.pc,
-                                                       active_bps, max_insns_override);
+  const IrBlock block =
+      ctx.arch->TranslateBlock(ctx, ctx.cpu.pc, active_bps, max_insns_override, /*spec_flags=*/0U);
 
   if (opts.dump_ir && opts.logger != nullptr) {
-    opts.logger->info("[ir] hart={} pc=0x{:x}\n{}", hart.hart_id, block.start_pc, PrintIr(block));
+    opts.logger->info("[ir] cpu={} pc=0x{:x}\n{}", ctx.cpu_id, block.start_pc, PrintIr(block));
   }
   if (opts.trace_tb && opts.logger != nullptr) {
-    opts.logger->info("[tb] hart={} ir-interp pc=0x{:x} priv={} insns={}", hart.hart_id,
-                      block.start_pc, PrivModeName(hart.cpu.priv), block.guest_insn_count);
+    opts.logger->info("[tb] cpu={} ir-interp pc=0x{:x} priv={} insns={}", ctx.cpu_id,
+                      block.start_pc, ctx.arch->PrivModeLabel(ctx.cpu), block.guest_insn_count);
   }
 
-  hart.cpu.pc_page_base = hart.cpu.pc & ~kPageMask;
-  RunIrBlock(block, hart.cpu, SharedIrRuntimeHooks());
+  ctx.cpu.pc_page_base = ctx.cpu.pc & ~kPageMask;
+  RunIrBlock(block, ctx.cpu, ctx.arch->IrHooks());
 
-  if (hart.cpu.debug_exit_pending) {
+  if (ctx.cpu.debug_exit_pending) {
     // Host GDB watchpoint fired pre-access: consume `debug_exit_pending`
     // cleanly so no caller observes an armed abort flag, leaving architectural
     // `trap_pending` and `pending_trap` untouched.
-    hart.cpu.debug_exit_pending = false;
+    ctx.cpu.debug_exit_pending = false;
     return true;
   }
 
-  if (hart.cpu.trap_pending) {
-    const TrapCause trap = hart.cpu.pending_trap;
-    hart.cpu.trap_pending = false;
-    hart.cpu.pending_trap = {};
-    DeliverTrapToHart(hart, trap, opts.trace_trap, opts.logger.get());
+  if (ctx.cpu.trap_pending) {
+    const TrapCause trap = ctx.cpu.pending_trap;
+    ctx.cpu.trap_pending = false;
+    ctx.cpu.pending_trap = {};
+    ctx.arch->DeliverPendingTrap(ctx, trap, opts.trace_trap, opts.logger.get());
   }
 
   return false;
@@ -116,24 +85,24 @@ class IrInterpExecutionEngine final : public ExecutionEngine {
  public:
   explicit IrInterpExecutionEngine(ExecutionOptions opts) : opts_(std::move(opts)) {}
 
-  Result<SliceOutcome> RunSlice(HartContext& hart, uint64_t slice_budget,
+  Result<SliceOutcome> RunSlice(CpuContext& ctx, uint64_t slice_budget,
                                 const std::unordered_set<Addr>* breakpoints) override {
     // Clamp single-block translation to `slice_budget` when bounded so
     // `--max-insns` never overshoots in `ir-interp` mode while keeping single-TB
     // responsiveness for timers, WFI, and debugger stops unchanged.
-    uint32_t max_insns = hart.translator.MaxTbInsns();
+    uint32_t max_insns = ctx.arch->MaxTbInsns();
     if (slice_budget > 0ULL && slice_budget < static_cast<uint64_t>(max_insns)) {
       max_insns = static_cast<uint32_t>(slice_budget);
     }
 
-    // When an `Sdtrig` `execute=1` trigger covers the current 4 KiB page on
-    // this hart, single-step instructions so every PC on the page is checked
-    // against `MatchExecTrigger` before executing.
-    if (hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv)) {
+    // When an architectural execute trigger covers the current 4 KiB page on
+    // this CPU, single-step instructions so every PC on the page is checked
+    // before executing.
+    if (ctx.arch->HasExecTriggerOnPage(ctx.cpu, ctx.cpu.pc)) {
       max_insns = 1U;
     }
 
-    const bool hit_watch = RunIrInterpBlock(hart, opts_, breakpoints, max_insns);
+    const bool hit_watch = RunIrInterpBlock(ctx, opts_, breakpoints, max_insns);
     return SliceOutcome{
         .hit_breakpoint = false,
         .hit_watchpoint = hit_watch,
@@ -141,23 +110,23 @@ class IrInterpExecutionEngine final : public ExecutionEngine {
     };
   }
 
-  bool StepOne(HartContext& hart, const std::unordered_set<Addr>* breakpoints) override {
-    return RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
+  bool StepOne(CpuContext& ctx, const std::unordered_set<Addr>* breakpoints) override {
+    return RunIrInterpBlock(ctx, opts_, breakpoints, /*max_insns_override=*/1U);
   }
 
-  void InvalidatePhysPage(HartContext& /*hart*/, Addr /*page_base*/) override {}
-  void FlushAll(HartContext& /*hart*/) override {}
-  void FlushVaddr(HartContext& /*hart*/) override {}
-  void FlushNonGlobalVaddr(HartContext& /*hart*/) override {}
-  void FlushVaddrPage(HartContext& /*hart*/, Addr /*vaddr*/, bool /*napot_active*/,
+  void InvalidatePhysPage(CpuContext& /*ctx*/, Addr /*page_base*/) override {}
+  void FlushAll(CpuContext& /*ctx*/) override {}
+  void FlushVaddr(CpuContext& /*ctx*/) override {}
+  void FlushNonGlobalVaddr(CpuContext& /*ctx*/) override {}
+  void FlushVaddrPage(CpuContext& /*ctx*/, Addr /*vaddr*/, bool /*napot_active*/,
                       bool /*asid_scoped*/) override {}
-  void SyncPriv(HartContext& /*hart*/, PrivMode /*priv*/) override {}
+  void SyncPriv(CpuContext& /*ctx*/, uint8_t /*priv_bank*/) override {}
 
  private:
   ExecutionOptions opts_;
 };
 
-// Direct-branch hotness filter entry shared by both single-hart and SMP JIT
+// Direct-branch hotness filter entry shared by both single-CPU and SMP JIT
 // policies so cold one-shot edges never pay W^X toggles or lock contention.
 struct EdgeHotEntry {
   uintptr_t slot_addr = 0;
@@ -179,7 +148,7 @@ size_t EdgeHotIndex(uintptr_t slot_val) noexcept {
 
 // Coherent snapshot of cache invalidation epochs captured around
 // `trampoline_.Enter(...)` so direct chaining and `next_tb` handoff never act
-// on stale `CachedTb*` pointers after a flush, `sfence.vma`, or SMC shootdown.
+// on stale `CachedTb*` pointers after a flush, TLB invalidation, or SMC shootdown.
 struct EpochSnapshot {
   uint64_t flush_gen = 0;
   uint64_t vflush_gen = 0;
@@ -191,10 +160,8 @@ struct EpochSnapshot {
 // Immutable bundle of per-call resolution dependencies passed to
 // `ResolveTbFrontend(...)` and `StorePolicy::ResolveMiss(...)`.
 struct TbResolveContext {
-  HartContext& hart;
+  CpuContext& cpu_ctx;
   JitBackend& backend;
-  const IsaConfig& isa;
-  AddressSpace& bus;
   const ExecutionOptions& opts;
   const ExecutionCallbacks& callbacks;
   const std::unordered_set<Addr>* breakpoints;
@@ -206,204 +173,64 @@ struct TbResolveContext {
 
 // Optionally disassembles and logs a newly materialized host TB when
 // `--dump-asm` is enabled.
-Status MaybeDumpHostAsm(const TbResolveContext& ctx, Addr pc, const CompiledTb& compiled) {
-  if (!ctx.opts.dump_asm || ctx.opts.logger == nullptr) {
+Status MaybeDumpHostAsm(const TbResolveContext& rctx, Addr pc, const CompiledTb& compiled) {
+  if (!rctx.opts.dump_asm || rctx.opts.logger == nullptr) {
     return Status::Ok();
   }
 
-  auto asm_res =
-      Disassembler::DisassembleHost(ctx.backend.Arch(), static_cast<const uint8_t*>(compiled.entry),
-                                    compiled.code_size, reinterpret_cast<uint64_t>(compiled.entry));
+  auto asm_res = Disassembler::DisassembleHost(
+      rctx.backend.Arch(), static_cast<const uint8_t*>(compiled.entry), compiled.code_size,
+      reinterpret_cast<uint64_t>(compiled.entry));
   if (!asm_res.IsOk()) {
     return asm_res.GetStatus();
   }
 
-  ctx.opts.logger->info("[asm] hart={} pc=0x{:x}\n{}", ctx.hart.hart_id, pc, asm_res.Value());
+  rctx.opts.logger->info("[asm] cpu={} pc=0x{:x}\n{}", rctx.cpu_ctx.cpu_id, pc, asm_res.Value());
   return Status::Ok();
 }
 
-// Output of `ResolveTbFrontend(...)` shared by both private and shared JIT
-// policies on a virtual-address cache miss.
+// Output of `ResolveTbFrontend(...)` pairing arch-specific `TbFetchResult` with
+// the normalized multi-arch `TbKey`.
 struct ResolvedTbFrontend {
-  enum class Outcome : uint8_t {
-    READY = 0,                 // Physical address(es), `TbKey`, and `spec` ready.
-    TRAP_DELIVERED = 1,        // Alignment or fetch fault already delivered to `hart`.
-    PMP_SUBPAGE_FALLBACK = 2,  // Sub-page PMP execute boundary; single-step via IR.
-  };
-
-  Outcome outcome = Outcome::TRAP_DELIVERED;
-  Addr paddr = 0;
-  std::optional<Addr> straddle_paddr2 = std::nullopt;
-  TbSpecFlags spec{};
+  TbFetchResult fetch{};
   TbKey key{};
-  bool is_straddle = false;
-  bool is_global = false;
-  bool is_superpage = false;
 };
 
-// Runs the shared architectural TB-resolution frontend for a vaddr-cache miss:
-//   1. Checks IALIGN and translates `pc` via `hart.mmu.Translate(..., FETCH)`.
-//   2. Validates `bus.IsPhysMapped(tr.paddr, 2)`.
-//   3. Marks code page(s) in strict SMP order before inspecting `lo16` at
-//      `0x...FFE` (or unconditionally before lookup when `mark_before_lookup`
-//      is true for `SharedTbPolicy` / post-flush re-marking).
-//   4. Detects 32-bit `0x...FFE` page-straddling instructions, validates
-//      `pc + 2`, and marks the second physical page.
-//   5. Checks uniform 4 KiB PMP execute permissions (`PMP_SUBPAGE_FALLBACK` on
-//      sub-page granularity).
-//   6. Captures `TbSpecFlags` with `allow_pcrel` gated to non-breakpoint paged
-//      U-mode (preserving cross-page direct chaining in S/M and bare mode) and
-//      builds the unified `TbKey` including `phys_page1`.
-ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& ctx, Addr pc,
+// Delegates instruction-fetch translation, SMP code-page ordering, straddle
+// handling, and specialization flag capture to `cpu_ctx.arch->PrepareTbFetch(...)`,
+// then constructs the arch-neutral `TbKey`.
+ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& rctx, Addr pc,
                                      bool mark_before_lookup) {
-  HartContext& hart = ctx.hart;
-  if ((pc & ~ctx.isa.IalignMask()) != 0ULL) {
-    DeliverTrapToHart(hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ADDRESS_MISALIGNED, pc),
-                      ctx.opts.trace_trap, ctx.opts.logger.get());
-    return {};
+  CpuContext& ctx = rctx.cpu_ctx;
+  const bool has_bps = (rctx.ActiveBreakpoints() != nullptr);
+
+  TbFetchResult fetch = ctx.arch->PrepareTbFetch(ctx, pc, has_bps, rctx.opts.isa_profile,
+                                                 mark_before_lookup, rctx.callbacks.mark_code_page,
+                                                 rctx.opts.trace_trap, rctx.opts.logger.get());
+  if (fetch.outcome != TbFetchResult::Outcome::READY) {
+    return ResolvedTbFrontend{.fetch = fetch};
   }
 
-  Addr paddr1 = 0;
-  bool is_global1 = false;
-  bool is_superpage1 = false;
-  bool pmp_uniform1 = false;
-  bool dram_backed1 = false;
-  TranslateResult tr1{};
-
-  if (hart.mmu.TryFastTranslateExec(hart.cpu, hart.csrs, pc, paddr1, is_global1, is_superpage1)) {
-    // A SoftTLB `exec_tag` hit guarantees a valid DRAM mapping and uniform 4 KiB
-    // execute PMP permission without repeating a multi-level page-table walk.
-    pmp_uniform1 = true;
-    dram_backed1 = true;
-  } else {
-    tr1 = hart.mmu.Translate(hart.cpu, hart.csrs, pc, AccessType::FETCH, 2U);
-    if (!tr1.ok) {
-      DeliverTrapToHart(hart, tr1.fault, ctx.opts.trace_trap, ctx.opts.logger.get());
-      return {};
-    }
-
-    if (!ctx.bus.IsPhysMapped(tr1.paddr, 2)) {
-      DeliverTrapToHart(hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc),
-                        ctx.opts.trace_trap, ctx.opts.logger.get());
-      return {};
-    }
-
-    paddr1 = tr1.paddr;
-    is_global1 = tr1.is_global;
-    is_superpage1 = tr1.is_superpage;
-    dram_backed1 = (ctx.bus.DramHostPtr(paddr1, 2) != nullptr);
-    pmp_uniform1 = hart.csrs.CheckPmpPageUniform(paddr1, hart.cpu.priv, csr::kPmpX);
-    if (pmp_uniform1 && dram_backed1) {
-      hart.mmu.InstallExecTlb(hart.cpu, hart.csrs, pc, tr1);
-    }
-  }
-
-  const bool at_straddle_offset = TbSpecFlags::IsStraddlePc(pc);
-
-  // CRITICAL SMP ORDERING:
-  // - For `0x...FFE` starts, mark `paddr1` (and shoot down remote
-  //   `write_tag`s) BEFORE reading `lo16` so a remote hart cannot concurrently
-  //   turn a 16-bit RVC at `0x...FFE` into a 32-bit straddling instruction whose
-  //   second page escapes SMC tracking.
-  // - When `mark_before_lookup` is true (`SharedTbPolicy` and post-flush
-  //   re-resolution), mark `paddr1` unconditionally BEFORE probing
-  //   `SharedTbStore::LookupPhys` or snapshotting `(FlushGen, SmcWriteSeq)` so
-  //   even a shared physical-cache hit records this hart's bit in
-  //   `CodePageHartMask()`.
-  if ((mark_before_lookup || at_straddle_offset) && ctx.callbacks.mark_code_page) {
-    ctx.callbacks.mark_code_page(hart, paddr1);
-  }
-
-  std::optional<Addr> straddle_paddr2;
-  bool is_global2 = true;
-  bool is_superpage2 = false;
-  bool pmp_uniform2 = true;
-  bool dram_backed2 = true;
-
-  if (at_straddle_offset) {
-    uint64_t lo16 = 0;
-    if (!ctx.bus.ReadPhys(paddr1, 2, lo16)) {
-      DeliverTrapToHart(hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc),
-                        ctx.opts.trace_trap, ctx.opts.logger.get());
-      return {};
-    }
-
-    if ((lo16 & 0x3ULL) == 0x3ULL) {
-      Addr paddr2 = 0;
-      if (hart.mmu.TryFastTranslateExec(hart.cpu, hart.csrs, pc + 2ULL, paddr2, is_global2,
-                                        is_superpage2)) {
-        pmp_uniform2 = true;
-        dram_backed2 = true;
-      } else {
-        const TranslateResult tr2 =
-            hart.mmu.Translate(hart.cpu, hart.csrs, pc + 2ULL, AccessType::FETCH, 2U);
-        if (!tr2.ok) {
-          DeliverTrapToHart(hart, tr2.fault, ctx.opts.trace_trap, ctx.opts.logger.get());
-          return {};
-        }
-        if (!ctx.bus.IsPhysMapped(tr2.paddr, 2)) {
-          DeliverTrapToHart(
-              hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc + 2ULL),
-              ctx.opts.trace_trap, ctx.opts.logger.get());
-          return {};
-        }
-        paddr2 = tr2.paddr;
-        is_global2 = tr2.is_global;
-        is_superpage2 = tr2.is_superpage;
-        dram_backed2 = (ctx.bus.DramHostPtr(paddr2, 2) != nullptr);
-        pmp_uniform2 = hart.csrs.CheckPmpPageUniform(paddr2, hart.cpu.priv, csr::kPmpX);
-        if (pmp_uniform2 && dram_backed2) {
-          hart.mmu.InstallExecTlb(hart.cpu, hart.csrs, pc + 2ULL, tr2);
-        }
-      }
-
-      straddle_paddr2 = paddr2;
-      if (ctx.callbacks.mark_code_page) {
-        ctx.callbacks.mark_code_page(hart, *straddle_paddr2);
-      }
-    }
-  }
-
-  // Non-cacheable fetch fallback: if a PMP boundary splits this 4 KiB page OR
-  // the fetched bytes lie outside DRAM (e.g., VirtIO-fs PCIe DAX BAR4 where
-  // `AddressSpace::IsCodePage` does not track SMC/slot reclaim), execute a
-  // single instruction via the IR interpreter without caching or chaining TBs.
-  if (!pmp_uniform1 || !pmp_uniform2 || !dram_backed1 || !dram_backed2) {
-    return ResolvedTbFrontend{.outcome = ResolvedTbFrontend::Outcome::PMP_SUBPAGE_FALLBACK};
-  }
-
-  // Enable VA-page-independent `pcrel` TBs only in paged user mode with no
-  // active breakpoints so kernel/supervisor/machine and bare-metal code retain
-  // full cross-page direct chaining.
-  const bool has_bps = (ctx.ActiveBreakpoints() != nullptr);
-  const bool allow_pcrel = !has_bps && (hart.cpu.priv == PrivMode::USER) &&
-                           ((hart.csrs.Satp() >> csr::kSatpModeShift) != 0ULL);
-  const TbSpecFlags spec =
-      TbSpecFlags::Capture(hart.csrs, hart.cpu, pc, allow_pcrel, ctx.opts.isa_profile);
-  const TbKey key{paddr1, GuestArch::RISCV64, PrivBankIndex(hart.cpu.priv), spec.ToRaw(),
-                  straddle_paddr2.value_or(kInvalidPhysPage)};
-
-  return ResolvedTbFrontend{
-      .outcome = ResolvedTbFrontend::Outcome::READY,
-      .paddr = paddr1,
-      .straddle_paddr2 = straddle_paddr2,
-      .spec = spec,
-      .key = key,
-      .is_straddle = at_straddle_offset,
-      .is_global = is_global1 && is_global2,
-      .is_superpage = is_superpage1 || is_superpage2,
+  const TbKey key{
+      .phys_pc = fetch.phys_pc,
+      .arch = ctx.arch->Arch(),
+      .priv_bank = ctx.arch->ActivePrivBank(ctx.cpu),
+      .flags = fetch.spec_flags,
+      .phys_page1 = fetch.phys_page1,
   };
+  return ResolvedTbFrontend{.fetch = fetch, .key = key};
 }
 
-// Executes a single instruction via the IR interpreter when `ResolveTbFrontend`
-// reports a sub-page PMP execute boundary, propagating any pre-access GDB
-// watchpoint hit back to `RunSlice`.
-void HandlePmpSubpageFallback(const TbResolveContext& ctx, Addr pc, bool& hit_watch_out) {
-  ctx.hart.cpu.pc = pc;
-  hit_watch_out = RunIrInterpBlock(ctx.hart, ctx.opts, ctx.breakpoints, /*max_insns_override=*/1U);
+// Executes a single instruction via the IR interpreter when `PrepareTbFetch`
+// reports a non-cacheable fetch (e.g., sub-page PMP or non-DRAM DAX window),
+// propagating any pre-access GDB watchpoint hit back to `RunSlice`.
+void HandleNonCacheableFallback(const TbResolveContext& rctx, Addr pc, bool& hit_watch_out) {
+  rctx.cpu_ctx.cpu.pc = pc;
+  hit_watch_out =
+      RunIrInterpBlock(rctx.cpu_ctx, rctx.opts, rctx.breakpoints, /*max_insns_override=*/1U);
 }
 
-// Single-hart (private `CodeCache` + `TbCache`) store policy for
+// Single-CPU (private `CodeCache` + `TbCache`) store policy for
 // `JitExecutionEngine<PrivateTbPolicy>`. Zero locks, zero virtual dispatch,
 // supports both `SAME_PAGE` (threshold 2) and `CROSS_PAGE` (threshold 4)
 // direct chaining.
@@ -415,7 +242,7 @@ class PrivateTbPolicy {
       : code_cache_(std::move(cache)), tb_cache_(code_cache_, backend, stats) {}
 
   bool SyncBeforeHop() noexcept { return false; }
-  void SyncBeforeResolve(HartContext& /*hart*/, const ExecutionCallbacks& /*callbacks*/) noexcept {}
+  void SyncBeforeResolve(CpuContext& /*ctx*/, const ExecutionCallbacks& /*callbacks*/) noexcept {}
   CachedTb* LookupVaddr(Addr pc) noexcept { return tb_cache_.LookupVaddr(pc); }
   void UpdateJumpCache(Addr pc, const CachedTb& tb) noexcept { tb_cache_.UpdateJumpCache(pc, tb); }
   void SetActivePriv(uint8_t priv_bank) noexcept { tb_cache_.SetActivePriv(priv_bank); }
@@ -436,65 +263,63 @@ class PrivateTbPolicy {
     };
   }
 
-  Result<CachedTb*> ResolveMiss(const TbResolveContext& ctx, Addr pc, bool& hit_watch_out) {
-    HartContext& hart = ctx.hart;
-    const auto* bps = ctx.ActiveBreakpoints();
+  Result<CachedTb*> ResolveMiss(const TbResolveContext& rctx, Addr pc, bool& hit_watch_out) {
+    CpuContext& ctx = rctx.cpu_ctx;
+    const auto* bps = rctx.ActiveBreakpoints();
 
-    ResolvedTbFrontend fe = ResolveTbFrontend(ctx, pc, /*mark_before_lookup=*/false);
-    if (fe.outcome == ResolvedTbFrontend::Outcome::TRAP_DELIVERED) {
+    ResolvedTbFrontend fe = ResolveTbFrontend(rctx, pc, /*mark_before_lookup=*/false);
+    if (fe.fetch.outcome == TbFetchResult::Outcome::TRAP_DELIVERED) {
       return static_cast<CachedTb*>(nullptr);
     }
-    if (fe.outcome == ResolvedTbFrontend::Outcome::PMP_SUBPAGE_FALLBACK) {
-      HandlePmpSubpageFallback(ctx, pc, hit_watch_out);
+    if (fe.fetch.outcome == TbFetchResult::Outcome::NON_CACHEABLE_FALLBACK) {
+      HandleNonCacheableFallback(rctx, pc, hit_watch_out);
       return static_cast<CachedTb*>(nullptr);
     }
 
     if (CachedTb* phys_hit = tb_cache_.LookupPhys(fe.key)) {
-      if (fe.spec.pcrel || phys_hit->code.start_pc == pc) {
-        tb_cache_.BindVaddr(pc, *phys_hit, fe.is_global, fe.is_superpage);
+      if (fe.fetch.allow_pcrel || phys_hit->code.start_pc == pc) {
+        tb_cache_.BindVaddr(pc, *phys_hit, fe.fetch.is_global, fe.fetch.is_superpage);
         return phys_hit;
       }
     }
 
     // Non-straddle starts defer `mark_code_page` until a physical-cache miss
-    // (`0x...FFE` straddles were already marked inside `ResolveTbFrontend`).
-    if (!fe.is_straddle && ctx.callbacks.mark_code_page) {
-      ctx.callbacks.mark_code_page(hart, fe.paddr);
+    // (straddle starts were already marked inside `PrepareTbFetch`).
+    if (!fe.fetch.is_straddle && rctx.callbacks.mark_code_page) {
+      rctx.callbacks.mark_code_page(ctx, fe.fetch.phys_pc);
     }
 
-    IrBlock block =
-        hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps, 0U, fe.spec);
-    if (ctx.opts.dump_ir && ctx.opts.logger != nullptr) {
-      ctx.opts.logger->info("[ir] hart={} pc=0x{:x}\n{}", hart.hart_id, pc, PrintIr(block));
+    IrBlock block = ctx.arch->TranslateBlock(ctx, pc, bps, 0U, fe.fetch.spec_flags);
+    if (rctx.opts.dump_ir && rctx.opts.logger != nullptr) {
+      rctx.opts.logger->info("[ir] cpu={} pc=0x{:x}\n{}", ctx.cpu_id, pc, PrintIr(block));
     }
 
-    auto compiled_res = ctx.backend.Compile(block, code_cache_);
+    auto compiled_res = rctx.backend.Compile(block, code_cache_);
     if (!compiled_res.IsOk()) {
       return compiled_res.GetStatus();
     }
     CompiledTb compiled = compiled_res.Value();
 
     if (compiled.entry == nullptr) {
-      // `CodeCache` is full: flushing clears this hart's code-page bits, so we
+      // `CodeCache` is full: flushing clears this CPU's code-page bits, so we
       // MUST re-run `ResolveTbFrontend(..., mark_before_lookup=true)` to
-      // re-mark the page(s) (and refresh any `0x...FFE` straddle `phys_page1`)
-      // and re-translate fresh IR rather than compiling stale pre-flush bytes.
+      // re-mark page(s) and re-translate fresh IR rather than compiling stale bytes.
       tb_cache_.FlushAll();
-      if (ctx.callbacks.clear_all_code_pages) {
-        ctx.callbacks.clear_all_code_pages(hart);
+      if (rctx.callbacks.clear_all_code_pages) {
+        rctx.callbacks.clear_all_code_pages(ctx);
       }
 
-      fe = ResolveTbFrontend(ctx, pc, /*mark_before_lookup=*/true);
-      if (fe.outcome == ResolvedTbFrontend::Outcome::TRAP_DELIVERED) {
+      fe = ResolveTbFrontend(rctx, pc, /*mark_before_lookup=*/true);
+      if (fe.fetch.outcome == TbFetchResult::Outcome::TRAP_DELIVERED) {
         return static_cast<CachedTb*>(nullptr);
       }
-      if (fe.outcome == ResolvedTbFrontend::Outcome::PMP_SUBPAGE_FALLBACK) {
-        HandlePmpSubpageFallback(ctx, pc, hit_watch_out);
+      if (fe.fetch.outcome == TbFetchResult::Outcome::NON_CACHEABLE_FALLBACK) {
+        HandleNonCacheableFallback(rctx, pc, hit_watch_out);
         return static_cast<CachedTb*>(nullptr);
       }
 
-      block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps, 0U, fe.spec);
-      compiled_res = ctx.backend.Compile(block, code_cache_);
+      block = ctx.arch->TranslateBlock(ctx, pc, bps, 0U, fe.fetch.spec_flags);
+      compiled_res = rctx.backend.Compile(block, code_cache_);
       if (!compiled_res.IsOk()) {
         return compiled_res.GetStatus();
       }
@@ -505,13 +330,14 @@ class PrivateTbPolicy {
       }
     }
 
-    ++hart.stats.tbs_compiled;
-    const Status asm_st = MaybeDumpHostAsm(ctx, pc, compiled);
+    ++ctx.stats.tbs_compiled;
+    const Status asm_st = MaybeDumpHostAsm(rctx, pc, compiled);
     if (!asm_st.IsOk()) {
       return asm_st;
     }
 
-    return tb_cache_.Insert(fe.key, pc, compiled, kInvalidPhysPage, fe.is_global, fe.is_superpage);
+    return tb_cache_.Insert(fe.key, pc, compiled, kInvalidPhysPage, fe.fetch.is_global,
+                            fe.fetch.is_superpage);
   }
 
   Status TryChainEdge(void* exit_slot, const CachedTb& target_tb, const EpochSnapshot& saved_epoch,
@@ -553,8 +379,8 @@ class PrivateTbPolicy {
   TbCache tb_cache_;
 };
 
-// Multi-hart (`--smp > 1`) store policy backed by a machine-wide thread-safe
-// `SharedTbStore` and a hart-private lock-free 3-bank `LocalVaddrCache`.
+// Multi-CPU (`--smp > 1`) store policy backed by a machine-wide thread-safe
+// `SharedTbStore` and a CPU-private lock-free 3-bank `LocalVaddrCache`.
 // Compiles new TBs into thread-private scratch outside shared locks, permits
 // atomic `SAME_PAGE` direct chaining only, and cooperates with global safepoint
 // flushes on `CodeCache` exhaustion.
@@ -565,7 +391,7 @@ class SharedTbPolicy {
   SharedTbPolicy(JitBackend& /*backend*/, SharedTbStore& shared_store)
       : shared_store_(shared_store), seen_flush_gen_(shared_store.FlushGen()) {}
 
-  // Synchronizes this hart's private `LocalVaddrCache` whenever a global
+  // Synchronizes this CPU's private `LocalVaddrCache` whenever a global
   // `SharedTbStore::FlushAll()` advanced `FlushGen()`.
   bool SyncBeforeHop() noexcept {
     const uint64_t current = shared_store_.FlushGen();
@@ -577,9 +403,9 @@ class SharedTbPolicy {
     return false;
   }
 
-  void SyncBeforeResolve(HartContext& hart, const ExecutionCallbacks& callbacks) {
-    if (hart.has_pending_smc.load(std::memory_order_acquire) && callbacks.drain_pending_smc) {
-      callbacks.drain_pending_smc(hart);
+  void SyncBeforeResolve(CpuContext& ctx, const ExecutionCallbacks& callbacks) {
+    if (ctx.has_pending_smc.load(std::memory_order_acquire) && callbacks.drain_pending_smc) {
+      callbacks.drain_pending_smc(ctx);
     }
     (void)SyncBeforeHop();
   }
@@ -598,7 +424,7 @@ class SharedTbPolicy {
 
   void OnInvalidatePhysPage(Addr /*page_base*/) {
     // `SharedTbStore::InvalidatePhysPage()` already ran once globally inside
-    // `SmpCoordinator::BroadcastCodePageWrite()`; each hart only needs to flush
+    // `SmpCoordinator::BroadcastCodePageWrite()`; each CPU only needs to flush
     // its private lock-free `LocalVaddrCache`.
     local_vaddr_.FlushAll();
   }
@@ -616,48 +442,47 @@ class SharedTbPolicy {
     };
   }
 
-  Result<CachedTb*> ResolveMiss(const TbResolveContext& ctx, Addr pc, bool& hit_watch_out) {
-    HartContext& hart = ctx.hart;
-    const auto* bps = ctx.ActiveBreakpoints();
+  Result<CachedTb*> ResolveMiss(const TbResolveContext& rctx, Addr pc, bool& hit_watch_out) {
+    CpuContext& ctx = rctx.cpu_ctx;
+    const auto* bps = rctx.ActiveBreakpoints();
 
     for (;;) {
-      if (ctx.callbacks.should_stop && ctx.callbacks.should_stop()) {
+      if (rctx.callbacks.should_stop && rctx.callbacks.should_stop()) {
         return static_cast<CachedTb*>(nullptr);
       }
 
-      SyncBeforeResolve(hart, ctx.callbacks);
+      SyncBeforeResolve(ctx, rctx.callbacks);
 
-      const ResolvedTbFrontend fe = ResolveTbFrontend(ctx, pc, /*mark_before_lookup=*/true);
-      if (fe.outcome == ResolvedTbFrontend::Outcome::TRAP_DELIVERED) {
+      const ResolvedTbFrontend fe = ResolveTbFrontend(rctx, pc, /*mark_before_lookup=*/true);
+      if (fe.fetch.outcome == TbFetchResult::Outcome::TRAP_DELIVERED) {
         return static_cast<CachedTb*>(nullptr);
       }
-      if (fe.outcome == ResolvedTbFrontend::Outcome::PMP_SUBPAGE_FALLBACK) {
-        HandlePmpSubpageFallback(ctx, pc, hit_watch_out);
+      if (fe.fetch.outcome == TbFetchResult::Outcome::NON_CACHEABLE_FALLBACK) {
+        HandleNonCacheableFallback(rctx, pc, hit_watch_out);
         return static_cast<CachedTb*>(nullptr);
       }
 
-      // Capture `(FlushGen, SmcWriteSeq)` AFTER marking this hart's code-page
+      // Capture `(FlushGen, SmcWriteSeq)` AFTER marking this CPU's code-page
       // bit(s) inside `ResolveTbFrontend` and BEFORE probing `SharedTbStore` or
       // translating guest bytes so any concurrent SMC write or `FlushAll()`
       // rejects stale code in `EmitAndInsert()`.
       const uint64_t expected_flush_gen = shared_store_.FlushGen();
       const uint64_t expected_smc_seq = shared_store_.SmcWriteSeq();
 
-      // Fast shared hit: reuse code compiled by any hart with zero translation
+      // Fast shared hit: reuse code compiled by any CPU with zero translation
       // or codegen overhead.
-      if (CachedTb* const phys_hit = shared_store_.LookupPhys(fe.key, pc, fe.spec.pcrel)) {
-        local_vaddr_.BindVaddr(pc, *phys_hit, fe.is_global, fe.is_superpage);
+      if (CachedTb* const phys_hit = shared_store_.LookupPhys(fe.key, pc, fe.fetch.allow_pcrel)) {
+        local_vaddr_.BindVaddr(pc, *phys_hit, fe.fetch.is_global, fe.fetch.is_superpage);
         return phys_hit;
       }
 
-      // Lock-free parallel compilation into this hart's private backend buffer.
-      IrBlock block =
-          hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps, 0U, fe.spec);
-      if (ctx.opts.dump_ir && ctx.opts.logger != nullptr) {
-        ctx.opts.logger->info("[ir] hart={} pc=0x{:x}\n{}", hart.hart_id, pc, PrintIr(block));
+      // Lock-free parallel compilation into this CPU's private backend buffer.
+      IrBlock block = ctx.arch->TranslateBlock(ctx, pc, bps, 0U, fe.fetch.spec_flags);
+      if (rctx.opts.dump_ir && rctx.opts.logger != nullptr) {
+        rctx.opts.logger->info("[ir] cpu={} pc=0x{:x}\n{}", ctx.cpu_id, pc, PrintIr(block));
       }
 
-      auto prep_res = ctx.backend.CompileToBuffer(block);
+      auto prep_res = rctx.backend.CompileToBuffer(block);
       if (!prep_res.IsOk()) {
         return prep_res.GetStatus();
       }
@@ -667,17 +492,17 @@ class SharedTbPolicy {
           shared_store_.EmitAndInsert(fe.key, prepared, expected_flush_gen, expected_smc_seq);
 
       if (emit_res.status == EmitStatus::INSERTED) {
-        ++hart.stats.tbs_compiled;
-        const Status asm_st = MaybeDumpHostAsm(ctx, pc, emit_res.tb->code);
+        ++ctx.stats.tbs_compiled;
+        const Status asm_st = MaybeDumpHostAsm(rctx, pc, emit_res.tb->code);
         if (!asm_st.IsOk()) {
           return asm_st;
         }
-        local_vaddr_.BindVaddr(pc, *emit_res.tb, fe.is_global, fe.is_superpage);
+        local_vaddr_.BindVaddr(pc, *emit_res.tb, fe.fetch.is_global, fe.fetch.is_superpage);
         return emit_res.tb;
       }
 
       if (emit_res.status == EmitStatus::HIT_EXISTING) {
-        local_vaddr_.BindVaddr(pc, *emit_res.tb, fe.is_global, fe.is_superpage);
+        local_vaddr_.BindVaddr(pc, *emit_res.tb, fe.fetch.is_global, fe.fetch.is_superpage);
         return emit_res.tb;
       }
 
@@ -695,8 +520,8 @@ class SharedTbPolicy {
             "SharedJitExecutionEngine::ResolveTb: shared CodeCache too small for single TB");
       }
 
-      if (ctx.callbacks.request_shared_flush) {
-        ctx.callbacks.request_shared_flush(hart);
+      if (rctx.callbacks.request_shared_flush) {
+        rctx.callbacks.request_shared_flush(ctx);
       }
       local_vaddr_.FlushAll();
       seen_flush_gen_ = shared_store_.FlushGen();
@@ -706,9 +531,9 @@ class SharedTbPolicy {
   Status TryChainEdge(void* exit_slot, const CachedTb& target_tb, const EpochSnapshot& saved_epoch,
                       std::array<EdgeHotEntry, kEdgeHotSize>& edge_hot) {
     // Only `SAME_PAGE` direct chaining is allowed in shared SMP mode so
-    // `FlushVaddr()` stays 100% lock-free per hart with zero cross-process
-    // `satp` aliasing hazards. Probe the hart-private `edge_hot_` table FIRST
-    // so cold edges and already-classified cross-page edges never acquire
+    // `FlushVaddr()` stays 100% lock-free per CPU with zero cross-process
+    // address-space aliasing hazards. Probe the CPU-private `edge_hot_` table
+    // FIRST so cold edges and already-classified cross-page edges never acquire
     // `SharedTbStore::mu_` via `LookupPatchOwner()`.
     constexpr uint32_t kEdgeNotChainable = ~uint32_t{0};
     const uintptr_t slot_val = reinterpret_cast<uintptr_t>(exit_slot);
@@ -744,8 +569,8 @@ class SharedTbPolicy {
   uint64_t seen_flush_gen_ = 0;
 };
 
-// Host-agnostic compile-time policy-parameterized JIT execution engine.
-// Instantiated with `PrivateTbPolicy` (single-hart) or `SharedTbPolicy`
+// Host-agnostic, arch-neutral compile-time policy-parameterized JIT execution
+// engine. Instantiated with `PrivateTbPolicy` (single-CPU) or `SharedTbPolicy`
 // (`--smp > 1`) with zero virtual dispatch and zero runtime mode branching
 // inside the 256-hop `RunSlice` hot loop.
 template <typename StorePolicy>
@@ -753,26 +578,24 @@ class JitExecutionEngine final : public ExecutionEngine {
  public:
   template <typename... PolicyArgs>
   JitExecutionEngine(const JitTrampoline& trampoline, std::unique_ptr<JitBackend> backend,
-                     const IsaConfig& isa, AddressSpace& bus, ExecutionOptions opts,
-                     ExecutionCallbacks callbacks, PolicyArgs&&... policy_args)
-      : isa_(isa),
-        bus_(bus),
-        opts_(std::move(opts)),
+                     ExecutionOptions opts, ExecutionCallbacks callbacks,
+                     PolicyArgs&&... policy_args)
+      : opts_(std::move(opts)),
         callbacks_(std::move(callbacks)),
         trampoline_(trampoline),
         backend_(std::move(backend)),
         policy_(*backend_, std::forward<PolicyArgs>(policy_args)...) {}
 
-  void BindInitialContext(HartContext& hart) noexcept {
-    policy_.SetActivePriv(kPrivBankMachine);
-    hart.cpu.jump_cache_ptr = policy_.JumpCacheData();
+  void BindInitialContext(CpuContext& ctx) noexcept {
+    policy_.SetActivePriv(ctx.arch->ActivePrivBank(ctx.cpu));
+    ctx.cpu.jump_cache_ptr = policy_.JumpCacheData();
   }
 
-  Result<SliceOutcome> RunSlice(HartContext& hart, uint64_t slice_budget,
+  Result<SliceOutcome> RunSlice(CpuContext& ctx, uint64_t slice_budget,
                                 const std::unordered_set<Addr>* breakpoints) override {
     const uint64_t capped_budget = std::min<uint64_t>(
         slice_budget, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
-    hart.cpu.exec_budget = static_cast<int64_t>(capped_budget);
+    ctx.cpu.exec_budget = static_cast<int64_t>(capped_budget);
 
     const bool has_bps = (breakpoints != nullptr && !breakpoints->empty());
     bool hit_bp = false;
@@ -785,12 +608,12 @@ class JitExecutionEngine final : public ExecutionEngine {
         break;
       }
 
-      if (hart.has_pending_smc.load(std::memory_order_acquire)) {
+      if (ctx.has_pending_smc.load(std::memory_order_acquire)) {
         if (callbacks_.drain_pending_smc) {
-          callbacks_.drain_pending_smc(hart);
+          callbacks_.drain_pending_smc(ctx);
         }
         next_tb = nullptr;
-        if (hart.cpu.exec_budget <= 0) {
+        if (ctx.cpu.exec_budget <= 0) {
           break;
         }
       }
@@ -799,27 +622,27 @@ class JitExecutionEngine final : public ExecutionEngine {
         next_tb = nullptr;
       }
 
-      if (has_bps && breakpoints->contains(hart.cpu.pc)) {
+      if (has_bps && breakpoints->contains(ctx.cpu.pc)) {
         hit_bp = true;
         break;
       }
 
-      // Per-hart page-scoped single-step fallback for active `Sdtrig`
-      // `execute=1` triggers: guarantees exact pre-fetch Breakpoint Exception
-      // matching (including NAPOT ranges) without polluting TB/Jump caches.
-      if (hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv)) {
+      // Per-CPU page-scoped single-step fallback for active architectural
+      // execute triggers: guarantees exact pre-fetch breakpoint matching
+      // without polluting TB/Jump caches.
+      if (ctx.arch->HasExecTriggerOnPage(ctx.cpu, ctx.cpu.pc)) {
         next_tb = nullptr;
-        const uint64_t instret_before = hart.cpu.instret;
-        if (RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U)) {
+        const uint64_t instret_before = ctx.cpu.instret;
+        if (RunIrInterpBlock(ctx, opts_, breakpoints, /*max_insns_override=*/1U)) {
           hit_watch = true;
           break;
         }
-        if (hart.cpu.instret == instret_before || hart.env.wfi_requested) {
-          // A synchronous trap (including `Sdtrig` Breakpoint) or `WFI` fired.
+        if (ctx.cpu.instret == instret_before || ctx.arch->IsWfiRequested()) {
+          // A synchronous trap (including execute trigger breakpoint) or WFI fired.
           break;
         }
-        --hart.cpu.exec_budget;
-        if (hart.cpu.exec_budget <= 0) {
+        --ctx.cpu.exec_budget;
+        if (ctx.cpu.exec_budget <= 0) {
           break;
         }
         continue;
@@ -832,7 +655,7 @@ class JitExecutionEngine final : public ExecutionEngine {
       CachedTb* tb = next_tb;
       next_tb = nullptr;
       if (tb == nullptr) {
-        auto tb_res = ResolveTb(hart, hart.cpu.pc, breakpoints, hit_watch);
+        auto tb_res = ResolveTb(ctx, ctx.cpu.pc, breakpoints, hit_watch);
         if (!tb_res.IsOk()) {
           return tb_res.GetStatus();
         }
@@ -843,40 +666,40 @@ class JitExecutionEngine final : public ExecutionEngine {
       }
 
       if (opts_.trace_tb && opts_.logger != nullptr) {
-        opts_.logger->info("[tb] hart={} jit pc=0x{:x} priv={} insns={}", hart.hart_id, hart.cpu.pc,
-                           PrivModeName(hart.cpu.priv), tb->code.guest_insns);
+        opts_.logger->info("[tb] cpu={} jit pc=0x{:x} priv={} insns={}", ctx.cpu_id, ctx.cpu.pc,
+                           ctx.arch->PrivModeLabel(ctx.cpu), tb->code.guest_insns);
       }
 
       const EpochSnapshot saved_epoch = policy_.CaptureEpoch();
 
       // Anchor PC-relative TBs on the current 4 KiB virtual page base before entry.
-      hart.cpu.pc_page_base = hart.cpu.pc & ~kPageMask;
-      const Status enter_st = trampoline_.Enter(hart.cpu, tb->code.entry);
+      ctx.cpu.pc_page_base = ctx.cpu.pc & ~kPageMask;
+      const Status enter_st = trampoline_.Enter(ctx.cpu, tb->code.entry);
       if (!enter_st.IsOk()) {
         return enter_st;
       }
 
-      if (hart.cpu.debug_exit_pending) {
-        hart.cpu.debug_exit_pending = false;
+      if (ctx.cpu.debug_exit_pending) {
+        ctx.cpu.debug_exit_pending = false;
         hit_watch = true;
         break;
       }
 
-      if (hart.cpu.trap_pending) {
-        const TrapCause trap = hart.cpu.pending_trap;
-        hart.cpu.trap_pending = false;
-        hart.cpu.pending_trap = {};
-        DeliverTrapToHart(hart, trap, opts_.trace_trap, opts_.logger.get());
+      if (ctx.cpu.trap_pending) {
+        const TrapCause trap = ctx.cpu.pending_trap;
+        ctx.cpu.trap_pending = false;
+        ctx.cpu.pending_trap = {};
+        ctx.arch->DeliverPendingTrap(ctx, trap, opts_.trace_trap, opts_.logger.get());
         break;
       }
 
-      if (hart.cpu.exit_reason == static_cast<uint64_t>(JitExitReason::DIRECT_UNCHAINED) &&
-          hart.cpu.exit_slot_addr != 0ULL) {
+      if (ctx.cpu.exit_reason == static_cast<uint64_t>(JitExitReason::DIRECT_UNCHAINED) &&
+          ctx.cpu.exit_slot_addr != 0ULL) {
         // Stop before fetching/translating `next_pc` when the slice budget is
         // already exhausted (or a shared-store safepoint was requested) so
         // `max_insns`, `tohost`, and pending interrupts run before any
         // speculative fault can fire on `next_pc`.
-        if (hart.cpu.exec_budget <= 0) {
+        if (ctx.cpu.exec_budget <= 0) {
           break;
         }
         if constexpr (StorePolicy::kAbortOnSafepoint) {
@@ -885,22 +708,22 @@ class JitExecutionEngine final : public ExecutionEngine {
           }
         }
 
-        if (has_bps && breakpoints->contains(hart.cpu.next_pc)) {
+        if (has_bps && breakpoints->contains(ctx.cpu.next_pc)) {
           // Never compile, cache, or direct-chain a TB starting at a breakpoint PC;
           // return cleanly to the dispatcher so the breakpoint fires before execution.
           hit_bp = true;
           break;
         }
 
-        if (hart.csrs.HasExecTriggerOnPage(hart.cpu.next_pc, hart.cpu.priv)) {
-          // Never compile or direct-chain into an `Sdtrig` execute-trigger page;
+        if (ctx.arch->HasExecTriggerOnPage(ctx.cpu, ctx.cpu.next_pc)) {
+          // Never compile or direct-chain into an execute-trigger page;
           // loop back so the page-scoped single-step path handles `next_pc`.
           continue;
         }
 
-        void* const exit_slot = reinterpret_cast<void*>(hart.cpu.exit_slot_addr);
+        void* const exit_slot = reinterpret_cast<void*>(ctx.cpu.exit_slot_addr);
 
-        auto target_res = ResolveTb(hart, hart.cpu.next_pc, breakpoints, hit_watch);
+        auto target_res = ResolveTb(ctx, ctx.cpu.next_pc, breakpoints, hit_watch);
         if (!target_res.IsOk()) {
           return target_res.GetStatus();
         }
@@ -919,35 +742,35 @@ class JitExecutionEngine final : public ExecutionEngine {
           }
         }
 
-        if (hart.cpu.exec_budget <= 0) {
+        if (ctx.cpu.exec_budget <= 0) {
           break;
         }
         if (policy_.CaptureEpoch() == saved_epoch && !target_tb->IsInvalidated() &&
-            hart.cpu.pc == hart.cpu.next_pc) {
+            ctx.cpu.pc == ctx.cpu.next_pc) {
           next_tb = target_tb;
         }
         continue;
       }
 
-      if (hart.cpu.exit_reason == static_cast<uint64_t>(JitExitReason::INDIRECT_MISS) &&
-          hart.cpu.exec_budget > 0) {
+      if (ctx.cpu.exit_reason == static_cast<uint64_t>(JitExitReason::INDIRECT_MISS) &&
+          ctx.cpu.exec_budget > 0) {
         if constexpr (StorePolicy::kAbortOnSafepoint) {
           if (callbacks_.safepoint_requested && callbacks_.safepoint_requested()) {
             break;
           }
         }
 
-        if (has_bps && breakpoints->contains(hart.cpu.pc)) {
+        if (has_bps && breakpoints->contains(ctx.cpu.pc)) {
           hit_bp = true;
           break;
         }
 
-        if (hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv)) {
-          // Do not install an `Sdtrig` execute-trigger page into `JumpCache`.
+        if (ctx.arch->HasExecTriggerOnPage(ctx.cpu, ctx.cpu.pc)) {
+          // Do not install an execute-trigger page into `JumpCache`.
           continue;
         }
 
-        auto target_res = ResolveTb(hart, hart.cpu.pc, breakpoints, hit_watch);
+        auto target_res = ResolveTb(ctx, ctx.cpu.pc, breakpoints, hit_watch);
         if (!target_res.IsOk()) {
           return target_res.GetStatus();
         }
@@ -958,8 +781,8 @@ class JitExecutionEngine final : public ExecutionEngine {
 
         // Refresh the inline `JumpCache` slot even when `ResolveTb` hit
         // `vaddr_slots` after a prior direct-mapped `JumpCache` collision.
-        policy_.UpdateJumpCache(hart.cpu.pc, *target_tb);
-        if (hart.cpu.exec_budget > 0 && !target_tb->IsInvalidated()) {
+        policy_.UpdateJumpCache(ctx.cpu.pc, *target_tb);
+        if (ctx.cpu.exec_budget > 0 && !target_tb->IsInvalidated()) {
           next_tb = target_tb;
         }
         continue;
@@ -974,59 +797,55 @@ class JitExecutionEngine final : public ExecutionEngine {
     return SliceOutcome{
         .hit_breakpoint = hit_bp,
         .hit_watchpoint = hit_watch,
-        .max_expected_insns = slice_budget + hart.translator.MaxTbInsns(),
+        .max_expected_insns = slice_budget + ctx.arch->MaxTbInsns(),
     };
   }
 
-  bool StepOne(HartContext& hart, const std::unordered_set<Addr>* breakpoints) override {
-    return RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
+  bool StepOne(CpuContext& ctx, const std::unordered_set<Addr>* breakpoints) override {
+    return RunIrInterpBlock(ctx, opts_, breakpoints, /*max_insns_override=*/1U);
   }
 
-  void InvalidatePhysPage(HartContext& /*hart*/, Addr page_base) override {
+  void InvalidatePhysPage(CpuContext& /*ctx*/, Addr page_base) override {
     policy_.OnInvalidatePhysPage(page_base);
   }
 
-  void FlushAll(HartContext& /*hart*/) override { policy_.OnFlushAll(); }
+  void FlushAll(CpuContext& /*ctx*/) override { policy_.OnFlushAll(); }
 
-  void FlushVaddr(HartContext& /*hart*/) override { policy_.OnFlushVaddr(); }
+  void FlushVaddr(CpuContext& /*ctx*/) override { policy_.OnFlushVaddr(); }
 
-  void FlushNonGlobalVaddr(HartContext& /*hart*/) override { policy_.OnFlushNonGlobalVaddr(); }
+  void FlushNonGlobalVaddr(CpuContext& /*ctx*/) override { policy_.OnFlushNonGlobalVaddr(); }
 
-  void FlushVaddrPage(HartContext& /*hart*/, Addr vaddr, bool napot_active,
+  void FlushVaddrPage(CpuContext& /*ctx*/, Addr vaddr, bool napot_active,
                       bool asid_scoped) override {
     policy_.OnFlushVaddrPage(vaddr, napot_active, asid_scoped);
   }
 
-  void SyncPriv(HartContext& hart, PrivMode priv) override {
-    policy_.SetActivePriv(PrivBankIndex(priv));
-    hart.cpu.jump_cache_ptr = policy_.JumpCacheData();
+  void SyncPriv(CpuContext& ctx, uint8_t priv_bank) override {
+    policy_.SetActivePriv(priv_bank);
+    ctx.cpu.jump_cache_ptr = policy_.JumpCacheData();
   }
 
  private:
-  Result<CachedTb*> ResolveTb(HartContext& hart, Addr pc,
-                              const std::unordered_set<Addr>* breakpoints, bool& hit_watch_out) {
+  Result<CachedTb*> ResolveTb(CpuContext& ctx, Addr pc, const std::unordered_set<Addr>* breakpoints,
+                              bool& hit_watch_out) {
     hit_watch_out = false;
 
-    policy_.SyncBeforeResolve(hart, callbacks_);
+    policy_.SyncBeforeResolve(ctx, callbacks_);
 
     if (CachedTb* hit = policy_.LookupVaddr(pc)) {
       return hit;
     }
 
-    const TbResolveContext ctx{
-        .hart = hart,
+    const TbResolveContext rctx{
+        .cpu_ctx = ctx,
         .backend = *backend_,
-        .isa = isa_,
-        .bus = bus_,
         .opts = opts_,
         .callbacks = callbacks_,
         .breakpoints = breakpoints,
     };
-    return policy_.ResolveMiss(ctx, pc, hit_watch_out);
+    return policy_.ResolveMiss(rctx, pc, hit_watch_out);
   }
 
-  const IsaConfig& isa_;
-  AddressSpace& bus_;
   ExecutionOptions opts_;
   ExecutionCallbacks callbacks_;
 
@@ -1038,28 +857,8 @@ class JitExecutionEngine final : public ExecutionEngine {
 
 }  // namespace
 
-void DeliverTrapToHart(HartContext& hart, const TrapCause& trap, bool trace_trap,
-                       spdlog::logger* logger) {
-  if (trace_trap && logger != nullptr && !trap.is_interrupt) {
-    logger->info("[trap] hart={} is_irq={} code={} tval=0x{:x} pc=0x{:x} priv={}", hart.hart_id,
-                 trap.is_interrupt, trap.code, trap.tval, hart.cpu.pc, PrivModeName(hart.cpu.priv));
-  }
-
-  const PrivMode old_priv = hart.cpu.priv;
-  const uint64_t old_trans = hart.csrs.Mstatus() & csr::kMstatusTranslationMask;
-  TakeTrap(hart.cpu, hart.csrs, trap);
-  const uint64_t new_trans = hart.csrs.Mstatus() & csr::kMstatusTranslationMask;
-
-  if (hart.cpu.priv != old_priv || new_trans != old_trans) {
-    hart.mmu.SyncActiveTlb(hart.cpu, hart.csrs);
-    if (hart.cpu.priv != old_priv && hart.engine != nullptr) {
-      hart.engine->SyncPriv(hart, hart.cpu.priv);
-    }
-  }
-}
-
 Result<std::unique_ptr<SharedTbStore>> CreateSharedTbStore(size_t capacity_bytes, AddressSpace& bus,
-                                                           const RuntimeHelperTable& helpers,
+                                                           const JitSlowPathHelpers& helpers,
                                                            bool enable_inline_stats) {
   auto trampoline_res = GetSharedHostTrampoline();
   if (!trampoline_res.IsOk()) {
@@ -1077,8 +876,7 @@ Result<std::unique_ptr<SharedTbStore>> CreateSharedTbStore(size_t capacity_bytes
       .enable_inline_stats = enable_inline_stats,
       .verify_ir = false,
   };
-  auto patch_backend_res =
-      CreateHostJitBackend(*trampoline_res.Value(), helpers.SlowPathHelpers(), backend_opts);
+  auto patch_backend_res = CreateHostJitBackend(*trampoline_res.Value(), helpers, backend_opts);
   if (!patch_backend_res.IsOk()) {
     return patch_backend_res.GetStatus();
   }
@@ -1087,9 +885,11 @@ Result<std::unique_ptr<SharedTbStore>> CreateSharedTbStore(size_t capacity_bytes
                                          std::move(patch_backend_res).Value(), bus);
 }
 
-Result<std::unique_ptr<ExecutionEngine>> CreateJitExecutionEngine(
-    HartContext& hart, const IsaConfig& isa, AddressSpace& bus, const RuntimeHelperTable& helpers,
-    ExecutionOptions opts, ExecutionCallbacks callbacks, SharedTbStore* shared_store) {
+Result<std::unique_ptr<ExecutionEngine>> CreateJitExecutionEngine(CpuContext& ctx,
+                                                                  AddressSpace& /*bus*/,
+                                                                  ExecutionOptions opts,
+                                                                  ExecutionCallbacks callbacks,
+                                                                  SharedTbStore* shared_store) {
   auto trampoline_res = GetSharedHostTrampoline();
   if (!trampoline_res.IsOk()) {
     return trampoline_res.GetStatus();
@@ -1101,16 +901,16 @@ Result<std::unique_ptr<ExecutionEngine>> CreateJitExecutionEngine(
       .verify_ir = false,
   };
   auto backend_res =
-      CreateHostJitBackend(shared_trampoline, helpers.SlowPathHelpers(), backend_opts);
+      CreateHostJitBackend(shared_trampoline, ctx.arch->SlowPathHelpers(), backend_opts);
   if (!backend_res.IsOk()) {
     return backend_res.GetStatus();
   }
 
   if (shared_store != nullptr) {
     auto engine = std::make_unique<JitExecutionEngine<SharedTbPolicy>>(
-        shared_trampoline, std::move(backend_res).Value(), isa, bus, std::move(opts),
-        std::move(callbacks), *shared_store);
-    engine->BindInitialContext(hart);
+        shared_trampoline, std::move(backend_res).Value(), std::move(opts), std::move(callbacks),
+        *shared_store);
+    engine->BindInitialContext(ctx);
     return std::unique_ptr<ExecutionEngine>(std::move(engine));
   }
 
@@ -1122,9 +922,9 @@ Result<std::unique_ptr<ExecutionEngine>> CreateJitExecutionEngine(
   }
 
   auto engine = std::make_unique<JitExecutionEngine<PrivateTbPolicy>>(
-      shared_trampoline, std::move(backend_res).Value(), isa, bus, std::move(opts),
-      std::move(callbacks), std::move(cache_res).Value(), &hart.stats);
-  engine->BindInitialContext(hart);
+      shared_trampoline, std::move(backend_res).Value(), std::move(opts), std::move(callbacks),
+      std::move(cache_res).Value(), &ctx.stats);
+  engine->BindInitialContext(ctx);
   return std::unique_ptr<ExecutionEngine>(std::move(engine));
 }
 
