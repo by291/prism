@@ -11,7 +11,10 @@ mount -t devtmpfs none /dev 2>/dev/null || mdev -s
 
 insmod /lib/modules/virtio_ring.ko
 insmod /lib/modules/virtio.ko
-insmod /lib/modules/virtio_mmio.ko
+insmod /lib/modules/virtio_mmio.ko 2>/dev/null || true
+insmod /lib/modules/virtio_pci_modern_dev.ko 2>/dev/null || true
+insmod /lib/modules/virtio_pci_legacy_dev.ko 2>/dev/null || true
+insmod /lib/modules/virtio_pci.ko 2>/dev/null || true
 insmod /lib/modules/virtio_blk.ko
 insmod /lib/modules/virtio-rng.ko 2>/dev/null || true
 insmod /lib/modules/virtio_console.ko 2>/dev/null || true

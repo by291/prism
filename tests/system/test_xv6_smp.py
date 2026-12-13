@@ -20,6 +20,8 @@ def test_xv6_smp3_boot_repeated_quick_and_full_usertests(
         str(kernel),
         "--drive",
         str(xv6_disk_copy),
+        "--virtio-transport",
+        "mmio",
         "--smp",
         "3",
         "--stats",

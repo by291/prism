@@ -166,14 +166,14 @@ def build_qemu_cmd(
                 "-drive",
                 f"file={disk},format=raw,id=hd0,if=none",
                 "-device",
-                "virtio-blk-device,drive=hd0",
+                "virtio-blk-pci,drive=hd0",
             ]
         )
     if enable_net:
         netdev = "user,id=net0"
         if hostfwd:
             netdev += "".join(f",hostfwd={rule}" for rule in hostfwd)
-        cmd.extend(["-netdev", netdev, "-device", "virtio-net-device,netdev=net0"])
+        cmd.extend(["-netdev", netdev, "-device", "virtio-net-pci,netdev=net0"])
     if extra_args:
         cmd.extend(extra_args)
     return cmd

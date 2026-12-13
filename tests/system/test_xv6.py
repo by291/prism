@@ -20,6 +20,8 @@ def test_xv6_boot_shell_and_usertests(
         str(kernel),
         "--drive",
         str(xv6_disk_copy),
+        "--virtio-transport",
+        "mmio",
         "--stats",
         "--inline-stats",
     ]

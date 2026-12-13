@@ -58,12 +58,13 @@ def test_linux_busybox_ext4_boot_and_poweroff(
         vda_pos = console.wait_for("vda", timeout=20.0, start_pos=linux_pos)
         pos = console.wait_for("\n# ", timeout=15.0, start_pos=vda_pos)
 
-        # 2. Verify kernel identity, SMP CPU count, VirtIO-blk, VirtIO-console (/dev/hvc0),
-        #    Goldfish RTC UTC clock sync, and VirtIO-RNG (/dev/hwrng).
+        # 2. Verify kernel identity, SMP CPU count, VirtIO-PCI binding, VirtIO-blk,
+        #    VirtIO-console (/dev/hvc0), Goldfish RTC UTC clock sync, and VirtIO-RNG (/dev/hwrng).
         host_epoch = int(time.time())
         probe_start = pos
         console.send_line(
             'uname -a; echo "CPUS=$(grep -c ^processor /proc/cpuinfo)"; '
+            'echo "PCI_DEVS=$(ls -d /sys/bus/pci/drivers/virtio-pci/0000:* 2>/dev/null | wc -l)"; '
             'ls /dev/vda; echo "TTY=$(tty)"; echo "EPOCH=$(date -u +%s)"; '
             'echo "HWRNG=$(dd if=/dev/hwrng bs=16 count=1 2>/dev/null | wc -c)"'
         )
@@ -74,6 +75,10 @@ def test_linux_busybox_ext4_boot_and_poweroff(
             f"Unexpected uname output:\n{info_out}"
         )
         assert f"CPUS={smp}\n" in info_out, f"Unexpected CPU count:\n{info_out}"
+        pci_match = re.search(r"PCI_DEVS=\s*(\d+)", info_out)
+        assert pci_match is not None and int(pci_match.group(1)) >= 3, (
+            f"Expected >= 3 VirtIO-PCI devices (blk/rng/console) bound:\n{info_out}"
+        )
         assert "/dev/vda" in info_out, f"Missing /dev/vda node:\n{info_out}"
         assert "TTY=/dev/hvc0\n" in info_out, f"Expected shell on /dev/hvc0:\n{info_out}"
 
@@ -651,6 +656,66 @@ def test_linux_persistent_ext4_switch_root_across_warm_reboot(
         pos = console.wait_for("\nPERSIST_READ_OK\n", timeout=15.0, start_pos=chk2_start)
         pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
         assert "persistent-marker-42" in console.output[chk2_start:pos]
+
+        console.send_line("poweroff -f")
+        exit_code = console.wait_exit(timeout=15.0)
+        full_output = console.output
+
+    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert "Kernel panic" not in full_output
+    assert "Oops" not in full_output
+
+
+def test_linux_virtio_mmio_transport_smoke(
+    prism_rv_bin: Path,
+    linux_artifacts: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    """Verify `--virtio-transport mmio` still boots Linux and probes blk/rng/console over MMIO."""
+    disk_copy = tmp_path / "disk_mmio.ext4"
+    shutil.copyfile(linux_artifacts["disk"], disk_copy)
+
+    cmd = [
+        str(prism_rv_bin),
+        "--bios",
+        str(linux_artifacts["bios"]),
+        "--kernel",
+        str(linux_artifacts["kernel"]),
+        "--initrd",
+        str(linux_artifacts["initrd"]),
+        "--cmdline",
+        "console=ttyS0 earlycon=sbi",
+        "--drive",
+        str(disk_copy),
+        "--virtio-transport",
+        "mmio",
+        "--ram-mb",
+        "256",
+        "--smp",
+        "1",
+    ]
+
+    with PtyConsole(cmd) as console:
+        sbi_pos = console.wait_for("OpenSBI", timeout=15.0)
+        linux_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi_pos)
+        vda_pos = console.wait_for("vda", timeout=20.0, start_pos=linux_pos)
+        pos = console.wait_for("\n# ", timeout=15.0, start_pos=vda_pos)
+
+        probe_start = pos
+        console.send_line(
+            'echo "MMIO_DEVS=$(ls -d /sys/bus/platform/drivers/virtio-mmio/*.virtio_mmio 2>/dev/null | wc -l)"; '
+            'echo "TTY=$(tty)"; ls /dev/vda && mount -t ext4 /dev/vda /mnt && '
+            'cat /mnt/seed.txt && umount /mnt && echo MMIO_SMOKE""_OK'
+        )
+        pos = console.wait_for("\nMMIO_SMOKE_OK\n", timeout=15.0, start_pos=probe_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        out = console.output[probe_start:pos]
+        mmio_match = re.search(r"MMIO_DEVS=\s*(\d+)", out)
+        assert mmio_match is not None and int(mmio_match.group(1)) >= 3, (
+            f"Expected >= 3 VirtIO-MMIO devices bound:\n{out}"
+        )
+        assert "TTY=/dev/hvc0\n" in out, f"Expected /dev/hvc0 on MMIO console:\n{out}"
+        assert "prism-ext4-seed" in out, f"Missing ext4 seed file over MMIO:\n{out}"
 
         console.send_line("poweroff -f")
         exit_code = console.wait_exit(timeout=15.0)
