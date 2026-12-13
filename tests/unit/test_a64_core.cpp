@@ -4,14 +4,23 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 #include "core/arch/aarch64/a64_defs.hpp"
+#include "core/arch/aarch64/a64_fp_helpers.hpp"
 #include "core/arch/aarch64/a64_gic_interface.hpp"
+#include "core/arch/aarch64/a64_mmu.hpp"
+#include "core/arch/aarch64/a64_runtime_helpers.hpp"
+#include "core/arch/aarch64/a64_simd_helpers.hpp"
 #include "core/arch/aarch64/a64_sysregs.hpp"
 #include "core/arch/aarch64/a64_trap.hpp"
 #include "core/cpu/cpu_state.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/mmu/soft_tlb.hpp"
 
 namespace {
 
@@ -222,6 +231,253 @@ TEST(A64CoreTest, ExceptionDeliveryEretSpBankingSpanAndAsyncIrqEsrPreservation) 
                              /*far=*/0xAB00'0000'0000'1235ULL);
   (void)prism::DeliverA64Exception(cpu, sysregs, dabort);
   EXPECT_EQ(sysregs.FarEl1(), 0xAB00'0000'0000'1235ULL);
+}
+
+TEST(A64CoreTest, SoftFpArithmeticFmaNanPropagationFzRoundingAndConversions) {
+  auto f32 = [](float v) { return std::bit_cast<uint32_t>(v); };
+  auto f64 = [](double v) { return std::bit_cast<uint64_t>(v); };
+
+  // Basic f32/f64 arithmetic, sqrt, and single-rounding FMA precision check.
+  prism::A64FpState st{};
+  EXPECT_EQ(prism::A64F32Add(f32(1.5f), f32(2.25f), st), f32(3.75f));
+  EXPECT_EQ(prism::A64F32Sub(f32(5.0f), f32(8.5f), st), f32(-3.5f));
+  EXPECT_EQ(prism::A64F32Mul(f32(-3.0f), f32(4.5f), st), f32(-13.5f));
+  EXPECT_EQ(prism::A64F32Div(f32(7.0f), f32(2.0f), st), f32(3.5f));
+  EXPECT_EQ(prism::A64F32Sqrt(f32(9.0f), st), f32(3.0f));
+  EXPECT_EQ(prism::A64F64Add(f64(1.25), f64(2.5), st), f64(3.75));
+  EXPECT_EQ(prism::A64F64Div(f64(1.0), f64(4.0), st), f64(0.25));
+  EXPECT_EQ(prism::A64F64Sqrt(f64(2.0), st), f64(std::sqrt(2.0)));
+
+  // Single-rounding FMA: `(1 + 2^-23) * (1 - 2^-23) - 1 = -2^-46` (non-zero!).
+  const uint32_t one_plus = 0x3F80'0001U;
+  const uint32_t one_minus = 0x3F7F'FFFEU;
+  const uint32_t neg_one = f32(-1.0f);
+  const uint32_t fma_res = prism::A64F32Fma(one_plus, one_minus, neg_one, st);
+  EXPECT_EQ(fma_res,
+            f32(std::fma(std::bit_cast<float>(one_plus), std::bit_cast<float>(one_minus), -1.0f)));
+
+  // ARMv8 NaN payload propagation (`FPCR.DN == 0`) vs Default NaN (`FPCR.DN == 1`).
+  const uint32_t snan = 0x7F80'0123U;
+  const uint32_t qnan = 0x7FC0'0456U;
+  st = {};
+  EXPECT_EQ(prism::A64F32Add(qnan, snan, st), 0x7FC0'0123U);  // sNaN wins and is quieted.
+  EXPECT_NE(st.fpsr & a64::kFpsrIoc, 0U);
+
+  st = {};
+  st.fpcr = a64::kFpcrDn;
+  EXPECT_EQ(prism::A64F32Add(qnan, snan, st), 0x7FC0'0000U);  // Default NaN when DN=1.
+  EXPECT_NE(st.fpsr & a64::kFpsrIoc, 0U);
+
+  // `FPCR.FZ`: flush subnormal input to zero and raise `FPSR.IDC`.
+  st = {};
+  st.fpcr = a64::kFpcrFz;
+  const uint32_t tiny_sub = 0x0000'0001U;
+  EXPECT_EQ(prism::A64F32Add(tiny_sub, f32(0.0f), st), f32(0.0f));
+  EXPECT_NE(st.fpsr & a64::kFpsrIdc, 0U);
+
+  // `FMIN`/`FMINNM` and `FMAX`/`FMAXNM` NaN handling.
+  st = {};
+  EXPECT_EQ(prism::A64F32MinNm(qnan, f32(2.0f), st), f32(2.0f));
+  EXPECT_EQ(prism::A64F32MaxNm(f32(-5.0f), qnan, st), f32(-5.0f));
+  EXPECT_EQ(prism::A64F32Min(qnan, f32(2.0f), st), qnan);
+
+  // `FRINT*` rounding modes (tie-even vs tie-away vs floor vs ceil).
+  st = {};
+  EXPECT_EQ(prism::A64F32RoundToInt(f32(2.5f), prism::A64FpRoundMode::TIE_EVEN, false, st),
+            f32(2.0f));
+  EXPECT_EQ(prism::A64F32RoundToInt(f32(2.5f), prism::A64FpRoundMode::TIE_AWAY, false, st),
+            f32(3.0f));
+  EXPECT_EQ(prism::A64F32RoundToInt(f32(-2.2f), prism::A64FpRoundMode::NEG_INF, false, st),
+            f32(-3.0f));
+  EXPECT_EQ(prism::A64F32RoundToInt(f32(2.2f), prism::A64FpRoundMode::POS_INF, false, st),
+            f32(3.0f));
+
+  // `FCMP` NZCV encodings (LT, EQ, GT, Unordered).
+  st = {};
+  EXPECT_EQ(prism::A64F64CompareNzcv(f64(1.0), f64(2.0), false, st), a64::kPstateN);
+  EXPECT_EQ(prism::A64F64CompareNzcv(f64(2.0), f64(2.0), false, st), a64::kPstateZ | a64::kPstateC);
+  EXPECT_EQ(prism::A64F64CompareNzcv(f64(3.0), f64(2.0), false, st), a64::kPstateC);
+  EXPECT_EQ(prism::A64F64CompareNzcv(0x7FF8'0000'0000'0001ULL, f64(2.0), false, st),
+            a64::kPstateC | a64::kPstateV);
+
+  // `f16` <-> `f32`/`f64`, integer, and fixed-point conversions.
+  st = {};
+  const uint16_t h_one_half = prism::A64F32ToF16(f32(1.5f), st);
+  EXPECT_EQ(h_one_half, 0x3E00U);
+  EXPECT_EQ(prism::A64F16ToF32(h_one_half, st), f32(1.5f));
+  EXPECT_EQ(prism::A64F16ToF64(h_one_half, st), f64(1.5));
+  EXPECT_EQ(prism::A64F64ToF32(f64(3.5), st), f32(3.5f));
+  EXPECT_EQ(prism::A64F32ToF64(f32(-6.25f), st), f64(-6.25));
+
+  EXPECT_EQ(prism::A64IntToF32(static_cast<uint64_t>(-12), true, true, /*fbits=*/2U, st),
+            f32(-3.0f));
+  EXPECT_EQ(
+      prism::A64F64ToInt(f64(3.75), false, true, /*fbits=*/2U, prism::A64FpRoundMode::ZERO, st),
+      15ULL);
+  EXPECT_EQ(prism::A64F32ToInt(f32(1e30f), true, false, 0U, prism::A64FpRoundMode::ZERO, st),
+            0x7FFF'FFFFULL);
+  EXPECT_EQ(prism::A64F32ToInt(qnan, true, true, 0U, prism::A64FpRoundMode::ZERO, st), 0ULL);
+}
+
+TEST(A64CoreTest, Crc32IeeeAndCastagnoliStandardCheckValues) {
+  // Standard ASCII "123456789" check values:
+  //   IEEE 802.3 CRC32  = 0xCBF43926
+  //   Castagnoli CRC32C = 0xE3069283
+  constexpr char kMsg[] = "123456789";
+  uint32_t ieee = 0xFFFF'FFFFU;
+  uint32_t cast = 0xFFFF'FFFFU;
+  for (size_t i = 0; i < 9; ++i) {
+    ieee = prism::A64Crc32(ieee, static_cast<uint8_t>(kMsg[i]), 1U, false);
+    cast = prism::A64Crc32(cast, static_cast<uint8_t>(kMsg[i]), 1U, true);
+  }
+  EXPECT_EQ(~ieee, 0xCBF4'3926U);
+  EXPECT_EQ(~cast, 0xE306'9283U);
+
+  // Multi-byte (`8B + 1B`) must match byte-by-byte identically.
+  uint64_t first8 = 0ULL;
+  std::memcpy(&first8, kMsg, 8U);
+  uint32_t ieee_fast = prism::A64Crc32(0xFFFF'FFFFU, first8, 8U, false);
+  ieee_fast = prism::A64Crc32(ieee_fast, static_cast<uint8_t>(kMsg[8]), 1U, false);
+  EXPECT_EQ(~ieee_fast, 0xCBF4'3926U);
+}
+
+TEST(A64CoreTest, AsimdNeonVectorOpsAndStructureLdSt) {
+  constexpr prism::Addr kBase = 0x4000'0000ULL;
+  prism::AddressSpace bus(kBase, 0x10000U);
+
+  prism::SoftTlb tlb;
+  prism::A64SysRegBank sysregs(0U);
+  prism::A64Mmu mmu(bus, tlb);
+  prism::A64RuntimeEnv env{};
+  env.sysregs = &sysregs;
+  env.mmu = &mmu;
+  env.tlb = &tlb;
+  env.bus = &bus;
+
+  CpuState cpu{};
+  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  cpu.machine_ptr = &env;
+
+  // 1. `DUP V0.4S, W1` (`01001110 00000100 000011 00001 00000` = 0x4E040C20).
+  cpu.gpr[1] = 0x0000'000AU;
+  prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::COPY), 0x4E04'0C20U,
+                           0x1000U, 1U);
+  EXPECT_EQ(cpu.fpr[0], 0x0000'000A'0000'000AULL);
+  EXPECT_EQ(cpu.vreg_hi[0], 0x0000'000A'0000'000AULL);
+
+  // 2. `ADD V2.4S, V0.4S, V1.4S` (`01001110 101 00001 100001 00000 00010` = 0x4EA18402).
+  cpu.fpr[1] = 0x0000'0002'0000'0001ULL;
+  cpu.vreg_hi[1] = 0x0000'0004'0000'0003ULL;
+  prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::THREE_SAME),
+                           0x4EA1'8402U, 0x1004U, 1U);
+  EXPECT_EQ(cpu.fpr[2], 0x0000'000C'0000'000BULL);
+  EXPECT_EQ(cpu.vreg_hi[2], 0x0000'000E'0000'000DULL);
+
+  // 3. `ADDV S3, V2.4S` (`01001110 10110001 101110 00010 00011` = 0x4EB1B843): 11+12+13+14 = 50.
+  prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::ACROSS_LANES),
+                           0x4EB1'B843U, 0x1008U, 1U);
+  EXPECT_EQ(cpu.fpr[3], 50ULL);
+  EXPECT_EQ(cpu.vreg_hi[3], 0ULL);
+
+  // 4. `FADD V4.4S, V5.4S, V6.4S` (`01001110 001 00110 110101 00101 00100` = 0x4E26D4A4).
+  auto pack2f = [](float a, float b) {
+    return static_cast<uint64_t>(std::bit_cast<uint32_t>(a)) |
+           (static_cast<uint64_t>(std::bit_cast<uint32_t>(b)) << 32);
+  };
+  cpu.fpr[5] = pack2f(1.5f, 2.5f);
+  cpu.vreg_hi[5] = pack2f(3.5f, 4.5f);
+  cpu.fpr[6] = pack2f(0.5f, -0.5f);
+  cpu.vreg_hi[6] = pack2f(1.5f, 5.5f);
+  prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::THREE_SAME),
+                           0x4E26'D4A4U, 0x100CU, 1U);
+  EXPECT_EQ(cpu.fpr[4], pack2f(2.0f, 2.0f));
+  EXPECT_EQ(cpu.vreg_hi[4], pack2f(5.0f, 10.0f));
+
+  // 5. `ST1 {V2.4S}, [X10], #16` (`01 001100 100 11111 0111 10 01010 00010` = 0x4C9F7942)
+  //    followed by `LD1 {V7.4S}, [X11]` (`01 001100 010 00000 0111 10 01011 00111` = 0x4C407967).
+  cpu.gpr[10] = kBase + 0x100U;
+  cpu.gpr[11] = kBase + 0x100U;
+  prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::LDST_MULTI),
+                           0x4C9F'7942U, 0x1010U, 1U);
+  EXPECT_EQ(cpu.gpr[10], kBase + 0x110U);
+  prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::LDST_MULTI),
+                           0x4C40'7967U, 0x1014U, 1U);
+  EXPECT_EQ(cpu.fpr[7], cpu.fpr[2]);
+  EXPECT_EQ(cpu.vreg_hi[7], cpu.vreg_hi[2]);
+
+  // 6. `LD1R {V8.4S}, [X11]` (`01 001101 010 00000 1100 10 01011 01000` = 0x4D40C968):
+  //    Replicates lane 0 (`11`) across all four 32-bit lanes!
+  prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::LDST_SINGLE),
+                           0x4D40'C968U, 0x1018U, 1U);
+  EXPECT_EQ(cpu.fpr[8], 0x0000'000B'0000'000BULL);
+  EXPECT_EQ(cpu.vreg_hi[8], 0x0000'000B'0000'000BULL);
+}
+
+TEST(A64CoreTest, RuntimeHelpersMrsMsrSysDcZvaPsciAndLse) {
+  constexpr prism::Addr kBase = 0x4000'0000ULL;
+  prism::AddressSpace bus(kBase, 0x10000U);
+  uint8_t* ram = bus.DramHostPtr(kBase, 0x10000U);
+  ASSERT_NE(ram, nullptr);
+  std::memset(ram, 0xAAU, 0x10000U);
+
+  prism::SoftTlb tlb;
+  prism::A64SysRegBank sysregs(0U);
+  prism::A64Mmu mmu(bus, tlb);
+  prism::A64RuntimeEnv env{};
+  env.sysregs = &sysregs;
+  env.mmu = &mmu;
+  env.tlb = &tlb;
+  env.bus = &bus;
+
+  bool psci_called = false;
+  env.psci_handler = [&](CpuState& c, uint32_t imm16, bool is_smc) {
+    psci_called = (imm16 == 0U && !is_smc && c.gpr[0] == 0x8400'0000ULL);
+    c.gpr[0] = 0x0001'0001ULL;  // PSCI 1.1 version reply.
+    return true;
+  };
+
+  CpuState cpu{};
+  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  cpu.machine_ptr = &env;
+
+  // `MSR VBAR_EL1, X0` + `MRS X1, VBAR_EL1`.
+  prism::HelperA64Msr(&cpu, sys::kVbarEl1, 0xFFFF'0000'0001'0000ULL, 1U, 0x1000U);
+  prism::HelperA64Mrs(&cpu, sys::kVbarEl1, /*rd=*/1U | (1ULL << 16), 0x1004U, 0U);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(cpu.gpr[1], 0xFFFF'0000'0001'0000ULL);
+
+  // `DC ZVA` zeroes 64 bytes aligned down from `kBase + 0x85`.
+  prism::HelperA64DcZva(&cpu, kBase + 0x85ULL, 1U, 0x1008U, 0U);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(ram[0x7FU], 0xAAU);
+  for (size_t i = 0x80U; i < 0xC0U; ++i) {
+    EXPECT_EQ(ram[i], 0U);
+  }
+  EXPECT_EQ(ram[0xC0U], 0xAAU);
+
+  // `AT S1E1R` (`op1=0, CRn=7, CRm=8, op2=0`) with MMU off returns flat PA + `F=0`.
+  const uint16_t at_s1e1r = prism::EncodeA64SysRegKey(1, 0, 7, 8, 0);
+  prism::HelperA64Sys(&cpu, at_s1e1r, kBase + 0x200ULL, 1U, 0x100CU);
+  EXPECT_EQ(sysregs.ParEl1() & 1ULL, 0ULL);
+  EXPECT_EQ(sysregs.ParEl1() & 0x0000'FFFF'FFFF'F000ULL, kBase);
+
+  // `HVC #0` routed through `psci_handler` without trapping.
+  cpu.gpr[0] = 0x8400'0000ULL;
+  prism::HelperA64SvcHvcSmc(&cpu, (1ULL << 16) | 0ULL, 1U, 0x1010U, 0U);
+  EXPECT_TRUE(psci_called);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(cpu.gpr[0], 0x0001'0001ULL);
+
+  // `LDADD X2, X3, [X4]` (`11 111000 00 1 00010 0 000 00 00100 00011` = 0xF8220083).
+  uint64_t init = 100ULL;
+  std::memcpy(ram + 0x200U, &init, sizeof(init));
+  cpu.gpr[2] = 23ULL;
+  cpu.gpr[4] = kBase + 0x200U;
+  prism::HelperA64LseAtomic(&cpu, cpu.gpr[4], 0xF822'0083U, 0x1014U, 1U);
+  EXPECT_EQ(cpu.gpr[3], 100ULL);
+  uint64_t updated = 0ULL;
+  std::memcpy(&updated, ram + 0x200U, sizeof(updated));
+  EXPECT_EQ(updated, 123ULL);
 }
 
 }  // namespace

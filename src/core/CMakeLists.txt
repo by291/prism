@@ -26,9 +26,13 @@ add_library(prism_core STATIC
   arch/riscv/trap.cpp
   arch/riscv/trigger_unit.cpp
 
-  # AArch64 architectural CPU state, system registers, traps, and VMSAv8-64 MMU.
+  # AArch64 architectural CPU state, system registers, traps, VMSAv8-64 MMU,
+  # deterministic ARMv8 soft-FP/ASIMD/CRC32, and C-ABI runtime helpers.
+  arch/aarch64/a64_fp_helpers.cpp
   arch/aarch64/a64_mmu.cpp
   arch/aarch64/a64_page_table_walker.cpp
+  arch/aarch64/a64_runtime_helpers.cpp
+  arch/aarch64/a64_simd_helpers.cpp
   arch/aarch64/a64_sysregs.cpp
   arch/aarch64/a64_trap.cpp
 )
