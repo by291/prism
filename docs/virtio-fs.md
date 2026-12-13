@@ -111,9 +111,9 @@ Directory enumeration (`fdopendir` / `readdir` / `fstatat`) never holds `inode_m
 
 ---
 
-## 6. Persistent Debian Trixie Rootfs Workflow
+## 6. Persistent Alpine Rootfs Workflow
 
-`scripts/linux.py fetch` and `scripts/linux.py run` support both fast ephemeral initramfs boot (default) and persistent zero-systemd Debian Trixie ext4 rootfs boot:
+`scripts/linux.py fetch` and `scripts/linux.py run` support both fast ephemeral initramfs boot (default) and persistent ext4 rootfs boot:
 
-- `scripts/linux.py fetch --rootfs` resolves the minimal Debian Trixie (`riscv64`) package closure (`Essential: yes` + `Priority: required` + `apt`, `busybox-static`, `ca-certificates`, `debian-archive-keyring`, `e2fsprogs`, `iproute2`, zero `systemd`), downloads the `.deb`s in parallel into `tmp/linux/debs/`, and natively bootstraps `tmp/linux/rootfs.ext4` (512 MiB) inside `prism-rv` over read-only `VirtIO-fs` shares (`dpkg --unpack` + `dpkg --configure -a` on real case-sensitive Linux ext4, requiring no host `root` and avoiding macOS APFS case-insensitivity collisions).
-- `scripts/linux.py run --rootfs` passes `root=/dev/vda` on the kernel command line; `/init` mounts `/dev/vda` and performs `switch_root` into persistent Debian Trixie (BusyBox PID 1 + GNU `bash` + native `apt`/`dpkg`) while keeping `--share` available for live host directory mounts (`mount -t virtiofs <tag> /mnt/host`).
+- `scripts/linux.py fetch --rootfs` builds `tmp/linux/rootfs.ext4` (256 MiB) from official `alpine-minirootfs` + indexed `modprobe`/`modalias` kernel modules (`fuse.ko`, `virtiofs.ko`, `virtio_net.ko`, etc.). When host `mke2fs` is unavailable (e.g. stock macOS), it self-bootstraps `rootfs.ext4` inside `prism-rv` itself via `VirtIO-fs` + guest BusyBox `mkfs.ext4`.
+- `scripts/linux.py run --rootfs` passes `root=/dev/vda` on the kernel command line; `/init` mounts `/dev/vda` and performs `switch_root` into persistent Alpine while keeping `--share` available for live host directory mounts (`mount -t virtiofs <tag> /mnt/host`).
