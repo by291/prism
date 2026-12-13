@@ -46,6 +46,7 @@ Matching upstream `qemu-system-riscv64 -M virt`, `--virtio-transport` defaults t
 | Filesystem | `26` | `0x105A` (`0x018000`) | Slots `4..7` / IRQs `5..8` | `VirtioFsBackend` (`--share <dir>[:<tag>][:ro\|:rw]`, up to **16** PCI / **4** MMIO) |
 | GPU (2D) | `16` | `0x1050` (`0x038000`) | Next free slot | `VirtioGpuBackend` (mounted when `--vnc` is specified) |
 | Input (Keyboard & Tablet) | `18` | `0x1052` (`0x098000`) | Next 2 free slots | 2× `VirtioInputBackend` (`KEYBOARD` + `TABLET`, mounted when `--vnc` is specified) |
+| Sound (Audio Playback) | `25` | `0x1059` (`0x040100`) | Next free slot | `VirtioSndBackend` (mounted when `--audio != none`) |
 
 `VirtBoard::ResetDevices()` resets `pci_host_` and any MMIO VirtIO slots first (`pci_host_` / `virtio_mmio_slots_` → `rtc_` → `uart_` → `sifive_test_`) so every peripheral deasserts its PLIC lines before `plic_.Reset()` and `clint_.Reset()`.
 
@@ -124,7 +125,7 @@ Non-template asynchronous queue dispatcher (`kMaxQueues = 4`) shared by `VirtioB
 
 ---
 
-## 5. VirtIO Block, RNG, Console, Networking, GPU, Input & Display Backends
+## 5. VirtIO Block, RNG, Console, Networking, GPU, Input, Display & Audio Backends
 
 ### `VirtioBlkBackend` (`src/devices/virtio_blk.{hpp,cpp}`)
 
@@ -168,3 +169,17 @@ Non-template asynchronous queue dispatcher (`kMaxQueues = 4`) shared by `VirtioB
   - Supports both `SecurityType::None (1)` (default) and standard RFC 6143 §7.2.2 `VncAuth (2)` DES challenge-response authentication (`password=<pwd>`, compatible with macOS built-in Screen Sharing.app), **RFC 6143 §7.7.4 Hextile (`encoding = 5`)** tile compression alongside `Raw (0)` native 32-bpp little-endian BGRX zero-conversion updates, generic `SetPixelFormat` translation (8/16/32-bpp LE/BE), `DesktopSize (-223)` dynamic resize, dirty-rectangle coalescing under `fb_mu_`, bounded 32 MiB TX queue, X11 keysym → Linux `KEY_*` translation, absolute tablet coordinate scaling + wheel events, and warm-reboot `Reset()` preserving the bound listening socket.
   - **Standalone Graphical Desktop RootFS (`scripts/linux.py fetch/run --desktop`):** Builds a dedicated `tmp/linux/desktop.ext4` (512 MiB Alpine `riscv64` Xorg DRM KMS `modesetting` + `xf86-input-evdev` + `jwm` + `xterm` + `pcmanfm` + `xclock`/`xeyes`/`xcalc`, isolated from minimal CLI `rootfs.ext4`) provisioned natively inside `prism-rv`.
   - **Lock ordering:** `VirtioTransport::mu_ → VncServer::fb_mu_ → IoEventLoop::task_mu_`; input callbacks copy under leaf lock `cb_mu_` and execute strictly on the `IoEventLoop` thread outside `fb_mu_`/`cb_mu_`, while a dedicated loop-thread `loop_on_thread_` pointer keeps `RemoveFd` / `::close` strictly race-free across `DetachFromEventLoop()`.
+
+### `VirtioSndBackend` & Zero-Dependency `HostAudioBackend` (`src/devices/virtio_snd.{hpp,cpp}`, `src/audio/`)
+
+- **`AudioSink` contract (`src/devices/audio_backend.hpp`):** Decouples Layer 2 `VirtioSndBackend` from Layer 3 host audio implementations with non-blocking async lifecycle (`Prepare`, `Start`, `Stop`, `Release`), PCM playback submission (`SubmitPcm`), completion callbacks on `IoEventLoop`, and synchronous warm-reboot/reset cleanup (`Reset`).
+- **`VirtioSndBackend` (VirtIO 1.2 §5.14, DeviceID `25`, PCI `0x1AF4:0x1059`, class `0x040100`):**
+  - Exposes 16-byte read-only config space (`jacks = 0`, `streams = 1`, `chmaps = 1`, `controls = 0`) and 4 virtqueues: `controlq` (`0`, `max_size = 64`), `eventq` (`1`, `max_size = 16`, leaves guest buffers parked), `txq` (`2`, `max_size = 128`), and `rxq` (`3`, `max_size = 16`, returns `VIRTIO_SND_S_NOT_SUPP` at the final 8 writable bytes).
+  - Advertises 1 stereo playback stream (`stream_id = 0`, `OUTPUT`, `1..2` channels, `S16_LE` / `S32_LE` / `FLOAT_LE`, `8000..48000 Hz`, channel map `FL`/`FR`) with full ALSA `virtio_snd` control queries (`PCM_INFO`, `CHMAP_INFO`, `JACK_INFO`, `PCM_SET_PARAMS`) and async state machine (`IDLE → SET_PARAMS → PREPARED ↔ RUNNING → IDLE`).
+  - Enforces strict host OOM guards (`4 MiB` max buffer, `1 MiB` max period, `128` max in-flight TX buffers, `16 MiB` max total in-flight PCM) and non-destructive `DrainAsync()` (only invoking `AudioSink::Reset()` when `OnReset()` armed `needs_sink_reset_`).
+- **`HostAudioBackend` (`src/audio/audio_config.{hpp,cpp}`, `src/audio/host_audio_backend.{hpp,cpp}`):**
+  - Zero new `vcpkg` dependencies: links macOS system `AudioToolbox.framework` (`AudioQueue`) behind a pImpl boundary on Apple hosts (`AudioToolbox/*` forbidden in `.hpp` files) and provides cross-platform `IoEventLoop`-paced `null` and `wav:<path>` capture sinks everywhere (`--audio none|auto|coreaudio|null|wav:<path>`).
+  - **macOS `AudioQueue` (`auto` / `coreaudio`):** Uses 8 hardware buffers with automatic reallocation on larger periods, non-blocking `Post()` from CoreAudio's real-time callback onto `IoEventLoop`, and seamless fallback to paced `null` in `auto` mode if no audio output device exists on a headless host.
+  - **Paced `null` & `wav:<path>`:** Accumulates monotonic nanosecond period deadlines on `IoEventLoop` without drift; `wav:<path>` writes standard 44-byte RIFF/WAVE headers (PCM for `S16_LE`/`S32_LE`, IEEE float for `FLOAT_LE`) and rewrites headers cleanly on format changes.
+  - **Concurrency & WFI continuity:** All `AudioQueue` lifecycle calls, `IoEventLoop` timers, and WAV writes execute single-threaded on `IoEventLoop`; `Stop`/`Release` guarantee every uncompleted `txq` token drains before the control response completes (VirtIO 1.2 §5.14.6.6.5); `HasActiveStream()` keeps headless WFI harts awake while audio playback is active.
+  - **Desktop integration:** `scripts/linux.py run --desktop` enables `--audio auto` by default and `desktop.ext4` bundles `alsa-utils` (`speaker-test`, `aplay`), while initramfs bundles `soundcore`, `snd`, `snd-timer`, `snd-pcm`, and `virtio_snd`.

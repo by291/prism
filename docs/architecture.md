@@ -12,6 +12,7 @@ This document describes the module layering, machine lifecycle, host I/O integra
 flowchart TD
     L5["Layer 5: CLI (src/main.cpp)"]
     L4["Layer 4: machine (Machine, VirtBoard, HartContext, ExecutionEngine, SmpCoordinator, HostConsole, GdbSessionController)"]
+    L3A["Layer 3: audio (HostAudioBackend, audio_config)"]
     L3D["Layer 3: display (VncServer, vnc_config, vnc_keymap)"]
     L3N["Layer 3: net (UserNetBackend, net_config)"]
     L2D["Layer 2: devices"]
@@ -28,9 +29,11 @@ flowchart TD
     L0["Layer 0: core (CpuState, CsrBank, PmpUnit, TriggerUnit, IsaConfig, MmioDevice, virt_map, Status)"]
 
     L5 --> L4
+    L5 --> L3A
     L5 --> L3D
     L5 --> L3N
     L5 --> L1FS
+    L4 --> L3A
     L4 --> L3D
     L4 --> L3N
     L4 --> L2D
@@ -43,6 +46,8 @@ flowchart TD
     L4 --> L1IR
     L4 --> L1MMU
     L4 --> L1PCI
+    L3A --> L2D
+    L3A --> L1IO
     L3D --> L2D
     L3D --> L1IO
     L3N --> L2D
@@ -72,12 +77,12 @@ CI runs `python3 scripts/check_include_dag.py --verbose` on every commit. The sc
    - **Layer 0:** `core -> {}` (pure architectural state and cross-layer contracts: `cpu_state.hpp`, `csr.{hpp,cpp}`, `pmp_unit`, `trigger_unit`, `isa_config`, `mmio_device.hpp`, `virt_map.hpp`, `runtime_helpers.hpp`, `types.hpp`, `host_entropy`).
    - **Layer 1:** `debug -> {core}`, `fs -> {core}`, `io -> {core}`, `ir -> {core}`, `mmu -> {core}`, `pci -> {core}`.
    - **Layer 2:** `devices -> {core, fs, mmu, pci}`, `frontend -> {core, ir, mmu}`, `jit -> {core, ir, mmu}`, `loader -> {core, mmu}`, `runtime -> {core, mmu}`.
-   - **Layer 3:** `display -> {core, devices, io}`, `net -> {core, devices, io}`.
-   - **Layer 4:** `machine -> {core, debug, devices, display, frontend, fs, io, ir, jit, loader, mmu, net, pci}` (`machine` consumes `core/runtime_helpers.hpp` and links `PRIVATE prism_runtime` without including `src/runtime/`).
-   - **Layer 5:** `. (src/main.cpp) -> {core, display, fs, machine, net}`.
+   - **Layer 3:** `audio -> {core, devices, io}`, `display -> {core, devices, io}`, `net -> {core, devices, io}`.
+   - **Layer 4:** `machine -> {audio, core, debug, devices, display, frontend, fs, io, ir, jit, loader, mmu, net, pci}` (`machine` consumes `core/runtime_helpers.hpp` and links `PRIVATE prism_runtime` without including `src/runtime/`).
+   - **Layer 5:** `. (src/main.cpp) -> {audio, core, display, fs, machine, net}`.
 2. **Kahn's Topological Sort Acyclicity Gate:** Verifies both the declared policy and the live include graph are strictly acyclic.
 3. **Third-Party Header Hygiene:**
-   - **Forbidden in all `src/**/*.hpp` headers:** `uv.h`, `libslirp.h`, `slirp/libslirp.h`, `glib.h`, `libfdt.h`, and any `spdlog/*` header. C/logging libraries stay strictly inside `.cpp` translation units behind pImpl or forward declarations (`namespace spdlog { class logger; }`).
+   - **Forbidden in all `src/**/*.hpp` headers:** `uv.h`, `libslirp.h`, `slirp/libslirp.h`, `glib.h`, `libfdt.h`, and any `spdlog/*` or `AudioToolbox/*` header. C/OS/logging libraries stay strictly inside `.cpp` translation units behind pImpl or forward declarations (`namespace spdlog { class logger; }`).
    - **`asmjit` containment:** Forbidden outside `src/jit/`; inside `src/jit/`, permitted only in `.cpp` files and four internal emitter/trampoline headers (`jit/jit_abi_offsets.hpp`, `jit/trampoline_common.hpp`, `jit/arm64/arm64_emitter.hpp`, `jit/x86_64/x86_64_emitter.hpp`).
 
 ### CMake Visibility Discipline
@@ -101,7 +106,7 @@ CI runs `python3 scripts/check_include_dag.py --verbose` on every commit. The sc
 - **`SmpCoordinator`** (`smp_coordinator.{hpp,cpp}`): Cross-hart SMC broadcast, unified WFI idle wakeup, safepoint barriers, and shutdown/reboot coordination.
 - **`HostConsole`** (`host_console.{hpp,cpp}`): Interactive POSIX raw TTY session, `Ctrl-A` escape state machine, and `libuv` signal/stdin integration.
 - **`GdbSessionController`** (`gdb_session_controller.{hpp,cpp}`) + **`MachineGdbAdapter`** (`gdb_adapter.{hpp,cpp}`): Multi-hart all-stop GDB RSP session and watchpoint lifecycle.
-- **`IoEventLoop`** (`src/io/io_event_loop.{hpp,cpp}`), optional **`VncServer`** (`src/display/vnc_server.{hpp,cpp}`), optional **`UserNetBackend`** (`src/net/user_net_backend.{hpp,cpp}`), and **`SharedTbStore`** (`src/jit/shared_tb_store.{hpp,cpp}`).
+- **`IoEventLoop`** (`src/io/io_event_loop.{hpp,cpp}`), optional **`HostAudioBackend`** (`src/audio/host_audio_backend.{hpp,cpp}`), optional **`VncServer`** (`src/display/vnc_server.{hpp,cpp}`), optional **`UserNetBackend`** (`src/net/user_net_backend.{hpp,cpp}`), and **`SharedTbStore`** (`src/jit/shared_tb_store.{hpp,cpp}`).
 
 ### Grouped `MachineConfig`
 
@@ -110,7 +115,7 @@ CI runs `python3 scripts/check_include_dag.py --verbose` on every commit. The sc
 | Sub-Struct | Key Fields & Defaults |
 |---|---|
 | `boot` (`BootConfig`) | `bios_path`, `kernel_path`, `initrd_path`, `cmdline` (default `"console=ttyS0 earlycon=sbi"` in firmware mode), `dtb_dump_path`, `disk_path` |
-| `platform` (`PlatformConfig`) | `isa_str` (`rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt`), `ram_mb = 128`, `num_harts = 1` (`1..8`), `exec_mode = JIT`, `virtio_transport = PCI` (`--virtio-transport pci\|mmio`), `console_mode = AUTO`, `net_mode = NONE`, `hostfwd_rules`, `shares` (max 16 PCI / 4 MMIO), `vnc_listen`, `display_width = 1024`, `display_height = 768`, `enable_virtio_rng = true`, `no_reboot = false` |
+| `platform` (`PlatformConfig`) | `isa_str` (`rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt`), `ram_mb = 128`, `num_harts = 1` (`1..8`), `exec_mode = JIT`, `virtio_transport = PCI` (`--virtio-transport pci\|mmio`), `console_mode = AUTO`, `net_mode = NONE`, `hostfwd_rules`, `shares` (max 16 PCI / 4 MMIO), `vnc_listen`, `display_width = 1024`, `display_height = 768`, `audio_spec = "none"`, `enable_virtio_rng = true`, `no_reboot = false` |
 | `debug` (`DebugConfig`) | `gdb_listen`, `gdb_wait = true`, `dump_ir`, `dump_asm`, `print_stats`, `enable_inline_stats`, `trace_channels` (strictly validated comma-separated `tb,trap,irq,all`) |
 | `runtime` (`RuntimeConfig`) | `enable_htif`, `max_insns = 0`, `enable_stdin = true`, `insns_per_tick = 1`, `shared_code_cache_bytes = 0` (`0` → `64 MiB`), `uart_tx_callback` |
 

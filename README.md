@@ -9,8 +9,8 @@
   - `jit` (default): Flat SSA IR -> optimizer -> linear-scan register allocator -> native **ARM64** / **SysV `x86_64`** JIT (`AsmJit`) with 4-bank inline `SoftTLB`, direct/indirect block chaining, page-granular SMC invalidation, and shared SMP `CodeCache` (`--smp 1..8`).
   - `ir-interp`: Direct flat-IR interpreter used for differential verification (`prism_diff_tests`) and debugging.
 - **QEMU `virt` Peripherals & Host I/O:**
-  - `CLINT`, `PLIC`, `NS16550A` UART, `Goldfish RTC`, `SiFive Test` finisher (poweroff & true warm reboot / `--no-reboot`).
-  - 8-slot VirtIO-MMIO v2 bus: `VirtIO-blk` (async worker pool), `VirtIO-rng`, `VirtIO-console` (`hvc0` + `SIGWINCH` live resize), `VirtIO-net` (rootless `libslirp` NAT/DHCP/DNS + `--hostfwd`), and up to 4 `VirtIO-fs` mounts (`--share`, embedded sandboxed FUSE v7.31 server).
+  - `CLINT`, `PLIC`, `NS16550A` UART, `Goldfish RTC`, `SiFive Test` finisher (poweroff & true warm reboot / `--no-reboot`), and PCIe ECAM Host Bridge (`--virtio-transport pci|mmio`, default `pci`).
+  - VirtIO 1.2 Modern devices over PCI or MMIO: `VirtIO-blk` (async worker pool), `VirtIO-rng`, `VirtIO-console` (`hvc0` + `SIGWINCH` live resize), `VirtIO-net` (rootless `libslirp` NAT/DHCP/DNS + `--hostfwd`), `VirtIO-fs` (`--share`, embedded sandboxed FUSE v7.31 server, up to 16 PCI / 4 MMIO mounts), `VirtIO-GPU` 2D + `VirtIO-Input` (zero-dependency RFB 3.8 VNC server with `VncAuth` + Hextile, `--vnc`/`--display`), and `VirtIO-snd` (macOS CoreAudio `AudioQueue`, paced `null`, and `wav:<path>` capture, `--audio`).
   - `libuv`-backed host `IoEventLoop` and `libfdt`-generated Devicetree (DTB).
   - All-stop multi-hart GDB RSP stub (`--gdb <port>`, `--gdb-nowait`) with software breakpoints and hardware watchpoints (`Z2`/`Z3`/`Z4`).
 
@@ -21,9 +21,9 @@ Source code under `src/` follows a strict 6-layer acyclic dependency graph enfor
 | Layer | Modules | Responsibility |
 |---|---|---|
 | **0** | `core` | `CpuState`, `CsrBank` (static CSR table), `PmpUnit`, `TriggerUnit`, `IsaConfig`, `Status`/`Result<T>`, `MmioDevice`, `virt_map` |
-| **1** | `debug`, `fs`, `io`, `ir`, `mmu` | GDB RSP stub & target XML, sandboxed FUSE v7.31 server, `libuv` event loop, flat SSA IR + optimizer/interpreter, `AddressSpace` + `SoftTLB` + `PageTableWalker` |
-| **2** | `devices`, `frontend`, `jit`, `loader`, `runtime` | VirtIO-MMIO v2 transport/backends & platform MMIO devices, table-driven RV64/RVC decoder (`rv64_isa.def` + `scripts/gen_decoder.py`) & IR translators, ARM64/`x86_64` JIT backends & TB caches, ELF64 & `libfdt` boot loaders, JIT C++ runtime/FP helpers |
-| **3** | `net` | Rootless `libslirp` user-mode networking (`UserNetBackend`, `--net`/`--hostfwd`) |
+| **1** | `debug`, `fs`, `io`, `ir`, `mmu`, `pci` | GDB RSP stub & target XML, sandboxed FUSE v7.31 server, `libuv` event loop, flat SSA IR + optimizer/interpreter, `AddressSpace` + `SoftTLB` + `PageTableWalker`, PCIe ECAM host bridge & Type 0 config/BAR router |
+| **2** | `devices`, `frontend`, `jit`, `loader`, `runtime` | Unified VirtIO 1.2 transport (PCI & MMIO) + backends & platform MMIO devices, table-driven RV64/RVC decoder (`rv64_isa.def` + `scripts/gen_decoder.py`) & IR translators, ARM64/`x86_64` JIT backends & TB caches, ELF64 & `libfdt` boot loaders, JIT C++ runtime/FP helpers |
+| **3** | `audio`, `display`, `net` | Host audio (`HostAudioBackend`: macOS CoreAudio, paced `null`, `wav:<path>`), zero-dependency RFB 3.8 `VncServer` (`--vnc`/`--display`), rootless `libslirp` user-mode networking (`UserNetBackend`, `--net`/`--hostfwd`) |
 | **4** | `machine` | `Machine`, `VirtBoard`, `HartContext`, `ExecutionEngine`, `SmpCoordinator`, `HostConsole`, `GdbSessionController` |
 | **5** | `main.cpp` | CLI11 entrypoint |
 
@@ -40,7 +40,7 @@ Source code under `src/` follows a strict 6-layer acyclic dependency graph enfor
 cmake --preset default
 cmake --build --preset default --parallel
 
-# Run all 7 layered CTest binaries (365 unit & IR-vs-JIT differential tests)
+# Run all 7 layered CTest binaries (387 unit & IR-vs-JIT differential tests)
 ctest --preset default --output-on-failure -j 8
 ```
 
@@ -74,10 +74,11 @@ find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 c
 ./scripts/linux.py fetch --rootfs
 ./scripts/linux.py run --rootfs --smp 3
 
-# Optional: build and boot a standalone graphical Alpine X11/JWM desktop rootfs over VNC
+# Optional: build and boot a standalone graphical Alpine X11/JWM desktop rootfs over VNC (enables --audio auto)
 ./scripts/linux.py fetch --desktop
 ./scripts/linux.py run --desktop --vnc 5900,password=prism --display 1024x768
 # Connect on macOS Screen Sharing: open vnc://:prism@127.0.0.1:5900
+# Test audio inside the desktop terminal: speaker-test -t sine -f 440 -l 1
 ```
 
 Inside interactive TTY mode: `Ctrl-A x` exits immediately, `Ctrl-A a` sends literal `0x01`, `Ctrl-A h` prints help, and `poweroff -f` / `reboot -f` trigger clean shutdown / warm reboot via OpenSBI SRST.
