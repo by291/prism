@@ -174,8 +174,11 @@ add_library(prism_devices STATIC
   src/devices/plic.cpp
   src/devices/sifive_ccache.cpp
   src/devices/sifive_gpio.cpp
+  src/devices/sifive_lim_sram.cpp
   src/devices/sifive_otp.cpp
+  src/devices/sifive_pdma.cpp
   src/devices/sifive_prci.cpp
+  src/devices/sifive_pwm.cpp
   src/devices/sifive_test.cpp
   src/devices/sifive_uart.cpp
   src/devices/uart16550.cpp
