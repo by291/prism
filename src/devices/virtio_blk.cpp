@@ -46,7 +46,7 @@ void VirtioBlkBackend::CloseFileLocked() noexcept {
   }
 }
 
-void VirtioBlkBackend::AttachAsyncIo(AsyncIoPool* pool, VirtioMmioDevice* transport) {
+void VirtioBlkBackend::AttachAsyncIo(AsyncIoPool* pool, VirtioTransport* transport) {
   dispatcher_.Attach(
       pool, transport,
       [this](uint32_t /*queue_idx*/, VirtioTransportAccess& access) { OnQueueNotifyAsync(access); },
@@ -264,7 +264,7 @@ uint32_t VirtioBlkBackend::ProcessChainSync(const VirtqChain& chain,
 
   // Final descriptor must be device-writable and carry the 1-byte status result.
   const VirtqDesc& status_desc = chain.descs.back();
-  if ((status_desc.flags & VirtioMmioDevice::kDescFlagWrite) == 0U || status_desc.len < 1U) {
+  if ((status_desc.flags & VirtqDesc::kFlagWrite) == 0U || status_desc.len < 1U) {
     return 0U;
   }
 
@@ -274,7 +274,7 @@ uint32_t VirtioBlkBackend::ProcessChainSync(const VirtqChain& chain,
   // Descriptor 0 must be device-readable and carry the 16-byte `virtio_blk_req`.
   const VirtqDesc& hdr_desc = chain.descs.front();
   BlkReqHeader req{};
-  if ((hdr_desc.flags & VirtioMmioDevice::kDescFlagWrite) == 0U && hdr_desc.len >= 16U &&
+  if ((hdr_desc.flags & VirtqDesc::kFlagWrite) == 0U && hdr_desc.len >= 16U &&
       transport.DmaRead(hdr_desc.addr, &req, sizeof(req))) {
     req_status = ExecuteBlkIoSync(req, chain, transport, bytes_written);
   }
@@ -328,13 +328,13 @@ void VirtioBlkBackend::OnQueueNotifyAsync(VirtioTransportAccess& transport) {
         }
 
         const VirtqDesc& status_desc = chain.descs.back();
-        if ((status_desc.flags & VirtioMmioDevice::kDescFlagWrite) == 0U || status_desc.len < 1U) {
+        if ((status_desc.flags & VirtqDesc::kFlagWrite) == 0U || status_desc.len < 1U) {
           return complete_error_inline(/*has_status_desc=*/false, 0ULL, kStatusIoErr);
         }
 
         const VirtqDesc& hdr_desc = chain.descs.front();
         BlkReqHeader req{};
-        if ((hdr_desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U || hdr_desc.len < 16U ||
+        if ((hdr_desc.flags & VirtqDesc::kFlagWrite) != 0U || hdr_desc.len < 16U ||
             !access.DmaRead(hdr_desc.addr, &req, sizeof(req))) {
           return complete_error_inline(/*has_status_desc=*/true, status_desc.addr, kStatusIoErr);
         }
@@ -397,7 +397,7 @@ void VirtioBlkBackend::OnQueueNotifyAsync(VirtioTransportAccess& transport) {
         }
 
         if (job.type == kReqOut || job.type == kReqFlush) {
-          // Strict lock order: `VirtioMmioDevice::mu_` -> `flush_mu_` (never
+          // Strict lock order: `VirtioTransport::mu_` -> `flush_mu_` (never
           // nested with `VirtioAsyncDispatcher::mu_`).
           std::lock_guard<std::mutex> lock(flush_mu_);
           if (job.type == kReqOut) {
@@ -456,7 +456,7 @@ void VirtioBlkBackend::ExecuteAsyncJob(AsyncBlkJob job) {
       }
     }
     // Release write-barrier waiters immediately after `::pwrite` finishes, before
-    // acquiring `VirtioMmioDevice::mu_` for completion.
+    // acquiring `VirtioTransport::mu_` for completion.
     write_guard.Clear();
   } else if (job.type == kReqFlush) {
     // Wait until every `kReqOut` submitted prior to this flush (`seq <= barrier_seq`)

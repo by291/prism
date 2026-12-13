@@ -244,8 +244,8 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
       !st.IsOk()) {
     return st;
   }
-  board->virtio_blk_backend_->AttachAsyncIo(board->io_pool_.get(),
-                                            board->VirtioSlot(virt_map::kVirtioBlkSlot));
+  board->virtio_blk_backend_->AttachAsyncIo(
+      board->io_pool_.get(), &board->VirtioSlot(virt_map::kVirtioBlkSlot)->Transport());
 
   // Optionally install VirtIO-RNG into Slot 1 (`0x1000_2000`, IRQ 2).
   if (cfg.enable_virtio_rng) {
@@ -301,7 +301,7 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
       if (const Status st = board->AttachVirtioDevice(slot, std::move(fs_backend)); !st.IsOk()) {
         return st;
       }
-      fs_raw->AttachAsyncIo(board->io_pool_.get(), board->VirtioSlot(slot));
+      fs_raw->AttachAsyncIo(board->io_pool_.get(), &board->VirtioSlot(slot)->Transport());
     }
   }
 

@@ -9,7 +9,7 @@
 #include <utility>
 
 #include "devices/async_io_pool.hpp"
-#include "devices/virtio_mmio.hpp"
+#include "devices/virtio_transport.hpp"
 
 namespace prism {
 
@@ -27,7 +27,7 @@ VirtioAsyncDispatcher::~VirtioAsyncDispatcher() {
 }
 
 void VirtioAsyncDispatcher::Attach(
-    AsyncIoPool* pool, VirtioMmioDevice* transport,
+    AsyncIoPool* pool, VirtioTransport* transport,
     std::function<void(uint32_t, VirtioTransportAccess&)> redrain_queue_fn,
     const std::function<void()>& on_drained) {
   Detach(on_drained);
@@ -91,7 +91,7 @@ uint64_t VirtioAsyncDispatcher::BeginReset() noexcept {
     pending_redrain_[q].store(false, std::memory_order_release);
   }
 
-  // Wake any `mu_`-synchronized waiters without blocking under `VirtioMmioDevice::mu_`.
+  // Wake any `mu_`-synchronized waiters without blocking under `VirtioTransport::mu_`.
   std::lock_guard<std::mutex> lock(mu_);
   drain_cv_.notify_all();
   return new_gen;
@@ -124,7 +124,7 @@ void VirtioAsyncDispatcher::DrainQueue(
   while (true) {
     // Reserve bounded queue capacity BEFORE popping from the guest `avail`
     // ring so backpressure leaves unpopped chains intact for automatic re-drain
-    // instead of dropping chains or running blocking I/O under `VirtioMmioDevice::mu_`.
+    // instead of dropping chains or running blocking I/O under `VirtioTransport::mu_`.
     if (!pool_->TryReserve()) {
       pending_redrain_[queue_idx].store(true, std::memory_order_release);
       break;
@@ -148,7 +148,7 @@ void VirtioAsyncDispatcher::DrainQueue(
     }
 
     {
-      // Strict lock order: `VirtioMmioDevice::mu_` -> `VirtioAsyncDispatcher::mu_`.
+      // Strict lock order: `VirtioTransport::mu_` -> `VirtioAsyncDispatcher::mu_`.
       std::lock_guard<std::mutex> lock(mu_);
       ++in_flight_;
     }
@@ -196,7 +196,7 @@ void VirtioAsyncDispatcher::CompleteOnTransport(
   }
 
   transport_->WithLockedAccess([&](VirtioTransportAccess& access) {
-    // Re-check reset generation under `VirtioMmioDevice::mu_` so a concurrent
+    // Re-check reset generation under `VirtioTransport::mu_` so a concurrent
     // guest reset never observes stale DMA writes, used entries, or IRQs.
     if (reset_gen_.load(std::memory_order_acquire) != expected_gen) {
       return;

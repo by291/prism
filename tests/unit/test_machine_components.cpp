@@ -1699,8 +1699,8 @@ TEST(VirtBoardAsyncIoTest, CrossDeviceBackpressureDoesNotStallSiblingDevice) {
   // Share a 1-worker, 1-slot `AsyncIoPool` between BOTH devices: Device A fills
   // the pool while Device B starts with `in_flight == 0` and hits backpressure.
   prism::AsyncIoPool tiny_pool(/*num_workers=*/1U, /*max_queue_depth=*/1U);
-  blk_raw->AttachAsyncIo(&tiny_pool, &blk_dev);
-  fs_raw->AttachAsyncIo(&tiny_pool, &fs_dev);
+  blk_raw->AttachAsyncIo(&tiny_pool, &blk_dev.Transport());
+  fs_raw->AttachAsyncIo(&tiny_pool, &fs_dev.Transport());
 
   auto setup_queue = [](prism::VirtioMmioDevice& dev, uint32_t qidx, uint32_t qnum,
                         uint64_t desc_pa, uint64_t avail_pa, uint64_t used_pa) {

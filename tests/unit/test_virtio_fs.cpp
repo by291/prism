@@ -1083,7 +1083,7 @@ TEST(VirtioFsTest, AsyncConcurrentRequestsBackpressureAndResetUnderLoad) {
   // Use a tiny bounded queue (`1 worker, max_queue_depth = 1`) first to prove
   // backpressure re-drain works end-to-end across batched FUSE requests.
   AsyncIoPool tiny_pool(/*num_workers=*/1U, /*max_queue_depth=*/1U);
-  fs_raw->AttachAsyncIo(&tiny_pool, &dev);
+  fs_raw->AttachAsyncIo(&tiny_pool, &dev.Transport());
 
   constexpr uint64_t kQ0Desc = virt_map::kDramBase + 0x10000ULL;
   constexpr uint64_t kQ0Avail = virt_map::kDramBase + 0x11000ULL;
@@ -1164,7 +1164,7 @@ TEST(VirtioFsTest, AsyncConcurrentRequestsBackpressureAndResetUnderLoad) {
   // Switch to a 4-worker pool, open the file, then submit a hiprio FORGET +
   // concurrent READs and immediately trigger `Status = 0` reset mid-flight.
   AsyncIoPool multi_pool(/*num_workers=*/4U);
-  fs_raw->AttachAsyncIo(&multi_pool, &dev);
+  fs_raw->AttachAsyncIo(&multi_pool, &dev.Transport());
 
   {
     std::vector<uint8_t> body;
@@ -2355,7 +2355,7 @@ TEST(VirtioFsTest, ClampsHugeGuestReadAndResponseBuffers) {
 
     // Async path.
     AsyncIoPool pool(/*num_workers=*/2U);
-    fs_raw->AttachAsyncIo(&pool, &dev);
+    fs_raw->AttachAsyncIo(&pool, &dev.Transport());
     std::memset(bus.DramHostPtr(kOutPa, sizeof(oh)), 0, sizeof(oh));
 
     submit_huge_read_chain(101U, 1U, 2U);

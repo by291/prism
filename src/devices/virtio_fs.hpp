@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// devices/virtio_fs.hpp — VirtIO-MMIO v2 Filesystem Device Backend (VirtIO 1.2)
+// devices/virtio_fs.hpp — VirtIO 1.2 Filesystem Device Backend
 // =============================================================================
 //
 // Implements the VirtIO 1.2 §5.11 filesystem peripheral (`DeviceID = 26`,
@@ -33,7 +33,7 @@
 #include <vector>
 
 #include "devices/virtio_async_dispatcher.hpp"
-#include "devices/virtio_mmio.hpp"
+#include "devices/virtio_transport.hpp"
 #include "fs/fuse_protocol.hpp"
 #include "fs/fuse_server.hpp"
 
@@ -70,8 +70,8 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
   VirtioFsBackend& operator=(const VirtioFsBackend&) = delete;
 
   // Attaches (or detaches when null) a shared `AsyncIoPool` and owning
-  // `VirtioMmioDevice` transport to execute FUSE requests off vCPU threads.
-  void AttachAsyncIo(AsyncIoPool* pool, VirtioMmioDevice* transport);
+  // `VirtioTransport` to execute FUSE requests off vCPU threads.
+  void AttachAsyncIo(AsyncIoPool* pool, VirtioTransport* transport);
 
   const ShareConfig& Config() const noexcept { return server_->Config(); }
   FuseServer& Server() noexcept { return *server_; }

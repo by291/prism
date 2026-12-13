@@ -24,7 +24,7 @@
 #include <functional>
 #include <span>
 
-#include "devices/virtio_mmio.hpp"
+#include "devices/virtio_transport.hpp"
 
 namespace prism {
 
@@ -47,7 +47,7 @@ class VirtioConsoleBackend final : public VirtioDeviceBackend {
                                 uint16_t initial_cols = 80U, uint16_t initial_rows = 24U);
 
   // Enqueues one incoming host byte and drains any ready guest RX buffers.
-  // Must be called under `VirtioMmioDevice::WithLockedAccess`.
+  // Must be called under `VirtioTransport::WithLockedAccess`.
   void PushRxByte(uint8_t byte, VirtioTransportAccess& transport);
 
   // Updates advertised terminal dimensions (`cols` x `rows`). When `transport`

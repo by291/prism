@@ -166,6 +166,7 @@ add_library(prism_devices STATIC
   src/devices/virtio_mmio.cpp
   src/devices/virtio_net.cpp
   src/devices/virtio_rng.cpp
+  src/devices/virtio_transport.cpp
 )
 target_link_libraries(prism_devices
   PUBLIC

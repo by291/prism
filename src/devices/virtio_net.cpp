@@ -176,7 +176,7 @@ void VirtioNetBackend::OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& 
 
 void VirtioNetBackend::OnReset() {
   // Only reset NIC-side queued RX frames here: `OnReset()` can run synchronously
-  // on a CPU hart thread under `VirtioMmioDevice::mu_` when the guest writes
+  // on a CPU hart thread under `VirtioTransport::mu_` when the guest writes
   // `Status = 0` while `IoEventLoop` is running. Warm-reboot NAT reset is
   // orchestrated exclusively by `Machine::PerformWarmReboot()` after stopping
   // `IoEventLoop`.

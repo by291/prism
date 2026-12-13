@@ -50,7 +50,7 @@ void VirtioRngBackend::OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& 
     // Fill every device-writable descriptor in the chain directly in guest DRAM
     // and notify SMC code-page tracking so executable pages remain coherent.
     for (const VirtqDesc& desc : chain.descs) {
-      if ((desc.flags & VirtioMmioDevice::kDescFlagWrite) == 0U || desc.len == 0U) {
+      if ((desc.flags & VirtqDesc::kFlagWrite) == 0U || desc.len == 0U) {
         continue;
       }
 

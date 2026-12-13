@@ -47,7 +47,7 @@ VirtioFsBackend::~VirtioFsBackend() {
   });
 }
 
-void VirtioFsBackend::AttachAsyncIo(AsyncIoPool* pool, VirtioMmioDevice* transport) {
+void VirtioFsBackend::AttachAsyncIo(AsyncIoPool* pool, VirtioTransport* transport) {
   dispatcher_.Attach(
       pool, transport,
       [this](uint32_t queue_idx, VirtioTransportAccess& access) {
@@ -185,7 +185,7 @@ void VirtioFsBackend::OnReset() {
   (void)dispatcher_.BeginReset();
 
   if (dispatcher_.IsAttached()) {
-    // Defer `FuseServer::Reset()` to `DrainAsync()` (outside `VirtioMmioDevice::mu_`)
+    // Defer `FuseServer::Reset()` to `DrainAsync()` (outside `VirtioTransport::mu_`)
     // so no worker still executing `HandleRequest()` races with handle teardown.
     needs_server_reset_.store(true, std::memory_order_release);
     return;

@@ -2159,7 +2159,7 @@ TEST(VirtioBlkAsyncTest, ConcurrentReadWriteFlushBarrierSmcAndPersistence) {
   ASSERT_TRUE(backend->AttachImage(tmp_path.string()));
 
   AsyncIoPool pool(/*num_workers=*/4U);
-  backend->AttachAsyncIo(&pool, &blk);
+  backend->AttachAsyncIo(&pool, &blk.Transport());
 
   constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
   constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
@@ -2272,7 +2272,7 @@ TEST(VirtioBlkAsyncTest, BackpressureRedrainWithTinyQueueDepth) {
 
   VirtioMmioDevice blk(bus, plic, 1U, std::move(backend_ptr));
   AsyncIoPool pool(/*num_workers=*/1U, /*max_queue_depth=*/1U);
-  backend->AttachAsyncIo(&pool, &blk);
+  backend->AttachAsyncIo(&pool, &blk.Transport());
 
   constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
   constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
@@ -2331,7 +2331,7 @@ TEST(VirtioBlkAsyncTest, ResetUnderLoadDropsStaleCompletionsWithoutDeadlock) {
 
   VirtioMmioDevice blk(bus, plic, 1U, std::move(backend_ptr));
   AsyncIoPool pool(/*num_workers=*/4U);
-  backend->AttachAsyncIo(&pool, &blk);
+  backend->AttachAsyncIo(&pool, &blk.Transport());
 
   constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
   constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
@@ -2506,7 +2506,7 @@ TEST(DevicesTest, GuestBufferCapsPreventHostOomInConsoleBlkAndUart) {
 
     // Async read & write.
     AsyncIoPool pool(/*num_workers=*/2U);
-    rig.backend->AttachAsyncIo(&pool, &blk);
+    rig.backend->AttachAsyncIo(&pool, &blk.Transport());
 
     submit_oversized_blk(kVirtioBlkTIn, 2U, 3U);
     ASSERT_TRUE(prism::test::WaitUntil([&]() {
@@ -2839,7 +2839,7 @@ TEST(VirtioAsyncDispatcherTest, CapacityWatcherRedrainAndStaleResetGenDrop) {
       dispatcher_.Detach([this]() { on_drained_calls.fetch_add(1U, std::memory_order_acq_rel); });
     }
 
-    void Attach(AsyncIoPool* pool, VirtioMmioDevice* transport) {
+    void Attach(AsyncIoPool* pool, prism::VirtioTransport* transport) {
       dispatcher_.Attach(
           pool, transport,
           [this](uint32_t queue_idx, VirtioTransportAccess& access) {
@@ -2916,7 +2916,7 @@ TEST(VirtioAsyncDispatcherTest, CapacityWatcherRedrainAndStaleResetGenDrop) {
     VirtioMmioDevice dev(bus, plic, 1U, std::move(backend_ptr));
 
     AsyncIoPool pool(/*num_workers=*/1U, /*max_queue_depth=*/1U);
-    backend->Attach(&pool, &dev);
+    backend->Attach(&pool, &dev.Transport());
     EXPECT_TRUE(backend->Dispatcher().IsAttached());
 
     constexpr uint64_t kQ0Desc = kDramBase + 0x0000ULL;
@@ -3021,7 +3021,7 @@ TEST(VirtioAsyncDispatcherTest, CapacityWatcherRedrainAndStaleResetGenDrop) {
     VirtioMmioDevice dev(bus, plic, 1U, std::move(backend_ptr));
 
     AsyncIoPool pool(/*num_workers=*/1U, /*max_queue_depth=*/4U);
-    backend->Attach(&pool, &dev);
+    backend->Attach(&pool, &dev.Transport());
 
     constexpr uint64_t kQ0Desc = kDramBase + 0x0000ULL;
     constexpr uint64_t kQ0Avail = kDramBase + 0x1000ULL;
@@ -3085,7 +3085,7 @@ TEST(VirtioBlkAsyncTest, FlushBarrierResetWithQueuedWritesWakesWithoutDeadlock) 
 
   VirtioMmioDevice blk(bus, plic, 1U, std::move(backend_ptr));
   AsyncIoPool pool(/*num_workers=*/4U, /*max_queue_depth=*/64U);
-  backend->AttachAsyncIo(&pool, &blk);
+  backend->AttachAsyncIo(&pool, &blk.Transport());
 
   constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
   constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;

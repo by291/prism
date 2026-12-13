@@ -17,11 +17,11 @@
 #include <cstdint>
 #include <span>
 
-#include "devices/virtio_mmio.hpp"
+#include "devices/virtio_transport.hpp"
 
 namespace prism {
 
-// VirtIO 1.2 entropy device backend executed inside a `VirtioMmioDevice` slot.
+// VirtIO 1.2 entropy device backend executed inside a `VirtioTransport`.
 class VirtioRngBackend final : public VirtioDeviceBackend {
  public:
   static constexpr uint32_t kDeviceIdRng = 4U;

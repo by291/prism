@@ -8,7 +8,7 @@
 // Slot 3 at `0x1000_4000`, PLIC IRQ 4) compatible with upstream Linux's
 // `virtio_net.ko`:
 //   - Advertises `VIRTIO_NET_F_MAC` (bit 5) and `VIRTIO_NET_F_STATUS` (bit 16)
-//     alongside `VirtioMmioDevice`'s automatic `VIRTIO_F_VERSION_1`.
+//     alongside `VirtioTransport`'s automatic `VIRTIO_F_VERSION_1`.
 //   - Deliberately omits `VIRTIO_NET_F_MRG_RXBUF`, checksum/TSO offloads, and
 //     multi-queue so every frame uses the standard 12-byte `virtio_net_hdr_v1`
 //     prefix and clean software checksums.
@@ -22,7 +22,7 @@
 // CONCURRENCY & RESET INVARIANT:
 //   Guest MMIO writes of `Status = 0` (during Linux `virtio_net.ko` probe,
 //   `ip link set eth0 down`, or module unload) invoke `OnReset()` on a CPU
-//   hart thread while holding `VirtioMmioDevice::mu_` and while `IoEventLoop`
+//   hart thread while holding `VirtioTransport::mu_` and while `IoEventLoop`
 //   is running. `OnReset()` therefore clears ONLY NIC-side `rx_pending_` and
 //   never calls `net_backend_->Reset()`.
 // =============================================================================
@@ -35,7 +35,7 @@
 #include <vector>
 
 #include "devices/net_backend.hpp"
-#include "devices/virtio_mmio.hpp"
+#include "devices/virtio_transport.hpp"
 
 namespace prism {
 

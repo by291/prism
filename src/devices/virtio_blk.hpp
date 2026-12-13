@@ -1,11 +1,11 @@
 #pragma once
 
 // =============================================================================
-// devices/virtio_blk.hpp — VirtIO-MMIO v2 Block Device Backend (VirtIO 1.2)
+// devices/virtio_blk.hpp — VirtIO 1.2 Block Device Backend
 // =============================================================================
 //
 // Implements the VirtIO 1.2 §5.2 block peripheral as a `VirtioDeviceBackend`
-// plugged into `VirtioMmioDevice`:
+// hosted by `VirtioTransport` (MMIO or PCI):
 //   - Device ID `2` (`kDeviceIdBlk`) when an image is attached, or `0` when
 //     unpopulated (VirtIO 1.2 §4.2.2).
 //   - Advertises `VIRTIO_BLK_F_FLUSH` (bit 9) for ext4 write barriers.
@@ -33,13 +33,13 @@
 #include <vector>
 
 #include "devices/virtio_async_dispatcher.hpp"
-#include "devices/virtio_mmio.hpp"
+#include "devices/virtio_transport.hpp"
 
 namespace prism {
 
 class AsyncIoPool;
 
-// VirtIO 1.2 block device backend executed inside a `VirtioMmioDevice` slot.
+// VirtIO 1.2 block device backend executed inside a `VirtioTransport`.
 class VirtioBlkBackend final : public VirtioDeviceBackend {
  public:
   static constexpr uint32_t kDeviceIdBlk = 2U;
@@ -74,8 +74,8 @@ class VirtioBlkBackend final : public VirtioDeviceBackend {
   void AttachMemoryImage(std::vector<uint8_t> data);
 
   // Attaches (or detaches when null) a shared `AsyncIoPool` and owning
-  // `VirtioMmioDevice` transport to offload block I/O off vCPU threads.
-  void AttachAsyncIo(AsyncIoPool* pool, VirtioMmioDevice* transport);
+  // `VirtioTransport` to offload block I/O off vCPU threads.
+  void AttachAsyncIo(AsyncIoPool* pool, VirtioTransport* transport);
 
   // Returns `true` when a file-backed or in-memory disk image is attached.
   bool HasImage() const noexcept { return fd_ >= 0 || !mem_image_.empty(); }
@@ -139,7 +139,7 @@ class VirtioBlkBackend final : public VirtioDeviceBackend {
   uint64_t disk_size_bytes_ = 0ULL;
 
   // Leaf synchronization for `VIRTIO_BLK_T_FLUSH` write-sequence barriers.
-  // Lock ordering: `VirtioMmioDevice::mu_` -> `flush_mu_` (never nested with
+  // Lock ordering: `VirtioTransport::mu_` -> `flush_mu_` (never nested with
   // `VirtioAsyncDispatcher::mu_`).
   std::mutex flush_mu_;
   std::condition_variable flush_cv_;
