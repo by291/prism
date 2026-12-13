@@ -20,6 +20,7 @@
 //     never clears latched guest interrupts.
 // =============================================================================
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -55,6 +56,12 @@ class VirtioPciDevice final : public PciDevice {
   static constexpr uint32_t kDeviceCfgOffset = 0x3000U;
   static constexpr uint32_t kRegionLength = 0x1000U;
   static constexpr uint32_t kNotifyOffMultiplier = 4U;
+
+  // Dedicated 8 KiB 64-bit MMIO BAR2 hosting PCIe MSI-X Table & PBA.
+  static constexpr uint8_t kMsixBarIndex = 2U;
+  static constexpr uint64_t kMsixBarSize = 0x2000ULL;
+  static constexpr uint32_t kMsixTableOffset = 0x0000U;
+  static constexpr uint32_t kMsixPbaOffset = 0x1000U;
 
   // VirtIO-PCI `virtio_pci_common_cfg` field offsets (§4.1.4.3).
   static constexpr uint64_t kCommonDeviceFeatureSel = 0x00ULL;
@@ -108,8 +115,15 @@ class VirtioPciDevice final : public PciDevice {
   static PciDeviceId BuildPciId(const VirtioDeviceBackend* backend) noexcept;
 
   void RegisterVirtioCapabilities();
+  void ResetMsixVectors() noexcept;
   uint64_t ReadCommonCfg(uint64_t offset, uint8_t size) const;
   void WriteCommonCfg(uint64_t offset, uint8_t size, uint64_t value);
+
+  // Declared BEFORE `transport_` so reverse destruction drains async VirtIO
+  // workers before atomic MSI-X vector assignments tear down.
+  uint16_t num_queues_ = 0U;
+  std::atomic<uint16_t> config_msix_vector_{kMsixNoVector};
+  std::unique_ptr<std::atomic<uint16_t>[]> queue_msix_vectors_;
 
   VirtioTransport transport_;
 };

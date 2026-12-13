@@ -304,6 +304,12 @@ class VirtioTransport final {
   VirtioTransport(const VirtioTransport&) = delete;
   VirtioTransport& operator=(const VirtioTransport&) = delete;
 
+  // Binds optional per-queue / config MSI-X hooks and transport-reset hook
+  // (used by `VirtioPciDevice`). When `on_used_irq` / `on_config_irq` return
+  // `true`, MSI-X handled the interrupt and `interrupt_status_`/INTx are skipped.
+  void SetMsixHooks(std::function<bool(uint64_t dirty_queue_mask)> on_used_irq,
+                    std::function<bool()> on_config_irq, std::function<void()> on_transport_reset);
+
   uint32_t DeviceId() const noexcept;
   uint16_t NumQueues() const noexcept;
 
@@ -431,6 +437,9 @@ class VirtioTransport final {
 
   AddressSpace& bus_;
   std::function<void(bool)> set_irq_;
+  std::function<bool(uint64_t dirty_queue_mask)> on_used_irq_;
+  std::function<bool()> on_config_irq_;
+  std::function<void()> on_transport_reset_;
   std::unique_ptr<VirtioDeviceBackend> backend_;
   std::function<void(uint64_t paddr)> on_code_page_write_;
   bool init_queue_size_to_max_ = false;
@@ -440,6 +449,7 @@ class VirtioTransport final {
   bool resetting_ = false;
 
   std::vector<QueueState> queues_;
+  uint64_t dirty_used_queues_ = 0ULL;
   uint32_t status_ = 0U;
   uint32_t device_features_sel_ = 0U;
   uint32_t driver_features_sel_ = 0U;

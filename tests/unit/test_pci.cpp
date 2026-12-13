@@ -14,7 +14,9 @@
 #include <vector>
 
 #include "core/virt_map.hpp"
+#include "devices/aia_controller.hpp"
 #include "devices/async_io_pool.hpp"
+#include "devices/imsic.hpp"
 #include "devices/plic.hpp"
 #include "devices/virtio_blk.hpp"
 #include "devices/virtio_pci.hpp"
@@ -412,31 +414,38 @@ TEST(VirtioPciTest, CapabilityDiscoveryCommonCfgDoorbellIsrReadToClearAndPeek) {
   ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgCapPtr), 1U, cap_off));
   std::array<uint32_t, 5> cap_offsets{};
   uint32_t notify_mult = 0U;
-  int cap_count = 0;
+  int vendor_cap_count = 0;
+  int msix_cap_count = 0;
   while (cap_off != 0ULL) {
     uint64_t hdr = 0ULL;
     ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, static_cast<uint16_t>(cap_off)), 4U, hdr));
-    EXPECT_EQ(hdr & 0xFFU, VirtioPciDevice::kPciCapIdVendor);
-    const uint8_t cfg_type = static_cast<uint8_t>((hdr >> 24) & 0xFFU);
-    ASSERT_GE(cfg_type, 1U);
-    ASSERT_LE(cfg_type, 4U);
+    const uint8_t cap_id = static_cast<uint8_t>(hdr & 0xFFU);
+    if (cap_id == VirtioPciDevice::kPciCapIdVendor) {
+      const uint8_t cfg_type = static_cast<uint8_t>((hdr >> 24) & 0xFFU);
+      ASSERT_GE(cfg_type, 1U);
+      ASSERT_LE(cfg_type, 4U);
 
-    uint64_t region_off = 0ULL;
-    ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, static_cast<uint16_t>(cap_off + 8ULL)), 4U,
-                             region_off));
-    cap_offsets[cfg_type] = static_cast<uint32_t>(region_off);
+      uint64_t region_off = 0ULL;
+      ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, static_cast<uint16_t>(cap_off + 8ULL)), 4U,
+                               region_off));
+      cap_offsets[cfg_type] = static_cast<uint32_t>(region_off);
 
-    if (cfg_type == VirtioPciDevice::kCapTypeNotifyCfg) {
-      uint64_t mult = 0ULL;
-      ASSERT_TRUE(
-          bus.ReadPhys(EcamAddr(0U, slot, 0U, static_cast<uint16_t>(cap_off + 16ULL)), 4U, mult));
-      notify_mult = static_cast<uint32_t>(mult);
+      if (cfg_type == VirtioPciDevice::kCapTypeNotifyCfg) {
+        uint64_t mult = 0ULL;
+        ASSERT_TRUE(
+            bus.ReadPhys(EcamAddr(0U, slot, 0U, static_cast<uint16_t>(cap_off + 16ULL)), 4U, mult));
+        notify_mult = static_cast<uint32_t>(mult);
+      }
+      ++vendor_cap_count;
+    } else {
+      EXPECT_EQ(cap_id, PciDevice::kPciCapIdMsix);
+      ++msix_cap_count;
     }
 
     cap_off = (hdr >> 8) & 0xFFU;
-    ++cap_count;
   }
-  EXPECT_EQ(cap_count, 4);
+  EXPECT_EQ(vendor_cap_count, 4);
+  EXPECT_EQ(msix_cap_count, 1);
   EXPECT_EQ(notify_mult, VirtioPciDevice::kNotifyOffMultiplier);
 
   // 2. Assign BAR0 inside 64-bit MMIO window and enable `Command.MSE | BME`.
@@ -645,6 +654,142 @@ TEST(VirtioPciTest, AsyncVirtioBlkRoundTripAndStatusZeroReset) {
 
   blk_raw->AttachAsyncIo(nullptr, nullptr);
   pool.Shutdown();
+}
+
+TEST(PciMsixTest, CapabilityTablePbaMaskingAndVirtioPerQueueMsixIntoImsic) {
+  namespace vm = prism::virt_map;
+  using prism::AiaController;
+  using prism::Imsic;
+  using prism::ImsicCsrTarget;
+  using prism::VirtioPciDevice;
+  using prism::VirtioRngBackend;
+  using prism::VirtqDesc;
+
+  auto bus_res = AddressSpace::Create(vm::kDramBase, 4ULL * 1024ULL * 1024ULL);
+  ASSERT_TRUE(bus_res.IsOk());
+  AddressSpace& bus = bus_res.Value();
+
+  AiaController aia(vm::AiaMode::APLIC_IMSIC, /*num_harts=*/2U);
+  ASSERT_TRUE(aia.RegisterMmio(bus).IsOk());
+
+  ImsicCsrTarget* h1 = aia.HartImsicTarget(1U);
+  ASSERT_NE(h1, nullptr);
+  h1->WriteIndirect(false, Imsic::kSelEiDelivery, 1ULL);
+  h1->WriteIndirect(false, Imsic::kSelEiThreshold, 0ULL);
+  h1->WriteIndirect(false, 0xC0U, ~uint64_t{0});
+
+  bool intx_seen = false;
+  PciHostBridge host(
+      vm::kPcieMmio32Base, vm::kPcieMmio32Size, vm::kPcieMmio64DefaultBase, vm::kPcieMmio64Size,
+      [&](uint32_t, bool lvl) {
+        if (lvl) {
+          intx_seen = true;
+        }
+      },
+      vm::kPcieIrqBase, [&](uint64_t addr, uint32_t data) { aia.WriteMsi(addr, data); });
+  ASSERT_TRUE(bus.RegisterMmio(vm::kPcieEcamBase, vm::kPcieEcamSize, host.EcamDevice()).IsOk());
+  ASSERT_TRUE(
+      bus.RegisterMmio(vm::kPcieMmio32Base, vm::kPcieMmio32Size, host.Mmio32Device()).IsOk());
+  ASSERT_TRUE(bus.RegisterMmio(vm::kPcieMmio64DefaultBase, vm::kPcieMmio64Size, host.Mmio64Device())
+                  .IsOk());
+
+  auto slot_res = host.AttachDevice(
+      std::make_unique<VirtioPciDevice>(bus, std::make_unique<VirtioRngBackend>()));
+  ASSERT_TRUE(slot_res.IsOk());
+  const uint8_t slot = slot_res.Value();
+
+  // 1. Locate MSI-X capability (`0x11`), verify `table_size = 1` (2 vectors: config + q0) and
+  // BIR=2.
+  uint64_t cap_off = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgCapPtr), 1U, cap_off));
+  uint16_t msix_cap_off = 0U;
+  while (cap_off != 0ULL) {
+    uint64_t hdr = 0ULL;
+    ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, static_cast<uint16_t>(cap_off)), 4U, hdr));
+    if ((hdr & 0xFFU) == PciDevice::kPciCapIdMsix) {
+      msix_cap_off = static_cast<uint16_t>(cap_off);
+      EXPECT_EQ((hdr >> 16U) & 0x7FFU, 1U);  // `num_vectors - 1` = 2 - 1 = 1
+      break;
+    }
+    cap_off = (hdr >> 8U) & 0xFFU;
+  }
+  ASSERT_NE(msix_cap_off, 0U);
+
+  uint64_t table_bir = 0ULL;
+  uint64_t pba_bir = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, msix_cap_off + 4U), 4U, table_bir));
+  ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, msix_cap_off + 8U), 4U, pba_bir));
+  EXPECT_EQ(table_bir, VirtioPciDevice::kMsixBarIndex);
+  EXPECT_EQ(pba_bir, VirtioPciDevice::kMsixPbaOffset | VirtioPciDevice::kMsixBarIndex);
+
+  // 2. Map BAR0 (VirtIO) and BAR2 (MSI-X Table + PBA) in 64-bit MMIO window.
+  constexpr uint64_t kBar0 = vm::kPcieMmio64DefaultBase + 0x10000ULL;
+  constexpr uint64_t kBar2 = vm::kPcieMmio64DefaultBase + 0x20000ULL;
+  ASSERT_TRUE(
+      bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgBar0), 4U, kBar0 & 0xFFFF'FFFFULL));
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgBar0 + 4U), 4U, kBar0 >> 32U));
+  ASSERT_TRUE(
+      bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgBar0 + 8U), 4U, kBar2 & 0xFFFF'FFFFULL));
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgBar0 + 12U), 4U, kBar2 >> 32U));
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgCommand), 2U,
+                            PciDevice::kCmdMemorySpace | PciDevice::kCmdBusMaster));
+
+  // While MSI-X is disabled, writing `queue_msix_vector` is rejected and reads `0xFFFF`.
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueSelect, 2U, 0U));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueMsixVector, 2U, 1U));
+  uint64_t val = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(kBar0 + VirtioPciDevice::kCommonQueueMsixVector, 2U, val));
+  EXPECT_EQ(val, VirtioPciDevice::kMsixNoVector);
+
+  // 3. Program MSI-X vector 1 (Hart 1 S-IMSIC, EIID 27) masked initially, enable MSI-X.
+  const uint64_t h1_s_imsic = Imsic::kSBaseAddr + Imsic::kHartStride;
+  ASSERT_TRUE(bus.WritePhys(kBar2 + 16ULL + 0ULL, 8U, h1_s_imsic));  // 8-byte addr_lo+hi write
+  ASSERT_TRUE(bus.WritePhys(kBar2 + 16ULL + 8ULL, 4U, 27U));         // msg_data = EIID 27
+  ASSERT_TRUE(bus.WritePhys(kBar2 + 16ULL + 12ULL, 4U, 1U));         // masked = 1
+  ASSERT_TRUE(
+      bus.WritePhys(EcamAddr(0U, slot, 0U, msix_cap_off + 2U), 2U, PciDevice::kMsixCtrlEnable));
+
+  // Assign queue 0 -> vector 1, verify readback and out-of-range rejection.
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueMsixVector, 2U, 1U));
+  ASSERT_TRUE(bus.ReadPhys(kBar0 + VirtioPciDevice::kCommonQueueMsixVector, 2U, val));
+  EXPECT_EQ(val, 1ULL);
+
+  // Set up VirtIO-RNG queue 0 and submit a request while vector 1 is MASKED -> PBA bit 1 latches!
+  constexpr uint64_t kDescPa = vm::kDramBase + 0x10000ULL;
+  constexpr uint64_t kAvailPa = vm::kDramBase + 0x11000ULL;
+  constexpr uint64_t kUsedPa = vm::kDramBase + 0x12000ULL;
+  constexpr uint64_t kOutPa = vm::kDramBase + 0x13000ULL;
+
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueSize, 2U, 8U));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueDescLow, 8U, kDescPa));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueDriverLow, 8U, kAvailPa));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueDeviceLow, 8U, kUsedPa));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonQueueEnable, 2U, 1U));
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonDeviceStatus, 1U, 0x07U));
+
+  const VirtqDesc d{.addr = kOutPa, .len = 16U, .flags = VirtqDesc::kFlagWrite, .next = 0U};
+  std::memcpy(bus.DramHostPtr(kDescPa, sizeof(d)), &d, sizeof(d));
+  uint16_t one = 1U;
+  std::memcpy(bus.DramHostPtr(kAvailPa + 2ULL, 2U), &one, 2U);
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kNotifyCfgOffset, 2U, 0U));
+
+  // Vector 1 was masked: IMSIC has NOT fired yet, INTx was NOT asserted, and PBA bit 1 is set!
+  EXPECT_FALSE(aia.SeipPending(1U));
+  EXPECT_FALSE(intx_seen);
+  ASSERT_TRUE(bus.ReadPhys(kBar2 + VirtioPciDevice::kMsixPbaOffset, 8U, val));
+  EXPECT_EQ(val, 2ULL);
+
+  // Unmasking vector 1 immediately delivers the latched PBA MSI (EIID 27) into Hart 1 S-IMSIC!
+  ASSERT_TRUE(bus.WritePhys(kBar2 + 16ULL + 12ULL, 4U, 0U));
+  EXPECT_TRUE(aia.SeipPending(1U));
+  EXPECT_EQ(h1->ClaimTopei(false), (27ULL << 16U) | 27ULL);
+  ASSERT_TRUE(bus.ReadPhys(kBar2 + VirtioPciDevice::kMsixPbaOffset, 4U, val));
+  EXPECT_EQ(val, 0ULL);
+
+  // Writing VirtIO `device_status = 0` must reset `queue_msix_vector` back to `0xFFFF`.
+  ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonDeviceStatus, 1U, 0U));
+  ASSERT_TRUE(bus.ReadPhys(kBar0 + VirtioPciDevice::kCommonQueueMsixVector, 2U, val));
+  EXPECT_EQ(val, VirtioPciDevice::kMsixNoVector);
 }
 
 }  // namespace

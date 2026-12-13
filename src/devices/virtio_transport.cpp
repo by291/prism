@@ -373,6 +373,15 @@ VirtioTransport::~VirtioTransport() {
   backend_.reset();
 }
 
+void VirtioTransport::SetMsixHooks(std::function<bool(uint64_t dirty_queue_mask)> on_used_irq,
+                                   std::function<bool()> on_config_irq,
+                                   std::function<void()> on_transport_reset) {
+  std::lock_guard<std::mutex> lock(mu_);
+  on_used_irq_ = std::move(on_used_irq);
+  on_config_irq_ = std::move(on_config_irq);
+  on_transport_reset_ = std::move(on_transport_reset);
+}
+
 uint32_t VirtioTransport::DeviceId() const noexcept {
   std::lock_guard<std::mutex> lock(mu_);
   return (backend_ != nullptr) ? backend_->DeviceId() : 0U;
@@ -423,9 +432,14 @@ void VirtioTransport::ResetLocked() {
   queue_sel_ = 0U;
   interrupt_status_ = 0U;
   config_generation_ = 0U;
+  dirty_used_queues_ = 0ULL;
 
   for (QueueState& q : queues_) {
     q.Reset(init_queue_size_to_max_);
+  }
+
+  if (on_transport_reset_) {
+    on_transport_reset_();
   }
 
   if (backend_ != nullptr) {
@@ -684,10 +698,19 @@ bool VirtioTransport::PushUsedLocked(uint32_t queue_idx, uint16_t head_idx,
   }
 
   NotifyCodePagesLocked(used_idx_paddr, sizeof(next_used_idx));
+  if (queue_idx < 64U) {
+    dirty_used_queues_ |= (uint64_t{1} << queue_idx);
+  }
   return true;
 }
 
 void VirtioTransport::RaiseUsedIrqLocked() {
+  const uint64_t dirty = dirty_used_queues_;
+  dirty_used_queues_ = 0ULL;
+  if (on_used_irq_ && on_used_irq_(dirty)) {
+    return;
+  }
+
   interrupt_status_ |= kIrqUsedRing;
   if (set_irq_) {
     set_irq_(true);
@@ -696,6 +719,10 @@ void VirtioTransport::RaiseUsedIrqLocked() {
 
 void VirtioTransport::NotifyConfigChangeLocked() {
   ++config_generation_;
+  if (on_config_irq_ && on_config_irq_()) {
+    return;
+  }
+
   interrupt_status_ |= kIrqConfigChange;
   if (set_irq_) {
     set_irq_(true);

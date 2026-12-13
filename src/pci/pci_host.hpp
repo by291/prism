@@ -56,7 +56,8 @@ class PciHostBridge final {
 
   PciHostBridge(uint64_t mmio32_base, uint64_t mmio32_size, uint64_t mmio64_base,
                 uint64_t mmio64_size, std::function<void(uint32_t irq, bool level)> irq_sink,
-                uint32_t irq_base = virt_map::kPcieIrqBase);
+                uint32_t irq_base = virt_map::kPcieIrqBase,
+                std::function<void(uint64_t addr, uint32_t data)> msi_write_sink = {});
   ~PciHostBridge();
 
   PciHostBridge(const PciHostBridge&) = delete;
@@ -143,6 +144,7 @@ class PciHostBridge final {
   uint64_t mmio64_size_ = virt_map::kPcieMmio64Size;
   uint32_t irq_base_ = virt_map::kPcieIrqBase;
   std::function<void(uint32_t irq, bool level)> irq_sink_;
+  std::function<void(uint64_t addr, uint32_t data)> msi_write_sink_;
 
   EcamView ecam_view_;
   MmioWindowView mmio32_view_;

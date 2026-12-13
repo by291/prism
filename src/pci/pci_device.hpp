@@ -26,7 +26,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <span>
+#include <vector>
 
 namespace prism {
 
@@ -93,6 +95,13 @@ class PciDevice {
   static constexpr uint32_t kBarFlag64Bit = 0x04U;
   static constexpr uint32_t kBarFlagPrefetchable = 0x08U;
 
+  // Standard PCI MSI-X Capability constants (PCIe Base Spec §6.8.2).
+  static constexpr uint8_t kPciCapIdMsix = 0x11U;
+  static constexpr uint16_t kMsixCtrlEnable = 1U << 15;
+  static constexpr uint16_t kMsixCtrlFunctionMask = 1U << 14;
+  static constexpr uint16_t kMsixCtrlWritableMask = kMsixCtrlEnable | kMsixCtrlFunctionMask;
+  static constexpr uint16_t kMaxMsixVectors = 64U;
+
   explicit PciDevice(const PciDeviceId& id);
   virtual ~PciDevice() = default;
 
@@ -101,12 +110,15 @@ class PciDevice {
 
   // Host-bridge attachment hooks invoked once by `PciHostBridge::AttachDevice()`.
   void BindHostCallbacks(std::function<void()> on_bar_change,
-                         std::function<void(bool raw_asserted, bool intx_disabled)> on_intx_change);
+                         std::function<void(bool raw_asserted, bool intx_disabled)> on_intx_change,
+                         std::function<void(uint64_t addr, uint32_t data)> on_msi_write = {});
 
   uint8_t InterruptPin() const noexcept { return id_.interrupt_pin; }
   uint16_t Command() const noexcept { return command_; }
   bool MemorySpaceEnabled() const noexcept { return (command_ & kCmdMemorySpace) != 0U; }
   bool IntxDisabled() const noexcept { return (command_ & kCmdIntxDisable) != 0U; }
+  bool MsixEnabled() const noexcept { return msix_enabled_.load(std::memory_order_acquire); }
+  uint16_t MsixVectorCount() const noexcept { return msix_num_vectors_; }
   bool RawIntxAsserted() const noexcept {
     return raw_intx_asserted_.load(std::memory_order_acquire);
   }
@@ -143,6 +155,21 @@ class PciDevice {
   // (`0x40..0xFF`), aligning each capability on a 4-byte boundary.
   bool AddCapability(uint8_t cap_id, std::span<const uint8_t> body);
 
+  // Registers standard 12-byte PCI MSI-X Capability (`cap_id = 0x11`) with
+  // `num_vectors` entries (`1..kMaxMsixVectors`) mapped in `table_bar`/`pba_bar`.
+  bool EnableMsix(uint16_t num_vectors, uint8_t table_bar, uint32_t table_offset, uint8_t pba_bar,
+                  uint32_t pba_offset);
+
+  // Delivers MSI-X vector `vector` (or latches PBA bit if Function Mask or
+  // per-entry Mask is set). Safe to invoke under `VirtioTransport::mu_`;
+  // `msix_mu_` is released strictly before invoking `on_msi_write_`.
+  void TriggerMsix(uint16_t vector);
+
+  // Standard 4-byte / 8-byte MSI-X Table and read-only PBA BAR helpers.
+  uint64_t ReadMsixTable(uint64_t offset, uint8_t size) const;
+  void WriteMsixTable(uint64_t offset, uint8_t size, uint64_t value);
+  uint64_t ReadMsixPba(uint64_t offset, uint8_t size) const;
+
   // Updates the device's raw INTx assertion state and forwards it to the host
   // bridge aggregator (thread-safe; callable under `VirtioTransport::mu_`).
   void SetIntxLevel(bool asserted);
@@ -151,9 +178,23 @@ class PciDevice {
   virtual void OnReset() {}
 
  private:
+  struct MsixEntry {
+    uint32_t addr_lo = 0U;
+    uint32_t addr_hi = 0U;
+    uint32_t data = 0U;
+    uint32_t ctrl = 1U;  // Bit 0: Vector Mask (resets to 1 = masked per PCIe §6.8.2.9).
+  };
+
+  struct PendingMsiWrite {
+    uint64_t addr = 0ULL;
+    uint32_t data = 0U;
+  };
+
   uint8_t ReadConfigByte(uint16_t offset) const noexcept;
   uint32_t ReadBarDword(uint8_t bar_idx) const noexcept;
   bool WriteBarDword(uint8_t bar_idx, uint32_t value) noexcept;
+  void CollectUnmaskedPbaLocked(std::vector<PendingMsiWrite>& out);
+  void DispatchMsiWrites(const std::vector<PendingMsiWrite>& writes) const;
 
   PciDeviceId id_{};
   std::array<uint8_t, kConfigSpaceBytes> config_{};
@@ -165,11 +206,21 @@ class PciDevice {
   uint16_t last_cap_offset_ = 0U;
   bool has_capabilities_ = false;
 
+  // MSI-X capability layout & table/PBA state guarded by leaf lock `msix_mu_`.
+  uint16_t msix_cap_offset_ = 0U;
+  uint16_t msix_num_vectors_ = 0U;
+  mutable std::mutex msix_mu_;
+  uint16_t msix_msg_ctrl_ = 0U;
+  std::vector<MsixEntry> msix_table_;
+  uint64_t msix_pba_ = 0ULL;
+
   std::atomic<bool> raw_intx_asserted_{false};
   std::atomic<bool> intx_disabled_{false};
+  std::atomic<bool> msix_enabled_{false};
 
   std::function<void()> on_bar_change_;
   std::function<void(bool raw_asserted, bool intx_disabled)> on_intx_change_;
+  std::function<void(uint64_t addr, uint32_t data)> on_msi_write_;
 };
 
 }  // namespace prism

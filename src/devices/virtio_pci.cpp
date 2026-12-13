@@ -4,6 +4,7 @@
 
 #include "devices/virtio_pci.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -72,11 +73,56 @@ PciDeviceId VirtioPciDevice::BuildPciId(const VirtioDeviceBackend* backend) noex
 VirtioPciDevice::VirtioPciDevice(AddressSpace& bus, std::unique_ptr<VirtioDeviceBackend> backend,
                                  std::function<void(uint64_t paddr)> on_code_page_write)
     : PciDevice(BuildPciId(backend.get())),
+      num_queues_(backend != nullptr ? static_cast<uint16_t>(backend->QueueConfigs().size()) : 0U),
+      queue_msix_vectors_(num_queues_ > 0U ? std::make_unique<std::atomic<uint16_t>[]>(num_queues_)
+                                           : nullptr),
       transport_(
           bus, [this](bool level) { SetIntxLevel(level); }, std::move(backend),
           std::move(on_code_page_write), /*init_queue_size_to_max=*/true) {
+  ResetMsixVectors();
+
   (void)RegisterBar(kBarIndex, kBarSize, /*is_64bit=*/true, /*prefetchable=*/false);
+  (void)RegisterBar(kMsixBarIndex, kMsixBarSize, /*is_64bit=*/true, /*prefetchable=*/false);
   RegisterVirtioCapabilities();
+
+  const uint16_t msix_vectors = static_cast<uint16_t>(
+      std::min<uint32_t>(1U + static_cast<uint32_t>(num_queues_), PciDevice::kMaxMsixVectors));
+  (void)EnableMsix(msix_vectors, kMsixBarIndex, kMsixTableOffset, kMsixBarIndex, kMsixPbaOffset);
+
+  transport_.SetMsixHooks(
+      [this](uint64_t dirty_queue_mask) -> bool {
+        if (!MsixEnabled()) {
+          return false;
+        }
+        for (uint16_t q = 0U; q < num_queues_ && q < 64U; ++q) {
+          if ((dirty_queue_mask & (uint64_t{1} << q)) == 0ULL) {
+            continue;
+          }
+          const uint16_t vec = queue_msix_vectors_[q].load(std::memory_order_acquire);
+          if (vec != kMsixNoVector) {
+            TriggerMsix(vec);
+          }
+        }
+        return true;
+      },
+      [this]() -> bool {
+        if (!MsixEnabled()) {
+          return false;
+        }
+        const uint16_t vec = config_msix_vector_.load(std::memory_order_acquire);
+        if (vec != kMsixNoVector) {
+          TriggerMsix(vec);
+        }
+        return true;
+      },
+      [this]() { ResetMsixVectors(); });
+}
+
+void VirtioPciDevice::ResetMsixVectors() noexcept {
+  config_msix_vector_.store(kMsixNoVector, std::memory_order_release);
+  for (uint16_t q = 0U; q < num_queues_; ++q) {
+    queue_msix_vectors_[q].store(kMsixNoVector, std::memory_order_release);
+  }
 }
 
 void VirtioPciDevice::RegisterVirtioCapabilities() {
@@ -127,17 +173,24 @@ uint64_t VirtioPciDevice::ReadCommonCfg(uint64_t offset, uint8_t size) const {
   const uint16_t num_queues = transport_.NumQueues();
   const uint16_t notify_off = (qsel < num_queues) ? static_cast<uint16_t>(qsel) : uint16_t{0U};
 
+  const bool msix_on = MsixEnabled();
+  const uint16_t cfg_vec =
+      msix_on ? config_msix_vector_.load(std::memory_order_acquire) : kMsixNoVector;
+  const uint16_t q_vec = (msix_on && qsel < num_queues_)
+                             ? queue_msix_vectors_[qsel].load(std::memory_order_acquire)
+                             : kMsixNoVector;
+
   WriteLe32(cfg.data() + kCommonDeviceFeatureSel, transport_.ReadDeviceFeaturesSel());
   WriteLe32(cfg.data() + kCommonDeviceFeature, transport_.ReadDeviceFeatures());
   WriteLe32(cfg.data() + kCommonDriverFeatureSel, transport_.ReadDriverFeaturesSel());
   WriteLe32(cfg.data() + kCommonDriverFeature, transport_.ReadDriverFeatures());
-  WriteLe16(cfg.data() + kCommonConfigMsixVector, kMsixNoVector);
+  WriteLe16(cfg.data() + kCommonConfigMsixVector, cfg_vec);
   WriteLe16(cfg.data() + kCommonNumQueues, num_queues);
   cfg[kCommonDeviceStatus] = transport_.ReadStatus();
   cfg[kCommonConfigGeneration] = transport_.ReadConfigGeneration();
   WriteLe16(cfg.data() + kCommonQueueSelect, static_cast<uint16_t>(qsel));
   WriteLe16(cfg.data() + kCommonQueueSize, static_cast<uint16_t>(transport_.ReadQueueSize()));
-  WriteLe16(cfg.data() + kCommonQueueMsixVector, kMsixNoVector);
+  WriteLe16(cfg.data() + kCommonQueueMsixVector, q_vec);
   WriteLe16(cfg.data() + kCommonQueueEnable,
             transport_.ReadQueueReady() ? uint16_t{1U} : uint16_t{0U});
   WriteLe16(cfg.data() + kCommonQueueNotifyOff, notify_off);
@@ -175,7 +228,11 @@ void VirtioPciDevice::WriteCommonCfg(uint64_t offset, uint8_t size, uint64_t val
       return;
 
     case kCommonConfigMsixVector:
-      // MSI-X is not advertised; writes are ignored and reads return `0xFFFF`.
+      if (size == 2U) {
+        const uint16_t req = static_cast<uint16_t>(value & 0xFFFFU);
+        const uint16_t assigned = (MsixEnabled() && req < MsixVectorCount()) ? req : kMsixNoVector;
+        config_msix_vector_.store(assigned, std::memory_order_release);
+      }
       return;
 
     case kCommonDeviceStatus:
@@ -197,7 +254,15 @@ void VirtioPciDevice::WriteCommonCfg(uint64_t offset, uint8_t size, uint64_t val
       return;
 
     case kCommonQueueMsixVector:
-      // MSI-X is not advertised; writes are ignored and reads return `0xFFFF`.
+      if (size == 2U) {
+        const uint32_t qsel = transport_.ReadQueueSel();
+        if (qsel < num_queues_) {
+          const uint16_t req = static_cast<uint16_t>(value & 0xFFFFU);
+          const uint16_t assigned =
+              (MsixEnabled() && req < MsixVectorCount()) ? req : kMsixNoVector;
+          queue_msix_vectors_[qsel].store(assigned, std::memory_order_release);
+        }
+      }
       return;
 
     case kCommonQueueEnable:
@@ -254,7 +319,21 @@ void VirtioPciDevice::WriteCommonCfg(uint64_t offset, uint8_t size, uint64_t val
 }
 
 uint64_t VirtioPciDevice::BarRead(uint8_t bar_idx, uint64_t offset, uint8_t size) {
-  if (bar_idx != kBarIndex || !IsValidAccessSize(size) || offset >= kBarSize) {
+  if (!IsValidAccessSize(size)) {
+    return 0ULL;
+  }
+
+  if (bar_idx == kMsixBarIndex) {
+    if (offset >= kMsixBarSize) {
+      return 0ULL;
+    }
+    if (offset < kMsixPbaOffset) {
+      return ReadMsixTable(offset - kMsixTableOffset, size);
+    }
+    return ReadMsixPba(offset - kMsixPbaOffset, size);
+  }
+
+  if (bar_idx != kBarIndex || offset >= kBarSize) {
     return 0ULL;
   }
 
@@ -280,7 +359,21 @@ uint64_t VirtioPciDevice::BarRead(uint8_t bar_idx, uint64_t offset, uint8_t size
 }
 
 uint64_t VirtioPciDevice::BarPeek(uint8_t bar_idx, uint64_t offset, uint8_t size) {
-  if (bar_idx != kBarIndex || !IsValidAccessSize(size) || offset >= kBarSize) {
+  if (!IsValidAccessSize(size)) {
+    return 0ULL;
+  }
+
+  if (bar_idx == kMsixBarIndex) {
+    if (offset >= kMsixBarSize) {
+      return 0ULL;
+    }
+    if (offset < kMsixPbaOffset) {
+      return ReadMsixTable(offset - kMsixTableOffset, size);
+    }
+    return ReadMsixPba(offset - kMsixPbaOffset, size);
+  }
+
+  if (bar_idx != kBarIndex || offset >= kBarSize) {
     return 0ULL;
   }
 
@@ -304,7 +397,18 @@ uint64_t VirtioPciDevice::BarPeek(uint8_t bar_idx, uint64_t offset, uint8_t size
 }
 
 void VirtioPciDevice::BarWrite(uint8_t bar_idx, uint64_t offset, uint8_t size, uint64_t value) {
-  if (bar_idx != kBarIndex || !IsValidAccessSize(size) || offset >= kBarSize) {
+  if (!IsValidAccessSize(size)) {
+    return;
+  }
+
+  if (bar_idx == kMsixBarIndex) {
+    if (offset < kMsixPbaOffset) {
+      WriteMsixTable(offset - kMsixTableOffset, size, value);
+    }
+    return;
+  }
+
+  if (bar_idx != kBarIndex || offset >= kBarSize) {
     return;
   }
 

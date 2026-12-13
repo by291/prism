@@ -87,13 +87,15 @@ void PciHostBridge::MmioWindowView::Write(uint64_t offset, uint8_t size, uint64_
 PciHostBridge::PciHostBridge(uint64_t mmio32_base, uint64_t mmio32_size, uint64_t mmio64_base,
                              uint64_t mmio64_size,
                              std::function<void(uint32_t irq, bool level)> irq_sink,
-                             uint32_t irq_base)
+                             uint32_t irq_base,
+                             std::function<void(uint64_t addr, uint32_t data)> msi_write_sink)
     : mmio32_base_(mmio32_base),
       mmio32_size_(mmio32_size),
       mmio64_base_(mmio64_base),
       mmio64_size_(mmio64_size),
       irq_base_(irq_base),
       irq_sink_(std::move(irq_sink)),
+      msi_write_sink_(std::move(msi_write_sink)),
       ecam_view_(*this),
       mmio32_view_(*this, mmio32_base, mmio32_size),
       mmio64_view_(*this, mmio64_base, mmio64_size) {
@@ -124,7 +126,8 @@ Result<uint8_t> PciHostBridge::AttachDevice(std::unique_ptr<PciDevice> dev) {
     dev->BindHostCallbacks([this]() { RebuildActiveBarsLocked(); },
                            [this, slot, pin](bool raw_asserted, bool intx_disabled) {
                              UpdateSlotIntx(slot, pin, raw_asserted, intx_disabled);
-                           });
+                           },
+                           msi_write_sink_);
 
     slots_[slot] = std::move(dev);
     return slot;
