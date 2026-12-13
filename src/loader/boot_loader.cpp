@@ -15,7 +15,6 @@
 #include <vector>
 
 #include "loader/elf_loader.hpp"
-#include "loader/fdt_builder.hpp"
 
 namespace prism {
 namespace {
@@ -102,6 +101,10 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
   if (req.kernel_path.empty()) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
                          "LoadFirmwareBootImages: kernel_path must not be empty");
+  }
+  if (!req.build_fdt) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "LoadFirmwareBootImages: build_fdt callback must not be null");
   }
 
   const Addr dram_base = bus.DramBase();
@@ -197,21 +200,11 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
     }
   }
 
-  VirtFdtConfig fdt_cfg{};
-  fdt_cfg.dram_base = dram_base;
-  fdt_cfg.dram_size = dram_size;
-  fdt_cfg.num_harts = req.num_harts;
-  fdt_cfg.isa = req.isa;
-  fdt_cfg.aia_mode = req.aia_mode;
-  fdt_cfg.bootargs = req.cmdline;
-  fdt_cfg.virtio_mmio_slots = req.virtio_mmio_slots;
-  fdt_cfg.pcie_host = req.pcie_host;
-  if (initrd_size > 0U) {
-    // Fixed 64-bit placeholder keeps DTB byte size invariant across address calculation.
-    fdt_cfg.initrd_range = std::make_pair(0ULL, 0ULL);
-  }
+  // Fixed 64-bit placeholder keeps DTB byte size invariant across address calculation.
+  const std::optional<std::pair<uint64_t, uint64_t>> sizing_initrd =
+      (initrd_size > 0U) ? std::make_optional(std::make_pair(0ULL, 0ULL)) : std::nullopt;
 
-  auto sizing_dtb_res = BuildVirtFdt(fdt_cfg);
+  auto sizing_dtb_res = req.build_fdt(dram_base, dram_size, sizing_initrd);
   if (!sizing_dtb_res.IsOk()) {
     return sizing_dtb_res.GetStatus();
   }
@@ -261,7 +254,6 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
       return loaded_initrd.GetStatus();
     }
     initrd_range = std::make_pair(initrd_start, initrd_end);
-    fdt_cfg.initrd_range = initrd_range;
     top_reserved_start = initrd_start;
   }
 
@@ -274,7 +266,7 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
 
   // 5. Generate final DTB with exact initrd addresses and write DTB +
   //    `FwDynamicInfo` into DRAM.
-  auto final_dtb_res = BuildVirtFdt(fdt_cfg);
+  auto final_dtb_res = req.build_fdt(dram_base, dram_size, initrd_range);
   if (!final_dtb_res.IsOk()) {
     return final_dtb_res.GetStatus();
   }
@@ -305,6 +297,7 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
 
   FwDynamicInfo fw_info{};
   fw_info.next_addr = kernel_entry;
+  fw_info.boot_hart = req.boot_hart;
   uint8_t* const info_dst = bus.DramHostPtr(fw_info_addr, sizeof(fw_info));
   if (info_dst == nullptr) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,

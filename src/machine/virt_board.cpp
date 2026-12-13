@@ -28,6 +28,7 @@
 #include "devices/virtio_transport.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/elf_loader.hpp"
+#include "loader/virt_fdt.hpp"
 #include "machine/host_console.hpp"
 #include "pci/pci_host.hpp"
 
@@ -237,17 +238,31 @@ Status VirtBoard::LoadConfiguredBootImages() {
     return Status::Ok();
   }
 
+  const std::string effective_cmdline = cmdline_.empty() ? "console=ttyS0 earlycon=sbi" : cmdline_;
+  const std::vector<virt_map::VirtioMmioSlotDesc> active_slots = ActiveVirtioSlots();
+  const virt_map::PcieHostFdtDesc pcie_host_desc = PcieHostDesc();
+
   BootLoadRequest boot_req{};
   boot_req.bios_path = bios_path_;
   boot_req.kernel_path = kernel_path_;
   boot_req.initrd_path = initrd_path_;
-  boot_req.cmdline = cmdline_.empty() ? "console=ttyS0 earlycon=sbi" : cmdline_;
   boot_req.dtb_dump_path = dtb_dump_path_;
-  boot_req.num_harts = num_harts_;
-  boot_req.isa = isa_;
-  boot_req.aia_mode = aia_mode_;
-  boot_req.virtio_mmio_slots = ActiveVirtioSlots();
-  boot_req.pcie_host = PcieHostDesc();
+  boot_req.boot_hart = kFwDynamicBootHartAny;
+  boot_req.build_fdt = [this, effective_cmdline, active_slots, pcie_host_desc](
+                           uint64_t dram_base, uint64_t dram_size,
+                           std::optional<std::pair<uint64_t, uint64_t>> initrd_range) {
+    VirtFdtConfig fdt_cfg{};
+    fdt_cfg.dram_base = dram_base;
+    fdt_cfg.dram_size = dram_size;
+    fdt_cfg.num_harts = num_harts_;
+    fdt_cfg.isa = isa_;
+    fdt_cfg.aia_mode = aia_mode_;
+    fdt_cfg.bootargs = effective_cmdline;
+    fdt_cfg.initrd_range = initrd_range;
+    fdt_cfg.virtio_mmio_slots = active_slots;
+    fdt_cfg.pcie_host = pcie_host_desc;
+    return BuildVirtFdt(fdt_cfg);
+  };
 
   auto boot_res = LoadFirmwareBootImages(boot_req, bus_);
   if (!boot_res.IsOk()) {

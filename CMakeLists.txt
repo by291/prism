@@ -370,11 +370,13 @@ target_link_libraries(prism_debug
     spdlog::spdlog
 )
 
-# RV64 ELF64 / raw firmware binary loader and `libfdt`-backed FDT v17 builder.
+# RV64 ELF64 / raw firmware binary loader and `libfdt`-backed FDT v17 builders.
 add_library(prism_loader STATIC
   src/loader/boot_loader.cpp
   src/loader/elf_loader.cpp
   src/loader/fdt_builder.cpp
+  src/loader/sifive_u_fdt.cpp
+  src/loader/virt_fdt.cpp
 )
 target_link_libraries(prism_loader
   PUBLIC

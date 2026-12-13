@@ -4,26 +4,10 @@
 // loader/fdt_builder.hpp — `libfdt`-Backed Flattened Device Tree (DTB v17)
 // =============================================================================
 //
-// Implements a streaming, big-endian Devicetree Blob (FDT v17) writer backed by
-// `libfdt`'s Sequential Write API (`fdt_create`, `fdt_resize`, `fdt_finish`,
-// `fdt_check_full`) and a QEMU `virt`-compatible RISC-V platform DTB generator
-// (`BuildVirtFdt`):
-//   - `FdtBuilder` delegates binary header, 16-byte-aligned `mem_rsvmap`,
-//     4-byte-aligned structure block tokens (`FDT_BEGIN_NODE`, `FDT_END_NODE`,
-//     `FDT_PROP`, `FDT_END`), and deduplicated strings block encoding to
-//     `libfdt`, while growing its internal staging buffer dynamically (2x up to
-//     `kMaxBufferBytes`) whenever `-FDT_ERR_NOSPACE` is reported.
-//   - `BuildVirtFdt` synthesizes the complete QEMU `virt` device tree consumed
-//     by OpenSBI (`fw_dynamic.bin` / `fw_jump.bin`) and upstream Linux:
-//       * `/` root, `/poweroff` (`syscon-poweroff`), `/reboot` (`syscon-reboot`)
-//       * `/memory@<dram_base>`
-//       * `/cpus` (`cpu@0..N-1` with `riscv,sv57`, `riscv,isa`,
-//         `riscv,isa-extensions`, `riscv,cpu-intc`, and `cpu-map`)
-//       * `/aliases` (`serial0`), `/chosen` (`stdout-path`, `bootargs`,
-//         optional `linux,initrd-start`/`linux,initrd-end`, 32-byte `rng-seed`)
-//       * `/soc` (`clint@2000000`, `interrupt-controller@c000000`,
-//         `serial@10000000`, `test@100000`, `rtc@101000`, optional
-//         `virtio_mmio@10001000..`).
+// Board-agnostic streaming big-endian Devicetree Blob (FDT v17) writer backed
+// by `libfdt`'s Sequential Write API (`fdt_create`, `fdt_resize`, `fdt_finish`,
+// `fdt_check_full`). Board-specific Devicetree topology generators live in
+// separate files (`loader/virt_fdt.hpp`, `loader/sifive_u_fdt.hpp`).
 //
 // ARCHITECTURAL INVARIANTS:
 // 1. `<libfdt.h>` stays strictly private inside `fdt_builder.cpp`; callers only
@@ -38,16 +22,11 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <span>
-#include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
-#include "core/isa_config.hpp"
 #include "core/status.hpp"
-#include "core/virt_map.hpp"
 
 namespace prism {
 
@@ -94,21 +73,5 @@ class FdtBuilder {
   bool saw_root_ = false;
   bool invalid_ = false;
 };
-
-// Platform topology parameters used to synthesize a QEMU `virt`-compatible DTB.
-struct VirtFdtConfig {
-  uint64_t dram_base = 0x8000'0000ULL;
-  uint64_t dram_size = 256ULL * 1024ULL * 1024ULL;
-  uint32_t num_harts = 1U;
-  IsaConfig isa;
-  virt_map::AiaMode aia_mode = virt_map::AiaMode::NONE;
-  std::string bootargs;
-  std::optional<std::pair<uint64_t, uint64_t>> initrd_range;  // `[start, end)` physical range.
-  std::vector<virt_map::VirtioMmioSlotDesc> virtio_mmio_slots;
-  std::optional<virt_map::PcieHostFdtDesc> pcie_host;
-};
-
-// Generates a complete QEMU `virt`-compatible RISC-V DTB v17 binary image.
-Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg);
 
 }  // namespace prism

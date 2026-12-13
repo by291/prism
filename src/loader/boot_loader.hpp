@@ -4,15 +4,15 @@
 // loader/boot_loader.hpp — OpenSBI + Linux Kernel / Initrd / DTB Boot Loader
 // =============================================================================
 //
-// Coordinates QEMU `virt`-compatible firmware boot loading in guest DRAM:
+// Coordinates board-agnostic OpenSBI + Linux firmware boot loading in guest DRAM:
 //   - Auto-detects ELF64 (`\x7fELF`) vs flat raw binary for both `--bios`
 //     (OpenSBI `fw_dynamic.bin` / `fw_jump.bin`) and `--kernel` (Linux `Image`
 //     or ELF `vmlinux`).
-//   - Generates the QEMU `virt` Flattened Device Tree (DTB v17) via
-//     `BuildVirtFdt()`, places it at a 2 MiB-aligned address near the top of
+//   - Invokes the caller-supplied board DTB generator callback (`BuildFdtFn`),
+//     places the resulting DTB v17 at a 2 MiB-aligned address near the top of
 //     DRAM (when RAM >= 4 MiB), places optional `--initrd` immediately below
 //     the DTB (4 KiB-aligned), and writes the 48-byte OpenSBI `FwDynamicInfo`
-//     struct right after the DTB.
+//     struct right after the DTB with the board's requested `boot_hart`.
 //   - Returns exact reset register targets (`entry_pc`, `dtb_addr` for `a1`,
 //     and `fw_dynamic_info_addr` for `a2`), with overflow-safe overlap checks
 //     between BIOS, kernel, initrd, DTB, and `FwDynamicInfo`.
@@ -20,21 +20,20 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "core/isa_config.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
-#include "core/virt_map.hpp"
 #include "mmu/address_space.hpp"
 
 namespace prism {
 
-// Standard QEMU `virt` RV64 Linux `Image` load offset above `dram_base` (2 MiB).
+// Standard RV64 Linux `Image` load offset above `dram_base` (2 MiB).
 inline constexpr uint64_t kLinuxKernelOffset = 0x0020'0000ULL;
 
 // OpenSBI `fw_dynamic` v2 protocol constants (`include/sbi/fw_dynamic.h`).
@@ -60,18 +59,24 @@ static_assert(std::is_trivially_copyable_v<FwDynamicInfo>,
 static_assert(sizeof(FwDynamicInfo) == 48U,
               "FwDynamicInfo must match OpenSBI v2 48-byte ABI layout");
 
-// Input parameters describing a firmware-backed Linux/OS boot layout.
+// Board-supplied DTB synthesis callback invoked twice by `LoadFirmwareBootImages`:
+// once with a placeholder initrd range for DRAM sizing, and once with the final
+// placed `[initrd_start, initrd_end)` physical range.
+using BuildFdtFn = std::function<Result<std::vector<uint8_t>>(
+    uint64_t dram_base, uint64_t dram_size,
+    std::optional<std::pair<uint64_t, uint64_t>> initrd_range)>;
+
+// Input parameters describing a board-agnostic firmware-backed Linux/OS boot layout.
 struct BootLoadRequest {
   std::string bios_path;
   std::string kernel_path;
   std::string initrd_path;
-  std::string cmdline;
   std::string dtb_dump_path;
-  uint32_t num_harts = 1U;
-  IsaConfig isa;
-  virt_map::AiaMode aia_mode = virt_map::AiaMode::NONE;
-  std::vector<virt_map::VirtioMmioSlotDesc> virtio_mmio_slots;
-  std::optional<virt_map::PcieHostFdtDesc> pcie_host;
+  // OpenSBI `fw_dynamic_info.boot_hart` selector (`~0ULL` lets any hart win the
+  // coldboot lottery on homogeneous boards; heterogeneous boards such as
+  // `sifive_u` pin this to `1ULL` so Hart 0 E51 never enters S-mode).
+  uint64_t boot_hart = kFwDynamicBootHartAny;
+  BuildFdtFn build_fdt;
 };
 
 // Resolved physical addresses returned to `Machine::Create` for hart reset.

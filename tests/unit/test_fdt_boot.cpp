@@ -28,15 +28,19 @@
 #include "jit/jit_target.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/fdt_builder.hpp"
+#include "loader/sifive_u_fdt.hpp"
+#include "loader/virt_fdt.hpp"
 #include "machine/machine.hpp"
 #include "mmu/address_space.hpp"
 
 namespace {
 
+using prism::BuildSifiveUFdt;
 using prism::BuildVirtFdt;
 using prism::ErrorCode;
 using prism::FdtBuilder;
 using prism::IsaConfig;
+using prism::SifiveUFdtConfig;
 using prism::VirtFdtConfig;
 
 uint32_t ReadBe32(const std::vector<uint8_t>& buf, size_t offset) noexcept {
@@ -445,15 +449,29 @@ TEST(FdtBootTest, LoadFirmwareBootImagesPlacesBiosKernelInitrdDtbAndFwDynamicInf
   constexpr size_t kDramSize = 16ULL * 1024ULL * 1024ULL;
   prism::AddressSpace bus(kDramBase, kDramSize);
 
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  const std::vector<prism::virt_map::VirtioMmioSlotDesc> mmio_slots = {
+      prism::virt_map::MakeVirtioSlotDesc(0U),
+  };
+
   prism::BootLoadRequest req{};
   req.bios_path = bios_path.string();
   req.kernel_path = kernel_path.string();
   req.initrd_path = initrd_path.string();
-  req.cmdline = "console=ttyS0 earlycon=sbi";
   req.dtb_dump_path = dtb_dump_path.string();
-  req.num_harts = 3U;
-  req.isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
-  req.virtio_mmio_slots.push_back(prism::virt_map::MakeVirtioSlotDesc(0U));
+  req.boot_hart = 1ULL;
+  req.build_fdt = [isa, mmio_slots](uint64_t dram_base, uint64_t dram_size,
+                                    std::optional<std::pair<uint64_t, uint64_t>> initrd_range) {
+    VirtFdtConfig fdt_cfg{};
+    fdt_cfg.dram_base = dram_base;
+    fdt_cfg.dram_size = dram_size;
+    fdt_cfg.num_harts = 3U;
+    fdt_cfg.isa = isa;
+    fdt_cfg.bootargs = "console=ttyS0 earlycon=sbi";
+    fdt_cfg.initrd_range = initrd_range;
+    fdt_cfg.virtio_mmio_slots = mmio_slots;
+    return BuildVirtFdt(fdt_cfg);
+  };
 
   auto res = prism::LoadFirmwareBootImages(req, bus);
   ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
@@ -495,7 +513,17 @@ TEST(FdtBootTest, LoadFirmwareBootImagesPlacesBiosKernelInitrdDtbAndFwDynamicInf
   EXPECT_EQ(info.next_addr, boot.kernel_entry_pc);
   EXPECT_EQ(info.next_mode, prism::kFwDynamicNextModeS);
   EXPECT_EQ(info.options, 0ULL);
-  EXPECT_EQ(info.boot_hart, prism::kFwDynamicBootHartAny);
+  EXPECT_EQ(info.boot_hart, 1ULL);
+
+  // Missing `build_fdt` callback must fail cleanly with `INVALID_ARGUMENT`.
+  {
+    prism::BootLoadRequest missing_cb = req;
+    missing_cb.build_fdt = nullptr;
+    prism::AddressSpace cb_bus(kDramBase, kDramSize);
+    auto cb_res = prism::LoadFirmwareBootImages(missing_cb, cb_bus);
+    ASSERT_FALSE(cb_res.IsOk());
+    EXPECT_EQ(cb_res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+  }
 
   // Tiny DRAM (`2 MiB`) cannot fit BIOS + kernel at `+2 MiB` -> `INVALID_ARGUMENT`.
   prism::AddressSpace tiny_bus(kDramBase, 2ULL * 1024ULL * 1024ULL);
@@ -685,6 +713,16 @@ TEST(FdtBootTest, ElfBiosAndKernelAutoDetectAndOverlapRejections) {
   write_raw(initrd_path, 2ULL * 1024ULL * 1024ULL, 0xCC);
 
   const IsaConfig isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  auto make_virt_fdt_cb = [isa](uint64_t dram_base, uint64_t dram_size,
+                                std::optional<std::pair<uint64_t, uint64_t>> initrd_range) {
+    VirtFdtConfig fdt_cfg{};
+    fdt_cfg.dram_base = dram_base;
+    fdt_cfg.dram_size = dram_size;
+    fdt_cfg.num_harts = 1U;
+    fdt_cfg.isa = isa;
+    fdt_cfg.initrd_range = initrd_range;
+    return BuildVirtFdt(fdt_cfg);
+  };
 
   // 1. ELF64 BIOS + ELF64 kernel auto-detection succeeds and populates `FwDynamicInfo`.
   {
@@ -692,8 +730,7 @@ TEST(FdtBootTest, ElfBiosAndKernelAutoDetectAndOverlapRejections) {
     prism::BootLoadRequest req{};
     req.bios_path = elf_bios_path.string();
     req.kernel_path = elf_kernel_ok_path.string();
-    req.num_harts = 1U;
-    req.isa = isa;
+    req.build_fdt = make_virt_fdt_cb;
 
     auto res = prism::LoadFirmwareBootImages(req, bus);
     ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
@@ -707,8 +744,7 @@ TEST(FdtBootTest, ElfBiosAndKernelAutoDetectAndOverlapRejections) {
     prism::BootLoadRequest req{};
     req.bios_path = elf_bios_path.string();
     req.kernel_path = elf_kernel_overlap_path.string();
-    req.num_harts = 1U;
-    req.isa = isa;
+    req.build_fdt = make_virt_fdt_cb;
 
     auto res = prism::LoadFirmwareBootImages(req, bus);
     ASSERT_FALSE(res.IsOk());
@@ -721,8 +757,7 @@ TEST(FdtBootTest, ElfBiosAndKernelAutoDetectAndOverlapRejections) {
     prism::BootLoadRequest req{};
     req.bios_path = huge_bios_path.string();
     req.kernel_path = elf_kernel_ok_path.string();
-    req.num_harts = 1U;
-    req.isa = isa;
+    req.build_fdt = make_virt_fdt_cb;
 
     auto res = prism::LoadFirmwareBootImages(req, bus);
     ASSERT_FALSE(res.IsOk());
@@ -736,8 +771,7 @@ TEST(FdtBootTest, ElfBiosAndKernelAutoDetectAndOverlapRejections) {
     req.bios_path = elf_bios_path.string();
     req.kernel_path = huge_kernel_path.string();
     req.initrd_path = initrd_path.string();
-    req.num_harts = 1U;
-    req.isa = isa;
+    req.build_fdt = make_virt_fdt_cb;
 
     auto res = prism::LoadFirmwareBootImages(req, bus);
     ASSERT_FALSE(res.IsOk());
@@ -748,8 +782,7 @@ TEST(FdtBootTest, ElfBiosAndKernelAutoDetectAndOverlapRejections) {
     prism::BootLoadRequest req{};
     req.bios_path = elf_bios_path.string();
     req.kernel_path = huge_kernel_path.string();
-    req.num_harts = 1U;
-    req.isa = isa;
+    req.build_fdt = make_virt_fdt_cb;
 
     auto res = prism::LoadFirmwareBootImages(req, bus);
     ASSERT_FALSE(res.IsOk());
@@ -916,6 +949,82 @@ TEST(FdtBootTest, VirtFdtEmitsAiaAplicAndAplicImsicTopology) {
     EXPECT_NE(dts.find("msi-parent = <0x69>"), std::string::npos);
     EXPECT_NE(dts.find("\"smaia\""), std::string::npos);
     EXPECT_NE(dts.find("\"ssaia\""), std::string::npos);
+  }
+}
+
+TEST(FdtBootTest, SifiveUFdtEmitsFu540HeterogeneousTopology) {
+  IsaConfig e51_isa = IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr").Value();
+  e51_isa.SetSupervisor(false);
+  e51_isa.SetMaxSatpMode(0U);
+
+  IsaConfig u54_isa = IsaConfig::Parse("rv64gc_zicntr").Value();
+  u54_isa.SetMaxSatpMode(8U);  // Sv39 ceiling.
+
+  // 1. Valid 3-hart FU540 topology (E51 + 2x U54) validates cleanly under `dtc`.
+  {
+    SifiveUFdtConfig cfg{};
+    cfg.dram_base = prism::sifive_u_map::kDramBase;
+    cfg.dram_size = 256ULL * 1024ULL * 1024ULL;
+    cfg.num_harts = 3U;
+    cfg.e51_isa = e51_isa;
+    cfg.u54_isa = u54_isa;
+    cfg.bootargs = "console=ttySIF0 earlycon=sbi";
+    cfg.initrd_range = std::make_pair(0x8400'0000ULL, 0x8480'0000ULL);
+
+    auto dtb_res = BuildSifiveUFdt(cfg);
+    ASSERT_TRUE(dtb_res.IsOk()) << dtb_res.GetStatus().Message();
+
+    std::string dts;
+    ASSERT_TRUE(DecompileDtbWithDtc(dtb_res.Value(), "sifive_u_smp3", dts));
+    EXPECT_NE(dts.find("compatible = \"sifive,hifive-unleashed-a00\", \"sifive,fu540-c000\""),
+              std::string::npos);
+    EXPECT_NE(dts.find("stdout-path = \"/soc/serial@10010000\""), std::string::npos);
+    EXPECT_NE(dts.find("console=ttySIF0 earlycon=sbi"), std::string::npos);
+    EXPECT_NE(dts.find("linux,initrd-start"), std::string::npos);
+    EXPECT_NE(dts.find("linux,initrd-end"), std::string::npos);
+    EXPECT_NE(dts.find("gpio-restart"), std::string::npos);
+    EXPECT_NE(dts.find("gpio-poweroff"), std::string::npos);
+    EXPECT_NE(dts.find("input;"), std::string::npos);
+    EXPECT_NE(dts.find("hfclk"), std::string::npos);
+    EXPECT_NE(dts.find("rtcclk"), std::string::npos);
+    EXPECT_NE(dts.find("timebase-frequency = <0xf4240>"), std::string::npos);  // 1 MHz
+    EXPECT_NE(dts.find("riscv,isa = \"rv64imac_zicsr_zifencei_zicntr\""), std::string::npos);
+    EXPECT_NE(dts.find("riscv,isa = \"rv64imafdc_zicsr_zifencei_zicntr\""), std::string::npos);
+    EXPECT_NE(dts.find("mmu-type = \"riscv,sv39\""), std::string::npos);
+    EXPECT_EQ(dts.find("mmu-type = \"riscv,sv57\""), std::string::npos);
+    EXPECT_NE(dts.find("cache-controller@2010000"), std::string::npos);
+    EXPECT_NE(dts.find("sifive,fu540-c000-ccache"), std::string::npos);
+    EXPECT_NE(dts.find("cache-sets = <0x400>"), std::string::npos);  // 1024 sets
+    EXPECT_NE(dts.find("compatible = \"sifive,plic-1.0.0\", \"riscv,plic0\""), std::string::npos);
+    EXPECT_NE(dts.find("riscv,ndev = <0x35>"), std::string::npos);   // 53 sources
+    EXPECT_NE(dts.find("clock-controller@10000000"), std::string::npos);
+    EXPECT_NE(dts.find("serial@10010000"), std::string::npos);
+    EXPECT_NE(dts.find("serial@10011000"), std::string::npos);
+    EXPECT_NE(dts.find("gpio@10060000"), std::string::npos);
+    EXPECT_NE(dts.find("otp@10070000"), std::string::npos);
+    // Asymmetric PLIC `interrupts-extended` for 3 harts:
+    //   Hart 0 (intc phandle 2): M-ext (0x0b) only
+    //   Hart 1 (intc phandle 4): M-ext (0x0b) + S-ext (0x09)
+    //   Hart 2 (intc phandle 6): M-ext (0x0b) + S-ext (0x09)
+    EXPECT_NE(dts.find("interrupts-extended = <0x02 0x0b 0x04 0x0b 0x04 0x09 0x06 0x0b 0x06 0x09>"),
+              std::string::npos);
+    // Hart 0 (cpu@0) must NOT carry `mmu-type`.
+    const size_t cpu0_pos = dts.find("cpu@0 {");
+    const size_t cpu1_pos = dts.find("cpu@1 {");
+    ASSERT_NE(cpu0_pos, std::string::npos);
+    ASSERT_NE(cpu1_pos, std::string::npos);
+    EXPECT_EQ(dts.substr(cpu0_pos, cpu1_pos - cpu0_pos).find("mmu-type"), std::string::npos);
+  }
+
+  // 2. Out-of-range hart counts (`1` and `6`) must be rejected with `INVALID_ARGUMENT`.
+  for (uint32_t bad_harts : {0U, 1U, 6U}) {
+    SifiveUFdtConfig bad{};
+    bad.num_harts = bad_harts;
+    bad.e51_isa = e51_isa;
+    bad.u54_isa = u54_isa;
+    auto res = BuildSifiveUFdt(bad);
+    ASSERT_FALSE(res.IsOk());
+    EXPECT_EQ(res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
   }
 }
 
