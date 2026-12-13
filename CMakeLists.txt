@@ -168,6 +168,7 @@ add_library(prism_devices STATIC
   src/devices/aia_controller.cpp
   src/devices/aplic.cpp
   src/devices/async_io_pool.cpp
+  src/devices/cadence_gem.cpp
   src/devices/clint.cpp
   src/devices/goldfish_rtc.cpp
   src/devices/imsic.cpp
