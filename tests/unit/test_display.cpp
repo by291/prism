@@ -466,44 +466,52 @@ class TestTcpClient {
     return true;
   }
 
-  bool DoRfb38Handshake(uint16_t& out_w, uint16_t& out_h) {
+  bool DoRfb38Handshake(uint16_t& out_w, uint16_t& out_h, std::string* err = nullptr) {
+    auto fail = [&](const char* step) {
+      if (err != nullptr) {
+        *err = std::string(step) + " errno=" + std::to_string(errno);
+      }
+      return false;
+    };
     std::array<char, 12> banner{};
     if (!RecvExact(banner.data(), banner.size()))
-      return false;
+      return fail("recv_banner");
     if (std::string_view(banner.data(), banner.size()) != "RFB 003.008\n")
-      return false;
+      return fail("bad_banner");
     if (!SendAll("RFB 003.008\n", 12U))
-      return false;
+      return fail("send_banner");
 
     std::array<uint8_t, 2> sec{};
     if (!RecvExact(sec.data(), sec.size()))
-      return false;
+      return fail("recv_sec");
     if (sec[0] != 1U || sec[1] != 1U)
-      return false;
+      return fail("bad_sec");
     const uint8_t chosen = 1U;
     if (!SendAll(&chosen, 1U))
-      return false;
+      return fail("send_sec");
 
     std::array<uint8_t, 4> sec_res{};
     if (!RecvExact(sec_res.data(), sec_res.size()))
-      return false;
+      return fail("recv_sec_res");
     if (ReadBe32(sec_res.data()) != 0U)
-      return false;
+      return fail("bad_sec_res");
 
     const uint8_t shared = 1U;
     if (!SendAll(&shared, 1U))
-      return false;
+      return fail("send_client_init");
 
     std::array<uint8_t, 24> init{};
     if (!RecvExact(init.data(), init.size()))
-      return false;
+      return fail("recv_server_init");
     out_w = ReadBe16(init.data() + 0U);
     out_h = ReadBe16(init.data() + 2U);
     const uint32_t name_len = ReadBe32(init.data() + 20U);
     std::string name(name_len, '\0');
     if (name_len > 0U && !RecvExact(name.data(), name_len))
-      return false;
-    return name == "prism-rv";
+      return fail("recv_name");
+    if (name != "prism-rv")
+      return fail("bad_name");
+    return true;
   }
 
  private:
@@ -757,7 +765,8 @@ TEST(VncServerTest, HandshakePixelFormatsDesktopSizeInputAndWarmReset) {
 
   TestTcpClient client2;
   ASSERT_TRUE(client2.Connect(port));
-  ASSERT_TRUE(client2.DoRfb38Handshake(init_w, init_h));
+  std::string err2;
+  ASSERT_TRUE(client2.DoRfb38Handshake(init_w, init_h, &err2)) << err2;
   EXPECT_EQ(init_w, 320U);
   EXPECT_EQ(init_h, 200U);
 

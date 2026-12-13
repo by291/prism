@@ -191,6 +191,7 @@ void VncServer::AttachToEventLoop(IoEventLoop& loop) {
   }
 
   loop.RunOnLoopSync([this, &loop]() {
+    loop_on_thread_ = &loop;
     if (listen_fd_ >= 0) {
       listen_watch_ = loop.AddFd(listen_fd_, PollEvents::kRead,
                                  [this](int /*fd*/, PollEvents /*ev*/) { OnListenReadable(); });
@@ -230,6 +231,7 @@ void VncServer::DetachFromEventLoop() {
       client_watch_ = kInvalidWatchId;
       client_interest_ = PollEvents::kNone;
     }
+    loop_on_thread_ = nullptr;
   });
 }
 
@@ -380,14 +382,8 @@ void VncServer::OnListenReadable() {
 }
 
 void VncServer::DisconnectClientOnLoop() {
-  IoEventLoop* loop = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(fb_mu_);
-    loop = loop_;
-  }
-
-  if (client_watch_ != kInvalidWatchId && loop != nullptr) {
-    loop->RemoveFd(client_watch_);
+  if (client_watch_ != kInvalidWatchId && loop_on_thread_ != nullptr) {
+    loop_on_thread_->RemoveFd(client_watch_);
   }
   client_watch_ = kInvalidWatchId;
   client_interest_ = PollEvents::kNone;
@@ -405,16 +401,7 @@ void VncServer::DisconnectClientOnLoop() {
 }
 
 void VncServer::UpdateClientWatchOnLoop() {
-  if (client_fd_ < 0) {
-    return;
-  }
-
-  IoEventLoop* loop = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(fb_mu_);
-    loop = loop_;
-  }
-  if (loop == nullptr) {
+  if (client_fd_ < 0 || loop_on_thread_ == nullptr) {
     return;
   }
 
@@ -425,11 +412,11 @@ void VncServer::UpdateClientWatchOnLoop() {
 
   if (client_watch_ == kInvalidWatchId) {
     client_interest_ = desired;
-    client_watch_ =
-        loop->AddFd(client_fd_, desired, [this](int /*fd*/, PollEvents ev) { OnClientEvents(ev); });
+    client_watch_ = loop_on_thread_->AddFd(
+        client_fd_, desired, [this](int /*fd*/, PollEvents ev) { OnClientEvents(ev); });
   } else if (desired != client_interest_) {
     client_interest_ = desired;
-    (void)loop->UpdateFd(client_watch_, desired);
+    (void)loop_on_thread_->UpdateFd(client_watch_, desired);
   }
 }
 

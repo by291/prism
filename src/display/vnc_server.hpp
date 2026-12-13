@@ -148,6 +148,10 @@ class VncServer final : public DisplaySink {
   InputEventCallback ptr_cb_;
 
   // Single active VNC client state (owned exclusively by the `IoEventLoop` thread).
+  // `loop_on_thread_` is mutated strictly inside `RunOnLoopSync` barriers so
+  // callbacks running on the I/O thread prior to `DetachFromEventLoop()` always
+  // see the live `IoEventLoop*` and can synchronously `RemoveFd()` before `::close()`.
+  IoEventLoop* loop_on_thread_ = nullptr;
   WatchId listen_watch_ = kInvalidWatchId;
   int client_fd_ = -1;
   WatchId client_watch_ = kInvalidWatchId;
