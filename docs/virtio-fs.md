@@ -1,16 +1,16 @@
-# VirtIO-fs & Sandboxed FUSE v7.31 Server (`prism_fs`)
+# VirtIO-fs & Sandboxed FUSE v7.31 Server (`prism_host` (`src/host/fs/`))
 
-`prism-rv` provides native host-to-guest directory sharing compatible with upstream Linux `virtiofs` (`CONFIG_VIRTIO_FS=m`) via an embedded, zero-external-dependency C++20 FUSE v7.31 server (`src/fs/`) paired with `VirtioFsBackend` (`src/devices/virtio_fs.{hpp,cpp}`). No host `libfuse`, `macFUSE`, or external `virtiofsd` daemon is required.
+`prism-rv` provides native host-to-guest directory sharing compatible with upstream Linux `virtiofs` (`CONFIG_VIRTIO_FS=m`) via an embedded, zero-external-dependency C++20 FUSE v7.31 server (`src/host/fs/`) paired with `VirtioFsBackend` (`src/hw/virtio/virtio_fs.{hpp,cpp}`). No host `libfuse`, `macFUSE`, or external `virtiofsd` daemon is required.
 
 ---
 
 ## 1. CLI Configuration & VirtIO-fs Device Binding
 
-- **CLI syntax:** Repeatable `--share <host_dir>[:<tag>][:ro|:rw]` (parsed and validated by `src/fs/share_config.{hpp,cpp}`).
+- **CLI syntax:** Repeatable `--share <host_dir>[:<tag>][:ro|:rw]` (parsed and validated by `src/host/fs/share_config.{hpp,cpp}`).
   - Up to `kVirtioFsMaxShares = 4` concurrent shares mounted in VirtIO-MMIO Slots `4..7` (`0x1000_5000..0x1000_8000`, PLIC IRQs `5..8`).
   - Mount tags are unique UTF-8 strings (`1..36` bytes, no NUL, `/`, or whitespace; defaults to the basename of `host_dir`).
   - Access mode defaults to `:rw`; `:ro` enforces strict read-only `-EROFS` at the FUSE server boundary.
-- **`VirtioFsBackend` (`src/devices/virtio_fs.{hpp,cpp}`):**
+- **`VirtioFsBackend` (`src/hw/virtio/virtio_fs.{hpp,cpp}`):**
   - VirtIO 1.2 §5.11 filesystem device (`DeviceID = 26`, 40-byte config space: 36-byte zero-padded `tag` + LE `u32 num_request_queues = 1`).
   - Two split virtqueues: `kQueueHiprio = 0` (`max_size = 128`, `FORGET`/`BATCH_FORGET`/`INTERRUPT`) and `kQueueRequest = 1` (`max_size = 256`).
   - Enforces `kMaxRequestBytes = 256 KiB + 4 KiB` and `kMaxResponseBytes = 256 KiB + 4 KiB` via `VirtqChain::Partition` (saturating oversized writable descriptors rather than allocating unbounded host buffers).
@@ -19,9 +19,9 @@
 
 ---
 
-## 2. Internal Component Decomposition (`src/fs/`)
+## 2. Internal Component Decomposition (`src/host/fs/`)
 
-`prism_fs` (Layer 1, depending only on `prism_core` and `unordered-dense`) is decomposed into five focused units:
+`prism_host` (`src/host/fs/`) (Layer 1, depending only on `prism_core` and `unordered-dense`) is decomposed into five focused units:
 
 | Component | Files | Responsibility |
 |---|---|---|
@@ -91,13 +91,13 @@ Directory enumeration (`fdopendir` / `readdir` / `fstatat`) never holds `inode_m
 
 ## 5. Linux RISC-V ↔ Host ABI Translation & Resource Limits
 
-### ABI Translation (`src/fs/fuse_abi_translate.hpp`)
+### ABI Translation (`src/host/fs/fuse_abi_translate.hpp`)
 
 - **Canonical `errno` mapping:** Translates host `errno` values (including Darwin divergences such as `EAGAIN`, `ENAMETOOLONG`, `ENOSYS`, `ENOTEMPTY`, `ELOOP`, `EOPNOTSUPP`) into canonical negative Linux RISC-V `errno` codes.
 - **Open flags (`O_*`):** Maps Linux `O_*` bits to host `openat` flags, always adding `O_NOFOLLOW | O_CLOEXEC`, stripping `O_APPEND` (on macOS `pwrite` on an `O_APPEND` fd ignores the explicit offset while guest FUSE already supplies the resolved offset), stripping `O_NONBLOCK`, and stripping `O_CREAT`/`O_EXCL` outside `FUSE_CREATE`.
 - **Ownership squashing:** `HostStatToFuseAttr` reports `uid = 0, gid = 0` (guest root) while preserving host `st_mode` and nanosecond timestamps (`st_*timespec` on Darwin, `st_*tim` on Linux); `SETATTR` `FATTR_UID`/`FATTR_GID` succeeds as a no-op for unprivileged hosts.
 
-### Guest OOM Resource Caps (`src/fs/fuse_limits.hpp`)
+### Guest OOM Resource Caps (`src/host/fs/fuse_limits.hpp`)
 
 | Limit | Default | Error on Exceed | Notes |
 |---|---|---|---|

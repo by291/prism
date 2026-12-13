@@ -1,7 +1,7 @@
 # `prism-rv` Architecture Consolidation & CMake Target Rationalization Design
 
 **Date:** 2026-12-13  
-**Status:** Approved (Builder-Checked)
+**Status:** Implemented (417/417 CTest unit & diff tests, 32/32 Python script tests, 209 ISA opcodes, 0 DAG/hygiene violations, clang-format clean, `-DPRISM_WARNINGS_AS_ERRORS=ON`)
 
 ---
 

@@ -6,7 +6,7 @@ This document details the `prism-rv` virtual hardware memory map, platform MMIO 
 
 ## 1. QEMU `virt` Physical Memory Map & PLIC IRQ Table
 
-All global board-agnostic platform limits/enums live in `src/core/platform_config.hpp` (`kMaxHarts`, `BoardKind`, `VirtioTransportMode`, `AiaMode`), while per-board physical base addresses, aperture sizes, clock frequencies, and IRQ assignments are isolated in `src/core/virt_map.hpp` (`namespace prism::virt_map`) and `src/core/sifive_u_map.hpp` (`namespace prism::sifive_u_map`). Generic Layer 2 `src/devices/` and Layer 1 `src/pci/` headers never include board-specific maps.
+All global board-agnostic platform limits/enums live in `src/machine/platform_config.hpp` (`kMaxHarts`, `BoardKind`, `VirtioTransportMode`, `AiaMode`), while per-board physical base addresses, aperture sizes, clock frequencies, and IRQ assignments are isolated in `src/machine/boards/virt/virt_map.hpp` (`namespace prism::virt_map`) and `src/machine/boards/sifive_u/sifive_u_map.hpp` (`namespace prism::sifive_u_map`). Generic Layer 2 `src/devices/` and Layer 1 `src/hw/pci/` headers never include board-specific maps.
 
 ### Platform Constants
 
@@ -56,7 +56,7 @@ Matching upstream `qemu-system-riscv64 -M virt`, `--virtio-transport` defaults t
 
 ## 2. Platform MMIO Peripherals
 
-### `Clint` (`src/devices/clint.{hpp,cpp}`)
+### `Clint` (`src/hw/intc/clint.{hpp,cpp}`)
 
 - **Registers:** `msip[h]` at `+0x0000 + 4*h` (bit 0 only), `mtimecmp[h]` at `+0x4000 + 8*h` (resets to `UINT64_MAX`), and `mtime` at `+0xBFF8`. Supports 1/2/4/8-byte aligned/unaligned little-endian register slicing.
 - **Dual timing modes:**
@@ -66,35 +66,35 @@ Matching upstream `qemu-system-riscv64 -M virt`, `--virtio-transport` defaults t
 
 ### `PlatformIrqController`, `Plic`, & RISC-V AIA (`Aplic`, `Imsic`, `AiaController`)
 
-`VirtBoard` and all platform peripherals (`Uart16550`, `GoldfishRtc`, `VirtioMmioDevice`, `PciHostBridge`, `SmpCoordinator`) talk exclusively to the abstract Layer 2 `PlatformIrqController` contract (`src/devices/irq_controller.hpp`), which is backed by either `Plic` (`--aia none`, default) or `AiaController` (`--aia aplic` / `--aia aplic-imsic`):
+`VirtBoard` and all platform peripherals (`Uart16550`, `GoldfishRtc`, `VirtioMmioDevice`, `PciHostBridge`, `SmpCoordinator`) talk exclusively to the abstract Layer 2 `PlatformIrqController` contract (`src/hw/intc/irq_controller.hpp`), which is backed by either `Plic` (`--aia none`, default) or `AiaController` (`--aia aplic` / `--aia aplic-imsic`):
 
-- **`Plic` (`src/devices/plic.{hpp,cpp}`):**
+- **`Plic` (`src/hw/intc/plic.{hpp,cpp}`):**
   - **Registers (`32-bit` aligned):** Priority (`+0x000000`), pending bitmap (`+0x001000`), per-context enable (`+0x002000 + ctx*0x80`), priority threshold (`+0x200000 + ctx*0x1000`), and claim/complete (`+0x200004 + ctx*0x1000`). Context `2*h` drives `MEIP` and `2*h + 1` drives `SEIP`.
   - **Level-triggered gateway:** `SetIrq(irq, true)` sets `level_words_` and latches `pending_words_` iff unclaimed; `Claim` picks highest priority (`> threshold`, lowest ID tie-break), clears pending, and sets claimed; `Complete` (ignored if disabled for `ctx` per PLIC Spec §8) clears claimed and re-latches pending if `level_words_` remains asserted. `Peek()` returns the highest pending IRQ without mutating state.
   - **Asymmetric hart layouts (`PlicContextLayout`):** Supports both `SYMMETRIC_MS` (QEMU `virt`: Hart `h` -> `M = 2*h`, `S = 2*h + 1`) and `HART0_M_ONLY` (SiFive FU540: Hart 0 E51 -> `M = 0` only, Hart `h >= 1` U54 -> `M = 2*h - 1`, `S = 2*h`), with configurable MMIO base/size and source count (`95` on `virt`, `53` on `sifive_u`).
   - **Concurrency:** `Plic::mu_` is a leaf lock; `MeipPending`/`SeipPending` read lock-free atomic flags; `on_irq_wake_` fires strictly outside `Plic::mu_` on `false → true` transitions.
-- **`Imsic` (`src/devices/imsic.{hpp,cpp}`):**
+- **`Imsic` (`src/hw/intc/imsic.{hpp,cpp}`):**
   - Per-hart M-mode (`0x2400_0000`) and S-mode (`0x2800_0000`) 4 KiB interrupt files supporting 255 interrupt identities (`1..255`), `seteipnum_le` (`+0x00`) and `seteipnum_be` (`+0x04`) MMIO doorbells, and a dedicated aperture-checked `WriteMsi(addr, data)` sink that silently drops non-IMSIC addresses.
   - Exposes per-hart `ImsicCsrTarget` bridges for `miselect`/`mireg` and `siselect`/`sireg` (`eidelivery` `0x70`, `eithreshold` `0x72`, `eip0/2/4/6`, `eie0/2/4/6`, RO-0 even `eip8..62`/`eie8..62`) and atomic lowest-ID `ClaimTopei()`.
-- **`Aplic` & `AiaController` (`src/devices/aplic.{hpp,cpp}`, `src/devices/aia_controller.{hpp,cpp}`):**
+- **`Aplic` & `AiaController` (`src/hw/intc/aplic.{hpp,cpp}`, `src/hw/intc/aia_controller.{hpp,cpp}`):**
   - Dual-domain M-APLIC (`0x0C00_0000`, root) and S-APLIC (`0x0D00_0000`, child) with strict one-way delegation lock order (`M-Aplic::mu_ → S-Aplic::mu_`, never nested with `Imsic::mu_`).
   - Supports both **Direct Delivery mode** (`--aia aplic`: per-hart IDC `idelivery`/`iforce`/`ithreshold`/`topi`/`claimi` with side-effect-free `Peek()`) and **MSI Delivery mode** (`--aia aplic-imsic`: AIA §4.5.4/§4.9.1 `mmsiaddrcfg/h` & `smsiaddrcfg/h` with lock bit `L=1`, tear-free atomic S-mode config propagation, level-triggered EOI re-delivery via `setipnum_le`, and `genmsi`).
 
-### `Uart16550` (`src/devices/uart16550.{hpp,cpp}`)
+### `Uart16550` (`src/hw/misc/uart16550.{hpp,cpp}`)
 
 - Full NS16550A register set (`RBR`/`THR`/`DLL`, `IER`/`DLM`, `IIR`/`FCR`, `LCR`, `MCR`, `LSR`, `MSR`, `SCR`) supporting Linux `serial8250` loopback autoconfig (`MCR.LOOP` → `MSR`) and `xv6` `THRE` semantics (`THR` write and `IER.TX_ENABLE` `0 → 1` latch `thre_ip_`; `IIR` read clears `thre_ip_` only when `THRE` is the reported cause; `Peek()` is side-effect-free).
 - **Host OOM cap:** `rx_fifo_` is hard-capped at `kMaxRxFifoBytes = 4096` in both `PushRxByte()` and `MCR.LOOP` loopback paths. `tx_callback_` runs outside `Uart16550::mu_`; lock order is `Uart16550::mu_ → Plic::mu_`.
 
-### `GoldfishRtc` (`src/devices/goldfish_rtc.{hpp,cpp}`)
+### `GoldfishRtc` (`src/hw/misc/goldfish_rtc.{hpp,cpp}`)
 
 - 32-bit registers: `TIME_LOW` (`0x00`, latches upper 32 bits into `time_high_latch_` on `Read`, side-effect-free on `Peek()`), `TIME_HIGH` (`0x04`), `ALARM_LOW` (`0x08`, arms alarm), `ALARM_HIGH` (`0x0C`, sets high bits without arming), `IRQ_ENABLED` (`0x10`), `CLEAR_ALARM` (`0x14`), `ALARM_STATUS` (`0x18`), `CLEAR_INTERRUPT` (`0x1C`).
 - **Overflow-safe & race-free alarms:** Clamps timer delays to `kMaxTimerDelayMs = 24h` (preventing `UINT64_MAX` `steady_clock` overflow and auto-rearming until target UTC time is reached). All `IoEventLoop` schedule/cancel callbacks run strictly outside `GoldfishRtc::mu_` (lock order `GoldfishRtc::mu_ → Plic::mu_`), guarded by `alarm_generation_` and a `pending_timer_ops_` / `timer_op_cv_` drain barrier waited on by `SetAlarmScheduler({}, {})` and `~GoldfishRtc()`.
 
-### `SifiveTest` (`src/devices/sifive_test.{hpp,cpp}`)
+### `SifiveTest` (`src/hw/sifive/sifive_test.{hpp,cpp}`)
 
 - Reads return `0`. Offset `0` writes dispatch `0x5555` (`kFinisherPass` → `on_poweroff(0)`), `0x7777` (`kFinisherReset` → `on_reset()`), and `(code << 16) | 0x3333` (`kFinisherFail` → `on_poweroff(code ? code : 1)`).
 
-### SiFive HiFive Unleashed (FU540-C000, `--machine sifive_u`) Peripherals (`src/core/sifive_u_map.hpp`)
+### SiFive HiFive Unleashed (FU540-C000, `--machine sifive_u`) Peripherals (`src/machine/boards/sifive_u/sifive_u_map.hpp`)
 
 | Peripheral | Base Address | Size | PLIC IRQ | Implementation |
 |---|---|---|---|---|
@@ -114,29 +114,29 @@ Matching upstream `qemu-system-riscv64 -M virt`, `--virtio-transport` defaults t
 
 ---
 
-## 3. PCIe ECAM Host Bridge (`src/pci/`), Unified `VirtioTransport`, & Thin Transport Adapters
+## 3. PCIe ECAM Host Bridge (`src/hw/pci/`), Unified `VirtioTransport`, & Thin Transport Adapters
 
-### Layer 1 PCIe ECAM Bus (`src/pci/pci_device.{hpp,cpp}`, `src/pci/pci_host.{hpp,cpp}`)
+### Layer 1 PCIe ECAM Bus (`src/hw/pci/pci_device.{hpp,cpp}`, `src/hw/pci/pci_host.{hpp,cpp}`)
 
 - **`PciDevice`:** Reusable Type 0 PCIe function base implementing standard 256-byte (4 KiB ECAM-padded) config space, 32-bit/64-bit MMIO BAR registration and sizing protocol, `Command` (`MSE`/`BME`/`INTX_DISABLE`), live `Status.INTX_STATUS` + `CAP_LIST`, a 4-byte-aligned Capability list builder starting at `0x40`, and generic **PCIe MSI-X (`cap_id = 0x11`)** support (12-byte capability, 4B/8B Table & PBA accessors, Function Mask & per-vector Mask PBA latching with out-of-lock unmask delivery, and PCIe §6.8.3.3 INTx suppression whenever MSI-X is enabled).
 - **`PciHostBridge`:** Built-in QEMU `gpex-root` Host Bridge (`0x1B36:0x0008`, class `0x060000`) at `00:00.0` plus 31 Bus 0 endpoint slots (`00:01.0..00:1F.0`). Registers three static `Device` views (`EcamDevice`, `Mmio32Device`, `Mmio64Device`) into `AddressSpace` so `AddressSpace::mmio_regions_` stays static and lock-free while BAR remapping runs dynamically inside `PciHostBridge`, and binds a dedicated `MsiWriteSink` (`PlatformIrqController::WriteMsi`) into every attached `PciDevice`.
 - **Shared INTx swizzle & lock hierarchy:** Swizzles `(slot, pin)` onto IRQs `32..35` (`32 + ((slot + pin - 1) & 3)`) using per-line 32-bit slot bitmasks (`irq_mu_ → PlatformIrqController`). `bar_mu_` is a pure leaf lock released *before* invoking `PciDevice::BarRead/Peek/Write`, and `msix_mu_` is released *before* invoking `MsiWriteSink` (`Imsic::WriteMsi`), keeping the global lock graph strictly acyclic.
 
-### Unified `VirtioTransport` Core & Thin Adapters (`src/devices/virtio_{transport,pci,mmio}.{hpp,cpp}`)
+### Unified `VirtioTransport` Core & Thin Adapters (`src/hw/virtio/virtio_{transport,pci,mmio}.{hpp,cpp}`)
 
-- **`VirtioTransport` (`src/devices/virtio_transport.{hpp,cpp}`):** Single transport-independent VirtIO 1.2 modern core shared by both transports and all five backends:
+- **`VirtioTransport` (`src/hw/virtio/virtio_transport.{hpp,cpp}`):** Single transport-independent VirtIO 1.2 modern core shared by both transports and all five backends:
   - **Features & split virtqueues:** Automatically advertises `VIRTIO_F_VERSION_1` (bit 32) and `VIRTIO_F_INDIRECT_DESC` (bit 28). Enforces VirtIO 1.2 §2.6 power-of-two `QueueNum` (`<= 32768` and `<= max_size`), loads `avail->idx` (`acquire`) / publishes `used->idx` (`release`) via `std::atomic_ref<uint16_t>` with unaligned fallback, guards all ring/descriptor additions with `CheckedAddU64`, and expands `VIRTQ_DESC_F_INDIRECT` tables (up to `1024` entries, cycle/nesting checked) into flat `VirtqChain`s.
   - **Bounded `VirtqChain` scatter/gather helpers:** `Partition`, `SumBytes`, `TotalWritableBytes`, `GatherReadable`, `StreamReadable` (4 KiB stack chunks), `ScatterWritable`, `ScatterWritableSpans`, and static `ScatterToDescs`.
   - **DMA SMC coherence:** `DmaWriteLocked`, `PushUsedLocked`, and `NotifyCodePages` notify `on_code_page_write_(page)` for every modified compiled code page.
   - **Two-phase `ResetAndDrain` gate:** Under `mu_`, waits on `reset_cv_`, sets `resetting_ = true`, runs `ResetLocked()` (clears registers/queues, invokes non-blocking `backend_->OnReset()`, lowers IRQ), releases `mu_` for `backend_->DrainAsync()`, then re-acquires `mu_` and clears `resetting_`. While `resetting_ == true`, guest status reads return `1` and non-reset writes are ignored while `WithLockedAccess()` stays open for exiting workers.
-- **`VirtioPciDevice` (`src/devices/virtio_pci.{hpp,cpp}`):** Thin VirtIO 1.2 §4.1 Modern non-transitional `PciDevice` (`Vendor 0x1AF4`, `Device 0x1040 + dev_id`, `Revision 0x01`, `INTA`) exposing a 16 KiB 64-bit MMIO BAR0 (`COMMON_CFG` `0x0000`, `NOTIFY_CFG` `0x1000`, `ISR_CFG` `0x2000`, `DEVICE_CFG` `0x3000`, advertised via four Vendor-Specific PCI Capabilities `cap_id = 0x09`) plus an 8 KiB 64-bit MMIO BAR2 hosting the **PCIe MSI-X Table (`0x0000..0x0FFF`) and PBA (`0x1000..0x1FFF`)** with `1 + num_queues` vectors (`config_msix_vector` + per-queue `queue_msix_vector`). When MSI-X is enabled, `VirtioTransport` delivers per-queue and config-change vectors directly through `PciDevice::RaiseMsix()` without touching legacy `ISR_CFG` or INTx.
-- **`VirtioMmioDevice` (`src/devices/virtio_mmio.{hpp,cpp}`):** Thin VirtIO 1.2 §4.2 MMIO v2 `Device` (`MagicValue = 0x74726976`, `Version = 2`, `VendorID = 0x554D4551`) wiring `VirtioTransport` directly to a dedicated PLIC IRQ line.
+- **`VirtioPciDevice` (`src/hw/virtio/virtio_pci.{hpp,cpp}`):** Thin VirtIO 1.2 §4.1 Modern non-transitional `PciDevice` (`Vendor 0x1AF4`, `Device 0x1040 + dev_id`, `Revision 0x01`, `INTA`) exposing a 16 KiB 64-bit MMIO BAR0 (`COMMON_CFG` `0x0000`, `NOTIFY_CFG` `0x1000`, `ISR_CFG` `0x2000`, `DEVICE_CFG` `0x3000`, advertised via four Vendor-Specific PCI Capabilities `cap_id = 0x09`) plus an 8 KiB 64-bit MMIO BAR2 hosting the **PCIe MSI-X Table (`0x0000..0x0FFF`) and PBA (`0x1000..0x1FFF`)** with `1 + num_queues` vectors (`config_msix_vector` + per-queue `queue_msix_vector`). When MSI-X is enabled, `VirtioTransport` delivers per-queue and config-change vectors directly through `PciDevice::RaiseMsix()` without touching legacy `ISR_CFG` or INTx.
+- **`VirtioMmioDevice` (`src/hw/virtio/virtio_mmio.{hpp,cpp}`):** Thin VirtIO 1.2 §4.2 MMIO v2 `Device` (`MagicValue = 0x74726976`, `Version = 2`, `VendorID = 0x554D4551`) wiring `VirtioTransport` directly to a dedicated PLIC IRQ line.
 
 ---
 
 ## 4. `AsyncIoPool` & Shared `VirtioAsyncDispatcher`
 
-### `AsyncIoPool` (`src/devices/async_io_pool.{hpp,cpp}`)
+### `AsyncIoPool` (`src/hw/virtio/async_io_pool.{hpp,cpp}`)
 
 Shared bounded worker pool (`clamp(hardware_concurrency, 2, 4)` workers, `kDefaultMaxQueueDepth = 2048`, strict FIFO `std::deque` order) backing `VirtioBlkBackend` and `VirtioFsBackend`:
 
@@ -145,7 +145,7 @@ Shared bounded worker pool (`clamp(hardware_concurrency, 2, 4)` workers, `kDefau
 - **Deadlock-free `Shutdown()`:** Workers exit only when `stopping_ && queue_.empty() && !capacity_notify_pending_ && reserved_ == 0U`, preventing a concurrent pre-`Shutdown()` reservation from submitting into a dead pool.
 - **WFI wake tracking:** `HasInFlight()` monitors `active_tasks_`; when `active_tasks_` drops `1 → 0`, `on_idle_wake_()` fires outside `mu_` so headless WFI harts re-evaluate idle conditions.
 
-### `VirtioAsyncDispatcher` (`src/devices/virtio_async_dispatcher.{hpp,cpp}`)
+### `VirtioAsyncDispatcher` (`src/hw/virtio/virtio_async_dispatcher.{hpp,cpp}`)
 
 Non-template asynchronous queue dispatcher (`kMaxQueues = 4`) shared by `VirtioBlkBackend` (1 queue) and `VirtioFsBackend` (2 queues):
 
@@ -157,24 +157,24 @@ Non-template asynchronous queue dispatcher (`kMaxQueues = 4`) shared by `VirtioB
 
 ## 5. VirtIO Block, RNG, Console, Networking, GPU, Input, Display & Audio Backends
 
-### `VirtioBlkBackend` (`src/devices/virtio_blk.{hpp,cpp}`)
+### `VirtioBlkBackend` (`src/hw/virtio/virtio_blk.{hpp,cpp}`)
 
 - Slot `0` (IRQ `1`, DeviceID `2`, `VIRTIO_BLK_F_FLUSH`, 1 queue `max_size = 128`). Uses stateless POSIX `pread`/`pwrite`/`fsync` on `O_RDWR | O_CLOEXEC` fds (or `std::shared_mutex`-guarded `mem_image_` for tests).
 - Enforces `kMaxRequestBytes = 4 MiB` via `VirtqChain::SumBytes` on both sync (zero-copy `DramHostPtr` + `NotifyCodePages`) and async paths (`thread_local` read scratch capped at `4 MiB`, `WriteSlice` direct writes).
 - **`VIRTIO_BLK_T_FLUSH` write-sequence barrier:** Under leaf lock `flush_mu_` (`VirtioMmioDevice::mu_ → flush_mu_`), each `kReqOut` allocates `write_seq = ++next_write_seq_` in `active_write_seqs_`, while `kReqFlush` captures `barrier_seq = next_write_seq_`. `kReqOut` removes its sequence via RAII `WriteSeqGuard` and notifies `flush_cv_` immediately after `WriteDisk()`. `kReqFlush` waits until `dispatcher_.ResetGen() != job.gen` or no `seq <= barrier_seq` remains (deadlock-free via FIFO `AsyncIoPool`), then executes `fsync`. `OnReset()` calls `dispatcher_.BeginReset()` then locks `flush_mu_` around `flush_cv_.notify_all()` so waiting flush workers never miss a reset wakeup.
 
-### `VirtioRngBackend` (`src/devices/virtio_rng.{hpp,cpp}`)
+### `VirtioRngBackend` (`src/hw/virtio/virtio_rng.{hpp,cpp}`)
 
 - Slot `1` (IRQ `2`, DeviceID `4`, 1 queue `max_size = 64`). Synchronously fills writable descriptors via `DramHostPtr` + `FillHostEntropy` (`arc4random_buf` on macOS/BSD, `getrandom`/`/dev/urandom` on Linux) + `NotifyCodePages`.
 
-### `VirtioConsoleBackend` (`src/devices/virtio_console.{hpp,cpp}`)
+### `VirtioConsoleBackend` (`src/hw/virtio/virtio_console.{hpp,cpp}`)
 
 - Slot `2` (IRQ `3`, DeviceID `3`, `/dev/hvc0`, `VIRTIO_CONSOLE_F_SIZE`, RX queue `0` + TX queue `1`, `max_size = 64`, 4-byte `cols`/`rows` config defaulting to `80x24`).
 - `ProcessTx` streams readable descriptors via `chain.StreamReadable` capped at `kMaxTxBytesPerChain = 64 KiB` (zero heap allocation).
 - `DrainRx` bounds `rx_buffer_` at `kMaxRxBufferBytes = 4096`, stages bytes on the stack, scatters via `chain.ScatterWritable`, and pops strictly `written` bytes to preserve rollback on partial/failed DMA.
 - `SetSize(cols, rows, &access)` updates config and calls `NotifyConfigChange()` on host `SIGWINCH`.
 
-### `VirtioNetBackend` & Rootless `libslirp` `UserNetBackend` (`src/devices/virtio_net.{hpp,cpp}`, `src/net/`)
+### `VirtioNetBackend` & Rootless `libslirp` `UserNetBackend` (`src/hw/virtio/virtio_net.{hpp,cpp}`, `src/host/net/`)
 
 - **`VirtioNetBackend`:** Slot `3` (IRQ `4`, DeviceID `1`, `VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS`, fixed 12-byte `virtio_net_hdr_v1`, RX queue `0` + TX queue `1`, `max_size = 256`, Ethernet frame bounds `14..1522` B). Uses `ScatterWritableSpans` on RX with bounded `rx_pending_` (`128` frames, tail-drop) and `GatherReadable` on TX. `OnReset()` clears only `rx_pending_` (never resets `UserNetBackend` while `IoEventLoop` is running).
 - **`UserNetBackend` (`libslirp` + `IoEventLoop`):**
@@ -184,9 +184,9 @@ Non-template asynchronous queue dispatcher (`kMaxQueues = 4`) shared by `VirtioB
   - **Non-blocking TX & safe detach:** `SendFrame()` queues under `tx_mu_` (cap `256` frames) and posts a token-guarded drain task (`VirtioMmioDevice::mu_ → tx_mu_ → IoEventLoop::task_mu_`). `DetachFromEventLoop()` invalidates the token and runs a synchronous `RunOnLoopSync` barrier before `slirp_cleanup()`.
   - **`--hostfwd` & warm reboot:** Supports repeatable `--hostfwd tcp:[bind_addr]:<host_port>-[guest_ip]:<guest_port>` (including ephemeral `host_port = 0`, queried via `BoundHostFwdPorts()`). `UserNetBackend::Reset()` (called during warm reboot while `IoEventLoop` is stopped) recreates `Slirp*` and re-binds every rule on its exact pinned host port.
 
-### `VirtioGpuBackend`, `VirtioInputBackend`, & Zero-Dependency `VncServer` (`src/devices/virtio_{gpu,input}.{hpp,cpp}`, `src/display/`)
+### `VirtioGpuBackend`, `VirtioInputBackend`, & Zero-Dependency `VncServer` (`src/hw/virtio/virtio_{gpu,input}.{hpp,cpp}`, `src/host/display/`)
 
-- **`DisplaySink` contract (`src/devices/display_backend.hpp`):** Decouples Layer 2 VirtIO GPU/Input devices from Layer 3 host display servers via a canonical 32-bpp little-endian `B8G8R8X8` framebuffer interface (`PresentFrame`, `BlankDisplay`, `SetKeyboardCallback`, `SetPointerCallback`, `Reset`).
+- **`DisplaySink` contract (`src/host/display/display_backend.hpp`):** Decouples Layer 2 VirtIO GPU/Input devices from Layer 3 host display servers via a canonical 32-bpp little-endian `B8G8R8X8` framebuffer interface (`PresentFrame`, `BlankDisplay`, `SetKeyboardCallback`, `SetPointerCallback`, `Reset`).
 - **`VirtioGpuBackend` (VirtIO 1.2 §5.7 2D, DeviceID `16`, PCI `0x1AF4:0x1050`):**
   - Implements `controlq` (queue `0`, `max_size = 64`) and `cursorq` (queue `1`, `max_size = 16`), advertising 1 scanout (`num_scanouts = 1`) seeded from `DisplaySink::PreferredWidth()/PreferredHeight()`.
   - Handles the full 2D command lifecycle (`GET_DISPLAY_INFO`, `RESOURCE_CREATE_2D`, `RESOURCE_UNREF`, `SET_SCANOUT`, `RESOURCE_FLUSH`, `TRANSFER_TO_HOST_2D`, `RESOURCE_ATTACH_BACKING`, `RESOURCE_DETACH_BACKING`, plus `UPDATE_CURSOR`/`MOVE_CURSOR` acknowledgements), echoing `VIRTIO_GPU_FLAG_FENCE` + `fence_id` on every response.
@@ -194,20 +194,20 @@ Non-template asynchronous queue dispatcher (`kMaxQueues = 4`) shared by `VirtioB
 - **`VirtioInputBackend` (VirtIO 1.2 §5.8, DeviceID `18`, PCI `0x1AF4:0x1052`):**
   - Instantiated twice when `--vnc` is active: `VirtioInputKind::KEYBOARD` (`"prism-rv VirtIO Keyboard"`, `EV_KEY` keys `1..127`) and `VirtioInputKind::TABLET` (`"prism-rv VirtIO Tablet"`, `EV_ABS` `ABS_X`/`ABS_Y` in `0..32767`, `BTN_LEFT`/`MIDDLE`/`RIGHT`, `EV_REL` `REL_WHEEL`).
   - Serves the 136-byte `select`/`subsel` config space (`ID_NAME`, `ID_SERIAL`, `ID_DEVIDS`, `PROP_BITS`, `EV_BITS`, `ABS_INFO`) and delivers 8-byte `virtio_input_event` structs over `eventq` (bounded 512-event FIFO, plus `statusq` LED acks).
-- **`VncServer` (`src/display/vnc_{auth,config,keymap,server}.{hpp,cpp}`):**
+- **`VncServer` (`src/host/display/vnc_{auth,config,keymap,server}.{hpp,cpp}`):**
   - Pure C++20 RFC 6143 (RFB 3.3 / 3.7 / 3.8) server with **zero new external dependencies**, driven strictly by `IoEventLoop` non-blocking POSIX TCP watches (`--vnc <port|host:port>[,password=<pwd>]`, `--display <WxH>` default `1024x768`, even dimensions `320x200..3840x2160`).
   - Supports both `SecurityType::None (1)` (default) and standard RFC 6143 §7.2.2 `VncAuth (2)` DES challenge-response authentication (`password=<pwd>`, compatible with macOS built-in Screen Sharing.app), **RFC 6143 §7.7.4 Hextile (`encoding = 5`)** tile compression alongside `Raw (0)` native 32-bpp little-endian BGRX zero-conversion updates, generic `SetPixelFormat` translation (8/16/32-bpp LE/BE), `DesktopSize (-223)` dynamic resize, dirty-rectangle coalescing under `fb_mu_`, bounded 32 MiB TX queue, X11 keysym → Linux `KEY_*` translation, absolute tablet coordinate scaling + wheel events, and warm-reboot `Reset()` preserving the bound listening socket.
   - **Standalone Graphical Desktop RootFS (`scripts/linux.py fetch/run --desktop`):** Builds a dedicated `tmp/linux/desktop.ext4` (512 MiB Alpine `riscv64` Xorg DRM KMS `modesetting` + `xf86-input-evdev` + `jwm` + `xterm` + `pcmanfm` + `xclock`/`xeyes`/`xcalc` + `alsa-utils`, isolated from minimal CLI `rootfs.ext4`) provisioned natively via `apk` inside `prism-rv`.
   - **Lock ordering:** `VirtioTransport::mu_ → VncServer::fb_mu_ → IoEventLoop::task_mu_`; input callbacks copy under leaf lock `cb_mu_` and execute strictly on the `IoEventLoop` thread outside `fb_mu_`/`cb_mu_`, while a dedicated loop-thread `loop_on_thread_` pointer keeps `RemoveFd` / `::close` strictly race-free across `DetachFromEventLoop()`.
 
-### `VirtioSndBackend` & Zero-Dependency `HostAudioBackend` (`src/devices/virtio_snd.{hpp,cpp}`, `src/audio/`)
+### `VirtioSndBackend` & Zero-Dependency `HostAudioBackend` (`src/hw/virtio/virtio_snd.{hpp,cpp}`, `src/host/audio/`)
 
-- **`AudioSink` contract (`src/devices/audio_backend.hpp`):** Decouples Layer 2 `VirtioSndBackend` from Layer 3 host audio implementations with non-blocking async lifecycle (`Prepare`, `Start`, `Stop`, `Release`), PCM playback submission (`SubmitPcm`), completion callbacks on `IoEventLoop`, and synchronous warm-reboot/reset cleanup (`Reset`).
+- **`AudioSink` contract (`src/host/audio/audio_backend.hpp`):** Decouples Layer 2 `VirtioSndBackend` from Layer 3 host audio implementations with non-blocking async lifecycle (`Prepare`, `Start`, `Stop`, `Release`), PCM playback submission (`SubmitPcm`), completion callbacks on `IoEventLoop`, and synchronous warm-reboot/reset cleanup (`Reset`).
 - **`VirtioSndBackend` (VirtIO 1.2 §5.14, DeviceID `25`, PCI `0x1AF4:0x1059`, class `0x040100`):**
   - Exposes 16-byte read-only config space (`jacks = 0`, `streams = 1`, `chmaps = 1`, `controls = 0`) and 4 virtqueues: `controlq` (`0`, `max_size = 64`), `eventq` (`1`, `max_size = 16`, leaves guest buffers parked), `txq` (`2`, `max_size = 128`), and `rxq` (`3`, `max_size = 16`, returns `VIRTIO_SND_S_NOT_SUPP` at the final 8 writable bytes).
   - Advertises 1 stereo playback stream (`stream_id = 0`, `OUTPUT`, `1..2` channels, `S16_LE` / `S32_LE` / `FLOAT_LE`, `8000..48000 Hz`, channel map `FL`/`FR`) with full ALSA `virtio_snd` control queries (`PCM_INFO`, `CHMAP_INFO`, `JACK_INFO`, `PCM_SET_PARAMS`) and async state machine (`IDLE → SET_PARAMS → PREPARED ↔ RUNNING → IDLE`).
   - Enforces strict host OOM guards (`4 MiB` max buffer, `1 MiB` max period, `128` max in-flight TX buffers, `16 MiB` max total in-flight PCM) and non-destructive `DrainAsync()` (only invoking `AudioSink::Reset()` when `OnReset()` armed `needs_sink_reset_`).
-- **`HostAudioBackend` (`src/audio/audio_config.{hpp,cpp}`, `src/audio/host_audio_backend.{hpp,cpp}`):**
+- **`HostAudioBackend` (`src/host/audio/audio_config.{hpp,cpp}`, `src/host/audio/host_audio_backend.{hpp,cpp}`):**
   - Zero new `vcpkg` dependencies: links macOS system `AudioToolbox.framework` (`AudioQueue`) behind a pImpl boundary on Apple hosts (`AudioToolbox/*` forbidden in `.hpp` files) and provides cross-platform `IoEventLoop`-paced `null` and `wav:<path>` capture sinks everywhere (`--audio none|auto|coreaudio|null|wav:<path>`).
   - **macOS `AudioQueue` (`auto` / `coreaudio`):** Uses 8 hardware buffers with automatic reallocation on larger periods, non-blocking `Post()` from CoreAudio's real-time callback onto `IoEventLoop`, and seamless fallback to paced `null` in `auto` mode if no audio output device exists on a headless host.
   - **Paced `null` & `wav:<path>`:** Accumulates monotonic nanosecond period deadlines on `IoEventLoop` without drift; `wav:<path>` writes standard 44-byte RIFF/WAVE headers (PCM for `S16_LE`/`S32_LE`, IEEE float for `FLOAT_LE`) and rewrites headers cleanly on format changes.

@@ -1,16 +1,16 @@
 # Flat SSA IR, Shared JIT Scaffolding & Native ARM64 / `x86_64` Backends
 
-This document describes the `prism-rv` dynamic binary translation compiler pipeline: the table-driven flat SSA IR (`src/ir/`), optimizer and verifier, target-agnostic folding, register allocator, trampoline ABI, and the native ARM64 (AAPCS64) and SysV `x86_64` lowering backends (`src/jit/`).
+This document describes the `prism-rv` dynamic binary translation compiler pipeline: the table-driven flat SSA IR (`src/jit/ir/`), optimizer and verifier, target-agnostic folding, register allocator, trampoline ABI, and the native ARM64 (AAPCS64) and SysV `x86_64` lowering backends (`src/jit/`).
 
 ---
 
-## 1. Flat SSA IR Pipeline (`src/ir/`)
+## 1. Flat SSA IR Pipeline (`src/jit/ir/`)
 
-### Table-Driven Op Schema (`src/ir/ir_ops.def` & `src/ir/ir_op.hpp`)
+### Table-Driven Op Schema (`src/jit/ir/ir_ops.def` & `src/jit/ir/ir_op.hpp`)
 
-All **72** IR opcodes (`CONST_I64 = 0` .. `FENCE = 71`, `IrOp::COUNT = 72`) are defined once in `src/ir/ir_ops.def` via the X-macro `PRISM_IR_OP(ENUM_NAME, "mnemonic", num_srcs, DST_KIND, FLAGS)`, expanded into both `enum class IrOp : uint8_t` and `constexpr std::array<IrOpDesc, 72> kIrOpTable`, and validated at compile time by `consteval ValidateIrOpTable()`.
+All **72** IR opcodes (`CONST_I64 = 0` .. `FENCE = 71`, `IrOp::COUNT = 72`) are defined once in `src/jit/ir/ir_ops.def` via the X-macro `PRISM_IR_OP(ENUM_NAME, "mnemonic", num_srcs, DST_KIND, FLAGS)`, expanded into both `enum class IrOp : uint8_t` and `constexpr std::array<IrOpDesc, 72> kIrOpTable`, and validated at compile time by `consteval ValidateIrOpTable()`.
 
-- **Data model (`src/ir/ir_block.hpp`):** Every `IrTemp` (`uint16_t`, sentinel `0xFFFF`) is an untyped 64-bit value. RV64 32-bit `W`-variants (`ADD_W`..`SHR_SW`, `ROL_W`, `ROR_W`) explicitly sign-extend bit 31 into `[63:32]`. Each `IrBlock` is a single-entry, multi-exit flat sequence (`start_pc`, `guest_insn_count`, `temp_count`, `pcrel`, `insts`) with per-instruction `(guest_pc, insns_so_far)` stamped by `IrBuilder` for precise mid-TB traps.
+- **Data model (`src/jit/ir/ir_block.hpp`):** Every `IrTemp` (`uint16_t`, sentinel `0xFFFF`) is an untyped 64-bit value. RV64 32-bit `W`-variants (`ADD_W`..`SHR_SW`, `ROL_W`, `ROR_W`) explicitly sign-extend bit 31 into `[63:32]`. Each `IrBlock` is a single-entry, multi-exit flat sequence (`start_pc`, `guest_insn_count`, `temp_count`, `pcrel`, `insts`) with per-instruction `(guest_pc, insns_so_far)` stamped by `IrBuilder` for precise mid-TB traps.
 - **Semantic property flags (`namespace prism::ir_op_flag`):**
   - `kBinaryAlu` (42 ops) / `kUnaryAlu` (14 ops): Pure integer ALU ops evaluated uniformly by `constexpr EvalIrAlu` / `EvalIrCond` (portable 128-bit `Mulhu64` without `__int128`, exact RV64 division-by-0 and `INT_MIN / -1` semantics) across both `IrOptimizer` and `IrInterpreter`.
   - `kSext32` / `kZext32` (9 ops): Bit-extension postconditions driving redundant `SEXT32`/`ZEXT32` elision.
@@ -19,7 +19,7 @@ All **72** IR opcodes (`CONST_I64 = 0` .. `FENCE = 71`, `IrOp::COUNT = 72`) are 
   - `kCanTrap`, `kTerminator`, `kGprBarrier` (8 ops), `kSideEffect`.
 - **`CallHelperEffect` (`CALL_HELPER` `subop`):** Uniform C-ABI helper signature `uint64_t fn(CpuState*, uint64_t a0, a1, a2, a3)`, annotated as `CLOBBER_ALL` or `PRESERVES_GPR` (pure FP/SoftFloat & `Zicbom` helpers that leave cached guest GPRs valid).
 
-### 4-Pass `IrOptimizer` (`src/ir/ir_optimizer.{hpp,cpp}`)
+### 4-Pass `IrOptimizer` (`src/jit/ir/ir_optimizer.{hpp,cpp}`)
 
 Operates in place using reusable `IrOptScratch` (zero steady-state heap allocations per TB):
 1. **Pass 1 & Pass 3 — `FoldAndSimplifyPass`:** Copy propagation on `MOV`, constant folding via `EvalIrAlu`/`EvalIrCond`, algebraic identities (`x + 0`, `x ^ x`, `x & ~0`, shift by 0, preserving bit-31 sign extension on `W`-ops), and independent `is_sext32[t]` / `is_zext32[t]` tracking to rewrite redundant `SEXT32`/`ZEXT32` to `MOV`.
@@ -39,14 +39,14 @@ Operates in place using reusable `IrOptScratch` (zero steady-state heap allocati
 
 ## 2. Shared JIT Scaffolding (`src/jit/`)
 
-### `CpuState` ABI Offsets (`src/jit/jit_abi_offsets.hpp`)
+### `CpuState` ABI Offsets (`src/jit/backend/jit_abi_offsets.hpp`)
 
-`CpuState` (`src/core/cpu_state.hpp`) is standard-layout, trivially copyable, with `offsetof(gpr) == 0` and `sizeof(CpuState) <= 4096`. `namespace prism::jit_abi` provides a single set of `static_assert`-checked byte offsets shared by ARM64 and `x86_64`:
+`CpuState` (`src/core/cpu/cpu_state.hpp`) is standard-layout, trivially copyable, with `offsetof(gpr) == 0` and `sizeof(CpuState) <= 4096`. `namespace prism::jit_abi` provides a single set of `static_assert`-checked byte offsets shared by ARM64 and `x86_64`:
 - 13 8-byte/array fields (`pc`, `exec_budget`, `slice_start_budget`, `instret`, `tlb_ptr`, `jump_cache_ptr`, `exit_reason`, `exit_slot_addr`, `next_pc`, `pc_page_base`, `tlb_hits`, `indirect_cache_hits`, `fpr` — all 8-byte aligned and `<= 4096` for single-instruction ARM64 `[x19, #off]`).
 - 3 1-byte `bool` flags (`reservation_valid`, `trap_pending`, `debug_exit_pending`).
 - `SoftTlbEntry` (`sizeof == 32`, `alignof == 32`, `kSize == 1024`) and `JumpCacheEntry` (`sizeof == 16`, `alignof == 16`, `kJumpCacheSize == 2048`) layout assertions.
 
-### Shared Immediate Folding & `SHL + ADD` Fusion (`src/jit/folding.{hpp,cpp}`)
+### Shared Immediate Folding & `SHL + ADD` Fusion (`src/jit/backend/folding.{hpp,cpp}`)
 
 AsmJit-free 4-pass pre-scan parameterized by `FoldingPolicy::select_imm_fold` (reusing `FoldingPlan` inside each backend's `CompileScratch`):
 1. Records `CONST_I64` values, use counts (`ForEachIrUse`), and `BRANCH_COND` targets.
@@ -54,7 +54,7 @@ AsmJit-free 4-pass pre-scan parameterized by `FoldingPolicy::select_imm_fold` (r
 3. Fuses adjacent `SHL(x, 1..3)` + `ADD(shl_dst, base)` (RV64 `Zba` `sh{1,2,3}add` & scaled indexing) when `!is_branch_target[i+1]` and `use_count[shl_dst] == 1` into `elided_shl[i] = 1` + `ShiftedAddFusion{base, scaled, shift}` (lowering to ARM64 `add d, base, scaled, lsl #k` / `x86_64` `lea d, [base + scaled*(2|4|8)]`).
 4. Marks fully-folded constants in `elided_temps[t] = 1` so `RegAlloc` allocates zero registers for them.
 
-### Linear-Scan Register Allocator (`src/jit/reg_alloc.{hpp,cpp}`, `target_reg_info.hpp`)
+### Linear-Scan Register Allocator (`src/jit/backend/reg_alloc.{hpp,cpp}`, `target_reg_info.hpp`)
 
 Poletto & Sarkar linear-scan allocator parameterized by `TargetRegInfo` (`caller_saved`, `callee_saved`, `preserve_caller_saved_in_mem_slow_stub`, per-op `OpRegConstraint`):
 - **Unified use view (`RegAllocHints` + `ForEachEffectiveUse`):** Consumes `FoldingPlan` via non-owning `std::span`s, skipping `elided_shl`, substituting `{base, scaled}` on `shifted_add`, and skipping folded slots by slot index (preserving self-operand `ADD(c, c)`). Shared identically by liveness, `early_clobber_dst`, and allocator verification tests.
@@ -72,7 +72,7 @@ Poletto & Sarkar linear-scan allocator parameterized by `TargetRegInfo` (`caller
 
 ---
 
-## 3. Native Host Backends (`src/jit/arm64/` & `src/jit/x86_64/`)
+## 3. Native Host Backends (`src/jit/backend/arm64/` & `src/jit/backend/x86_64/`)
 
 ### Register & ABI Summary
 

@@ -6,7 +6,7 @@ This document describes `prism-rv`'s unified translation-block (TB) caching arch
 
 ## 1. Unified TB Keys, `PhysTbIndex`, `LocalVaddrCache` & `JitExecutionEngine`
 
-### `TbSpecFlags` & Unified `TbKey` (`src/core/tb_spec_flags.hpp`, `src/jit/tb_types.hpp`)
+### `TbSpecFlags` & Unified `TbKey` (`src/core/cpu/tb_spec_flags.hpp`, `src/jit/tb_types.hpp`)
 
 Every compiled TB is uniquely keyed by `TbKey{phys_pc, priv, flags, phys_page1}`:
 - **`phys_page1`:** Aligned 4 KiB second physical page for `0x...FFE` page-straddling 32-bit instructions (collapsed to `kInvalidPhysPage` when absent or identical to `phys_pc & ~0xFFF`). Including `phys_page1` in `TbKey` prevents COW / multi-address-space collisions without requiring separate straddle eviction tables on `FlushVaddrCache()`.
@@ -22,7 +22,7 @@ Every compiled TB is uniquely keyed by `TbKey{phys_pc, priv, flags, phys_page1}`
   - `CROSS_PAGE`: non-`pcrel` crossing a 4 KiB VA page or touching `0x...FFE` (must be unchained on `FlushVaddrCache()`).
   - `SAME_PAGE`: safe across `FlushVaddrCache()` and legal for lock-free atomic SMP chaining.
 
-### `PhysTbIndex` (`src/jit/phys_tb_index.{hpp,cpp}`)
+### `PhysTbIndex` (`src/jit/backend/phys_tb_index.{hpp,cpp}`)
 
 Shared non-locking physical TB store composed directly by `TbCache` (0 locks in `--smp 1`) and by `SharedTbStore` (under `mu_` in `--smp > 1`):
 - **Pointer-stable storage:** `std::deque<CachedTb> tbs_` keeps raw `CachedTb*` pointers valid across inserts and invalidations until `Clear()`, supporting non-movable `std::atomic<bool> invalidated`.

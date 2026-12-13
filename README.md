@@ -17,16 +17,17 @@
 
 ## Repository Architecture
 
-Source code under `src/` follows a strict 6-layer acyclic dependency graph enforced in CI by `scripts/check_include_dag.py`:
+Source code under `src/` is organized into **6 cohesive domain modules** (6 CMake static libraries across 4 library layers + thin CLI entrypoint), enforced in CI by `scripts/check_include_dag.py`:
 
-| Layer | Modules | Responsibility |
+| Layer | Module / Library | Responsibility |
 |---|---|---|
-| **0** | `core` | `CpuState`, `CsrBank` (static CSR table), `PmpUnit`, `TriggerUnit`, `IsaConfig` (with `MaxSatpMode`), `TbSpecFlags` (`isa_profile`), `Status`/`Result<T>`, `MmioDevice`, `platform_config`, `virt_map`, `sifive_u_map` |
-| **1** | `debug`, `fs`, `io`, `ir`, `mmu`, `pci` | GDB RSP stub & target XML, sandboxed FUSE v7.31 server, `libuv` event loop, flat SSA IR + optimizer/interpreter, `AddressSpace` + `SoftTLB` + `PageTableWalker`, PCIe ECAM host bridge & Type 0 config/BAR router |
-| **2** | `devices`, `frontend`, `jit`, `loader`, `runtime` | Unified VirtIO 1.2 transport (PCI & MMIO) + backends, `ConsoleDevice`, `virt` & SiFive FU540 MMIO devices, table-driven RV64/RVC decoder (`rv64_isa.def` + `scripts/gen_decoder.py`) & IR translators, ARM64/`x86_64` JIT backends & TB caches, board-agnostic ELF64/firmware `BootLoader` & per-board `libfdt` builders (`virt_fdt`, `sifive_u_fdt`), JIT C++ runtime/FP helpers |
-| **3** | `audio`, `display`, `net` | Host audio (`HostAudioBackend`: macOS CoreAudio, paced `null`, `wav:<path>`), zero-dependency RFB 3.8 `VncServer` (`--vnc`/`--display`), rootless `libslirp` user-mode networking (`UserNetBackend`, `--net`/`--hostfwd`) |
-| **4** | `machine` | `Machine`, `PlatformBoard`, `BoardFactory`, `VirtBoard`, `SifiveUBoard`, `HartContext`, `ExecutionEngine`, `SmpCoordinator`, `HostConsole`, `GdbSessionController` |
-| **5** | `main.cpp` | CLI11 entrypoint |
+| **0** | `core` (`prism_core`) | Fundamental types/contracts (`Status`, `MmioDevice`, `kMaxHarts`), `cpu/` (`CpuState`, `CsrBank`, `PmpUnit`, `TriggerUnit`, `IsaConfig`, `AiaMode`, `TbSpecFlags`), `mmu/` (`AddressSpace`, `SoftTLB`, `PageTableWalker`), and `runtime/` (C-ABI helpers & SoftFloat-3) |
+| **1** | `jit` (`prism_jit`) | Full translation & execution compiler pipeline: `ir/` (flat SSA IR + optimizer/interpreter), `frontend/` (declarative RV64/RVC decoder from `rv64_isa.def` + extension translators), and `backend/` (linear-scan RegAlloc, W^X `CodeCache`, `SharedTbStore`, ARM64/`x86_64` lowering) |
+| **1** | `host` (`prism_host`) | Unified host I/O & platform backends + abstract contracts: `io/` (`libuv` `IoEventLoop`), `fs/` (sandboxed FUSE v7.31 + DAX mmap), `net/` (`NetBackend` + `libslirp` `UserNetBackend`), `display/` (`DisplaySink` + `evdev` + RFB 3.8 `VncServer`), and `audio/` (`AudioSink` + CoreAudio/null/WAV `HostAudioBackend`) |
+| **1** | `debug` (`prism_debug`) | Capstone RV64 & host disassembler, GDB RSP stub, and static-CSR Target XML |
+| **2** | `hw` (`prism_hw`) | Emulated hardware peripherals & buses grouped by domain: `intc/` (CLINT, PLIC, APLIC, IMSIC, AIA), `pci/` (PCIe ECAM host bridge & MSI-X), `virtio/` (unified PCI/MMIO transport, async I/O pool, 8 VirtIO backends), `sifive/` (FU540 SoC peripherals, SPI NOR/SD, Cadence GEM), and `misc/` (`ConsoleDevice`, NS16550A UART, Goldfish RTC) |
+| **3** | `machine` (`prism_machine`) | `Machine`, `PlatformBoard`, `BoardFactory`, `HartContext`, `ExecutionEngine`, `SmpCoordinator`, `HostConsole`, `GdbSessionController`, `boot/` (ELF64/OpenSBI loader & generic `libfdt` builder), and self-contained `boards/virt/` & `boards/sifive_u/` (`*_map`, `*_fdt`, `*_board`) |
+| **4** | `main.cpp` (`prism-rv`) | Thin CLI11 entrypoint |
 
 ## Building & Testing
 
@@ -41,7 +42,7 @@ Source code under `src/` follows a strict 6-layer acyclic dependency graph enfor
 cmake --preset default
 cmake --build --preset default --parallel
 
-# Run all 7 layered CTest binaries (410 unit & IR-vs-JIT differential tests)
+# Run all 6 layered CTest binaries (417 unit & IR-vs-JIT differential tests)
 ctest --preset default --output-on-failure -j 8
 ```
 
@@ -55,7 +56,7 @@ CI static checks (run locally from repo root):
 
 ```bash
 python3 scripts/check_include_dag.py --verbose
-python3 scripts/gen_decoder.py --input src/frontend/rv64_isa.def --validate-only
+python3 scripts/gen_decoder.py --input src/jit/frontend/rv64_isa.def --validate-only
 python3 -m unittest discover -s tests/scripts -p 'test_*.py' -v
 find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 clang-format --dry-run --Werror
 ```
@@ -112,7 +113,7 @@ Detailed architectural and subsystem design references live under `docs/`:
 
 | Document | Scope |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | 6-layer include DAG & header hygiene, `Machine`/`VirtBoard`/`HartContext` lifecycle, warm reboot & teardown order, `libuv` `IoEventLoop` & `HostConsole`, `libfdt` & OpenSBI boot ABI, build/CI matrix |
+| [docs/architecture.md](docs/architecture.md) | 6-module / 4-layer include DAG & intra-module hygiene, `Machine`/`PlatformBoard`/`HartContext` lifecycle, warm reboot & teardown order, `libuv` `IoEventLoop` & `HostConsole`, `libfdt` & OpenSBI boot ABI, modular CMake & CI matrix |
 | [docs/isa-and-mmu.md](docs/isa-and-mmu.md) | RV64 extension matrix, `rv64_isa.def` declarative decoder codegen, static `CsrBank`/`PmpUnit`/`TriggerUnit`, `Sv39`/`Sv48`/`Sv57` + `Svnapot` + `Svpbmt` + CMO, 4-bank `SoftTLB` & `AddressSpace` |
 | [docs/jit-compiler.md](docs/jit-compiler.md) | `ir_ops.def` flat SSA IR, 4-pass optimizer & verifier, shared folding / linear-scan `RegAlloc` / trampoline ABI, native ARM64 & SysV `x86_64` lowering, W^X `CodeCache` |
 | [docs/smp-and-concurrency.md](docs/smp-and-concurrency.md) | Unified `TbKey` & `JitExecutionEngine<StorePolicy>`, `SharedTbStore`, wait-free Dekker SMC shootdown, `SmpCoordinator` safepoint barrier, unified WFI scheduling, and global lock-ordering table |

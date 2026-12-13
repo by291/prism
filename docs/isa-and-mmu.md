@@ -6,7 +6,7 @@ This document specifies `prism-rv`'s supported RV64 extensions, declarative inst
 
 ## 1. Supported ISA Matrix & Floating-Point Semantics
 
-### Implemented Extensions (`src/core/isa_config.{hpp,cpp}`)
+### Implemented Extensions (`src/core/cpu/isa_config.{hpp,cpp}`)
 
 `IsaConfig` defines 21 implemented `IsaExt` bits (`0..18`, `20..21`) plus one reserved unimplemented slot (`V = 19`, parsed so `Machine::Create` rejects it explicitly via `UnimplementedMask()`):
 
@@ -17,14 +17,14 @@ This document specifies `prism-rv`'s supported RV64 extensions, declarative inst
 - **Validation & `misa`:** Requires `rv64` + `I` (or `G`); `D` requires `F` (Unprivileged Spec §12.1). `IalignMask()` returns `~1ULL` when `C` is enabled and `~3ULL` otherwise. `misa` reports `MXL = 2` (bits `[63:62]`), single-letter bits, `B` (bit 1) iff `Zba && Zbb && Zbs`, and privilege bits `S` (18) / `U` (20).
 - **Single-source Devicetree formatting (`IsaConfig::FormatFdtIsa`):** Projects `kIsaExtTable[22]` in canonical RISC-V order into `/cpus/cpu@h` (`mmu-type = "riscv,sv57"`, `riscv,isa-base = "rv64i"`, `riscv,isa`, `riscv,isa-extensions` with `"b"` appended whenever `Zba && Zbb && Zbs`, and 64-byte `riscv,cboz-block-size` / `riscv,cbom-block-size`).
 
-### RV64FD Floating-Point (`src/frontend/trans_{rvf,rvd}.cpp`, `src/runtime/fp_helpers.cpp`)
+### RV64FD Floating-Point (`src/jit/frontend/trans_{rvf,rvd}.cpp`, `src/core/runtime/fp_helpers.cpp`)
 
 - **Coverage:** 30 RV64F + 32 RV64D + 4 RV64C FP (`C.FLD`, `C.FSD`, `C.FLDSP`, `C.FSDSP`) = **66 instructions**. `CpuState` stores `uint64_t fpr[32]` (`f0` is normal read/write) and `uint32_t fcsr` (`frm[7:5] | fflags[4:0]`).
 - **Hybrid lowering:**
   - *Native IR* (zero helper calls in `FS == Dirty` steady state): FP loads/stores (`FLW`/`FLD`/`FSW`/`FSD`/`C.FLD*`/`C.FSD*`), integer/FP bit moves (`FMV.X.*`/`FMV.*.X`), and sign injections (`FSGNJ{,N,X}.{S,D}` with branchless 64-bit NaN-unboxing).
   - *C-ABI helpers* (`HelperFpArith`, `HelperFpFma`, `HelperFpCmp`, `HelperFpCvt`, `HelperFpMarkDirty`) marked `CallHelperEffect::PRESERVES_GPR` so `IrOptimizer` keeps GPR caches warm across FP calls.
 - **Berkeley SoftFloat-3 + Hardfloat Fast Path:**
-  - `berkeley-softfloat-riscv` (`3e-riscv.1`, local vcpkg overlay compiled with RISC-V `specialize.h` and `-DTHREAD_LOCAL=_Thread_local`) is linked `PRIVATE` to `prism_runtime` only (`softfloat.h` confined to `fp_helpers.cpp`).
+  - `berkeley-softfloat-riscv` (`3e-riscv.1`, local vcpkg overlay compiled with RISC-V `specialize.h` and `-DTHREAD_LOCAL=_Thread_local`) is linked `PRIVATE` to `prism_core` (`src/core/runtime/`) only (`softfloat.h` confined to `fp_helpers.cpp`).
   - Forces `softfloat_tininess_afterRounding` (Spec §11.2) and asserts 1:1 bit parity with `fcsr.fflags[4:0]`.
   - When effective `rm == RNE (0)` and sticky `fflags.NX` is already set, finite/normal `ADD`/`SUB`/`MUL`/`DIV`/`SQRT`/`FMA` run on the host FPU with bit-identical IEEE 754-2008 results, falling back to `[[gnu::noinline]]` SoftFloat tail-calls on edge cases.
 - **Single-precision NaN-boxing (Spec §12.2):** All `.S` FPR writes set `[63:32] = 0xFFFF'FFFF`; `.S` arithmetic/compare/convert/sign-inject/classify reads verify `(raw >> 32) == 0xFFFF'FFFF` and substitute canonical 32-bit qNaN (`0x7FC0'0000U`) if unboxed. `FSW` and `FMV.X.W` read raw low 32 bits without checking NaN-boxing (`FMV.X.W` sign-extends bit 31). `FCVT.{W,WU}.{S,D}` sign-extend bit 31 to 64 bits (Spec §11.7).
@@ -37,9 +37,9 @@ This document specifies `prism-rv`'s supported RV64 extensions, declarative inst
 
 ## 2. Declarative Frontend Decoder Codegen & RVC Expansion
 
-### Single Source of Truth (`src/frontend/rv64_isa.def` + `scripts/gen_decoder.py`)
+### Single Source of Truth (`src/jit/frontend/rv64_isa.def` + `scripts/gen_decoder.py`)
 
-All **209** uncompressed 32-bit RV64 instructions are declared in `src/frontend/rv64_isa.def` using a 5-field schema (`<mnemonic> <32-bit MSB..LSB pattern> <InstGroup> <IsaExt> <InstFormat>`) across 8 `InstGroup`s (`RVI`: 52, `RVM`: 13, `RVA`: 22, `RVF`: 30, `RVD`: 32, `ZICSR`: 6, `PRIV`: 11, `RVB`: 43) and 15 `InstFormat`s (`R`, `R_RM`, `AMO`, `I`, `I_SHAMT6`, `R4`, `B`, `S`, `CSR`, `NONE`, `I_SHAMT5`, `U`, `J`, `FENCE`, `RS1_RS2`).
+All **209** uncompressed 32-bit RV64 instructions are declared in `src/jit/frontend/rv64_isa.def` using a 5-field schema (`<mnemonic> <32-bit MSB..LSB pattern> <InstGroup> <IsaExt> <InstFormat>`) across 8 `InstGroup`s (`RVI`: 52, `RVM`: 13, `RVA`: 22, `RVF`: 30, `RVD`: 32, `ZICSR`: 6, `PRIV`: 11, `RVB`: 43) and 15 `InstFormat`s (`R`, `R_RM`, `AMO`, `I`, `I_SHAMT6`, `R4`, `B`, `S`, `CSR`, `NONE`, `I_SHAMT5`, `U`, `J`, `FENCE`, `RS1_RS2`).
 
 At build time (`CMakeLists.txt` target `prism_generate_isa` → `prism_isa_codegen`) and in CI (`--validate-only` + `tests/scripts/test_gen_decoder.py`), `scripts/gen_decoder.py` (Python 3 stdlib only) enforces six hard validations:
 1. Syntax, mnemonic regex, and valid group/extension/format enums.
@@ -54,7 +54,7 @@ Using atomic `write_if_changed`, it generates three headers under `${CMAKE_CURRE
 - `frontend/rv64_decode_table_gen.hpp` (`kAllDecodeEntries[209]`)
 - `tests/rv64_asm_gen.hpp` (209 typed `constexpr uint32_t` encoders in `prism::test_asm`, wrapped by `tests/common/rv64_asm.hpp` alongside 16-bit RVC and low-level format helpers)
 
-### Runtime Dispatch & 16-Bit RVC (`src/frontend/decode_table.cpp`, `rvc_decoder.{hpp,cpp}`)
+### Runtime Dispatch & 16-Bit RVC (`src/jit/frontend/decode_table.cpp`, `rvc_decoder.{hpp,cpp}`)
 
 - `constexpr MajorOpBuckets` partitions `kAllDecodeEntries` at compile time into **32 L1-contiguous buckets** indexed by `word[6:2]` in O(1), verified by `static_assert(kMajorOpBuckets.valid)`.
 - `DecodeInstruction(raw_bytes, isa)` routes `(raw_bytes & 0x3) != 0x3` to `DecodeRvc` (when `IsaExt::C` is enabled) or `DecodeRv32`, then enforces `isa.Has(inst.ext)`.
@@ -64,7 +64,7 @@ Using atomic `write_if_changed`, it generates three headers under `${CMAKE_CURRE
 
 ## 3. Static `CsrBank`, `csr_change::*`, `PmpUnit` & `TriggerUnit`
 
-### Static `.rodata` `CsrBank` (`src/core/csr.{hpp,cpp}`)
+### Static `.rodata` `CsrBank` (`src/core/cpu/csr.{hpp,cpp}`)
 
 - All **72 built-in RV64 CSRs** (6 U, 16 S, 50 M) reside in one process-wide `constexpr std::array<StaticCsrEntry, 72> kBuiltinCsrTable` using plain function pointers, indexed by a `consteval`-validated 4 KiB `.rodata` `std::array<int8_t, 4096> kBuiltinCsrIndex`.
 - Achieves **zero per-hart heap allocations** in production (`static_assert(sizeof(CsrBank) < 2048U)`). An optional `RegisterCsr(CsrDescriptor)` dynamic overlay (`custom_descriptors_`, empty by default) takes precedence at the same 12-bit address.
@@ -76,7 +76,7 @@ Using atomic `write_if_changed`, it generates three headers under `${CMAKE_CURRE
 
 Layer 0 `CsrBank::WriteWithChanges` returns a pure architectural bitmask (`namespace prism::csr_change`), decoupled from JIT/TLB internals:
 
-| Bit | Architectural Domain | Triggering CSRs | Layer 2 `ApplyCsrChanges` Action (`src/runtime/runtime_helpers.cpp`) |
+| Bit | Architectural Domain | Triggering CSRs | Layer 2 `ApplyCsrChanges` Action (`src/core/runtime/runtime_helpers.cpp`) |
 |---|---|---|---|
 | `kAddressTranslation` | Paged translation schema | `satp`, `menvcfg.PBMTE` | Flush paged 3-bank SoftTLB, sync active bank, flush vaddr/JumpCache, exit slice |
 | `kTranslationMode` | Effective data priv / `SUM` | `mstatus.{SUM,MPRV,MPP}` | O(1) active SoftTLB bank switch (0 flushes), exit slice |
@@ -86,7 +86,7 @@ Layer 0 `CsrBank::WriteWithChanges` returns a pure architectural bitmask (`names
 | `kExecMode` | TB specialization mode | `mstatus.FS`, `frm_invalid`, `{m,s}envcfg.CBZE` | Flush vaddr/JumpCache only (no SoftTLB flush), exit slice |
 | `kInterruptOrTrapCtrl` | IRQ/trap control | `mie`/`mip`/`sie`/`sip`/`mideleg`/`stimecmp`/`STCE`/`MIE↑`/`SIE↑`/`TVM`/`TW`/`TSR` | Exit slice only (`cpu.exec_budget = 0`; clearing `MIE`/`SIE` 1→0 returns `kNone`) |
 
-### `PmpUnit` (`src/core/pmp_unit.{hpp,cpp}`)
+### `PmpUnit` (`src/core/cpu/pmp_unit.{hpp,cpp}`)
 
 - **16 regions (`pmpcfg0`, `pmpcfg2`, `pmpaddr0..15`, `G = 0`, 4-byte granularity):** Supports `OFF` (`0x00`), `TOR` (`0x08`), `NA4` (`0x10`), and `NAPOT` (`0x18`, overflow-safe for `tz >= 54`). Enforces WPRI mask `0x9F`, base-PMP `R=0 && W=1` WARL clearing `W`, and `L`-bit locking (locking both `pmpcfg`/`pmpaddr[i]` and `pmpaddr[i-1]` when locked with `TOR`; enforced in M-mode and cleared only on hardware `Reset()`).
 - **0-rule passthrough vs. default-deny:** Matches QEMU — when `active_count_ == 0`, S/U-mode bypasses PMP; once any entry has `A != OFF`, unmatched S/U accesses strictly fault while unmatched M-mode accesses pass.
@@ -94,7 +94,7 @@ Layer 0 `CsrBank::WriteWithChanges` returns a pure architectural bitmask (`names
 - **O(1) disjoint `R|W|X` fast span:** `RebuildRules()` precomputes `[fast_rwx_start_, fast_rwx_end_]` inside a single `R|W|X` rule disjoint from all higher-priority rules, resolving 99.99%+ of Linux DRAM checks inline in O(1).
 - **4 KiB SoftTLB uniformity gating & sub-page fallback:** `Mmu` installs a page in `SoftTLB` only when `CheckPmpPageUniform` succeeds. For sub-page `FETCH` boundaries, `ResolveTbFrontend` falls back to 1-instruction IR interpretation (`RunIrInterpBlock(..., 1U)`) without caching or chaining TBs.
 
-### `TriggerUnit` (`src/core/trigger_unit.{hpp,cpp}`)
+### `TriggerUnit` (`src/core/cpu/trigger_unit.{hpp,cpp}`)
 
 - **4 per-hart `mcontrol6` (`type = 6`) triggers:** `tselect` (`0x7A0`), `tdata1` (`0x7A1`), `tdata2` (`0x7A2`), `tdata3` (`0x7A3`, WARL `0`), `tinfo` (`0x7A4` = `0x0100'0040`). Supports `match = 0` (exact) and `match = 1` (NAPOT), `m`/`s`/`u` privilege bits, `execute`/`load`/`store`, `timing = 0`, `action = 0` (`ExceptionCode::BREAKPOINT`, cause 3), and `hit0` latching.
 - **Cached per-privilege fast-skip masks:** `exec_priv_mask_`, `load_priv_mask_`, `store_priv_mask_` give O(1) skips when unarmed. `HasExecOnPage`/`HasDataOnPage` conservatively ignore `MIE`/`SIE` so toggling interrupts never flushes caches.
@@ -104,7 +104,7 @@ Layer 0 `CsrBank::WriteWithChanges` returns a pure architectural bitmask (`names
 
 ## 4. `Mmu` Decomposition, Sv39/Sv48/Sv57, `Svnapot`, `Svpbmt` & CMO
 
-### 3-Class Decomposition (`src/mmu/`)
+### 3-Class Decomposition (`src/core/mmu/`)
 
 - **`PageTableWalker` (`page_table_walker.{hpp,cpp}`):** Parameterized by `WalkAccessPolicy` (`FETCH`, `LOAD`, `STORE`, `CBO_READ_OR_WRITE`, `CBO_WRITE`, `DEBUG`). Implements multi-level walks, `DecodeLeafPte`, atomic CAS `CommitAdUpdate`, `Translate`, and `CheckCboM`. Never mutates `CpuState` or `SoftTlb`.
 - **`GuestMemoryInspector` (`guest_memory_inspector.{hpp,cpp}`):** Side-effect-free `TranslateDebug`, `DebugRead`, and two-pass atomic `DebugWrite` (with SMC `on_code_page_write_` notification) for GDB and tests. Inspects `cpu.priv` directly (ignoring `MPRV`), bypasses PTE/PMP permissions, never updates A/D bits, and reads MMIO via `PeekPhys`.
@@ -134,7 +134,7 @@ Layer 0 `CsrBank::WriteWithChanges` returns a pure architectural bitmask (`names
 
 ## 5. 4-Bank `SoftTlb` & `AddressSpace`
 
-### 4-Bank `SoftTlb` (`src/mmu/soft_tlb.{hpp,cpp}`)
+### 4-Bank `SoftTlb` (`src/core/mmu/soft_tlb.{hpp,cpp}`)
 
 - **Geometry:** 4 direct-mapped banks × 1,024 entries × 32 bytes = **128 KiB per hart**:
   - `TlbBank::USER = 0`, `SUPERVISOR = 1`, `SUPERVISOR_SUM = 2`, `MACHINE = 3`.
@@ -144,7 +144,7 @@ Layer 0 `CsrBank::WriteWithChanges` returns a pure architectural bitmask (`names
 - **SMP atomic `write_tag`:** `ClearWriteTagAtomic(vaddr)` and `InvalidateAllWriteTags()` update only `write_tag` via `std::atomic_ref<uint64_t>` (`release`), enabling wait-free remote Dekker SMC shootdowns without touching owner-private `read_tag`, `exec_tag`, `host_addend`, or `dirty_`.
 - **Caching exclusions:** A page never receives a `write_tag` if `bus.IsCodePage(paddr)`, and never caches if `!CheckPmpPageUniform(...)` or if covered by an active `Sdtrig` data trigger or host GDB watchpoint.
 
-### `AddressSpace` (`src/mmu/address_space.{hpp,cpp}`, `dram_atomic.hpp`)
+### `AddressSpace` (`src/core/mmu/address_space.{hpp,cpp}`, `dram_atomic.hpp`)
 
 - **`AlignedDramBuffer`:** Move-only 4 KiB-aligned DRAM backing allocated via `::operator new(size, std::align_val_t{kPageSize})` (preserving exact-size ASan redzones while remaining portable across macOS and Linux).
 - **MMIO & relaxed-atomic DRAM access:** `RegisterMmio` enforces disjointness and maintains sorted regions for O(log M) `std::upper_bound` dispatch (`PeekPhys` delegates to side-effect-free `MmioDevice::Peek`). C++ DRAM accesses route through `DramLoadRelaxed` / `DramStoreRelaxed` (`std::atomic_ref` on aligned 1/2/4/8 B, byte-wise fallback on unaligned; compiled with `-fno-strict-aliasing`) for C++20/TSan soundness alongside concurrent atomic PTE/AMO/VirtIO/HTIF accesses.

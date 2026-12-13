@@ -48,7 +48,7 @@ This document describes `prism-rv`'s all-stop multi-hart GDB Remote Serial Proto
 
 ### Side-Effect-Free Memory Inspection (`m`, `M`, `X`)
 
-- Delegates to `GuestMemoryInspector` (`src/mmu/guest_memory_inspector.{hpp,cpp}`):
+- Delegates to `GuestMemoryInspector` (`src/core/mmu/guest_memory_inspector.{hpp,cpp}`):
   - `m` reads are capped at `2046` bytes (`2046 * 2 + 4 = 4096 == PacketSize`); translation/mapping failures return `"E14"`.
   - `TranslateDebug` walks using `cpu.priv` directly (ignoring `mstatus.MPRV`), bypasses PTE/PMP permissions, never mutates A/D bits or `SoftTLB`, and never sets `trap_pending`.
   - `DebugRead` reads DRAM via `DramCopyFromRelaxed` and MMIO via side-effect-free `AddressSpace::PeekPhys` (inspecting UART RBR or PLIC claim never mutates device state).
