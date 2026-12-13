@@ -151,6 +151,18 @@ target_link_libraries(prism_fs
     prism_warnings
 )
 
+# Layer 1 PCIe ECAM host bridge, Type 0 config space, BAR router, and INTx aggregator.
+add_library(prism_pci STATIC
+  src/pci/pci_device.cpp
+  src/pci/pci_host.cpp
+)
+target_link_libraries(prism_pci
+  PUBLIC
+    prism_core
+  PRIVATE
+    prism_warnings
+)
+
 # QEMU `virt` memory-mapped I/O peripherals (SiFive Test, CLINT, PLIC, UART, VirtIO-MMIO).
 add_library(prism_devices STATIC
   src/devices/async_io_pool.cpp
@@ -173,6 +185,7 @@ target_link_libraries(prism_devices
     prism_core
     prism_fs
     prism_mmu
+    prism_pci
   PRIVATE
     prism_warnings
 )
@@ -515,6 +528,7 @@ prism_add_unit_test_target(prism_devices_fs_net_tests
   NO_STRICT_ALIASING
   SOURCES
     tests/unit/test_devices.cpp
+    tests/unit/test_pci.cpp
     tests/unit/test_virtio_fs.cpp
     tests/unit/test_net.cpp
   LIBS

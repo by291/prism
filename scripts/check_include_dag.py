@@ -27,12 +27,13 @@ ALLOWED_EDGES: dict[str, set[str]] = {
     "debug": {"core"},
     "ir": {"core"},
     "mmu": {"core"},
+    "pci": {"core"},
     # Layer 2: Execution, translation, loading, and device models.
     "runtime": {"core", "mmu"},
     "loader": {"core", "mmu"},
     "frontend": {"core", "ir", "mmu"},
     "jit": {"core", "ir", "mmu"},
-    "devices": {"core", "fs", "mmu"},
+    "devices": {"core", "fs", "mmu", "pci"},
     # Layer 3: Host networking backends bridging `devices` and `io`.
     "net": {"core", "devices", "io"},
     # Layer 4: Full virtual machine composition and hart orchestration.
@@ -48,6 +49,7 @@ ALLOWED_EDGES: dict[str, set[str]] = {
         "loader",
         "mmu",
         "net",
+        "pci",
     },
     # Layer 5: CLI entrypoint (`src/main.cpp`).
     ".": {"core", "fs", "machine", "net"},

@@ -8,7 +8,7 @@
 // PLIC interrupt line, clock frequency, hart cap, and SiFive finisher magic
 // value shared across:
 //   - Peripheral device models (`Clint`, `GoldfishRtc`, `Plic`, `SifiveTest`,
-//     `Uart16550`, `VirtioMmioDevice`).
+//     `Uart16550`, `VirtioMmioDevice`, `VirtioPciDevice`, `PciHostBridge`).
 //   - Board assembly (`VirtBoard` / `Machine` / `SmpCoordinator`).
 //   - Flattened Device Tree generation (`FdtBuilder` / `BuildVirtFdt`).
 //
@@ -72,6 +72,72 @@ inline constexpr uint32_t kVirtioNetSlot = 3U;
 inline constexpr uint32_t kVirtioFsSlotBase = 4U;  // Slots 4..7 reserved for VirtIO-fs shares.
 inline constexpr uint32_t kVirtioFsMaxShares =
     4U;  // Matches `kVirtioSlotCount - kVirtioFsSlotBase`.
+inline constexpr uint32_t kVirtioFsMaxSharesMmio = kVirtioFsMaxShares;
+inline constexpr uint32_t kVirtioFsMaxSharesPci = 16U;
+
+// VirtIO transport bus selection (`--virtio-transport pci|mmio`).
+enum class VirtioTransportMode : uint8_t {
+  PCI,
+  MMIO,
+};
+
+// QEMU `virt`-compatible PCIe ECAM host bridge physical map:
+//   - ECAM config space: `0x3000_0000` (256 MiB covering buses `0..255`).
+//   - 32-bit PCI MMIO:   `0x4000_0000` (1 GiB directly below `kDramBase`).
+//   - 64-bit PCI MMIO:   `0x4_0000_0000` default (16 GiB; slides up aligned to
+//                        1 GiB above DRAM when `dram_base + dram_size` grows
+//                        past `0x4_0000_0000`).
+//   - Shared PCI INTx:   PLIC IRQs `32..35` (`(slot + pin - 1) & 3`).
+inline constexpr uint64_t kPcieEcamBase = 0x3000'0000ULL;
+inline constexpr uint64_t kPcieEcamSize = 0x1000'0000ULL;
+inline constexpr uint64_t kPcieMmio32Base = 0x4000'0000ULL;
+inline constexpr uint64_t kPcieMmio32Size = 0x4000'0000ULL;
+inline constexpr uint64_t kPcieMmio64DefaultBase = 0x4'0000'0000ULL;
+inline constexpr uint64_t kPcieMmio64Size = 0x4'0000'0000ULL;
+inline constexpr uint64_t kPcieMmio64Align = 0x4000'0000ULL;  // 1 GiB alignment.
+inline constexpr uint32_t kPcieIrqBase = 32U;
+inline constexpr uint32_t kPcieIrqCount = 4U;
+
+// Computes a non-overlapping 1 GiB-aligned base address for the 64-bit PCIe
+// MMIO aperture above guest DRAM, preserving QEMU `virt`'s `0x4_0000_0000`
+// default for all typical RAM sizes (`<= 14 GiB`).
+constexpr uint64_t ComputePcieMmio64Base(uint64_t dram_base, uint64_t dram_size) noexcept {
+  if (dram_size == 0ULL || dram_base > ~uint64_t{0} - dram_size) {
+    return kPcieMmio64DefaultBase;
+  }
+
+  const uint64_t dram_end = dram_base + dram_size;
+  if (dram_end <= kPcieMmio64DefaultBase) {
+    return kPcieMmio64DefaultBase;
+  }
+
+  constexpr uint64_t kAlignMask = kPcieMmio64Align - 1ULL;
+  if (dram_end > ~uint64_t{0} - kAlignMask) {
+    return kPcieMmio64DefaultBase;
+  }
+
+  return (dram_end + kAlignMask) & ~kAlignMask;
+}
+
+// Maps PCI Bus 0 `(slot, pin)` (`pin` in `1..4` = INTA..INTD) onto PLIC IRQ
+// `32..35` using the standard QEMU `virt` PCIe swizzle formula.
+constexpr uint32_t PcieSwizzleIrq(uint8_t slot, uint8_t pin) noexcept {
+  const uint32_t pin_zero_based = (pin > 0U) ? static_cast<uint32_t>(pin - 1U) : 0U;
+  return kPcieIrqBase + ((static_cast<uint32_t>(slot) + pin_zero_based) & (kPcieIrqCount - 1U));
+}
+
+// Header-only PCIe ECAM host bridge descriptor shared by `VirtBoard` and
+// `prism_loader` (`BootLoadRequest` / `BuildVirtFdt`) without coupling
+// `prism_loader` to `prism_pci`.
+struct PcieHostFdtDesc {
+  uint64_t ecam_base = kPcieEcamBase;
+  uint64_t ecam_size = kPcieEcamSize;
+  uint64_t mmio32_base = kPcieMmio32Base;
+  uint64_t mmio32_size = kPcieMmio32Size;
+  uint64_t mmio64_base = kPcieMmio64DefaultBase;
+  uint64_t mmio64_size = kPcieMmio64Size;
+  uint32_t irq_base = kPcieIrqBase;
+};
 
 constexpr uint64_t VirtioSlotBase(uint32_t slot) noexcept {
   return kVirtioMmioBase + static_cast<uint64_t>(slot) * kVirtioMmioStride;
