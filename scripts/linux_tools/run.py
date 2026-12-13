@@ -201,8 +201,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     vnc_spec = args.vnc if args.vnc is not None else ("5900" if use_desktop else None)
     audio_spec = args.audio if args.audio is not None else ("auto" if use_desktop else None)
     default_cmdline = DEFAULT_SIFIVE_U_CMDLINE if is_sifive_u else DEFAULT_CMDLINE
-    no_disk = args.no_disk or (is_sifive_u and args.disk is None and not use_rootfs and not use_desktop)
-    no_net = args.no_net or is_sifive_u
+    no_disk = args.no_disk
+    no_net = args.no_net
 
     default_kernel = linux_dir / ("Image-sifive" if is_sifive_u else "Image")
     default_initrd = linux_dir / (
@@ -375,8 +375,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
         else:
+            dev_node = "/dev/mmcblk0" if is_sifive_u else "/dev/vda"
             print(
-                "==> Tip: run 'mount -t ext4 /dev/vda /mnt' inside Linux; 'poweroff -f' to exit cleanly.",
+                f"==> Tip: run 'mount -t ext4 {dev_node} /mnt' inside Linux; 'poweroff -f' to exit cleanly.",
                 file=sys.stderr,
             )
         if args.share:

@@ -443,7 +443,12 @@ def sifive_linux_artifacts() -> dict[str, Path]:
 
     kernel = linux_dir / "Image-sifive"
     initrd = linux_dir / "initramfs-sifive.cpio.gz"
-    for label, path in (("SiFive Linux Image", kernel), ("SiFive initramfs", initrd)):
+    disk = linux_dir / "disk.ext4"
+    for label, path in (
+        ("SiFive Linux Image", kernel),
+        ("SiFive initramfs", initrd),
+        ("ext4 disk", disk),
+    ):
         if not path.is_file():
             pytest.skip(
                 f"Missing {label} artifact at {path} "
@@ -454,4 +459,5 @@ def sifive_linux_artifacts() -> dict[str, Path]:
         "bios": bios,
         "kernel": kernel,
         "initrd": initrd,
+        "disk": disk,
     }

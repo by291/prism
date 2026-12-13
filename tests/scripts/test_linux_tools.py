@@ -285,21 +285,25 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
         prism_cmd = env.build_prism_cmd(
             prism_bin=Path("/bin/prism-rv"),
             bios=Path("/fw.bin"),
-            kernel=Path("/Image"),
-            initrd=Path("/initrd.gz"),
+            kernel=Path("/Image-sifive"),
+            initrd=Path("/initramfs-sifive.cpio.gz"),
             machine="sifive_u",
             cmdline=env.DEFAULT_SIFIVE_U_CMDLINE,
             smp=3,
-            net_mode=None,
+            disk=Path("/disk.ext4"),
+            net_mode="user",
+            hostfwd=["tcp::8080-:80"],
         )
         self.assertEqual(prism_cmd[prism_cmd.index("--machine") + 1], "sifive_u")
         self.assertEqual(prism_cmd[prism_cmd.index("--smp") + 1], "3")
-        self.assertNotIn("--net", prism_cmd)
+        self.assertEqual(prism_cmd[prism_cmd.index("--drive") + 1], "/disk.ext4")
+        self.assertEqual(prism_cmd[prism_cmd.index("--net") + 1], "user")
+        self.assertEqual(prism_cmd[prism_cmd.index("--hostfwd") + 1], "tcp::8080-:80")
 
         qemu_cmd = env.build_qemu_cmd(
             bios=Path("/fw.bin"),
-            kernel=Path("/Image"),
-            initrd=Path("/initrd.gz"),
+            kernel=Path("/Image-sifive"),
+            initrd=Path("/initramfs-sifive.cpio.gz"),
             machine="sifive_u",
             cmdline=env.DEFAULT_SIFIVE_U_CMDLINE,
             smp=3,

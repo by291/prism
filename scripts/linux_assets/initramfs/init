@@ -38,6 +38,12 @@ while [ "$pass" -lt 4 ]; do
   [ "$BEFORE_MODS" = "$AFTER_MODS" ] && break
   pass=$((pass + 1))
 done
+# MMC/SD host drivers (e.g. `mmc_spi`) discover cards asynchronously via
+# `mmc_rescan`, so load `mmc_block` whenever an MMC host is present so block
+# devices (`/dev/mmcblk*`) bind as soon as the card enumerates.
+if ls /sys/class/mmc_host/mmc* >/dev/null 2>&1; then
+  /sbin/modprobe -q mmc_block 2>/dev/null || true
+fi
 if [ "$HAS_DEVTMPFS" -eq 0 ]; then
   mdev -s
 fi

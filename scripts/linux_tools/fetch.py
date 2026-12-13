@@ -76,11 +76,22 @@ ROOT_KERNEL_MODULES = (
     "virtio_snd",
 )
 
-# Minimal feature modules for `sifive_u` (built-in on Debian 6.12, kept here
-# so any future modularization is picked up automatically).
+# Feature modules for `sifive_u` (`macb` GEM Ethernet, `spi_sifive` + `spi_nor`
+# QSPI0 NOR Flash + `mmc_spi`/`mmc_block` QSPI2 SD card, `pwm_sifive`, `ext4`,
+# and `af_packet`), loaded on demand via `modalias`/`modprobe`.
 SIFIVE_KERNEL_MODULES = (
+    "ext4",
+    "crc32c",
+    "af_packet",
     "sifive",
     "gpio_sifive",
+    "macb",
+    "spi_sifive",
+    "spi_nor",
+    "mmc_spi",
+    "of_mmc_spi",
+    "mmc_block",
+    "pwm_sifive",
 )
 
 _KERNEL_PKG_RE = re.compile(r"^linux-image-6\.12\.[0-9]+(?:\+deb[0-9]+)?-riscv64$")
@@ -819,11 +830,11 @@ def _assemble_alpine_kernel_and_initramfs(
 
 def _assemble_sifive_kernel_and_initramfs(
     kernel_deb: Path,
-    bb_apk: Path,
+    apks: dict[str, Path],
     work_dir: Path,
     out_dir: Path,
 ) -> None:
-    """Extract Debian 6.12 `Image-sifive` and assemble minimal `initramfs-sifive.cpio.gz`."""
+    """Extract Debian 6.12 `Image-sifive` and assemble `initramfs-sifive.cpio.gz`."""
     print("==> Extracting Debian 6.12 kernel Image-sifive for sifive_u")
     kernel_stage = work_dir / "sifive_kernel"
     initramfs_root = work_dir / "sifive_initramfs_root"
@@ -866,7 +877,15 @@ def _assemble_sifive_kernel_and_initramfs(
     )
 
     print("==> Assembling initramfs-sifive.cpio.gz")
-    _extract_alpine_busybox(bb_apk, work_dir, initramfs_root / "bin" / "busybox")
+    _extract_alpine_busybox(
+        apks["busybox-static"], work_dir, initramfs_root / "bin" / "busybox"
+    )
+    for pkg, apk_path in apks.items():
+        if pkg not in ("linux-lts", "busybox-static"):
+            _extract_apk(apk_path, initramfs_root)
+    for pattern in _ALPINE_METADATA_PATTERNS:
+        for meta in initramfs_root.glob(pattern):
+            meta.unlink(missing_ok=True)
 
     init_assets = ASSETS_DIR / "initramfs"
     for rel in ("init", "etc/udhcpc.script"):
@@ -1316,7 +1335,7 @@ def run_fetch(
                 force=force,
             )
             _assemble_sifive_kernel_and_initramfs(
-                sifive_deb, apks["busybox-static"], work_dir, out_dir
+                sifive_deb, apks, work_dir, out_dir
             )
 
     print("==> Ready:")
