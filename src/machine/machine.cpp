@@ -20,6 +20,8 @@
 #include <spdlog/logger.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
+#include "audio/audio_config.hpp"
+#include "audio/host_audio_backend.hpp"
 #include "core/csr.hpp"
 #include "core/trap.hpp"
 #include "debug/gdb_target.hpp"
@@ -81,6 +83,9 @@ Machine::~Machine() {
   }
   if (vnc_server_ != nullptr) {
     vnc_server_->DetachFromEventLoop();
+  }
+  if (audio_backend_ != nullptr) {
+    audio_backend_->DetachFromEventLoop();
   }
 
   // 3. Join the host I/O loop thread before reverse member destruction tears
@@ -164,6 +169,28 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
                            machine->vnc_server_->BoundPort(), vnc_cfg.width, vnc_cfg.height);
   }
 
+  // 2c. Optionally initialize the host audio backend (`--audio`).
+  if (!cfg.platform.audio_spec.empty()) {
+    auto audio_cfg_res = ParseAudioOption(cfg.platform.audio_spec);
+    if (!audio_cfg_res.IsOk()) {
+      return audio_cfg_res.GetStatus();
+    }
+    if (audio_cfg_res.Value().kind != AudioBackendKind::NONE) {
+      auto audio_res = HostAudioBackend::Create(audio_cfg_res.Value());
+      if (!audio_res.IsOk()) {
+        return audio_res.GetStatus();
+      }
+      machine->audio_backend_ = std::move(audio_res).Value();
+      if (audio_cfg_res.Value().kind == AudioBackendKind::WAV) {
+        machine->logger_->info("[audio] VirtIO-snd enabled (wav -> {})",
+                               audio_cfg_res.Value().wav_path);
+      } else {
+        machine->logger_->info("[audio] VirtIO-snd enabled (backend={})",
+                               AudioBackendKindName(machine->audio_backend_->EffectiveKind()));
+      }
+    }
+  }
+
   // 3. Assemble the QEMU `virt` board (DRAM, MMIO devices, disk, NIC, display, and boot images).
   VirtBoardConfig board_cfg{};
   board_cfg.ram_mb = cfg.platform.ram_mb;
@@ -180,6 +207,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   board_cfg.enable_virtio_console = (cfg.platform.console_mode != MachineConfig::ConsoleMode::UART);
   board_cfg.net_backend = machine->user_net_.get();
   board_cfg.display_sink = machine->vnc_server_.get();
+  board_cfg.audio_sink = machine->audio_backend_.get();
   board_cfg.shares = cfg.platform.shares;
   board_cfg.uart_tx_callback = cfg.runtime.uart_tx_callback;
   board_cfg.on_poweroff = [raw = machine.get()](int exit_code) {
@@ -591,6 +619,9 @@ Status Machine::PerformWarmReboot() {
   if (vnc_server_ != nullptr) {
     vnc_server_->Reset();
   }
+  if (audio_backend_ != nullptr) {
+    audio_backend_->Reset();
+  }
 
   if (const Status reload_st = board_->ReloadBootImages(); !reload_st.IsOk()) {
     return reload_st;
@@ -642,11 +673,12 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
   const auto* const active_bps = (gdb_ != nullptr) ? gdb_->ActiveBreakpoints() : nullptr;
 
   auto has_external_wake_sources = [this]() -> bool {
-    // Keep GDB and in-flight async VirtIO disk/fs I/O counted as live external
-    // wake sources so headless guests parked in `WFI` while waiting for an
-    // async completion IRQ never halt prematurely.
+    // Keep GDB, active audio playback, and in-flight async VirtIO disk/fs I/O
+    // counted as live external wake sources so headless guests parked in `WFI`
+    // while waiting for an async completion IRQ never halt prematurely.
     return (io_loop_ != nullptr && io_loop_->HasActiveFdWatches()) ||
-           (gdb_ != nullptr && gdb_->HasPollFd()) || board_->HasInFlightAsyncIo();
+           (gdb_ != nullptr && gdb_->HasPollFd()) || board_->HasInFlightAsyncIo() ||
+           (audio_backend_ != nullptr && audio_backend_->HasActiveStream());
   };
   auto extra_wake_ready = [this, is_primary]() -> bool {
     return is_primary && gdb_ != nullptr && gdb_->IsWakeRequested();
@@ -809,9 +841,15 @@ Result<int> Machine::Run() {
     if (vnc_server_ != nullptr) {
       vnc_server_->AttachToEventLoop(*io_loop_);
     }
+    if (audio_backend_ != nullptr) {
+      audio_backend_->AttachToEventLoop(*io_loop_);
+    }
 
     const Status io_st = io_loop_->Start();
     if (!io_st.IsOk()) {
+      if (audio_backend_ != nullptr) {
+        audio_backend_->DetachFromEventLoop();
+      }
       if (vnc_server_ != nullptr) {
         vnc_server_->DetachFromEventLoop();
       }
@@ -825,11 +863,15 @@ Result<int> Machine::Run() {
   };
 
   auto detach_io_and_stop = [&]() {
-    // Tear down all host I/O watches, networking & VNC watches, RTC timers, join
-    // the I/O thread, and drain any in-flight async VirtIO requests strictly
-    // BEFORE `PerformWarmReboot()`, `console_session` teardown, or returning.
+    // Tear down all host I/O watches, networking, VNC, audio, and RTC timers,
+    // join the I/O thread, and drain any in-flight async VirtIO requests
+    // strictly BEFORE `PerformWarmReboot()`, `console_session` teardown, or
+    // returning.
     if (gdb_ != nullptr) {
       gdb_->SyncWatch(false);
+    }
+    if (audio_backend_ != nullptr) {
+      audio_backend_->DetachFromEventLoop();
     }
     if (vnc_server_ != nullptr) {
       vnc_server_->DetachFromEventLoop();

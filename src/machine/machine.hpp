@@ -50,6 +50,7 @@ struct CpuState;
 class CsrBank;
 class GdbSessionController;
 struct HartContext;
+class HostAudioBackend;
 class HostConsole;
 class IoEventLoop;
 class SharedTbStore;
@@ -104,6 +105,7 @@ struct MachineConfig {
     std::string vnc_listen;           // Non-empty enables VNC server + VirtIO-GPU + VirtIO-Input.
     uint32_t display_width = 1024U;   // Initial VirtIO-GPU scanout width (`--display`).
     uint32_t display_height = 768U;   // Initial VirtIO-GPU scanout height (`--display`).
+    std::string audio_spec = "none";  // Host audio backend (`--audio`).
     bool enable_virtio_rng = true;
     bool no_reboot = false;  // Treat `SifiveTest` reset (`0x7777`) as clean poweroff (`exit 0`).
   } platform;
@@ -193,20 +195,24 @@ class Machine {
 
   // Destruction order (exact reverse of declaration, after `~Machine()` runs
   // `board_->ShutdownAsyncIo()`, clears RTC alarm hooks, detaches
-  // `gdb_`/`console_`/`user_net_`/`vnc_server_`, and stops `io_loop_`):
+  // `gdb_`/`console_`/`user_net_`/`vnc_server_`/`audio_backend_`, and stops
+  // `io_loop_`):
   //   1. `gdb_` (`~GdbSessionController` unwatches fd on `io_loop_` then closes stub)
   //   2. `smp_` (stops any worker coordination referencing `harts_`/`board_`)
   //   3. `harts_` (engines, MMUs, SoftTLBs referencing `shared_tb_store_`/`board_`)
   //   4. `shared_tb_store_` (code-page invalidation hooks into `board_->Bus()`)
-  //   5. `board_` (VirtIO-GPU holds `vnc_server_.get()`; VirtIO-net holds `user_net_.get()`)
-  //   6. `vnc_server_` (`~VncServer` detaches cleanly from live `io_loop_`)
-  //   7. `user_net_` (`~UserNetBackend` detaches cleanly from live `io_loop_`)
-  //   8. `console_` (`~HostConsole` detaches cleanly from live `io_loop_`)
-  //   9. `io_loop_` (destroyed LAST after every watcher/console/net/vnc/gdb has detached)
+  //   5. `board_` (VirtIO-snd holds `audio_backend_.get()`; GPU holds `vnc_server_.get()`;
+  //      VirtIO-net holds `user_net_.get()`)
+  //   6. `audio_backend_` (`~HostAudioBackend` detaches cleanly from live `io_loop_`)
+  //   7. `vnc_server_` (`~VncServer` detaches cleanly from live `io_loop_`)
+  //   8. `user_net_` (`~UserNetBackend` detaches cleanly from live `io_loop_`)
+  //   9. `console_` (`~HostConsole` detaches cleanly from live `io_loop_`)
+  //  10. `io_loop_` (destroyed LAST after every watcher/console/net/vnc/audio/gdb has detached)
   std::unique_ptr<IoEventLoop> io_loop_;
   std::unique_ptr<HostConsole> console_;
   std::unique_ptr<UserNetBackend> user_net_;
   std::unique_ptr<VncServer> vnc_server_;
+  std::unique_ptr<HostAudioBackend> audio_backend_;
   std::unique_ptr<VirtBoard> board_;
   std::unique_ptr<SharedTbStore> shared_tb_store_;
   std::vector<std::unique_ptr<HartContext>> harts_;

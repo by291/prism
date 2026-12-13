@@ -32,6 +32,7 @@
 #include "core/runtime_helpers.hpp"
 #include "core/virt_map.hpp"
 #include "devices/async_io_pool.hpp"
+#include "devices/audio_backend.hpp"
 #include "devices/display_backend.hpp"
 #include "devices/net_backend.hpp"
 #include "devices/virtio_blk.hpp"
@@ -41,6 +42,7 @@
 #include "devices/virtio_mmio.hpp"
 #include "devices/virtio_net.hpp"
 #include "devices/virtio_pci.hpp"
+#include "devices/virtio_snd.hpp"
 #include "fs/fuse_protocol.hpp"
 #include "fs/fuse_server.hpp"
 #include "io/io_event_loop.hpp"
@@ -1984,6 +1986,88 @@ TEST(VirtBoardTest, MountsVirtioGpuAndInputOnlyWhenDisplaySinkProvided) {
   EXPECT_NE(mmio_res.Value()->VirtioKeyboardDev(), nullptr);
   EXPECT_NE(mmio_res.Value()->VirtioTabletDev(), nullptr);
   EXPECT_EQ(mmio_res.Value()->ActiveVirtioSlots().size(), 3U);
+}
+
+TEST(VirtBoardTest, MountsVirtioSndOnlyWhenAudioSinkProvided) {
+  class StubAudioSink final : public prism::AudioSink {
+   public:
+    void SetControlCompleteCallback(prism::AudioControlCompleteCallback) override {}
+    void SetPcmCompleteCallback(prism::AudioPcmCompleteCallback) override {}
+    void Prepare(uint32_t, uint64_t, const prism::AudioStreamParams&) override {}
+    void Start(uint32_t, uint64_t) override {}
+    void Stop(uint32_t, uint64_t) override {}
+    void Release(uint32_t, uint64_t) override {}
+    void SubmitPcm(uint32_t, uint64_t, std::vector<uint8_t>) override {}
+    void Reset() override { ++reset_calls; }
+
+    int reset_calls = 0;
+  };
+
+  // 1. Headless board with no audio sink omits VirtIO-snd completely.
+  prism::VirtBoardConfig headless_cfg{};
+  headless_cfg.ram_mb = 16;
+  headless_cfg.num_harts = 1U;
+  auto headless_res = prism::VirtBoard::Create(headless_cfg);
+  ASSERT_TRUE(headless_res.IsOk()) << headless_res.GetStatus().Message();
+  EXPECT_EQ(headless_res.Value()->VirtioSndDev(), nullptr);
+  EXPECT_EQ(headless_res.Value()->VirtioSnd(), nullptr);
+
+  // 2. PCI board with an `AudioSink` mounts VirtIO-snd (`0x1AF4:0x1059`, class `0x040100`).
+  StubAudioSink sink;
+  prism::VirtBoardConfig pci_cfg{};
+  pci_cfg.ram_mb = 16;
+  pci_cfg.num_harts = 1U;
+  pci_cfg.virtio_transport = prism::virt_map::VirtioTransportMode::PCI;
+  pci_cfg.audio_sink = &sink;
+  auto pci_res = prism::VirtBoard::Create(pci_cfg);
+  ASSERT_TRUE(pci_res.IsOk()) << pci_res.GetStatus().Message();
+  prism::VirtBoard& pci_board = *pci_res.Value();
+
+  ASSERT_NE(pci_board.VirtioSndDev(), nullptr);
+  ASSERT_NE(pci_board.VirtioSnd(), nullptr);
+  EXPECT_EQ(pci_board.VirtioSndDev()->DeviceId(), prism::VirtioSndBackend::kDeviceIdSnd);
+
+  int snd_pci_count = 0;
+  uint32_t snd_class_code = 0U;
+  for (uint32_t dev = 1U; dev < 32U; ++dev) {
+    const uint64_t ecam_addr = prism::virt_map::kPcieEcamBase + (static_cast<uint64_t>(dev) << 15U);
+    uint64_t vid_did = 0ULL;
+    ASSERT_TRUE(pci_board.Bus().ReadPhys(ecam_addr, 4U, vid_did));
+    if (static_cast<uint32_t>(vid_did) == 0xFFFFFFFFU) {
+      continue;
+    }
+    const uint16_t vendor = static_cast<uint16_t>(vid_did & 0xFFFFU);
+    const uint16_t device = static_cast<uint16_t>((vid_did >> 16U) & 0xFFFFU);
+    if (vendor == 0x1AF4U && device == 0x1059U) {
+      ++snd_pci_count;
+      uint64_t rev_class = 0ULL;
+      ASSERT_TRUE(pci_board.Bus().ReadPhys(ecam_addr + 8ULL, 4U, rev_class));
+      snd_class_code = static_cast<uint32_t>(rev_class >> 8U);
+    }
+  }
+  EXPECT_EQ(snd_pci_count, 1);
+  EXPECT_EQ(snd_class_code, 0x040100U);
+
+  // `DrainAsyncIo()` without a reset must be non-destructive; `ResetDevices()`
+  // resets the sink exactly once.
+  pci_board.DrainAsyncIo();
+  EXPECT_EQ(sink.reset_calls, 0);
+  pci_board.ResetDevices();
+  EXPECT_EQ(sink.reset_calls, 1);
+  pci_board.DrainAsyncIo();
+  EXPECT_EQ(sink.reset_calls, 1);
+
+  // 3. MMIO board with an `AudioSink` also mounts VirtIO-snd uniformly.
+  prism::VirtBoardConfig mmio_cfg{};
+  mmio_cfg.ram_mb = 16;
+  mmio_cfg.num_harts = 1U;
+  mmio_cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
+  mmio_cfg.audio_sink = &sink;
+  auto mmio_res = prism::VirtBoard::Create(mmio_cfg);
+  ASSERT_TRUE(mmio_res.IsOk()) << mmio_res.GetStatus().Message();
+  ASSERT_NE(mmio_res.Value()->VirtioSndDev(), nullptr);
+  EXPECT_EQ(mmio_res.Value()->VirtioSndDev()->DeviceId(), prism::VirtioSndBackend::kDeviceIdSnd);
+  EXPECT_EQ(mmio_res.Value()->ActiveVirtioSlots().size(), 1U);
 }
 
 }  // namespace

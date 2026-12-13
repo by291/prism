@@ -52,6 +52,7 @@ namespace prism {
 // `virt_board.hpp`; only the 5 fixed QEMU `virt` peripherals + `AddressSpace`
 // are stored inline by value, while PCI and VirtIO devices live behind pointers.
 class AsyncIoPool;
+class AudioSink;
 class CsrBank;
 class DisplaySink;
 class NetBackend;
@@ -63,6 +64,7 @@ class VirtioGpuBackend;
 class VirtioInputBackend;
 class VirtioMmioDevice;
 class VirtioNetBackend;
+class VirtioSndBackend;
 class VirtioTransport;
 
 // Configuration parameters consumed by `VirtBoard::Create`.
@@ -82,6 +84,7 @@ struct VirtBoardConfig {
   bool enable_virtio_console = false;
   NetBackend* net_backend = nullptr;    // Non-null mounts `VirtioNetBackend`.
   DisplaySink* display_sink = nullptr;  // Non-null mounts GPU + Keyboard + Tablet.
+  AudioSink* audio_sink = nullptr;      // Non-null mounts `VirtioSndBackend`.
   std::vector<ShareConfig> shares;      // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares.
 
   std::function<void(uint8_t)> uart_tx_callback;
@@ -210,6 +213,11 @@ class VirtBoard {
   VirtioInputBackend* VirtioTablet() noexcept { return virtio_tablet_backend_; }
   const VirtioInputBackend* VirtioTablet() const noexcept { return virtio_tablet_backend_; }
 
+  VirtioTransport* VirtioSndDev() noexcept { return virtio_snd_transport_; }
+  const VirtioTransport* VirtioSndDev() const noexcept { return virtio_snd_transport_; }
+  VirtioSndBackend* VirtioSnd() noexcept { return virtio_snd_backend_; }
+  const VirtioSndBackend* VirtioSnd() const noexcept { return virtio_snd_backend_; }
+
   const std::vector<VirtioTransport*>& VirtioTransports() const noexcept {
     return virtio_transports_;
   }
@@ -253,6 +261,8 @@ class VirtBoard {
   VirtioInputBackend* virtio_kbd_backend_ = nullptr;
   VirtioTransport* virtio_tablet_transport_ = nullptr;
   VirtioInputBackend* virtio_tablet_backend_ = nullptr;
+  VirtioTransport* virtio_snd_transport_ = nullptr;
+  VirtioSndBackend* virtio_snd_backend_ = nullptr;
 
   // Immutable boot-image configuration retained so `ReloadBootImages()` can
   // reconstruct a clean DRAM image + fresh DTB on warm reboot (`0x7777`).

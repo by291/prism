@@ -10,6 +10,7 @@
 #include <fmt/format.h>
 #include <CLI/CLI.hpp>
 
+#include "audio/audio_config.hpp"
 #include "display/vnc_config.hpp"
 #include "fs/share_config.hpp"
 #include "machine/machine.hpp"
@@ -79,6 +80,10 @@ int main(int argc, char** argv) {
   app.add_option("--display", display_spec,
                  "Initial VirtIO-GPU framebuffer resolution <W>x<H> (default: 1024x768)")
       ->default_val("1024x768");
+  app.add_option("--audio", cfg.platform.audio_spec,
+                 "Enable VirtIO-snd audio backend: none (default), auto, coreaudio, null, or "
+                 "wav:<path>")
+      ->default_val("none");
   app.add_flag("--no-reboot", cfg.platform.no_reboot,
                "Exit cleanly on guest reboot (SiFive Test reset) instead of warm rebooting");
   app.add_flag("--htif", cfg.runtime.enable_htif,
@@ -182,6 +187,11 @@ int main(int argc, char** argv) {
       fmt::print(stderr, "Error: {}\n", vnc_res.GetStatus().Message());
       return 1;
     }
+  }
+
+  if (const auto audio_res = prism::ParseAudioOption(cfg.platform.audio_spec); !audio_res.IsOk()) {
+    fmt::print(stderr, "Error: {}\n", audio_res.GetStatus().Message());
+    return 1;
   }
 
   auto machine_res = prism::Machine::Create(cfg);

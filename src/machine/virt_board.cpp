@@ -22,6 +22,7 @@
 #include "devices/virtio_net.hpp"
 #include "devices/virtio_pci.hpp"
 #include "devices/virtio_rng.hpp"
+#include "devices/virtio_snd.hpp"
 #include "devices/virtio_transport.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/elf_loader.hpp"
@@ -410,6 +411,20 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
     }
     board->virtio_tablet_backend_ = tablet_raw;
     board->virtio_tablet_transport_ = tablet_res.Value();
+  }
+
+  // Optionally install VirtIO-snd playback device when a host `AudioSink`
+  // (e.g. `HostAudioBackend`) is provided.
+  if (cfg.audio_sink != nullptr) {
+    auto snd_backend = std::make_unique<VirtioSndBackend>(cfg.audio_sink);
+    VirtioSndBackend* const snd_raw = snd_backend.get();
+    auto snd_res = board->AttachVirtioBackend(std::move(snd_backend));
+    if (!snd_res.IsOk()) {
+      return snd_res.GetStatus();
+    }
+    board->virtio_snd_backend_ = snd_raw;
+    board->virtio_snd_transport_ = snd_res.Value();
+    snd_raw->AttachTransport(snd_res.Value());
   }
 
   // Optionally install VirtIO-fs host shares (up to 16 over PCI, 4 over MMIO).
