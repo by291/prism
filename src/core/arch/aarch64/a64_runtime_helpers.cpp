@@ -326,10 +326,11 @@ uint64_t HelperA64LseAtomic(CpuState* cpu, uint64_t vaddr, uint64_t raw_insn, ui
   const uint8_t rt = static_cast<uint8_t>(insn & 0x1FU);
   const uint8_t rs = static_cast<uint8_t>((insn >> 16) & 0x1FU);
 
-  // Distinguish `CAS`/`CASP` (`bit 27 == 0`, `bits [29:24] == 001000` / `001000`)
-  // from `LDADD`..`SWP` (`bits [29:21] == 111000xx1`).
-  if (((insn >> 27) & 1U) == 0U) {
-    const bool is_casp = ((insn >> 21) & 1U) == 0U;
+  // Distinguish `CAS`/`CASP` (`bits [29:24] == 001000`, so `bit 28 == 0`;
+  // `CASP` has `bit 23 == 0`, while `CAS` has `bit 23 == 1`) from
+  // `LDADD`..`SWP` (`bits [29:24] == 111000`, so `bit 28 == 1`).
+  if (((insn >> 28) & 1U) == 0U) {
+    const bool is_casp = ((insn >> 23) & 1U) == 0U;
     if (is_casp) {
       // `CASP Ws, W(s+1), Wt, W(t+1), [Xn]` (`bit 30 == 0` -> 8B) or 64-bit (`bit 30 == 1` -> 16B).
       const bool is_64 = ((insn >> 30) & 1U) != 0U;
@@ -529,11 +530,18 @@ uint64_t HelperA64Sys(CpuState* cpu, uint64_t sys_key, uint64_t val, uint64_t in
     return 0ULL;
   }
 
+  const uint8_t op0 = static_cast<uint8_t>((sys_key >> 14) & 3U);
   const uint8_t op1 = static_cast<uint8_t>((sys_key >> 11) & 7U);
   const uint8_t crn = static_cast<uint8_t>((sys_key >> 7) & 15U);
   const uint8_t crm = static_cast<uint8_t>((sys_key >> 3) & 15U);
   const uint8_t op2 = static_cast<uint8_t>(sys_key & 7U);
   const uint8_t el = a64::CurrentEl(cpu->pstate);
+
+  // `CLREX` (`op0=0, op1=3, CRn=3, CRm=*, op2=2`): clear local exclusive monitor.
+  if (op0 == 0U && op1 == 3U && crn == 3U && op2 == 2U) {
+    cpu->reservation_valid = false;
+    return 0ULL;
+  }
 
   // `DC ZVA` (`op1=3, CRn=7, CRm=4, op2=1`).
   if (op1 == 3U && crn == 7U && crm == 4U && op2 == 1U) {

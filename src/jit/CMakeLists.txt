@@ -45,10 +45,45 @@ add_custom_target(prism_generate_isa
     ${PRISM_GEN_ASM_HPP}
 )
 
+# -----------------------------------------------------------------------------
+# Build-Time AArch64 (A64) ISA Code Generation (`a64_isa.def`)
+# -----------------------------------------------------------------------------
+
+set(PRISM_A64_ISA_DEF ${CMAKE_CURRENT_SOURCE_DIR}/frontend/aarch64/a64_isa.def)
+set(PRISM_GEN_A64_DECODER ${PROJECT_SOURCE_DIR}/scripts/gen_a64_decoder.py)
+set(PRISM_GEN_A64_OPCODES_HPP ${PRISM_GENERATED_DIR}/jit/frontend/aarch64/a64_opcodes_gen.hpp)
+set(PRISM_GEN_A64_DECODE_TABLE_HPP
+    ${PRISM_GENERATED_DIR}/jit/frontend/aarch64/a64_decode_table_gen.hpp)
+set(PRISM_GEN_A64_ASM_HPP ${PRISM_GENERATED_DIR}/tests/a64_asm_gen.hpp)
+
+add_custom_command(
+  OUTPUT
+    ${PRISM_GEN_A64_OPCODES_HPP}
+    ${PRISM_GEN_A64_DECODE_TABLE_HPP}
+    ${PRISM_GEN_A64_ASM_HPP}
+  COMMAND ${Python3_EXECUTABLE} ${PRISM_GEN_A64_DECODER}
+    --input ${PRISM_A64_ISA_DEF}
+    --out-opcodes ${PRISM_GEN_A64_OPCODES_HPP}
+    --out-table ${PRISM_GEN_A64_DECODE_TABLE_HPP}
+    --out-asm ${PRISM_GEN_A64_ASM_HPP}
+  DEPENDS
+    ${PRISM_A64_ISA_DEF}
+    ${PRISM_GEN_A64_DECODER}
+  COMMENT "Generating AArch64 (A64) opcode, decode table, and test assembler headers"
+  VERBATIM
+)
+
+add_custom_target(prism_generate_a64_isa
+  DEPENDS
+    ${PRISM_GEN_A64_OPCODES_HPP}
+    ${PRISM_GEN_A64_DECODE_TABLE_HPP}
+    ${PRISM_GEN_A64_ASM_HPP}
+)
+
 # Header-only INTERFACE target propagating the generated include root and
 # build-order dependency to `prism_jit` and unit test binaries.
 add_library(prism_isa_codegen INTERFACE)
-add_dependencies(prism_isa_codegen prism_generate_isa)
+add_dependencies(prism_isa_codegen prism_generate_isa prism_generate_a64_isa)
 target_include_directories(prism_isa_codegen INTERFACE ${PRISM_GENERATED_DIR})
 
 # -----------------------------------------------------------------------------
@@ -116,6 +151,15 @@ add_library(prism_jit STATIC
   frontend/riscv/trans_rvm.cpp
   frontend/riscv/trans_zicsr.cpp
   frontend/riscv/translator.cpp
+
+  # AArch64 (A64) frontend: declarative decoder and modular translators.
+  frontend/aarch64/a64_decoder.cpp
+  frontend/aarch64/a64_translator.cpp
+  frontend/aarch64/trans_a64_branch.cpp
+  frontend/aarch64/trans_a64_dp_imm.cpp
+  frontend/aarch64/trans_a64_dp_reg.cpp
+  frontend/aarch64/trans_a64_ldst.cpp
+  frontend/aarch64/trans_a64_sys.cpp
 
   # Host-independent JIT code cache, register allocator, TB store, and backend.
   backend/code_cache.cpp

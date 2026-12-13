@@ -91,6 +91,12 @@ class A64Mmu {
   A64FetchTranslation TranslateFetch(const CpuState& cpu, const A64SysRegBank& sysregs,
                                      Addr vaddr) noexcept;
 
+  // Translates and reads a 32-bit A64 instruction word without mutating `cpu`.
+  // Returns `false` and fills `fault_out` on alignment, translation, permission,
+  // or external bus fetch abort.
+  bool FetchInsn(const CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, uint32_t& insn_out,
+                 TrapCause& fault_out) noexcept;
+
   // Reads/writes a guest data value (`1`, `2`, `4`, or `8` bytes). Populates
   // `cpu.trap_pending`/`cpu.pending_trap` on fault or `watch_hit_out` on GDB hit.
   bool Load(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemWidth width,

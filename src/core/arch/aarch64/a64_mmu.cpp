@@ -305,6 +305,25 @@ A64FetchTranslation A64Mmu::TranslateFetch(const CpuState& cpu, const A64SysRegB
   return res;
 }
 
+bool A64Mmu::FetchInsn(const CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
+                       uint32_t& insn_out, TrapCause& fault_out) noexcept {
+  const A64FetchTranslation tr = TranslateFetch(cpu, sysregs, vaddr);
+  if (!tr.ok) {
+    fault_out = tr.trap;
+    return false;
+  }
+
+  uint64_t raw = 0ULL;
+  if (!bus_.ReadPhys(tr.paddr, 4U, raw)) {
+    const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+    fault_out = MakeA64SyncTrap(from_el0 ? A64Ec::INSN_ABORT_LOWER : A64Ec::INSN_ABORT_SAME,
+                                static_cast<uint32_t>(A64Fsc::SYNC_EXTERNAL), vaddr);
+    return false;
+  }
+  insn_out = static_cast<uint32_t>(raw);
+  return true;
+}
+
 bool A64Mmu::Load(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemWidth width,
                   uint64_t& val_out, bool unprivileged, bool require_aligned,
                   WatchpointHit* watch_hit_out) noexcept {
