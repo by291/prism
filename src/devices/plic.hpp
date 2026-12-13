@@ -35,11 +35,13 @@
 
 #include "core/mmio_device.hpp"
 #include "core/virt_map.hpp"
+#include "devices/irq_controller.hpp"
+#include "mmu/address_space.hpp"
 
 namespace prism {
 
 // QEMU `virt` multi-hart PLIC driving `MEIP`/`SEIP` for up to 8 harts.
-class Plic final : public Device {
+class Plic final : public Device, public PlatformIrqController {
  public:
   static constexpr uint64_t kBaseAddr = virt_map::kPlicBase;
   static constexpr uint64_t kSize = virt_map::kPlicSize;
@@ -63,29 +65,36 @@ class Plic final : public Device {
   explicit Plic(uint32_t num_harts = 1U, std::function<void()> on_irq_wake = {},
                 uint32_t num_sources = kDefaultNumSources);
 
+  Status RegisterMmio(AddressSpace& bus) override {
+    return bus.RegisterMmio(kBaseAddr, kSize, this);
+  }
+
   // Installs or replaces the callback invoked when any context becomes pending.
-  void SetIrqWakeCallback(std::function<void()> cb);
+  void SetIrqWakeCallback(std::function<void()> cb) override;
 
   // Updates the external level-triggered interrupt line for `irq` (`1..num_sources_`).
-  void SetIrq(uint32_t irq, bool level);
+  void SetIrq(uint32_t irq, bool level) override;
 
   uint32_t NumHarts() const noexcept { return num_harts_; }
   uint32_t NumContexts() const noexcept { return num_contexts_; }
   uint32_t NumSources() const noexcept { return num_sources_; }
 
-  bool MeipPending(uint32_t hart_id = 0U) const noexcept {
+  bool MeipPending(uint32_t hart_id = 0U) const noexcept override {
     if (hart_id >= num_harts_) {
       return false;
     }
     return context_pending_[hart_id * 2U].load(std::memory_order_acquire);
   }
 
-  bool SeipPending(uint32_t hart_id = 0U) const noexcept {
+  bool SeipPending(uint32_t hart_id = 0U) const noexcept override {
     if (hart_id >= num_harts_) {
       return false;
     }
     return context_pending_[hart_id * 2U + 1U].load(std::memory_order_acquire);
   }
+
+  Plic* AsPlic() noexcept override { return this; }
+  const Plic* AsPlic() const noexcept override { return this; }
 
   uint64_t Read(uint64_t offset, uint8_t size) override;
   uint64_t Peek(uint64_t offset, uint8_t size) override;
