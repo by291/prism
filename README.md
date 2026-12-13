@@ -1,6 +1,6 @@
 # `prism-rv`
 
-`prism-rv` is a C++20 full-system RISC-V 64-bit (RV64) JIT emulator targeting the QEMU `virt` machine on macOS ARM64, Linux ARM64, and Linux `x86_64`. It boots upstream OpenSBI + Linux 6.12 LTS (BusyBox / persistent Alpine ext4 rootfs) and MIT `xv6-riscv` across 1–8 SMP harts, with an interactive TTY console, rootless user-mode networking, sandboxed VirtIO-fs host directory sharing, and a multi-hart GDB remote stub.
+`prism-rv` is a C++20 full-system RISC-V 64-bit (RV64) JIT emulator supporting multiple hardware boards (`--machine virt` and `--machine sifive_u`) on macOS ARM64, Linux ARM64, and Linux `x86_64`. It boots upstream OpenSBI + a unified Debian 6.12 LTS multi-board kernel (BusyBox / persistent Alpine ext4 rootfs) and MIT `xv6-riscv` across homogeneous or heterogeneous SMP harts, with an interactive TTY console, rootless user-mode networking, sandboxed VirtIO-fs host directory sharing, and a multi-hart GDB remote stub.
 
 ## Supported Architecture & Platform
 
@@ -8,11 +8,12 @@
 - **Execution Engines (`--exec`):**
   - `jit` (default): Flat SSA IR -> optimizer -> linear-scan register allocator -> native **ARM64** / **SysV `x86_64`** JIT (`AsmJit`) with 4-bank inline `SoftTLB`, direct/indirect block chaining, page-granular SMC invalidation, and shared SMP `CodeCache` (`--smp 1..8`).
   - `ir-interp`: Direct flat-IR interpreter used for differential verification (`prism_diff_tests`) and debugging.
-- **QEMU `virt` Peripherals & Host I/O:**
-  - `CLINT`, `PLIC` or **RISC-V AIA** (`--aia none|aplic|aplic-imsic`: dual-domain M/S `APLIC` Direct/MSI modes + per-hart M/S `IMSIC`), `NS16550A` UART, `Goldfish RTC`, `SiFive Test` finisher (poweroff & true warm reboot / `--no-reboot`), and PCIe ECAM Host Bridge with **MSI-X** (`--virtio-transport pci|mmio`, default `pci`).
-  - VirtIO 1.2 Modern devices over PCI or MMIO: `VirtIO-blk` (async worker pool), `VirtIO-rng`, `VirtIO-console` (`hvc0` + `SIGWINCH` live resize), `VirtIO-net` (rootless `libslirp` NAT/DHCP/DNS + `--hostfwd`), `VirtIO-fs` (`--share`, embedded sandboxed FUSE v7.31 server, up to 16 PCI / 4 MMIO mounts), `VirtIO-GPU` 2D + `VirtIO-Input` (zero-dependency RFB 3.8 VNC server with `VncAuth` + Hextile, `--vnc`/`--display`), and `VirtIO-snd` (macOS CoreAudio `AudioQueue`, paced `null`, and `wav:<path>` capture, `--audio`).
-  - `libuv`-backed host `IoEventLoop` and `libfdt`-generated Devicetree (DTB).
-  - All-stop multi-hart GDB RSP stub (`--gdb <port>`, `--gdb-nowait`) with software breakpoints and hardware watchpoints (`Z2`/`Z3`/`Z4`).
+- **Supported Boards (`-M` / `--machine`):**
+  - **`virt` (default, `--smp 1..8`):** QEMU `virt` compatible platform with `CLINT` (10 MHz), `PLIC` or **RISC-V AIA** (`--aia none|aplic|aplic-imsic`: dual-domain M/S `APLIC` Direct/MSI modes + per-hart M/S `IMSIC`), `NS16550A` UART, `Goldfish RTC`, `SiFive Test` finisher (poweroff & true warm reboot / `--no-reboot`), PCIe ECAM Host Bridge with **MSI-X** (`--virtio-transport pci|mmio`, default `pci`), and VirtIO 1.2 Modern devices: `VirtIO-blk` (async worker pool), `VirtIO-rng`, `VirtIO-console` (`hvc0` + `SIGWINCH` live resize), `VirtIO-net` (rootless `libslirp` NAT/DHCP/DNS + `--hostfwd`), `VirtIO-fs` (`--share`, embedded sandboxed FUSE v7.31 server, up to 16 PCI / 4 MMIO mounts), `VirtIO-GPU` 2D + `VirtIO-Input` (zero-dependency RFB 3.8 VNC server with `VncAuth` + Hextile, `--vnc`/`--display`), and `VirtIO-snd` (macOS CoreAudio `AudioQueue`, paced `null`, and `wav:<path>` capture, `--audio`).
+  - **`sifive_u` (`--smp 2..5`, default `2`):** SiFive HiFive Unleashed (FU540-C000) heterogeneous SoC with Hart 0 = E51 M-only monitor (`rv64imac`, no MMU/F/D) + Harts `1..N-1` = U54 Sv39 application cores (`satp.MODE` capped at `Sv39`), 1 MHz `CLINT`, 53-source asymmetric `PLIC` (`HART0_M_ONLY`), `SifiveUart` (UART0 `/dev/ttySIF0` & UART1), `SifivePrci`, `SifiveGpio` (`gpio-restart` pin 10 warm reboot + `gpio-poweroff` pin 11 clean shutdown), `SifiveOtp`, and `SifiveCCache` L2 controller.
+- **Host I/O & Debugging:**
+  - `libuv`-backed host `IoEventLoop` and `libfdt`-generated per-board Devicetree (DTB).
+  - All-stop multi-hart GDB RSP stub (`--gdb <port>`, `--gdb-nowait`) with heterogeneous ISA support, software breakpoints, and hardware watchpoints (`Z2`/`Z3`/`Z4`).
 
 ## Repository Architecture
 
@@ -20,11 +21,11 @@ Source code under `src/` follows a strict 6-layer acyclic dependency graph enfor
 
 | Layer | Modules | Responsibility |
 |---|---|---|
-| **0** | `core` | `CpuState`, `CsrBank` (static CSR table), `PmpUnit`, `TriggerUnit`, `IsaConfig`, `Status`/`Result<T>`, `MmioDevice`, `virt_map` |
+| **0** | `core` | `CpuState`, `CsrBank` (static CSR table), `PmpUnit`, `TriggerUnit`, `IsaConfig` (with `MaxSatpMode`), `TbSpecFlags` (`isa_profile`), `Status`/`Result<T>`, `MmioDevice`, `platform_config`, `virt_map`, `sifive_u_map` |
 | **1** | `debug`, `fs`, `io`, `ir`, `mmu`, `pci` | GDB RSP stub & target XML, sandboxed FUSE v7.31 server, `libuv` event loop, flat SSA IR + optimizer/interpreter, `AddressSpace` + `SoftTLB` + `PageTableWalker`, PCIe ECAM host bridge & Type 0 config/BAR router |
-| **2** | `devices`, `frontend`, `jit`, `loader`, `runtime` | Unified VirtIO 1.2 transport (PCI & MMIO) + backends & platform MMIO devices, table-driven RV64/RVC decoder (`rv64_isa.def` + `scripts/gen_decoder.py`) & IR translators, ARM64/`x86_64` JIT backends & TB caches, ELF64 & `libfdt` boot loaders, JIT C++ runtime/FP helpers |
+| **2** | `devices`, `frontend`, `jit`, `loader`, `runtime` | Unified VirtIO 1.2 transport (PCI & MMIO) + backends, `ConsoleDevice`, `virt` & SiFive FU540 MMIO devices, table-driven RV64/RVC decoder (`rv64_isa.def` + `scripts/gen_decoder.py`) & IR translators, ARM64/`x86_64` JIT backends & TB caches, board-agnostic ELF64/firmware `BootLoader` & per-board `libfdt` builders (`virt_fdt`, `sifive_u_fdt`), JIT C++ runtime/FP helpers |
 | **3** | `audio`, `display`, `net` | Host audio (`HostAudioBackend`: macOS CoreAudio, paced `null`, `wav:<path>`), zero-dependency RFB 3.8 `VncServer` (`--vnc`/`--display`), rootless `libslirp` user-mode networking (`UserNetBackend`, `--net`/`--hostfwd`) |
-| **4** | `machine` | `Machine`, `VirtBoard`, `HartContext`, `ExecutionEngine`, `SmpCoordinator`, `HostConsole`, `GdbSessionController` |
+| **4** | `machine` | `Machine`, `PlatformBoard`, `BoardFactory`, `VirtBoard`, `SifiveUBoard`, `HartContext`, `ExecutionEngine`, `SmpCoordinator`, `HostConsole`, `GdbSessionController` |
 | **5** | `main.cpp` | CLI11 entrypoint |
 
 ## Building & Testing
@@ -40,7 +41,7 @@ Source code under `src/` follows a strict 6-layer acyclic dependency graph enfor
 cmake --preset default
 cmake --build --preset default --parallel
 
-# Run all 7 layered CTest binaries (395 unit & IR-vs-JIT differential tests)
+# Run all 7 layered CTest binaries (404 unit & IR-vs-JIT differential tests)
 ctest --preset default --output-on-failure -j 8
 ```
 
@@ -64,11 +65,14 @@ find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 c
 ### Interactive Linux 6.12 LTS
 
 ```bash
-# Fetch upstream Alpine Linux 6.12 Image + initramfs + ext4 test disk into tmp/linux/
+# Fetch unified Debian Trixie 6.12 multi-board Image + initramfs + ext4 test disk into tmp/linux/
 ./scripts/linux.py fetch
 
-# Boot 3-hart SMP Linux with user-mode networking, host directory share, and exit stats
+# Boot 3-hart SMP Linux on QEMU virt with user-mode networking, host directory share, and exit stats
 ./scripts/linux.py run --smp 3 --share ./src:src:ro --hostfwd tcp::8080-:80 --stats
+
+# Boot 3-hart heterogeneous Linux on SiFive HiFive Unleashed (Hart 0 E51 + 2x U54 Sv39, /dev/ttySIF0)
+./scripts/linux.py run --machine sifive_u --smp 3
 
 # Boot 2-hart SMP Linux with RISC-V AIA (APLIC + IMSIC) and per-queue VirtIO-PCI MSI-X
 ./scripts/linux.py run --smp 2 --aia aplic-imsic

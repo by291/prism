@@ -11,7 +11,7 @@ This document describes the module layering, machine lifecycle, host I/O integra
 ```mermaid
 flowchart TD
     L5["Layer 5: CLI (src/main.cpp)"]
-    L4["Layer 4: machine (Machine, VirtBoard, HartContext, ExecutionEngine, SmpCoordinator, HostConsole, GdbSessionController)"]
+    L4["Layer 4: machine (Machine, PlatformBoard, BoardFactory, VirtBoard, SifiveUBoard, HartContext, ExecutionEngine, SmpCoordinator, HostConsole, GdbSessionController)"]
     L3A["Layer 3: audio (HostAudioBackend, audio_config)"]
     L3D["Layer 3: display (VncServer, vnc_config, vnc_keymap)"]
     L3N["Layer 3: net (UserNetBackend, net_config)"]
@@ -26,7 +26,7 @@ flowchart TD
     L1IR["Layer 1: ir"]
     L1MMU["Layer 1: mmu"]
     L1PCI["Layer 1: pci (PciDevice, PciHostBridge)"]
-    L0["Layer 0: core (CpuState, CsrBank, ImsicCsrTarget, PmpUnit, TriggerUnit, IsaConfig, MmioDevice, virt_map, Status)"]
+    L0["Layer 0: core (CpuState, CsrBank, ImsicCsrTarget, PmpUnit, TriggerUnit, IsaConfig, TbSpecFlags, MmioDevice, platform_config, virt_map, sifive_u_map, Status)"]
 
     L5 --> L4
     L5 --> L3A
@@ -100,7 +100,9 @@ CI runs `python3 scripts/check_include_dag.py --verbose` on every commit. The sc
 
 `Machine` (`src/machine/machine.{hpp,cpp}`) is a thin top-level orchestrator (`kDramBase = 0x8000'0000`, `kMaxHarts = 8`, `kSmpCodeCacheBytes = 64 MiB`) that forward-declares all internal subsystems in `machine.hpp` so `src/main.cpp` incurs zero transitive header dependencies on peripherals or JIT backends. It composes:
 
-- **`VirtBoard`** (`virt_board.{hpp,cpp}`): Owns `AddressSpace`, `Clint`, a polymorphic `PlatformIrqController` (`Plic` for `--aia none`, or `AiaController` owning dual-domain M/S `Aplic` + optional M/S `Imsic` for `--aia aplic|aplic-imsic`), `SifiveTest`, `GoldfishRtc`, `Uart16550`, `std::unique_ptr<AsyncIoPool>`, `std::unique_ptr<PciHostBridge>` (with both legacy INTx and posted MSI-X sinks), optional `VirtioMmioDevice` slots, and a unified non-owning `VirtioTransport*` registry (out-of-line `~VirtBoard()` keeps VirtIO/PCI headers out of `virt_board.hpp`).
+- **`PlatformBoard` & `BoardFactory`** (`platform_board.hpp`, `board_factory.{hpp,cpp}`): Polymorphic hardware board contract and early CLI validation (`ValidateBoardConfig` runs before creating host sockets/VNC/audio backends). Exposes per-hart `const IsaConfig& HartIsa(hart_id)`, `uint8_t HartIsaProfile(hart_id)` (packed into `TbSpecFlags::isa_profile` so heterogeneous SMP harts share `SharedTbStore` safely), `PrimaryAppHartId()`, `PrimaryConsole()` (`ConsoleDevice*`), `AttachEventLoop`/`DetachEventLoop`, and `BindHostBackends`.
+- **`VirtBoard`** (`virt_board.{hpp,cpp}`): Concrete `PlatformBoard` for QEMU `virt` (`--machine virt`). Owns `AddressSpace`, `Clint` (10 MHz), a polymorphic `PlatformIrqController` (`Plic` for `--aia none`, or `AiaController` owning dual-domain M/S `Aplic` + optional M/S `Imsic` for `--aia aplic|aplic-imsic`), `SifiveTest`, `GoldfishRtc`, `Uart16550`, `std::unique_ptr<AsyncIoPool>`, `std::unique_ptr<PciHostBridge>` (with both legacy INTx and posted MSI-X sinks), optional `VirtioMmioDevice` slots, and a unified non-owning `VirtioTransport*` registry (out-of-line `~VirtBoard()` keeps VirtIO/PCI headers out of `virt_board.hpp`).
+- **`SifiveUBoard`** (`sifive_u_board.{hpp,cpp}`): Concrete `PlatformBoard` for SiFive HiFive Unleashed / FU540-C000 (`--machine sifive_u`, `2..5` harts). Owns heterogeneous `e51_isa_` (`rv64imac`, M-only, `MaxSatpMode = 0`, `isa_profile = 0`) and `u54_isa_` (`Sv39` ceiling `8`, `isa_profile = 1`), 1 MHz `Clint`, 53-source asymmetric `Plic` (`HART0_M_ONLY`), `SifiveCCache`, `SifivePrci`, `SifiveUart` UART0/UART1, `SifiveGpio` (pin 10 reset + pin 11 poweroff with external pull-ups), and `SifiveOtp`. Pins OpenSBI `FwDynamicInfo::boot_hart = 1` and synthesizes its DTB via `BuildSifiveUFdt`.
 - **`HartContext`** (`hart_context.{hpp,cpp}`): One individually heap-allocated, cache-line-aligned (`alignas(64) CpuState cpu`) execution context per hart owning private `SoftTlb`, `CsrBank`, `ExecStats`, `RuntimeEnv`, `Translator`, `Mmu`, `ExecutionEngine`, and cross-hart `pending_smc_pages` queue.
 - **`ExecutionEngine`** (`execution_engine.{hpp,cpp}`): Pluggable per-hart `JitExecutionEngine<StorePolicy>` or `IrInterpExecutionEngine`.
 - **`SmpCoordinator`** (`smp_coordinator.{hpp,cpp}`): Cross-hart SMC broadcast, unified WFI idle wakeup, safepoint barriers, and shutdown/reboot coordination.
@@ -114,8 +116,8 @@ CI runs `python3 scripts/check_include_dag.py --verbose` on every commit. The sc
 
 | Sub-Struct | Key Fields & Defaults |
 |---|---|
-| `boot` (`BootConfig`) | `bios_path`, `kernel_path`, `initrd_path`, `cmdline` (default `"console=ttyS0 earlycon=sbi"` in firmware mode), `dtb_dump_path`, `disk_path` |
-| `platform` (`PlatformConfig`) | `isa_str` (`rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt`), `ram_mb = 128`, `num_harts = 1` (`1..8`), `exec_mode = JIT`, `virtio_transport = PCI` (`--virtio-transport pci\|mmio`), `aia_mode = NONE` (`--aia none\|aplic\|aplic-imsic`), `console_mode = AUTO`, `net_mode = NONE`, `hostfwd_rules`, `shares` (max 16 PCI / 4 MMIO), `vnc_listen`, `display_width = 1024`, `display_height = 768`, `audio_spec = "none"`, `enable_virtio_rng = true`, `no_reboot = false` |
+| `boot` (`BootConfig`) | `bios_path`, `kernel_path`, `initrd_path`, `cmdline` (board default: `"console=ttyS0 earlycon=sbi"` on `virt`, `"console=ttySIF0 earlycon=sbi"` on `sifive_u`), `dtb_dump_path`, `disk_path` |
+| `platform` (`PlatformConfig`) | `board_kind = VIRT` (`-M`/`--machine virt\|sifive_u`), `isa_str` (`rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt`), `ram_mb = 128`, `num_harts = 1` (`virt`: `1..8` default `1`; `sifive_u`: `2..5` default `2`), `exec_mode = JIT`, `virtio_transport = PCI` (`--virtio-transport pci\|mmio`), `aia_mode = NONE` (`--aia none\|aplic\|aplic-imsic`), `console_mode = AUTO`, `net_mode = NONE`, `hostfwd_rules`, `shares` (max 16 PCI / 4 MMIO), `vnc_listen`, `display_width = 1024`, `display_height = 768`, `audio_spec = "none"`, `enable_virtio_rng = true`, `no_reboot = false` |
 | `debug` (`DebugConfig`) | `gdb_listen`, `gdb_wait = true`, `dump_ir`, `dump_asm`, `print_stats`, `enable_inline_stats`, `trace_channels` (strictly validated comma-separated `tb,trap,irq,all`) |
 | `runtime` (`RuntimeConfig`) | `enable_htif`, `max_insns = 0`, `enable_stdin = true`, `insns_per_tick = 1`, `shared_code_cache_bytes = 0` (`0` → `64 MiB`), `uart_tx_callback` |
 

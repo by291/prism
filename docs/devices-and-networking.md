@@ -6,7 +6,7 @@ This document details the `prism-rv` virtual hardware memory map, platform MMIO 
 
 ## 1. QEMU `virt` Physical Memory Map & PLIC IRQ Table
 
-All physical base addresses, aperture sizes, clock frequencies, and PLIC IRQ assignments are defined once in Layer 0 (`src/core/virt_map.hpp`, `namespace prism::virt_map`). Both `VirtBoard` (MMIO registration) and `BuildVirtFdt` (Devicetree generation via `VirtioMmioSlotDesc`) consume `virt_map` directly without coupling `prism_loader` to `prism_devices`.
+All global board-agnostic platform limits/enums live in `src/core/platform_config.hpp` (`kMaxHarts`, `BoardKind`, `VirtioTransportMode`, `AiaMode`), while per-board physical base addresses, aperture sizes, clock frequencies, and IRQ assignments are isolated in `src/core/virt_map.hpp` (`namespace prism::virt_map`) and `src/core/sifive_u_map.hpp` (`namespace prism::sifive_u_map`). Generic Layer 2 `src/devices/` and Layer 1 `src/pci/` headers never include board-specific maps.
 
 ### Platform Constants
 
@@ -71,6 +71,7 @@ Matching upstream `qemu-system-riscv64 -M virt`, `--virtio-transport` defaults t
 - **`Plic` (`src/devices/plic.{hpp,cpp}`):**
   - **Registers (`32-bit` aligned):** Priority (`+0x000000`), pending bitmap (`+0x001000`), per-context enable (`+0x002000 + ctx*0x80`), priority threshold (`+0x200000 + ctx*0x1000`), and claim/complete (`+0x200004 + ctx*0x1000`). Context `2*h` drives `MEIP` and `2*h + 1` drives `SEIP`.
   - **Level-triggered gateway:** `SetIrq(irq, true)` sets `level_words_` and latches `pending_words_` iff unclaimed; `Claim` picks highest priority (`> threshold`, lowest ID tie-break), clears pending, and sets claimed; `Complete` (ignored if disabled for `ctx` per PLIC Spec §8) clears claimed and re-latches pending if `level_words_` remains asserted. `Peek()` returns the highest pending IRQ without mutating state.
+  - **Asymmetric hart layouts (`PlicContextLayout`):** Supports both `SYMMETRIC_MS` (QEMU `virt`: Hart `h` -> `M = 2*h`, `S = 2*h + 1`) and `HART0_M_ONLY` (SiFive FU540: Hart 0 E51 -> `M = 0` only, Hart `h >= 1` U54 -> `M = 2*h - 1`, `S = 2*h`), with configurable MMIO base/size and source count (`95` on `virt`, `53` on `sifive_u`).
   - **Concurrency:** `Plic::mu_` is a leaf lock; `MeipPending`/`SeipPending` read lock-free atomic flags; `on_irq_wake_` fires strictly outside `Plic::mu_` on `false → true` transitions.
 - **`Imsic` (`src/devices/imsic.{hpp,cpp}`):**
   - Per-hart M-mode (`0x2400_0000`) and S-mode (`0x2800_0000`) 4 KiB interrupt files supporting 255 interrupt identities (`1..255`), `seteipnum_le` (`+0x00`) and `seteipnum_be` (`+0x04`) MMIO doorbells, and a dedicated aperture-checked `WriteMsi(addr, data)` sink that silently drops non-IMSIC addresses.
@@ -92,6 +93,18 @@ Matching upstream `qemu-system-riscv64 -M virt`, `--virtio-transport` defaults t
 ### `SifiveTest` (`src/devices/sifive_test.{hpp,cpp}`)
 
 - Reads return `0`. Offset `0` writes dispatch `0x5555` (`kFinisherPass` → `on_poweroff(0)`), `0x7777` (`kFinisherReset` → `on_reset()`), and `(code << 16) | 0x3333` (`kFinisherFail` → `on_poweroff(code ? code : 1)`).
+
+### SiFive HiFive Unleashed (FU540-C000, `--machine sifive_u`) Peripherals (`src/core/sifive_u_map.hpp`)
+
+| Peripheral | Base Address | Size | PLIC IRQ | Implementation |
+|---|---|---|---|---|
+| `Clint` | `0x0200_0000` | `64 KiB` | Local `MSIP`/`MTIP` | `1 MHz` `rtcclk` wall-clock timebase |
+| `SifiveCCache` | `0x0201_0000` | `4 KiB` | `1..3` | `sifive_ccache.{hpp,cpp}` (`config = 0x060A1004`, monotonic `wayenable`, `flush64`/`flush32`) |
+| `Plic` | `0x0C00_0000` | `64 MiB` | `MEIP`/`SEIP` | 53 sources, `PlicContextLayout::HART0_M_ONLY` |
+| `SifivePrci` | `0x1000_0000` | `4 KiB` | — | `sifive_prci.{hpp,cpp}` (`hfxosccfg` RDY=1, PLL `LOCK=1`, clock mux/reset regs) |
+| `SifiveUart` (UART0 / UART1) | `0x1001_0000` / `0x1001_1000` | `4 KiB` each | `4` / `5` | `sifive_uart.{hpp,cpp}` (`ConsoleDevice`, `/dev/ttySIF0`, 4096 B RX FIFO, `txwm`/`rxwm`) |
+| `SifiveGpio` | `0x1006_0000` | `4 KiB` | `7..22` | `sifive_gpio.{hpp,cpp}` (16 pins, pull-up mask on pins 10/11, active-low `gpio-restart` pin 10 & `gpio-poweroff` pin 11 callbacks fired outside `mu_`) |
+| `SifiveOtp` | `0x1007_0000` | `4 KiB` | — | `sifive_otp.{hpp,cpp}` (1024-word eFuse memory with deterministic board serial at `0xFC`/`0xFD`) |
 
 ---
 

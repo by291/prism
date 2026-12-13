@@ -110,7 +110,9 @@ Layer 0 `CsrBank::WriteWithChanges` returns a pure architectural bitmask (`names
 - **`GuestMemoryInspector` (`guest_memory_inspector.{hpp,cpp}`):** Side-effect-free `TranslateDebug`, `DebugRead`, and two-pass atomic `DebugWrite` (with SMC `on_code_page_write_` notification) for GDB and tests. Inspects `cpu.priv` directly (ignoring `MPRV`), bypasses PTE/PMP permissions, never updates A/D bits, and reads MMIO via `PeekPhys`.
 - **`Mmu` (`mmu.{hpp,cpp}`):** Composes `walker_` and `inspector_` (declared after `bus_`, `on_code_page_write_`, `smp_mode_`), managing 4-bank `SoftTlb` contexts, unaligned cross-page splitting, `CboZero`, watchpoint/trigger gating, and SMC hooks.
 
-### Virtual Memory Modes (`satp.MODE` WARL)
+### Virtual Memory Modes (`satp.MODE` WARL & Per-Hart Ceiling)
+
+`CsrBank::WriteSatp` enforces both architectural WARL legality and per-hart `IsaConfig::MaxSatpMode()` (`0` on M-only harts such as FU540 E51, `8` / `Sv39` on FU540 U54 cores, and `10` / `Sv57` on QEMU `virt`), silently ignoring writes above the hart's hardware ceiling. Heterogeneous boards also assign a per-hart `uint8_t isa_profile` packed into bits `[15:8]` of `TbSpecFlags` / `TbKey::flags` so `SharedTbStore` remains active across mixed-ISA SMP topologies.
 
 | `satp.MODE` | Encoding | Levels | Canonical VA Check | Page & Superpage Sizes |
 |---|---:|---:|---|---|
