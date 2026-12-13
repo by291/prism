@@ -2369,4 +2369,65 @@ TEST(PhysTbIndexTest, VaAliasCoexistenceAndPatchGraphChurn) {
   }
 }
 
+TEST(ChainingTest, SurgicalVaddrFlushBloomFilterAsidScopedAndInvalidatePhysPageSoundness) {
+  prism::LocalVaddrCache lvc;
+  prism::CachedTb tb_sup_global{};
+  tb_sup_global.code.entry = reinterpret_cast<void*>(0x10000ULL);
+  prism::CachedTb tb_user_local{};
+  tb_user_local.code.entry = reinterpret_cast<void*>(0x20000ULL);
+  prism::CachedTb tb_mach{};
+  tb_mach.code.entry = reinterpret_cast<void*>(0x30000ULL);
+
+  constexpr uint64_t kSupExecVa = 0xFFFF'FFFF'8001'0000ULL;
+  constexpr uint64_t kUserExecVa = 0x0000'0000'0002'0000ULL;
+  constexpr uint64_t kUserDataVa = 0x0000'0000'0009'0000ULL;
+  constexpr uint64_t kMachExecVa = 0x0000'0000'8000'0000ULL;
+
+  // Bind a global superpage S-mode TB, a non-global 4 KiB U-mode TB, and an M-mode TB.
+  lvc.SetActivePriv(PrivMode::SUPERVISOR);
+  lvc.BindVaddr(kSupExecVa, tb_sup_global, /*is_global=*/true, /*is_superpage=*/true);
+  lvc.SetActivePriv(PrivMode::USER);
+  lvc.BindVaddr(kUserExecVa, tb_user_local, /*is_global=*/false, /*is_superpage=*/false);
+  lvc.SetActivePriv(PrivMode::MACHINE);
+  lvc.BindVaddr(kMachExecVa, tb_mach, /*is_global=*/false, /*is_superpage=*/false);
+
+  // 1. ASID-scoped `sfence.vma` on a user DATA page (`asid_scoped=true`) must
+  //    flush NEITHER `USER` (bloom miss) NOR global-only `SUPERVISOR` (even
+  //    though `SUPERVISOR` has `has_superpage == true`!).
+  EXPECT_EQ(lvc.FlushPageBanks(kUserDataVa, /*napot_active=*/false, /*asid_scoped=*/true), 0U);
+  lvc.SetActivePriv(PrivMode::USER);
+  EXPECT_EQ(lvc.LookupVaddr(kUserExecVa), &tb_user_local);
+  lvc.SetActivePriv(PrivMode::SUPERVISOR);
+  EXPECT_EQ(lvc.LookupVaddr(kSupExecVa), &tb_sup_global);
+
+  // 2. Non-global flush (`csrw satp` / `sfence.vma x0, asid`) flushes `USER`
+  //    while keeping global-only `SUPERVISOR` and `MACHINE` banks completely warm.
+  EXPECT_TRUE(lvc.FlushNonGlobal());
+  lvc.SetActivePriv(PrivMode::USER);
+  EXPECT_EQ(lvc.LookupVaddr(kUserExecVa), nullptr);
+  lvc.SetActivePriv(PrivMode::SUPERVISOR);
+  EXPECT_EQ(lvc.LookupVaddr(kSupExecVa), &tb_sup_global);
+  lvc.SetActivePriv(PrivMode::MACHINE);
+  EXPECT_EQ(lvc.LookupVaddr(kMachExecVa), &tb_mach);
+
+  // 3. `ClearEntries(reset_exec_tracking=false)` (used by `TbCache::InvalidatePhysPage`)
+  //    clears lookup slots while preserving `has_non_global` and `exec_page_bloom`
+  //    so surviving cross-page direct jumps remain trackable.
+  lvc.SetActivePriv(PrivMode::USER);
+  lvc.BindVaddr(kUserExecVa, tb_user_local, /*is_global=*/false, /*is_superpage=*/false);
+  lvc.ClearEntries(/*reset_exec_tracking=*/false);
+  EXPECT_EQ(lvc.LookupVaddr(kUserExecVa), nullptr);
+  EXPECT_TRUE(lvc.MayContainExecPage(PrivMode::USER, kUserExecVa));
+  EXPECT_TRUE(lvc.HasNonGlobal(PrivMode::USER));
+
+  // 4. Global `sfence.vma vaddr, x0` (`asid_scoped=false`) conservatively flushes
+  //    `SUPERVISOR` whenever `has_superpage == true` (protecting 2 MiB/1 GiB code pages).
+  lvc.SetActivePriv(PrivMode::SUPERVISOR);
+  lvc.BindVaddr(kSupExecVa, tb_sup_global, /*is_global=*/true, /*is_superpage=*/true);
+  const uint8_t flushed =
+      lvc.FlushPageBanks(kSupExecVa + 0x2000ULL, /*napot_active=*/false, /*asid_scoped=*/false);
+  EXPECT_NE(flushed & (1U << prism::PrivBankIndex(PrivMode::SUPERVISOR)), 0U);
+  EXPECT_EQ(lvc.LookupVaddr(kSupExecVa), nullptr);
+}
+
 }  // namespace

@@ -27,6 +27,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -79,8 +80,11 @@ class PhysTbIndex {
 
   // Restores every active cross-page direct-branch patch inside a single batched
   // `CodeCache::BatchPatchScope`, detaches their incoming reverse-index entries,
-  // and clears `cross_page_addrs_`.
+  // and clears all per-privilege `cross_page_addrs_` lists.
   void UnchainCrossPage(JitBackend& backend, CodeCache& code_cache);
+
+  // Restores only active cross-page direct-branch patches belonging to `priv`.
+  void UnchainCrossPagePriv(PrivMode priv, JitBackend& backend, CodeCache& code_cache);
 
   // Invalidates and unchains all live TBs spanning the 4 KiB physical page
   // containing `paddr`, leaving TBs on unaffected pages cached and chained.
@@ -143,7 +147,7 @@ class PhysTbIndex {
   // Active patched direct-exit slots and their reverse target -> incoming lists.
   ankerl::unordered_dense::map<void*, PatchedEdge> active_patches_;
   ankerl::unordered_dense::map<void*, std::vector<void*>> incoming_patches_;
-  std::vector<void*> cross_page_addrs_;
+  std::array<std::vector<void*>, kNumPrivBanks> cross_page_addrs_;
 };
 
 }  // namespace prism

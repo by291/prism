@@ -827,6 +827,16 @@ TEST(CsrTrapTest, DescriptorMetadataDynamicGatesWriteEffectsAndIteration) {
     ASSERT_TRUE(satp_res.ok);
     EXPECT_EQ(satp_res.changes, prism::csr_change::kAddressTranslation);
 
+    // Same paged mode (`Sv39 -> Sv39`) switching PPN/ASID reports `kSatpSwitch`.
+    const auto satp_sw = csrs.WriteWithChanges(prism::csr::kSatp, cpu, (8ULL << 60) | 0x80002ULL);
+    ASSERT_TRUE(satp_sw.ok);
+    EXPECT_EQ(satp_sw.changes, prism::csr_change::kSatpSwitch);
+
+    // Identical `satp` write is a no-op (`kNone`).
+    const auto satp_same = csrs.WriteWithChanges(prism::csr::kSatp, cpu, (8ULL << 60) | 0x80002ULL);
+    ASSERT_TRUE(satp_same.ok);
+    EXPECT_EQ(satp_same.changes, prism::csr_change::kNone);
+
     // Enable `SIE` (0 -> 1): interrupt-control change only.
     const auto sie_on = csrs.WriteWithChanges(prism::csr::kSstatus, cpu, prism::csr::kSstatusSie);
     ASSERT_TRUE(sie_on.ok);

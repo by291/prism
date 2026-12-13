@@ -242,6 +242,7 @@ Status PhysTbIndex::Chain(CachedTb& from_tb, uint8_t slot, const CachedTb& to_tb
   }
 
   const bool cross_page = (kind == TbChainKind::CROSS_PAGE);
+  const size_t priv_idx = PrivBankIndex(from_tb.key_.priv);
   if (existing != active_patches_.end()) {
     void* const old_target = existing->second.target_entry;
     const size_t old_inc_idx = existing->second.incoming_idx;
@@ -259,7 +260,7 @@ Status PhysTbIndex::Chain(CachedTb& from_tb, uint8_t slot, const CachedTb& to_tb
     existing->second.incoming_idx = new_inc_idx;
     existing->second.cross_page = cross_page;
     if (!was_cross_page && cross_page) {
-      cross_page_addrs_.push_back(patch_addr);
+      cross_page_addrs_[priv_idx].push_back(patch_addr);
     }
   } else {
     if (captured_backup.Empty()) {
@@ -275,7 +276,7 @@ Status PhysTbIndex::Chain(CachedTb& from_tb, uint8_t slot, const CachedTb& to_tb
     active_patches_.emplace(
         patch_addr, PatchedEdge{captured_backup, to_tb.code.entry, new_inc_idx, cross_page});
     if (cross_page) {
-      cross_page_addrs_.push_back(patch_addr);
+      cross_page_addrs_[priv_idx].push_back(patch_addr);
     }
   }
 
@@ -285,15 +286,16 @@ Status PhysTbIndex::Chain(CachedTb& from_tb, uint8_t slot, const CachedTb& to_tb
   return Status::Ok();
 }
 
-void PhysTbIndex::UnchainCrossPage(JitBackend& backend, CodeCache& code_cache) {
-  if (cross_page_addrs_.empty()) {
+void PhysTbIndex::UnchainCrossPagePriv(PrivMode priv, JitBackend& backend, CodeCache& code_cache) {
+  auto& addrs = cross_page_addrs_[PrivBankIndex(priv)];
+  if (addrs.empty()) {
     return;
   }
 
   // Coalesce host W^X transitions across all restored cross-page patches.
   auto batch_scope = code_cache.BeginBatchPatch();
 
-  for (void* const patch_addr : cross_page_addrs_) {
+  for (void* const patch_addr : addrs) {
     const auto it = active_patches_.find(patch_addr);
     if (it == active_patches_.end() || !it->second.cross_page) {
       continue;
@@ -312,7 +314,42 @@ void PhysTbIndex::UnchainCrossPage(JitBackend& backend, CodeCache& code_cache) {
     active_patches_.erase(it);
   }
 
-  cross_page_addrs_.clear();
+  addrs.clear();
+}
+
+void PhysTbIndex::UnchainCrossPage(JitBackend& backend, CodeCache& code_cache) {
+  bool any_cross = false;
+  for (const auto& addrs : cross_page_addrs_) {
+    if (!addrs.empty()) {
+      any_cross = true;
+      break;
+    }
+  }
+  if (!any_cross) {
+    return;
+  }
+
+  // Coalesce host W^X transitions across all privilege banks in one batch.
+  auto batch_scope = code_cache.BeginBatchPatch();
+  for (auto& addrs : cross_page_addrs_) {
+    for (void* const patch_addr : addrs) {
+      const auto it = active_patches_.find(patch_addr);
+      if (it == active_patches_.end() || !it->second.cross_page) {
+        continue;
+      }
+
+      if (code_cache.ContainsActiveSpan(patch_addr, it->second.backup.size)) {
+        const Status unchain_st =
+            backend.UnpatchDirectJump(code_cache, patch_addr, it->second.backup);
+        assert(unchain_st.IsOk());
+        (void)unchain_st;
+      }
+
+      DetachIncomingPatch(it->second.target_entry, patch_addr, it->second.incoming_idx);
+      active_patches_.erase(it);
+    }
+    addrs.clear();
+  }
 }
 
 size_t PhysTbIndex::InvalidatePhysPage(uint64_t paddr, JitBackend& backend, CodeCache& code_cache,
@@ -417,16 +454,19 @@ size_t PhysTbIndex::InvalidatePhysPage(uint64_t paddr, JitBackend& backend, Code
     }
   }
 
-  // Lazily prune dead or non-cross-page entries from `cross_page_addrs_` so
-  // SMC-heavy workloads without `sfence.vma` do not accumulate stale pointers.
-  if (cross_page_addrs_.size() > active_patches_.size() * 2U + 64U) {
-    cross_page_addrs_.erase(std::remove_if(cross_page_addrs_.begin(), cross_page_addrs_.end(),
-                                           [this](void* addr) {
-                                             const auto it = active_patches_.find(addr);
-                                             return it == active_patches_.end() ||
-                                                    !it->second.cross_page;
-                                           }),
-                            cross_page_addrs_.end());
+  // Lazily prune dead or non-cross-page entries from each privilege bank's
+  // `cross_page_addrs_` so SMC-heavy workloads without `sfence.vma` do not
+  // accumulate stale pointers.
+  const size_t prune_limit = active_patches_.size() * 2U + 64U;
+  for (auto& addrs : cross_page_addrs_) {
+    if (addrs.size() > prune_limit) {
+      addrs.erase(std::remove_if(addrs.begin(), addrs.end(),
+                                 [this](void* addr) {
+                                   const auto it = active_patches_.find(addr);
+                                   return it == active_patches_.end() || !it->second.cross_page;
+                                 }),
+                  addrs.end());
+    }
   }
 
   return invalidated_count;
@@ -438,7 +478,9 @@ void PhysTbIndex::Clear() {
   page_tbs_.clear();
   active_patches_.clear();
   incoming_patches_.clear();
-  cross_page_addrs_.clear();
+  for (auto& addrs : cross_page_addrs_) {
+    addrs.clear();
+  }
   tbs_.clear();
   live_tb_count_ = 0U;
 }

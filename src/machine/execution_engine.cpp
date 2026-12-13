@@ -148,6 +148,9 @@ class IrInterpExecutionEngine final : public ExecutionEngine {
   void InvalidatePhysPage(HartContext& /*hart*/, Addr /*page_base*/) override {}
   void FlushAll(HartContext& /*hart*/) override {}
   void FlushVaddr(HartContext& /*hart*/) override {}
+  void FlushNonGlobalVaddr(HartContext& /*hart*/) override {}
+  void FlushVaddrPage(HartContext& /*hart*/, Addr /*vaddr*/, bool /*napot_active*/,
+                      bool /*asid_scoped*/) override {}
   void SyncPriv(HartContext& /*hart*/, PrivMode /*priv*/) override {}
 
  private:
@@ -413,6 +416,10 @@ class PrivateTbPolicy {
   void OnInvalidatePhysPage(Addr page_base) { (void)tb_cache_.InvalidatePhysPage(page_base); }
   void OnFlushAll() { tb_cache_.FlushAll(); }
   void OnFlushVaddr() { tb_cache_.FlushVaddrCache(); }
+  void OnFlushNonGlobalVaddr() { tb_cache_.FlushNonGlobalVaddrCache(); }
+  void OnFlushVaddrPage(Addr vaddr, bool napot_active, bool asid_scoped) {
+    tb_cache_.FlushVaddrPage(vaddr, napot_active, asid_scoped);
+  }
 
   EpochSnapshot CaptureEpoch() const noexcept {
     return EpochSnapshot{
@@ -437,7 +444,7 @@ class PrivateTbPolicy {
 
     if (CachedTb* phys_hit = tb_cache_.LookupPhys(fe.key)) {
       if (fe.spec.pcrel || phys_hit->code.start_pc == pc) {
-        tb_cache_.BindVaddr(pc, *phys_hit);
+        tb_cache_.BindVaddr(pc, *phys_hit, fe.is_global, fe.is_superpage);
         return phys_hit;
       }
     }
@@ -497,7 +504,7 @@ class PrivateTbPolicy {
       return asm_st;
     }
 
-    return tb_cache_.Insert(fe.key, pc, compiled);
+    return tb_cache_.Insert(fe.key, pc, compiled, kInvalidPhysPage, fe.is_global, fe.is_superpage);
   }
 
   Status TryChainEdge(void* exit_slot, const CachedTb& target_tb, const EpochSnapshot& saved_epoch,
@@ -577,6 +584,10 @@ class SharedTbPolicy {
   void SetActivePriv(PrivMode priv) noexcept { local_vaddr_.SetActivePriv(priv); }
   JumpCacheEntry* JumpCacheData() noexcept { return local_vaddr_.JumpCacheData(); }
   void OnFlushVaddr() { local_vaddr_.FlushAll(); }
+  void OnFlushNonGlobalVaddr() { (void)local_vaddr_.FlushNonGlobal(); }
+  void OnFlushVaddrPage(Addr vaddr, bool napot_active, bool asid_scoped) {
+    (void)local_vaddr_.FlushPageBanks(vaddr, napot_active, asid_scoped);
+  }
 
   void OnInvalidatePhysPage(Addr /*page_base*/) {
     // `SharedTbStore::InvalidatePhysPage()` already ran once globally inside
@@ -628,7 +639,7 @@ class SharedTbPolicy {
       // Fast shared hit: reuse code compiled by any hart with zero translation
       // or codegen overhead.
       if (CachedTb* const phys_hit = shared_store_.LookupPhys(fe.key, pc, fe.spec.pcrel)) {
-        local_vaddr_.BindVaddr(pc, *phys_hit);
+        local_vaddr_.BindVaddr(pc, *phys_hit, fe.is_global, fe.is_superpage);
         return phys_hit;
       }
 
@@ -654,12 +665,12 @@ class SharedTbPolicy {
         if (!asm_st.IsOk()) {
           return asm_st;
         }
-        local_vaddr_.BindVaddr(pc, *emit_res.tb);
+        local_vaddr_.BindVaddr(pc, *emit_res.tb, fe.is_global, fe.is_superpage);
         return emit_res.tb;
       }
 
       if (emit_res.status == EmitStatus::HIT_EXISTING) {
-        local_vaddr_.BindVaddr(pc, *emit_res.tb);
+        local_vaddr_.BindVaddr(pc, *emit_res.tb, fe.is_global, fe.is_superpage);
         return emit_res.tb;
       }
 
@@ -971,6 +982,13 @@ class JitExecutionEngine final : public ExecutionEngine {
   void FlushAll(HartContext& /*hart*/) override { policy_.OnFlushAll(); }
 
   void FlushVaddr(HartContext& /*hart*/) override { policy_.OnFlushVaddr(); }
+
+  void FlushNonGlobalVaddr(HartContext& /*hart*/) override { policy_.OnFlushNonGlobalVaddr(); }
+
+  void FlushVaddrPage(HartContext& /*hart*/, Addr vaddr, bool napot_active,
+                      bool asid_scoped) override {
+    policy_.OnFlushVaddrPage(vaddr, napot_active, asid_scoped);
+  }
 
   void SyncPriv(HartContext& hart, PrivMode priv) override {
     policy_.SetActivePriv(priv);

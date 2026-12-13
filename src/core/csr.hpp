@@ -219,11 +219,14 @@ inline constexpr uint8_t kExecMode = 1U << 5;
 // `mie`/`mip`/`sie`/`sip`/`mideleg`/`stimecmp`/`menvcfg.STCE`, or
 // `mstatus.{MIE↑,SIE↑,TVM,TW,TSR}` changed.
 inline constexpr uint8_t kInterruptOrTrapCtrl = 1U << 6;
+// `satp` switched PPN/ASID while keeping the same non-Bare paged `satp.MODE`
+// (preserves `PTE.G == 1` global kernel mappings in SoftTLB & LocalVaddrCache).
+inline constexpr uint8_t kSatpSwitch = 1U << 7;
 
 // Summary mask indicating that translation or TB-specialization context changed
 // (used by `Write(..., bool& context_changed)` convenience API).
 inline constexpr uint8_t kContextChangedMask =
-    kAddressTranslation | kTranslationMode | kMxr | kPmp | kTriggers | kExecMode;
+    kAddressTranslation | kTranslationMode | kMxr | kPmp | kTriggers | kExecMode | kSatpSwitch;
 
 }  // namespace csr_change
 

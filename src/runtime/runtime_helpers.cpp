@@ -204,14 +204,16 @@ bool ExecDramAtomicAmo(AmoOp op, uint8_t* dram_ptr, UInt src_val, std::memory_or
 }  // namespace
 
 void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* mmu, SoftTlb* tlb,
-                     const std::function<void()>& on_flush_vaddr_cache) {
+                     const std::function<void()>& on_flush_vaddr_cache,
+                     const std::function<void()>& on_flush_non_global_vaddr) {
   if (changes == csr_change::kNone) {
     return;
   }
 
   // 1. Full 4-bank SoftTLB invalidation when PMP rules or `Sdtrig` triggers
-  //    mutated (since locked PMP rules and triggers also apply in M-mode), or
-  //    3-bank paged SoftTLB invalidation when `satp` / `menvcfg.PBMTE` changed.
+  //    mutated (since locked PMP rules and triggers also apply in M-mode),
+  //    full 3-bank paged invalidation when `satp.MODE` / `menvcfg.PBMTE`
+  //    changed, or non-global 3-bank invalidation on same-mode `satp` switch.
   if ((changes & (csr_change::kPmp | csr_change::kTriggers)) != 0U) {
     if (mmu != nullptr) {
       mmu->FlushAllTlb();
@@ -224,6 +226,12 @@ void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* m
     } else if (tlb != nullptr) {
       tlb->FlushSv39();
     }
+  } else if ((changes & csr_change::kSatpSwitch) != 0U) {
+    if (mmu != nullptr) {
+      mmu->FlushNonGlobalSv39Tlb(csrs);
+    } else if (tlb != nullptr) {
+      tlb->FlushNonGlobalSv39();
+    }
   }
 
   // 2. Active 4-bank SoftTLB synchronization (`satp`/`menvcfg.PBMTE`,
@@ -231,8 +239,9 @@ void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* m
   //    `SUM`/`MPRV`/`MPP` with zero TLB flushes, while `MXR` flushes only the
   //    affected paged bank inside `SyncActiveTlb` (or falls back to
   //    `tlb->FlushSv39()` when no `Mmu` is attached).
-  constexpr uint8_t kSyncTlbMask = csr_change::kAddressTranslation | csr_change::kTranslationMode |
-                                   csr_change::kMxr | csr_change::kPmp;
+  constexpr uint8_t kSyncTlbMask = csr_change::kAddressTranslation | csr_change::kSatpSwitch |
+                                   csr_change::kTranslationMode | csr_change::kMxr |
+                                   csr_change::kPmp;
   if ((changes & kSyncTlbMask) != 0U) {
     if (mmu != nullptr) {
       mmu->SyncActiveTlb(cpu, csrs);
@@ -241,13 +250,24 @@ void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* m
     }
   }
 
-  // 3. Virtual-address TB & JumpCache invalidation (`satp`/`menvcfg.PBMTE`,
-  //    PMP, `Sdtrig` triggers, `FS`/`frm_invalid`/`{m,s}envcfg.CBZE`).
-  //    `SUM`/`MPRV`/`MPP`/`MXR` alone do NOT invalidate cached TBs.
-  constexpr uint8_t kFlushVaddrMask = csr_change::kAddressTranslation | csr_change::kPmp |
-                                      csr_change::kTriggers | csr_change::kExecMode;
-  if ((changes & kFlushVaddrMask) != 0U && on_flush_vaddr_cache) {
-    on_flush_vaddr_cache();
+  // 3. Virtual-address TB & JumpCache invalidation:
+  //    - Full flush when `satp.MODE`/`menvcfg.PBMTE`, PMP, `Sdtrig`, or
+  //      `FS`/`frm_invalid`/`CBZE` changed.
+  //    - Non-global selective flush (preserving global `SUPERVISOR` kernel
+  //      chains and `MACHINE` bank) when ONLY `kSatpSwitch` fired.
+  //    - `SUM`/`MPRV`/`MPP`/`MXR` alone do NOT invalidate cached TBs.
+  constexpr uint8_t kFullFlushVaddrMask = csr_change::kAddressTranslation | csr_change::kPmp |
+                                          csr_change::kTriggers | csr_change::kExecMode;
+  if ((changes & kFullFlushVaddrMask) != 0U) {
+    if (on_flush_vaddr_cache) {
+      on_flush_vaddr_cache();
+    }
+  } else if ((changes & csr_change::kSatpSwitch) != 0U) {
+    if (on_flush_non_global_vaddr) {
+      on_flush_non_global_vaddr();
+    } else if (on_flush_vaddr_cache) {
+      on_flush_vaddr_cache();
+    }
   }
 
   // 4. Slice exit so the execution loop reloads `cpu.tlb_ptr` and re-evaluates
@@ -418,7 +438,8 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
   }
 
   if (should_write) {
-    ApplyCsrChanges(write_changes, *cpu, *env->csrs, env->mmu, env->tlb, env->on_flush_vaddr_cache);
+    ApplyCsrChanges(write_changes, *cpu, *env->csrs, env->mmu, env->tlb, env->on_flush_vaddr_cache,
+                    env->on_flush_non_global_vaddr);
   }
 
   return old_val;
@@ -847,21 +868,48 @@ uint64_t HelperSfenceVma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
-  if (rs1 == 0U) {
+  const RegIdx rs2 = static_cast<RegIdx>((raw >> 20U) & 0x1FU);
+
+  if (rs1 == 0U && rs2 == 0U) {
+    // Global full flush: invalidates both global and non-global mappings.
     if (env->mmu != nullptr) {
       env->mmu->FlushSv39Tlb();
     } else if (env->tlb != nullptr) {
       env->tlb->FlushSv39();
     }
-  } else if (env->mmu != nullptr) {
-    env->mmu->FlushTlbVaddr(vaddr);
-  } else if (env->tlb != nullptr) {
-    env->tlb->FlushVaddr(vaddr);
+    if (env->on_flush_vaddr_cache) {
+      env->on_flush_vaddr_cache();
+    }
+  } else if (rs1 == 0U) {
+    // ASID-scoped full flush (`rs1 == 0, rs2 != 0`): per RISC-V Priv Spec
+    // §4.2.1, global (`PTE.G == 1`) kernel mappings remain valid.
+    if (env->mmu != nullptr) {
+      env->mmu->FlushNonGlobalSv39Tlb(*env->csrs);
+    } else if (env->tlb != nullptr) {
+      env->tlb->FlushNonGlobalSv39();
+    }
+    if (env->on_flush_non_global_vaddr) {
+      env->on_flush_non_global_vaddr();
+    } else if (env->on_flush_vaddr_cache) {
+      env->on_flush_vaddr_cache();
+    }
+  } else {
+    // Single-page flush (`rs1 != 0`): flush the target page in SoftTLB and
+    // selectively flush only vaddr/JumpCache banks whose executable-page bloom
+    // filter matches (skipping global-only `SUPERVISOR` when `rs2 != 0`).
+    const bool napot_active = (env->mmu != nullptr) && env->mmu->HasNapotTlbEntry();
+    if (env->mmu != nullptr) {
+      env->mmu->FlushTlbVaddr(vaddr);
+    } else if (env->tlb != nullptr) {
+      env->tlb->FlushVaddr(vaddr);
+    }
+    if (env->on_flush_vaddr_page) {
+      env->on_flush_vaddr_page(vaddr, napot_active, /*asid_scoped=*/rs2 != 0U);
+    } else if (env->on_flush_vaddr_cache) {
+      env->on_flush_vaddr_cache();
+    }
   }
 
-  if (env->on_flush_vaddr_cache) {
-    env->on_flush_vaddr_cache();
-  }
   cpu->exec_budget = 0;
   return 0;
 }

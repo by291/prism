@@ -16,7 +16,7 @@ TbCache::ChainKind TbCache::ClassifyChain(const CachedTb& from_tb, const CachedT
 }
 
 CachedTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
-                          uint64_t phys_page1) {
+                          uint64_t phys_page1, bool is_global, bool is_superpage) {
   // Support both unified 3-argument callers (where `key.phys_page1` is already
   // populated) and legacy 4-argument callers passing `phys_page1` separately.
   TbKey effective_key = key;
@@ -31,7 +31,7 @@ CachedTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb
     return nullptr;
   }
 
-  vaddr_cache_.BindVaddr(vaddr, *stored);
+  vaddr_cache_.BindVaddr(vaddr, *stored, is_global, is_superpage);
   return stored;
 }
 
@@ -64,13 +64,37 @@ void TbCache::FlushVaddrCache() {
   phys_index_.UnchainCrossPage(backend_, code_cache_);
 }
 
+void TbCache::FlushNonGlobalVaddrCache() {
+  const bool flush_user = vaddr_cache_.IsBankActive(PrivMode::USER);
+  const bool flush_sup = vaddr_cache_.HasNonGlobal(PrivMode::SUPERVISOR);
+  if (!vaddr_cache_.FlushNonGlobal()) {
+    return;
+  }
+  if (flush_user) {
+    phys_index_.UnchainCrossPagePriv(PrivMode::USER, backend_, code_cache_);
+  }
+  if (flush_sup) {
+    phys_index_.UnchainCrossPagePriv(PrivMode::SUPERVISOR, backend_, code_cache_);
+  }
+}
+
+void TbCache::FlushVaddrPage(uint64_t vaddr, bool napot_active, bool asid_scoped) {
+  const uint8_t flushed_mask = vaddr_cache_.FlushPageBanks(vaddr, napot_active, asid_scoped);
+  if ((flushed_mask & (1U << PrivBankIndex(PrivMode::USER))) != 0U) {
+    phys_index_.UnchainCrossPagePriv(PrivMode::USER, backend_, code_cache_);
+  }
+  if ((flushed_mask & (1U << PrivBankIndex(PrivMode::SUPERVISOR))) != 0U) {
+    phys_index_.UnchainCrossPagePriv(PrivMode::SUPERVISOR, backend_, code_cache_);
+  }
+}
+
 size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
   const size_t invalidated_count = phys_index_.InvalidatePhysPage(paddr, backend_, code_cache_);
 
   if (invalidated_count > 0U) {
-    // Wipe all 3 vaddr banks and dirty `JumpCache`s so no stale VA alias or
-    // indirect jump can reach an evicted TB, WITHOUT inflating `VaddrFlushCount()`.
-    vaddr_cache_.ClearEntries();
+    // Wipe lookup tables WITHOUT resetting exec bloom / non-global / superpage
+    // tracking, because cross-page direct jumps on unaffected pages stay live.
+    vaddr_cache_.ClearEntries(/*reset_exec_tracking=*/false);
 
     ++page_invalidation_count_;
     if (stats_ != nullptr) {
@@ -86,7 +110,7 @@ void TbCache::FlushAll() {
   // `CodeCache` so no pointer can outlive its backing machine code, WITHOUT
   // inflating `VaddrFlushCount()`.
   phys_index_.Clear();
-  vaddr_cache_.ClearEntries();
+  vaddr_cache_.ClearEntries(/*reset_exec_tracking=*/true);
   code_cache_.Reset();
 
   ++flush_count_;

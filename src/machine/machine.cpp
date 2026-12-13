@@ -365,6 +365,15 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       HartContext& target = *raw->harts_[h];
       target.engine->FlushVaddr(target);
     };
+    hart->env.on_flush_non_global_vaddr = [raw = machine.get(), h]() {
+      HartContext& target = *raw->harts_[h];
+      target.engine->FlushNonGlobalVaddr(target);
+    };
+    hart->env.on_flush_vaddr_page = [raw = machine.get(), h](uint64_t vaddr, bool napot_active,
+                                                             bool asid_scoped) {
+      HartContext& target = *raw->harts_[h];
+      target.engine->FlushVaddrPage(target, vaddr, napot_active, asid_scoped);
+    };
     hart->env.on_priv_change = [raw = machine.get(), h](PrivMode priv) {
       HartContext& target = *raw->harts_[h];
       target.engine->SyncPriv(target, priv);

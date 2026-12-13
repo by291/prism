@@ -82,10 +82,13 @@ class TbCache {
   // in `PhysTbIndex`, and binds `vaddr` in the active `LocalVaddrCache` bank.
   // Returns `nullptr` if `tb.entry == nullptr`.
   CachedTb* Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
-                   uint64_t phys_page1 = kInvalidPhysPage);
+                   uint64_t phys_page1 = kInvalidPhysPage, bool is_global = false,
+                   bool is_superpage = false);
 
   // Binds `vaddr` -> `tb` in the active privilege bank's `vaddr_slots` and `jump_cache`.
-  void BindVaddr(uint64_t vaddr, CachedTb& tb) { vaddr_cache_.BindVaddr(vaddr, tb); }
+  void BindVaddr(uint64_t vaddr, CachedTb& tb, bool is_global = false, bool is_superpage = false) {
+    vaddr_cache_.BindVaddr(vaddr, tb, is_global, is_superpage);
+  }
 
   // Refreshes the active privilege bank's inline `JumpCache` slot for `vaddr`
   // (e.g., after a `JumpCache` hash-collision eviction on a `vaddr_slots` hit).
@@ -102,6 +105,16 @@ class TbCache {
   // `VaddrFlushCount()`), wipes dirty `JumpCache`s, and unchains cross-page
   // direct jumps while preserving valid physical TBs (including `0x...FFE` straddles).
   void FlushVaddrCache();
+
+  // Flushes non-global banks (`USER`, plus `SUPERVISOR` iff any non-global TB
+  // was bound there) and unchains only those banks' cross-page direct jumps,
+  // preserving global Linux kernel (`PTE.G == 1`) and OpenSBI (`MACHINE`) chains.
+  void FlushNonGlobalVaddrCache();
+
+  // Selectively flushes only banks whose executable-page bloom filter (or
+  // superpage flag) matches `vaddr` on `sfence.vma vaddr` (`rs1 != 0`).
+  // Skips a global-only `SUPERVISOR` bank when `asid_scoped` (`rs2 != 0`) is true.
+  void FlushVaddrPage(uint64_t vaddr, bool napot_active, bool asid_scoped);
 
   // Invalidates and unchains ONLY the TBs whose physical bytes reside on the
   // 4 KiB physical page containing `paddr`, leaving all other pages cached and

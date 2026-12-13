@@ -566,19 +566,34 @@ struct CsrStaticTable {
   }
 
   static uint8_t WriteSatp(CsrBank& bank, CpuState&, uint16_t, uint64_t val) noexcept {
-    const uint64_t mode = val >> csr::kSatpModeShift;
+    const uint64_t new_mode = val >> csr::kSatpModeShift;
     const uint64_t max_mode = static_cast<uint64_t>(bank.isa_.MaxSatpMode());
     // RISC-V Privileged Spec §4.1.11: unsupported `satp.MODE` writes (including
     // modes above the hart's architectural paging ceiling, e.g. Sv48/Sv57 on an
     // Sv39-only U54 core) are ignored cleanly.
-    const bool valid_mode =
-        (mode == csr::kSatpModeBare) ||
-        ((mode == csr::kSatpModeSv39 || mode == csr::kSatpModeSv48 || mode == csr::kSatpModeSv57) &&
-         mode <= max_mode);
-    if (valid_mode) {
-      bank.satp_ = val;
+    const bool valid_mode = (new_mode == csr::kSatpModeBare) ||
+                            ((new_mode == csr::kSatpModeSv39 || new_mode == csr::kSatpModeSv48 ||
+                              new_mode == csr::kSatpModeSv57) &&
+                             new_mode <= max_mode);
+    if (!valid_mode) {
+      return csr_change::kNone;
     }
-    return csr_change::kNone;
+
+    const uint64_t old_satp = bank.satp_;
+    if (val == old_satp) {
+      return csr_change::kNone;
+    }
+
+    const uint64_t old_mode = old_satp >> csr::kSatpModeShift;
+    bank.satp_ = val;
+
+    if (old_mode == csr::kSatpModeBare && new_mode == csr::kSatpModeBare) {
+      return csr_change::kNone;
+    }
+    if (old_mode == new_mode) {
+      return csr_change::kSatpSwitch;
+    }
+    return csr_change::kAddressTranslation;
   }
 
   // ---------------------------------------------------------------------------
@@ -854,8 +869,8 @@ struct CsrStaticTable {
        csr_change::kInterruptOrTrapCtrl, nullptr, &ReadSip, &WriteSip},
       {CsrMeta{csr::kStimecmp, "stimecmp", PrivMode::SUPERVISOR, false, IsaExt::SSTC},
        csr_change::kInterruptOrTrapCtrl, &CanAccessStimecmp, &ReadStimecmp, &WriteStimecmp},
-      {CsrMeta{csr::kSatp, "satp", PrivMode::SUPERVISOR, false, std::nullopt},
-       csr_change::kAddressTranslation, &CanAccessSatp, &ReadSatp, &WriteSatp},
+      {CsrMeta{csr::kSatp, "satp", PrivMode::SUPERVISOR, false, std::nullopt}, csr_change::kNone,
+       &CanAccessSatp, &ReadSatp, &WriteSatp},
 
       // --- Supervisor AIA (`Ssaia`) CSRs (4) ---
       {CsrMeta{csr::kSiselect, "siselect", PrivMode::SUPERVISOR, false, IsaExt::SSAIA},

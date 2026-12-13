@@ -94,6 +94,9 @@ class ExecutionEngine {
   virtual void InvalidatePhysPage(HartContext& hart, Addr page_base) = 0;
   virtual void FlushAll(HartContext& hart) = 0;
   virtual void FlushVaddr(HartContext& hart) = 0;
+  virtual void FlushNonGlobalVaddr(HartContext& hart) = 0;
+  virtual void FlushVaddrPage(HartContext& hart, Addr vaddr, bool napot_active,
+                              bool asid_scoped) = 0;
   virtual void SyncPriv(HartContext& hart, PrivMode priv) = 0;
 };
 
