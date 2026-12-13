@@ -1240,10 +1240,10 @@ def test_linux_aia_aplic_imsic_msix_smp_and_warm_reboot(
 
 
 def test_linux_sifive_u_boot_smp_warm_reboot_and_poweroff(
-    prism_rv_bin: Path, linux_artifacts: dict[str, Path]
+    prism_rv_bin: Path, sifive_linux_artifacts: dict[str, Path]
 ) -> None:
     """Verify heterogeneous SiFive HiFive Unleashed (`--machine sifive_u --smp 3`) Linux closed loop:
-    - Boots OpenSBI (`fw_dynamic`, `boot_hart = 1`) + unified Debian 6.12 multi-board kernel
+    - Boots OpenSBI (`fw_dynamic`, `boot_hart = 1`) + Debian 6.12 `Image-sifive`
       across Hart 0 (E51 M-only) + Harts 1..2 (U54 Sv39)
     - Interactive BusyBox shell attaches on SiFive UART0 (`/dev/ttySIF0`)
     - Verifies `nproc == 2` (2 U54 Linux CPUs), `SiFive PLIC`, and `10010000.serial`
@@ -1255,11 +1255,11 @@ def test_linux_sifive_u_boot_smp_warm_reboot_and_poweroff(
         "--machine",
         "sifive_u",
         "--bios",
-        str(linux_artifacts["bios"]),
+        str(sifive_linux_artifacts["bios"]),
         "--kernel",
-        str(linux_artifacts["kernel"]),
+        str(sifive_linux_artifacts["kernel"]),
         "--initrd",
-        str(linux_artifacts["initrd"]),
+        str(sifive_linux_artifacts["initrd"]),
         "--cmdline",
         "console=ttySIF0 earlycon=sbi",
         "--ram-mb",

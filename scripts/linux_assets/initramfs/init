@@ -19,10 +19,10 @@ fi
 
 # Standard Alpine-style hardware-driven coldplug: load only kernel modules
 # matching devices discovered on active buses (`pci`, `virtio`, `platform`)
-# and `input` class devices (`evdev`). Run a second pass only when pass 1
-# loaded modules that may expose child devices (`virtio_mmio -> virtio_*` or
-# `virtio_input -> evdev`). Filesystems (`ext4`) load on demand via
-# `/sbin/modprobe`.
+# and `input` class devices (`evdev`). Loop until `/proc/modules` stabilizes
+# (up to 4 passes) to cover nested bus hierarchies such as
+# `pci -> virtio_pci -> virtio_input -> evdev`. Filesystems (`ext4`) load on
+# demand via `/sbin/modprobe`.
 coldplug() {
   local aliases
   aliases=$(cat /sys/bus/*/devices/*/modalias /sys/class/input/input*/modalias 2>/dev/null | sort -u)
@@ -30,12 +30,14 @@ coldplug() {
     /sbin/modprobe -a -q $aliases 2>/dev/null || true
   fi
 }
-BEFORE_MODS=$(cat /proc/modules 2>/dev/null)
-coldplug
-AFTER_MODS=$(cat /proc/modules 2>/dev/null)
-if [ "$BEFORE_MODS" != "$AFTER_MODS" ]; then
+pass=0
+while [ "$pass" -lt 4 ]; do
+  BEFORE_MODS=$(cat /proc/modules 2>/dev/null)
   coldplug
-fi
+  AFTER_MODS=$(cat /proc/modules 2>/dev/null)
+  [ "$BEFORE_MODS" = "$AFTER_MODS" ] && break
+  pass=$((pass + 1))
+done
 if [ "$HAS_DEVTMPFS" -eq 0 ]; then
   mdev -s
 fi

@@ -1,4 +1,4 @@
 ::sysinit:/etc/init.d/rcS
-hvc0::respawn:-/bin/bash # prism-rv-console
+hvc0::respawn:-/bin/sh # prism-rv-console
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/bin/umount -a -r

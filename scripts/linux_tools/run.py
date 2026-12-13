@@ -1,4 +1,4 @@
-"""Interactive Linux + BusyBox / Debian Trixie rootfs launcher for prism-rv and QEMU."""
+"""Interactive Linux + BusyBox / Alpine rootfs launcher for prism-rv and QEMU."""
 
 from __future__ import annotations
 
@@ -119,7 +119,7 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         const="",
         default=None,
         metavar="FILE",
-        help="Boot persistent CLI Debian Trixie ext4 rootfs (default: <linux-dir>/rootfs.ext4).",
+        help="Boot persistent CLI Alpine ext4 rootfs (default: <linux-dir>/rootfs.ext4).",
     )
     p.add_argument(
         "--desktop",
@@ -127,7 +127,7 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         const="",
         default=None,
         metavar="FILE",
-        help="Boot standalone graphical Debian Trixie X11/JWM desktop rootfs (default: <linux-dir>/desktop.ext4; implies --vnc).",
+        help="Boot standalone graphical Alpine X11/JWM desktop rootfs (default: <linux-dir>/desktop.ext4; implies --vnc).",
     )
     p.add_argument(
         "--no-net", action="store_true", help="Disable user-mode VirtIO-net networking."
@@ -204,17 +204,27 @@ def cmd_run(args: argparse.Namespace) -> int:
     no_disk = args.no_disk or (is_sifive_u and args.disk is None and not use_rootfs and not use_desktop)
     no_net = args.no_net or is_sifive_u
 
-    kernel = args.kernel or (linux_dir / "Image")
-    initrd = args.initrd or (linux_dir / "initramfs.cpio.gz")
+    default_kernel = linux_dir / ("Image-sifive" if is_sifive_u else "Image")
+    default_initrd = linux_dir / (
+        "initramfs-sifive.cpio.gz" if is_sifive_u else "initramfs.cpio.gz"
+    )
+    kernel = args.kernel or default_kernel
+    initrd = args.initrd or default_initrd
     rootfs_path = Path(args.rootfs) if args.rootfs else (linux_dir / "rootfs.ext4")
     desktop_path = Path(args.desktop) if args.desktop else (linux_dir / "desktop.ext4")
 
     if args.fetch:
         need_rootfs = use_rootfs and not rootfs_path.is_file()
         need_desktop = use_desktop and not desktop_path.is_file()
-        need_base = not kernel.is_file() or not initrd.is_file()
-        if need_rootfs or need_desktop or need_base:
-            rc = run_fetch(out_dir=linux_dir, rootfs=need_rootfs, desktop=need_desktop)
+        need_sifive = is_sifive_u and (not kernel.is_file() or not initrd.is_file())
+        need_base = (not is_sifive_u) and (not kernel.is_file() or not initrd.is_file())
+        if need_rootfs or need_desktop or need_sifive or need_base:
+            rc = run_fetch(
+                out_dir=linux_dir,
+                rootfs=need_rootfs,
+                desktop=need_desktop,
+                sifive=need_sifive,
+            )
             if rc != 0:
                 return rc
 
@@ -272,8 +282,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     for label, path in (("Linux kernel Image", kernel), ("initramfs", initrd)):
         if not path.is_file():
             print(f"error: {label} not found at '{path}'.", file=sys.stderr)
+            fetch_hint = (
+                "./scripts/linux.py fetch --sifive"
+                if is_sifive_u
+                else "./scripts/linux.py fetch"
+            )
             print(
-                "Run './scripts/linux.py fetch' first (or pass --fetch / --linux-dir <dir>).",
+                f"Run '{fetch_hint}' first (or pass --fetch / --linux-dir <dir>).",
                 file=sys.stderr,
             )
             return 1
@@ -351,12 +366,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         if use_desktop:
             print(
-                "==> Graphical Debian Trixie X11/JWM desktop mounted at / (/dev/vda); 'poweroff -f' to exit cleanly.",
+                "==> Graphical Alpine X11/JWM desktop mounted at / (/dev/vda); 'poweroff -f' to exit cleanly.",
                 file=sys.stderr,
             )
         elif use_rootfs:
             print(
-                "==> Persistent Debian Trixie rootfs mounted at / (/dev/vda); 'poweroff -f' to exit cleanly.",
+                "==> Persistent Alpine rootfs mounted at / (/dev/vda); 'poweroff -f' to exit cleanly.",
                 file=sys.stderr,
             )
         else:

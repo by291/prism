@@ -1,5 +1,4 @@
 export HOME=/root
-export SHELL=/bin/bash
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PS1='prism-rv:\w# '
 export TERM=xterm-256color

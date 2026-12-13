@@ -422,3 +422,36 @@ def linux_artifacts() -> dict[str, Path]:
         "initrd": initrd,
         "disk": disk,
     }
+
+
+@pytest.fixture(scope="session")
+def sifive_linux_artifacts() -> dict[str, Path]:
+    """Resolve OpenSBI + Debian 6.12 sifive_u kernel/initramfs artifacts, or skip cleanly."""
+    linux_dir = resolve_linux_workload_dir()
+    if linux_dir is None:
+        pytest.skip(
+            "LINUX_WORKLOAD_DIR is not set and tmp/linux does not exist."
+        )
+    if not linux_dir.is_dir():
+        pytest.fail(f"LINUX_WORKLOAD_DIR points to a non-existent directory: {linux_dir}")
+
+    bios = resolve_opensbi_bios(linux_dir)
+    if bios is None or not bios.is_file():
+        pytest.skip(
+            "OpenSBI firmware binary not found (set OPENSBI_BIOS or install QEMU OpenSBI)."
+        )
+
+    kernel = linux_dir / "Image-sifive"
+    initrd = linux_dir / "initramfs-sifive.cpio.gz"
+    for label, path in (("SiFive Linux Image", kernel), ("SiFive initramfs", initrd)):
+        if not path.is_file():
+            pytest.skip(
+                f"Missing {label} artifact at {path} "
+                "(fetch with: ./scripts/linux.py fetch --sifive)"
+            )
+
+    return {
+        "bios": bios,
+        "kernel": kernel,
+        "initrd": initrd,
+    }
