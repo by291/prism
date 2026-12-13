@@ -11,12 +11,12 @@
 
 namespace prism {
 
-VirtioMmioDevice::VirtioMmioDevice(AddressSpace& bus, Plic& plic, uint32_t irq,
+VirtioMmioDevice::VirtioMmioDevice(AddressSpace& bus, PlatformIrqController& irq_ctrl, uint32_t irq,
                                    std::unique_ptr<VirtioDeviceBackend> backend,
                                    std::function<void(uint64_t paddr)> on_code_page_write)
     : irq_(irq),
       transport_(
-          bus, [&plic, irq](bool level) { plic.SetIrq(irq, level); }, std::move(backend),
+          bus, [&irq_ctrl, irq](bool level) { irq_ctrl.SetIrq(irq, level); }, std::move(backend),
           std::move(on_code_page_write), /*init_queue_size_to_max=*/false) {}
 
 void VirtioMmioDevice::Reset() {

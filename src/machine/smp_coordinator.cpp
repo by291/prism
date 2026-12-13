@@ -373,9 +373,11 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(HartContext& hart,
     return {.keep_running = true, .external_wake = true};
   }
 
-  // Per RISC-V Privileged Spec §3.3.3, any locally-enabled interrupt wakes WFI
-  // even when global `mstatus.MIE` / `sstatus.SIE` is cleared.
-  if ((hart.csrs.EffectiveMip() & hart.csrs.Mie()) != 0ULL) {
+  // Per RISC-V Privileged Spec §3.3.3 and AIA (`mvien`/`mvip`), any
+  // locally-enabled M-mode or S-mode interrupt wakes WFI even when global
+  // `mstatus.MIE` / `sstatus.SIE` is cleared.
+  if ((hart.csrs.EffectiveMip() & hart.csrs.Mie()) != 0ULL ||
+      (hart.csrs.EffectiveSip() & hart.csrs.EffectiveSie()) != 0ULL) {
     hart.env.wfi_requested = false;
     return {.keep_running = true, .external_wake = false};
   }
@@ -388,9 +390,10 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(HartContext& hart,
   }
 
   const uint64_t mie = hart.csrs.Mie();
+  const uint64_t effective_sie = hart.csrs.EffectiveSie();
   const uint64_t wake_epoch = wfi_wake_epoch_.load(std::memory_order_acquire);
   Clint& clint = board_.ClintDev();
-  const Plic& plic = board_.PlicDev();
+  const PlatformIrqController& irq_ctrl = board_.IrqCtrl();
 
   auto ext_sources_active = [&]() -> bool {
     return has_external_wake_sources && has_external_wake_sources();
@@ -410,10 +413,10 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(HartContext& hart,
     if (((mie & csr::kIrqMtip) != 0ULL) && clint.MtipPending(hart.hart_id)) {
       return true;
     }
-    if (((mie & csr::kIrqMeip) != 0ULL) && plic.MeipPending(hart.hart_id)) {
+    if (((mie & csr::kIrqMeip) != 0ULL) && irq_ctrl.MeipPending(hart.hart_id)) {
       return true;
     }
-    if (((mie & csr::kIrqSeip) != 0ULL) && plic.SeipPending(hart.hart_id)) {
+    if ((((mie | effective_sie) & csr::kIrqSeip) != 0ULL) && irq_ctrl.SeipPending(hart.hart_id)) {
       return true;
     }
     if (next_timer != std::numeric_limits<uint64_t>::max() && clint.Mtime() >= next_timer) {
@@ -508,7 +511,8 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(HartContext& hart,
 
   const bool ext_woke = extra_wake_ready && extra_wake_ready();
   board_.SyncHartIrqLines(hart.hart_id, hart.csrs);
-  if (ext_woke || (hart.csrs.EffectiveMip() & hart.csrs.Mie()) != 0ULL) {
+  if (ext_woke || (hart.csrs.EffectiveMip() & hart.csrs.Mie()) != 0ULL ||
+      (hart.csrs.EffectiveSip() & hart.csrs.EffectiveSie()) != 0ULL) {
     hart.env.wfi_requested = false;
   }
 

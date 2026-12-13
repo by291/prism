@@ -69,6 +69,7 @@ struct BootLoadRequest {
   std::string dtb_dump_path;
   uint32_t num_harts = 1U;
   IsaConfig isa;
+  virt_map::AiaMode aia_mode = virt_map::AiaMode::NONE;
   std::vector<virt_map::VirtioMmioSlotDesc> virtio_mmio_slots;
   std::optional<virt_map::PcieHostFdtDesc> pcie_host;
 };

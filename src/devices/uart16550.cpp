@@ -11,7 +11,8 @@
 
 namespace prism {
 
-Uart16550::Uart16550(Plic& plic, uint32_t irq) : plic_(plic), irq_(irq) {}
+Uart16550::Uart16550(PlatformIrqController& irq_ctrl, uint32_t irq)
+    : irq_ctrl_(irq_ctrl), irq_(irq) {}
 
 void Uart16550::SetTxCallback(std::function<void(uint8_t)> cb) {
   std::lock_guard<std::mutex> lock(mu_);
@@ -29,8 +30,8 @@ void Uart16550::PushRxByte(uint8_t byte) {
 }
 
 void Uart16550::UpdateIrqLocked() {
-  // Strict lock hierarchy: `Uart16550::mu_` -> `Plic::mu_` (never reversed).
-  plic_.SetIrq(irq_, RxIrqPending() || TxIrqPending());
+  // Strict lock hierarchy: `Uart16550::mu_` -> IRQ controller lock (never reversed).
+  irq_ctrl_.SetIrq(irq_, RxIrqPending() || TxIrqPending());
 }
 
 uint64_t Uart16550::Read(uint64_t offset, uint8_t size) {

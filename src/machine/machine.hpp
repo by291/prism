@@ -98,6 +98,7 @@ struct MachineConfig {
     uint32_t num_harts = 1U;  // Number of guest RISC-V harts (`1..kMaxHarts`, default `1`).
     ExecMode exec_mode = ExecMode::JIT;
     virt_map::VirtioTransportMode virtio_transport = virt_map::VirtioTransportMode::PCI;
+    virt_map::AiaMode aia_mode = virt_map::AiaMode::NONE;
     ConsoleMode console_mode = ConsoleMode::AUTO;
     NetMode net_mode = NetMode::NONE;
     std::vector<HostFwdRule> hostfwd_rules;

@@ -101,6 +101,7 @@ struct VirtFdtConfig {
   uint64_t dram_size = 256ULL * 1024ULL * 1024ULL;
   uint32_t num_harts = 1U;
   IsaConfig isa;
+  virt_map::AiaMode aia_mode = virt_map::AiaMode::NONE;
   std::string bootargs;
   std::optional<std::pair<uint64_t, uint64_t>> initrd_range;  // `[start, end)` physical range.
   std::vector<virt_map::VirtioMmioSlotDesc> virtio_mmio_slots;

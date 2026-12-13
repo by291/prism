@@ -12,7 +12,9 @@
 #include <utility>
 
 #include "core/csr.hpp"
+#include "devices/aia_controller.hpp"
 #include "devices/async_io_pool.hpp"
+#include "devices/plic.hpp"
 #include "devices/virtio_blk.hpp"
 #include "devices/virtio_console.hpp"
 #include "devices/virtio_fs.hpp"
@@ -50,17 +52,26 @@ Result<size_t> ComputeDramBytes(size_t ram_mb) {
   return ram_mb * kBytesPerMb;
 }
 
+std::unique_ptr<PlatformIrqController> MakeIrqController(virt_map::AiaMode mode,
+                                                         uint32_t num_harts) {
+  if (mode == virt_map::AiaMode::NONE) {
+    return std::make_unique<Plic>(num_harts, std::function<void()>{}, virt_map::kPlicNumSources);
+  }
+  return std::make_unique<AiaController>(mode, num_harts);
+}
+
 }  // namespace
 
 VirtBoard::VirtBoard(AddressSpace bus, const VirtBoardConfig& cfg)
     : bus_(std::move(bus)),
       clint_(cfg.num_harts),
-      plic_(cfg.num_harts, {}, virt_map::kPlicNumSources),
+      irq_ctrl_(MakeIrqController(cfg.aia_mode, cfg.num_harts)),
       sifive_test_(cfg.on_poweroff, cfg.on_reset),
-      rtc_(plic_, virt_map::kGoldfishRtcIrq),
-      uart_(plic_, virt_map::kUartIrq),
+      rtc_(*irq_ctrl_, virt_map::kGoldfishRtcIrq),
+      uart_(*irq_ctrl_, virt_map::kUartIrq),
       on_dma_code_page_write_(cfg.on_dma_code_page_write),
       virtio_transport_(cfg.virtio_transport),
+      aia_mode_(cfg.aia_mode),
       num_harts_(cfg.num_harts),
       isa_(cfg.isa),
       bios_path_(cfg.bios_path),
@@ -103,7 +114,7 @@ Result<VirtioTransport*> VirtBoard::AttachVirtioMmioSlot(
   }
 
   const virt_map::VirtioMmioSlotDesc desc = virt_map::MakeVirtioSlotDesc(slot);
-  auto dev = std::make_unique<VirtioMmioDevice>(bus_, plic_, desc.irq, std::move(backend),
+  auto dev = std::make_unique<VirtioMmioDevice>(bus_, *irq_ctrl_, desc.irq, std::move(backend),
                                                 on_dma_code_page_write_);
   const Status st = bus_.RegisterMmio(desc.base, desc.size, dev.get());
   if (!st.IsOk()) {
@@ -182,7 +193,7 @@ void VirtBoard::ResetDevices() {
   rtc_.Reset();
   uart_.Reset();
   sifive_test_.Reset();
-  plic_.Reset();
+  irq_ctrl_->Reset();
   clint_.Reset();
 }
 
@@ -234,6 +245,7 @@ Status VirtBoard::LoadConfiguredBootImages() {
   boot_req.dtb_dump_path = dtb_dump_path_;
   boot_req.num_harts = num_harts_;
   boot_req.isa = isa_;
+  boot_req.aia_mode = aia_mode_;
   boot_req.virtio_mmio_slots = ActiveVirtioSlots();
   boot_req.pcie_host = PcieHostDesc();
 
@@ -278,10 +290,10 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
 
   std::unique_ptr<VirtBoard> board(new VirtBoard(std::move(bus_res).Value(), cfg));
 
-  // Wire multi-hart WFI wakeup callbacks on CLINT IPIs and PLIC IRQs when requested.
+  // Wire multi-hart WFI wakeup callbacks on CLINT IPIs and external IRQs when requested.
   if (cfg.on_irq_wake) {
     board->clint_.SetIpiWakeCallback([cb = cfg.on_irq_wake](uint32_t /*target_hart*/) { cb(); });
-    board->plic_.SetIrqWakeCallback(cfg.on_irq_wake);
+    board->irq_ctrl_->SetIrqWakeCallback(cfg.on_irq_wake);
   }
 
   // Create the shared bounded async I/O worker pool backing `VirtioBlkBackend`
@@ -291,22 +303,27 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
       AsyncIoPool::DefaultWorkerCount(), AsyncIoPool::kDefaultMaxQueueDepth, cfg.on_irq_wake);
 
   // Create the QEMU `virt`-compatible PCIe ECAM host bridge with dynamic BAR
-  // routing across 32-bit (`0x4000_0000`) and 64-bit (`0x4_0000_0000+`) windows.
+  // routing across 32-bit (`0x4000_0000`) and 64-bit (`0x4_0000_0000+`) windows,
+  // plus both legacy INTx and posted MSI-X sinks routed into `irq_ctrl_`.
   const uint64_t mmio64_base =
       virt_map::ComputePcieMmio64Base(virt_map::kDramBase, static_cast<uint64_t>(dram_bytes));
   board->pci_host_ = std::make_unique<PciHostBridge>(
       virt_map::kPcieMmio32Base, virt_map::kPcieMmio32Size, mmio64_base, virt_map::kPcieMmio64Size,
-      [plic = &board->plic_](uint32_t irq, bool level) { plic->SetIrq(irq, level); },
-      virt_map::kPcieIrqBase);
+      [ctrl = board->irq_ctrl_.get()](uint32_t irq, bool level) { ctrl->SetIrq(irq, level); },
+      virt_map::kPcieIrqBase,
+      [ctrl = board->irq_ctrl_.get()](uint64_t addr, uint32_t data) {
+        ctrl->WriteMsi(addr, data);
+      });
 
-  // Register every core QEMU `virt` MMIO peripheral and PCIe window from `virt_map`.
+  // Register every core QEMU `virt` MMIO peripheral, active IRQ controller
+  // apertures (PLIC or M/S APLIC + optional M/S IMSIC), and PCIe windows.
   const std::array<Status, 8> mmio_statuses = {
       board->bus_.RegisterMmio(virt_map::kSifiveTestBase, virt_map::kSifiveTestSize,
                                &board->sifive_test_),
       board->bus_.RegisterMmio(virt_map::kGoldfishRtcBase, virt_map::kGoldfishRtcSize,
                                &board->rtc_),
       board->bus_.RegisterMmio(virt_map::kClintBase, virt_map::kClintSize, &board->clint_),
-      board->bus_.RegisterMmio(virt_map::kPlicBase, virt_map::kPlicSize, &board->plic_),
+      board->irq_ctrl_->RegisterMmio(board->bus_),
       board->bus_.RegisterMmio(virt_map::kUartBase, virt_map::kUartSize, &board->uart_),
       board->bus_.RegisterMmio(virt_map::kPcieEcamBase, virt_map::kPcieEcamSize,
                                board->pci_host_->EcamDevice()),
@@ -464,8 +481,8 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
 void VirtBoard::SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept {
   csrs.SetIrqBits(csr::kIrqMtip, clint_.MtipPending(hart_id));
   csrs.SetIrqBits(csr::kIrqMsip, clint_.MsipPending(hart_id));
-  csrs.SetIrqBits(csr::kIrqMeip, plic_.MeipPending(hart_id));
-  csrs.SetIrqBits(csr::kIrqSeip, plic_.SeipPending(hart_id));
+  csrs.SetIrqBits(csr::kIrqMeip, irq_ctrl_->MeipPending(hart_id));
+  csrs.SetIrqBits(csr::kIrqSeip, irq_ctrl_->SeipPending(hart_id));
 }
 
 }  // namespace prism

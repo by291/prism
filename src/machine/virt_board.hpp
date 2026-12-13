@@ -11,7 +11,10 @@
 //   - SiFive Test:    `virt_map::kSifiveTestBase` (`4 KiB`)
 //   - Goldfish RTC:   `virt_map::kGoldfishRtcBase` (`4 KiB`, PLIC IRQ 11)
 //   - CLINT:          `virt_map::kClintBase` (`64 KiB`, `num_harts` contexts)
-//   - PLIC:           `virt_map::kPlicBase` (`6 MiB`, `95` IRQ sources, `2 * N` ctx)
+//   - IRQ Controller: `Plic` (`--aia none`, `0x0C00_0000`) or `AiaController`
+//                     (`--aia aplic` / `--aia aplic-imsic`: M/S APLIC at
+//                     `0x0C00_0000`/`0x0D00_0000` + optional M/S IMSIC at
+//                     `0x2400_0000`/`0x2800_0000`), behind `PlatformIrqController`.
 //   - UART0:          `virt_map::kUartBase` (`256 B`, PLIC IRQ 10)
 //   - PCIe Host:      ECAM `0x3000_0000` (256 MiB), MMIO32 `0x4000_0000` (1 GiB),
 //                     MMIO64 `0x4_0000_0000+` (16 GiB), shared INTx PLIC `32..35`
@@ -40,7 +43,7 @@
 #include "core/virt_map.hpp"
 #include "devices/clint.hpp"
 #include "devices/goldfish_rtc.hpp"
-#include "devices/plic.hpp"
+#include "devices/irq_controller.hpp"
 #include "devices/sifive_test.hpp"
 #include "devices/uart16550.hpp"
 #include "fs/share_config.hpp"
@@ -57,6 +60,7 @@ class CsrBank;
 class DisplaySink;
 class NetBackend;
 class PciHostBridge;
+class Plic;
 class VirtioBlkBackend;
 class VirtioConsoleBackend;
 class VirtioDeviceBackend;
@@ -73,6 +77,7 @@ struct VirtBoardConfig {
   uint32_t num_harts = 1U;
   IsaConfig isa;
   virt_map::VirtioTransportMode virtio_transport = virt_map::VirtioTransportMode::PCI;
+  virt_map::AiaMode aia_mode = virt_map::AiaMode::NONE;
 
   std::string bios_path;
   std::string kernel_path;
@@ -127,8 +132,15 @@ class VirtBoard {
   Clint& ClintDev() noexcept { return clint_; }
   const Clint& ClintDev() const noexcept { return clint_; }
 
-  Plic& PlicDev() noexcept { return plic_; }
-  const Plic& PlicDev() const noexcept { return plic_; }
+  PlatformIrqController& IrqCtrl() noexcept { return *irq_ctrl_; }
+  const PlatformIrqController& IrqCtrl() const noexcept { return *irq_ctrl_; }
+
+  // Returns the active `Plic*` when `aia_mode_ == AiaMode::NONE`, or `nullptr`
+  // when AIA (`APLIC` / `APLIC_IMSIC`) is selected.
+  Plic* PlicDev() noexcept { return irq_ctrl_->AsPlic(); }
+  const Plic* PlicDev() const noexcept { return irq_ctrl_->AsPlic(); }
+
+  virt_map::AiaMode AiaMode() const noexcept { return aia_mode_; }
 
   Uart16550& Uart() noexcept { return uart_; }
   const Uart16550& Uart() const noexcept { return uart_; }
@@ -232,12 +244,16 @@ class VirtBoard {
 
   AddressSpace bus_;
   Clint clint_;
-  Plic plic_;
+  // Declared BEFORE `rtc_`, `uart_`, `io_pool_`, `pci_host_`, and
+  // `virtio_mmio_slots_` so every peripheral holds a valid reference during
+  // initialization and reverse member destruction tears down devices first.
+  std::unique_ptr<PlatformIrqController> irq_ctrl_;
   SifiveTest sifive_test_;
   GoldfishRtc rtc_;
   Uart16550 uart_;
   std::function<void(uint64_t paddr)> on_dma_code_page_write_;
   virt_map::VirtioTransportMode virtio_transport_ = virt_map::VirtioTransportMode::PCI;
+  virt_map::AiaMode aia_mode_ = virt_map::AiaMode::NONE;
 
   // Declared BEFORE `pci_host_` and `virtio_mmio_slots_` so reverse member
   // destruction drains every VirtIO backend (PCI and MMIO) before `io_pool_`

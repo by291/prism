@@ -21,7 +21,7 @@
 
 #include "core/mmio_device.hpp"
 #include "core/virt_map.hpp"
-#include "devices/plic.hpp"
+#include "devices/irq_controller.hpp"
 #include "devices/virtio_transport.hpp"
 #include "mmu/address_space.hpp"
 
@@ -74,7 +74,7 @@ class VirtioMmioDevice final : public Device {
   static constexpr uint32_t kIrqConfigChange = VirtioTransport::kIrqConfigChange;
   static constexpr uint32_t kStatusDriverOk = VirtioTransport::kStatusDriverOk;
 
-  VirtioMmioDevice(AddressSpace& bus, Plic& plic, uint32_t irq,
+  VirtioMmioDevice(AddressSpace& bus, PlatformIrqController& irq_ctrl, uint32_t irq,
                    std::unique_ptr<VirtioDeviceBackend> backend,
                    std::function<void(uint64_t paddr)> on_code_page_write = {});
   ~VirtioMmioDevice() override = default;

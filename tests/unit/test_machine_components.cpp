@@ -31,10 +31,13 @@
 #include "core/isa_config.hpp"
 #include "core/runtime_helpers.hpp"
 #include "core/virt_map.hpp"
+#include "devices/aplic.hpp"
 #include "devices/async_io_pool.hpp"
 #include "devices/audio_backend.hpp"
 #include "devices/display_backend.hpp"
+#include "devices/imsic.hpp"
 #include "devices/net_backend.hpp"
+#include "devices/plic.hpp"
 #include "devices/virtio_blk.hpp"
 #include "devices/virtio_fs.hpp"
 #include "devices/virtio_gpu.hpp"
@@ -2068,6 +2071,99 @@ TEST(VirtBoardTest, MountsVirtioSndOnlyWhenAudioSinkProvided) {
   ASSERT_NE(mmio_res.Value()->VirtioSndDev(), nullptr);
   EXPECT_EQ(mmio_res.Value()->VirtioSndDev()->DeviceId(), prism::VirtioSndBackend::kDeviceIdSnd);
   EXPECT_EQ(mmio_res.Value()->ActiveVirtioSlots().size(), 1U);
+}
+
+TEST(VirtBoardTest, MountsPlicAplicAndAplicImsicPerAiaMode) {
+  namespace vm = prism::virt_map;
+
+  // 1. Default `AiaMode::NONE` mounts legacy PLIC and exposes no IMSIC target.
+  {
+    prism::VirtBoardConfig cfg{};
+    cfg.ram_mb = 16;
+    cfg.num_harts = 2U;
+    cfg.aia_mode = vm::AiaMode::NONE;
+    auto res = prism::VirtBoard::Create(cfg);
+    ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+    EXPECT_NE(res.Value()->PlicDev(), nullptr);
+    EXPECT_EQ(res.Value()->IrqCtrl().HartImsicTarget(0U), nullptr);
+  }
+
+  // 2. `AiaMode::APLIC` mounts M/S APLIC in Direct Delivery mode and routes
+  //    delegated UART IRQ 10 to S-mode `SEIP` on hart 0.
+  {
+    prism::VirtBoardConfig cfg{};
+    cfg.ram_mb = 16;
+    cfg.num_harts = 2U;
+    cfg.aia_mode = vm::AiaMode::APLIC;
+    auto res = prism::VirtBoard::Create(cfg);
+    ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+    prism::VirtBoard& board = *res.Value();
+
+    EXPECT_EQ(board.PlicDev(), nullptr);
+    EXPECT_EQ(board.IrqCtrl().HartImsicTarget(0U), nullptr);
+
+    // Enable M-APLIC, delegate source 10 (UART) to child S-APLIC, configure
+    // S-APLIC Direct Delivery for level-high source 10 -> hart 0, enable IDC 0.
+    ASSERT_TRUE(board.Bus().WritePhys(vm::kAplicMBase + prism::Aplic::kRegDomainCfg, 4U,
+                                      prism::Aplic::kDomainCfgIe));
+    ASSERT_TRUE(board.Bus().WritePhys(
+        vm::kAplicMBase + prism::Aplic::kRegSourceCfgBase + (vm::kUartIrq - 1U) * 4ULL, 4U,
+        prism::Aplic::kSourceCfgDelegate));
+    ASSERT_TRUE(board.Bus().WritePhys(vm::kAplicSBase + prism::Aplic::kRegDomainCfg, 4U,
+                                      prism::Aplic::kDomainCfgIe));
+    ASSERT_TRUE(board.Bus().WritePhys(
+        vm::kAplicSBase + prism::Aplic::kRegSourceCfgBase + (vm::kUartIrq - 1U) * 4ULL, 4U,
+        prism::Aplic::kSmLevel1));
+    ASSERT_TRUE(board.Bus().WritePhys(
+        vm::kAplicSBase + prism::Aplic::kRegTargetBase + (vm::kUartIrq - 1U) * 4ULL, 4U, 1U));
+    ASSERT_TRUE(
+        board.Bus().WritePhys(vm::kAplicSBase + prism::Aplic::kRegSetIeNum, 4U, vm::kUartIrq));
+    ASSERT_TRUE(board.Bus().WritePhys(
+        vm::kAplicSBase + prism::Aplic::kRegIdcBase + prism::Aplic::kIdcDelivery, 4U, 1U));
+
+    // Trigger UART RX IRQ and verify it reaches S-mode `SEIP` via `SyncHartIrqLines`.
+    ASSERT_TRUE(board.Bus().WritePhys(vm::kUartBase + 1ULL, 1U, 1U));  // IER.RX_ENABLE
+    board.Uart().PushRxByte('A');
+
+    prism::CsrBank csrs(prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value());
+    board.SyncHartIrqLines(0U, csrs);
+    EXPECT_NE(csrs.EffectiveMip() & prism::csr::kIrqSeip, 0ULL);
+
+    // Claiming from S-APLIC IDC0 returns source 10.
+    uint64_t claimi = 0ULL;
+    ASSERT_TRUE(board.Bus().ReadPhys(
+        vm::kAplicSBase + prism::Aplic::kRegIdcBase + prism::Aplic::kIdcClaimi, 4U, claimi));
+    EXPECT_EQ(claimi >> 16, vm::kUartIrq);
+  }
+
+  // 3. `AiaMode::APLIC_IMSIC` mounts M/S APLIC + M/S IMSIC and delivers posted
+  //    PCIe MSI-X writes directly into the target hart's S-IMSIC file.
+  {
+    prism::VirtBoardConfig cfg{};
+    cfg.ram_mb = 16;
+    cfg.num_harts = 2U;
+    cfg.aia_mode = vm::AiaMode::APLIC_IMSIC;
+    auto res = prism::VirtBoard::Create(cfg);
+    ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+    prism::VirtBoard& board = *res.Value();
+
+    EXPECT_EQ(board.PlicDev(), nullptr);
+    prism::ImsicCsrTarget* const hart1_imsic = board.IrqCtrl().HartImsicTarget(1U);
+    ASSERT_NE(hart1_imsic, nullptr);
+
+    // Enable S-IMSIC delivery and EIID 7 on hart 1.
+    hart1_imsic->WriteIndirect(/*is_machine=*/false, prism::Imsic::kSelEiDelivery, 1ULL);
+    hart1_imsic->WriteIndirect(/*is_machine=*/false, prism::Imsic::kSelEieBase, 1ULL << 7);
+
+    // Simulate a posted PCIe MSI-X write targeting hart 1's S-IMSIC `seteipnum_le`.
+    board.IrqCtrl().WriteMsi(vm::kImsicSBase + vm::kImsicHartStride, 7U);
+    EXPECT_TRUE(board.IrqCtrl().SeipPending(1U));
+    EXPECT_FALSE(board.IrqCtrl().SeipPending(0U));
+
+    const uint64_t topei = hart1_imsic->ClaimTopei(/*is_machine=*/false);
+    EXPECT_EQ(topei, (7ULL << 16) | 7ULL);
+    EXPECT_FALSE(board.IrqCtrl().SeipPending(1U));
+  }
 }
 
 }  // namespace

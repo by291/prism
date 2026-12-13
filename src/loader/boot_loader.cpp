@@ -202,6 +202,7 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
   fdt_cfg.dram_size = dram_size;
   fdt_cfg.num_harts = req.num_harts;
   fdt_cfg.isa = req.isa;
+  fdt_cfg.aia_mode = req.aia_mode;
   fdt_cfg.bootargs = req.cmdline;
   fdt_cfg.virtio_mmio_slots = req.virtio_mmio_slots;
   fdt_cfg.pcie_host = req.pcie_host;

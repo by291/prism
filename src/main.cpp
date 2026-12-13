@@ -22,6 +22,7 @@ int main(int argc, char** argv) {
   prism::MachineConfig cfg;
   std::string exec_mode = "jit";
   std::string virtio_transport = "pci";
+  std::string aia_mode = "none";
   std::string console_mode = "auto";
   std::string net_spec = "none";
   std::string display_spec = "1024x768";
@@ -60,6 +61,10 @@ int main(int argc, char** argv) {
                  "VirtIO transport bus: pci (default, QEMU virt) or mmio")
       ->default_val("pci")
       ->check(CLI::IsMember({"pci", "mmio"}));
+  app.add_option("--aia", aia_mode,
+                 "RISC-V AIA interrupt mode: none (PLIC, default), aplic, or aplic-imsic")
+      ->default_val("none")
+      ->check(CLI::IsMember({"none", "aplic", "aplic-imsic"}));
   app.add_option("--console", console_mode,
                  "Console input routing: auto (UART -> VirtIO-console), uart, or virtio")
       ->default_val("auto")
@@ -119,6 +124,13 @@ int main(int argc, char** argv) {
   cfg.platform.virtio_transport = (virtio_transport == "mmio")
                                       ? prism::virt_map::VirtioTransportMode::MMIO
                                       : prism::virt_map::VirtioTransportMode::PCI;
+  if (aia_mode == "aplic") {
+    cfg.platform.aia_mode = prism::virt_map::AiaMode::APLIC;
+  } else if (aia_mode == "aplic-imsic") {
+    cfg.platform.aia_mode = prism::virt_map::AiaMode::APLIC_IMSIC;
+  } else {
+    cfg.platform.aia_mode = prism::virt_map::AiaMode::NONE;
+  }
   if (console_mode == "uart") {
     cfg.platform.console_mode = prism::MachineConfig::ConsoleMode::UART;
   } else if (console_mode == "virtio") {

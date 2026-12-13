@@ -23,7 +23,7 @@
 //    `IER.TX_ENABLE` on a `0 -> 1` transition also sets `thre_ip_ = true`;
 //    reading `IIR` clears `thre_ip_ = false` ONLY when `THRE` is the reported
 //    cause (lower priority than pending RX).
-// 3. `update_irq()` drives `plic_.set_irq(irq_, rx_irq || tx_irq)`.
+// 3. `UpdateIrqLocked()` drives `irq_ctrl_.SetIrq(irq_, rx_irq || tx_irq)`.
 // =============================================================================
 
 #include <cstddef>
@@ -34,11 +34,11 @@
 
 #include "core/mmio_device.hpp"
 #include "core/virt_map.hpp"
-#include "devices/plic.hpp"
+#include "devices/irq_controller.hpp"
 
 namespace prism {
 
-// QEMU `virt` NS16550A-compatible serial controller attached to a `Plic` IRQ.
+// QEMU `virt` NS16550A-compatible serial controller attached to a platform IRQ line.
 class Uart16550 final : public Device {
  public:
   static constexpr uint64_t kBaseAddr = virt_map::kUartBase;
@@ -78,7 +78,7 @@ class Uart16550 final : public Device {
   static constexpr uint8_t kMsrRi = 1U << 6;
   static constexpr uint8_t kMsrDcd = 1U << 7;
 
-  explicit Uart16550(Plic& plic, uint32_t irq = kDefaultIrq);
+  explicit Uart16550(PlatformIrqController& irq_ctrl, uint32_t irq = kDefaultIrq);
 
   // Registers the host output callback invoked synchronously on every `THR` write.
   void SetTxCallback(std::function<void(uint8_t)> cb);
@@ -98,7 +98,7 @@ class Uart16550 final : public Device {
   bool TxIrqPending() const noexcept { return (ier_ & kIerTxEnable) != 0U && thre_ip_; }
   void UpdateIrqLocked();
 
-  Plic& plic_;
+  PlatformIrqController& irq_ctrl_;
   uint32_t irq_ = kDefaultIrq;
   mutable std::mutex mu_;
   std::function<void(uint8_t)> tx_callback_;

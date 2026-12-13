@@ -850,4 +850,73 @@ TEST(FdtBootTest, VirtFdtEmitsQemuCompatiblePcieHostNode) {
   EXPECT_EQ(bad_irq.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
 }
 
+TEST(FdtBootTest, VirtFdtEmitsAiaAplicAndAplicImsicTopology) {
+  namespace vm = prism::virt_map;
+
+  // 1. `AiaMode::APLIC` (Direct Delivery): dual M/S APLIC, zero PLIC/IMSIC,
+  //    2-cell `<irq 4>` interrupts, and 7-cell PCI `interrupt-map`.
+  {
+    VirtFdtConfig cfg{};
+    cfg.dram_base = vm::kDramBase;
+    cfg.dram_size = 256ULL * 1024ULL * 1024ULL;
+    cfg.num_harts = 2U;
+    cfg.isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+    cfg.aia_mode = vm::AiaMode::APLIC;
+    cfg.pcie_host = vm::PcieHostFdtDesc{};
+    cfg.virtio_mmio_slots = {vm::MakeVirtioSlotDesc(0U)};
+
+    auto dtb_res = BuildVirtFdt(cfg);
+    ASSERT_TRUE(dtb_res.IsOk()) << dtb_res.GetStatus().Message();
+
+    std::string dts;
+    ASSERT_TRUE(DecompileDtbWithDtc(dtb_res.Value(), "aia_aplic", dts));
+    EXPECT_EQ(dts.find("sifive,plic-1.0.0"), std::string::npos);
+    EXPECT_EQ(dts.find("riscv,imsics"), std::string::npos);
+    EXPECT_EQ(dts.find("msi-parent"), std::string::npos);
+    EXPECT_NE(dts.find("interrupt-controller@c000000"), std::string::npos);
+    EXPECT_NE(dts.find("interrupt-controller@d000000"), std::string::npos);
+    EXPECT_NE(dts.find("compatible = \"qemu,aplic\", \"riscv,aplic\""), std::string::npos);
+    EXPECT_NE(dts.find("riscv,num-sources = <0x60>"), std::string::npos);
+    EXPECT_NE(dts.find("riscv,delegation = <0x67 0x01 0x60>"), std::string::npos);
+    // UART (10), RTC (11), and VirtIO-MMIO slot 0 (1) use 2-cell `<irq 0x04>` on S-APLIC (0x67).
+    EXPECT_NE(dts.find("interrupt-parent = <0x67>"), std::string::npos);
+    EXPECT_NE(dts.find("interrupts = <0x0a 0x04>"), std::string::npos);
+    EXPECT_NE(dts.find("interrupts = <0x0b 0x04>"), std::string::npos);
+    EXPECT_NE(dts.find("interrupts = <0x01 0x04>"), std::string::npos);
+    // 7-cell PCI `interrupt-map` entry ending with `<s_aplic=0x67 irq=0x20 type=0x04>`.
+    EXPECT_NE(dts.find("0x00 0x00 0x00 0x01 0x67 0x20 0x04"), std::string::npos);
+  }
+
+  // 2. `AiaMode::APLIC_IMSIC` (MSI mode): M/S IMSIC + M/S APLIC with
+  //    `msi-parent`, PCI `msi-parent = <s_imsic>`, and `smaia`/`ssaia` on CPUs.
+  {
+    VirtFdtConfig cfg{};
+    cfg.dram_base = vm::kDramBase;
+    cfg.dram_size = 256ULL * 1024ULL * 1024ULL;
+    cfg.num_harts = 2U;
+    cfg.isa = IsaConfig::Parse("rv64gc_zicntr_smaia_ssaia_sstc").Value();
+    cfg.aia_mode = vm::AiaMode::APLIC_IMSIC;
+    cfg.pcie_host = vm::PcieHostFdtDesc{};
+
+    auto dtb_res = BuildVirtFdt(cfg);
+    ASSERT_TRUE(dtb_res.IsOk()) << dtb_res.GetStatus().Message();
+
+    std::string dts;
+    ASSERT_TRUE(DecompileDtbWithDtc(dtb_res.Value(), "aia_aplic_imsic", dts));
+    EXPECT_EQ(dts.find("sifive,plic-1.0.0"), std::string::npos);
+    EXPECT_NE(dts.find("interrupt-controller@24000000"), std::string::npos);
+    EXPECT_NE(dts.find("interrupt-controller@28000000"), std::string::npos);
+    EXPECT_NE(dts.find("compatible = \"qemu,imsics\", \"riscv,imsics\""), std::string::npos);
+    EXPECT_NE(dts.find("msi-controller;"), std::string::npos);
+    EXPECT_NE(dts.find("riscv,num-ids = <0xff>"), std::string::npos);
+    EXPECT_NE(dts.find("reg = <0x00 0x24000000 0x00 0x2000>"), std::string::npos);
+    EXPECT_NE(dts.find("reg = <0x00 0x28000000 0x00 0x2000>"), std::string::npos);
+    // M-APLIC -> M-IMSIC (0x68), S-APLIC & PCI -> S-IMSIC (0x69).
+    EXPECT_NE(dts.find("msi-parent = <0x68>"), std::string::npos);
+    EXPECT_NE(dts.find("msi-parent = <0x69>"), std::string::npos);
+    EXPECT_NE(dts.find("\"smaia\""), std::string::npos);
+    EXPECT_NE(dts.find("\"ssaia\""), std::string::npos);
+  }
+}
+
 }  // namespace

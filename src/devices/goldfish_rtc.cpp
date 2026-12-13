@@ -23,8 +23,8 @@ uint64_t DefaultHostUtcNowNs() noexcept {
 
 }  // namespace
 
-GoldfishRtc::GoldfishRtc(Plic& plic, uint32_t irq, NowNsFn now_ns_fn)
-    : plic_(plic), irq_(irq), now_ns_fn_(std::move(now_ns_fn)) {}
+GoldfishRtc::GoldfishRtc(PlatformIrqController& irq_ctrl, uint32_t irq, NowNsFn now_ns_fn)
+    : irq_ctrl_(irq_ctrl), irq_(irq), now_ns_fn_(std::move(now_ns_fn)) {}
 
 GoldfishRtc::~GoldfishRtc() {
   CancelTimerFn cancel_cb;
@@ -98,8 +98,8 @@ uint64_t GoldfishRtc::CurrentTimeNs() const {
 }
 
 void GoldfishRtc::UpdateIrqLocked() {
-  // Strict lock hierarchy: `GoldfishRtc::mu_` -> `Plic::mu_`.
-  plic_.SetIrq(irq_, irq_pending_ && irq_enabled_);
+  // Strict lock hierarchy: `GoldfishRtc::mu_` -> IRQ controller lock.
+  irq_ctrl_.SetIrq(irq_, irq_pending_ && irq_enabled_);
 }
 
 void GoldfishRtc::PrepareAlarmRescheduleLocked(PendingTimerAction& action) {

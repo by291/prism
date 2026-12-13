@@ -132,7 +132,15 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
                           isa_res.Value().FormatUnimplemented());
   }
 
-  std::unique_ptr<Machine> machine(new Machine(cfg, isa_res.Value()));
+  IsaConfig isa = isa_res.Value();
+  if (cfg.platform.aia_mode == virt_map::AiaMode::APLIC_IMSIC) {
+    // Matching QEMU `-M virt,aia=aplic-imsic`, enabling IMSIC automatically
+    // activates the `Smaia` and `Ssaia` CPU CSR extensions in both CSRs and DTB.
+    isa.Enable(IsaExt::SMAIA);
+    isa.Enable(IsaExt::SSAIA);
+  }
+
+  std::unique_ptr<Machine> machine(new Machine(cfg, isa));
   machine->logger_->set_pattern("%v");
   if (const Status trace_st = machine->ConfigureTracing(); !trace_st.IsOk()) {
     return trace_st;
@@ -197,6 +205,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   board_cfg.num_harts = cfg.platform.num_harts;
   board_cfg.isa = machine->isa_;
   board_cfg.virtio_transport = cfg.platform.virtio_transport;
+  board_cfg.aia_mode = cfg.platform.aia_mode;
   board_cfg.bios_path = cfg.boot.bios_path;
   board_cfg.kernel_path = cfg.boot.kernel_path;
   board_cfg.initrd_path = cfg.boot.initrd_path;
@@ -364,6 +373,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     }
 
     hart->csrs.SetMtimeSource([raw = machine.get()]() { return raw->board_->ClintDev().Mtime(); });
+    hart->csrs.SetImsicTarget(machine->board_->IrqCtrl().HartImsicTarget(h));
 
     hart->env.csrs = &hart->csrs;
     hart->env.mmu = &hart->mmu;

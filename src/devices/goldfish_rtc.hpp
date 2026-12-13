@@ -22,7 +22,7 @@
 //   - `0x1C` `CLEAR_INTERRUPT` (W): clears `irq_pending_` and lowers PLIC IRQ.
 //
 // CONCURRENCY & LOCK HIERARCHY:
-// 1. `GoldfishRtc::mu_` -> leaf `Plic::mu_` (never reversed).
+// 1. `GoldfishRtc::mu_` -> leaf IRQ controller lock (`Plic::mu_` / `Aplic::mu_`).
 // 2. Host alarm timer scheduling/cancellation callbacks (`schedule_cb_` /
 //    `cancel_cb_`) are ALWAYS invoked strictly OUTSIDE `GoldfishRtc::mu_` so
 //    synchronous `IoEventLoop::RemoveTimer()` barriers can never deadlock with
@@ -41,7 +41,7 @@
 
 #include "core/mmio_device.hpp"
 #include "core/virt_map.hpp"
-#include "devices/plic.hpp"
+#include "devices/irq_controller.hpp"
 
 namespace prism {
 
@@ -71,7 +71,8 @@ class GoldfishRtc final : public Device {
   using ScheduleTimerFn = std::function<uint64_t(uint64_t delay_ms, std::function<void()> on_fire)>;
   using CancelTimerFn = std::function<void(uint64_t timer_id)>;
 
-  explicit GoldfishRtc(Plic& plic, uint32_t irq = kDefaultIrq, NowNsFn now_ns_fn = {});
+  explicit GoldfishRtc(PlatformIrqController& irq_ctrl, uint32_t irq = kDefaultIrq,
+                       NowNsFn now_ns_fn = {});
   ~GoldfishRtc() override;
 
   GoldfishRtc(const GoldfishRtc&) = delete;
@@ -113,7 +114,7 @@ class GoldfishRtc final : public Device {
   void OnAlarmTimerFired(uint64_t generation, bool clamped);
   void UpdateIrqLocked();
 
-  Plic& plic_;
+  PlatformIrqController& irq_ctrl_;
   uint32_t irq_ = kDefaultIrq;
   NowNsFn now_ns_fn_;
 
