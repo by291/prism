@@ -1,0 +1,5 @@
+::sysinit:/etc/init.d/rcS
+hvc0::respawn:-/bin/sh # prism-rv-console
+tty1::respawn:/usr/local/bin/start-desktop # prism-rv-desktop
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r

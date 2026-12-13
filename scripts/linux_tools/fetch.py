@@ -60,6 +60,23 @@ VIRTIO_MODULES = (
     "virtio_input",
 )
 
+# Lightweight X11 + JWM desktop stack installed natively into `desktop.ext4`
+# via Alpine `main` + `community` (`riscv64`) repositories.
+DESKTOP_PACKAGES = (
+    "xorg-server",
+    "xinit",
+    "xf86-video-fbdev",
+    "xf86-input-evdev",
+    "jwm",
+    "xterm",
+    "font-dejavu",
+    "xsetroot",
+    "xeyes",
+    "xclock",
+    "xcalc",
+    "pcmanfm",
+)
+
 _HOST_MKE2FS_CANDIDATES = (
     "mke2fs",
     "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs",
@@ -383,25 +400,29 @@ def _build_disk_ext4(
     shutil.move(str(disk_tmp), str(out_dir / "disk.ext4"))
 
 
-def _build_rootfs_ext4(
+def _stage_and_format_alpine_image(
     work_dir: Path,
     out_dir: Path,
     apks_dir: Path,
     initramfs_root: Path,
     *,
+    image_name: str,
+    stage_subdir: str,
+    overlay_dir: Path | None,
+    enable_community_repo: bool,
     mirror: str,
     branch: str,
-    rootfs_mb: int,
+    size_mb: int,
     force: bool,
     host_mke2fs: str | None,
     bios: Path | None,
-) -> None:
-    """Download Alpine minirootfs and assemble persistent `rootfs.ext4`."""
+) -> Path:
+    """Download Alpine minirootfs, overlay guest configs, and build an ext4 image."""
     releases_url = f"{mirror.rstrip('/')}/{branch}/releases/riscv64"
     print(
         f"==> Resolving official Alpine {branch} (riscv64) minirootfs from {releases_url}"
     )
-    latest_yaml = work_dir / "latest-releases.yaml"
+    latest_yaml = work_dir / f"latest-releases-{stage_subdir}.yaml"
     _download(f"{releases_url}/latest-releases.yaml", latest_yaml)
     tar_name = parse_minirootfs_filename(
         latest_yaml.read_text(encoding="utf-8", errors="replace")
@@ -415,12 +436,12 @@ def _build_rootfs_ext4(
         print(f"  -> Using cached {tar_name}")
 
     print(
-        f"==> Staging persistent Alpine rootfs ({rootfs_mb} MiB -> {out_dir / 'rootfs.ext4'})"
+        f"==> Staging persistent Alpine image ({size_mb} MiB -> {out_dir / image_name})"
     )
-    stage = work_dir / "rootfs_stage"
+    stage = work_dir / stage_subdir
     stage.mkdir()
     subprocess.run(["tar", "-xzf", str(minirootfs_tar), "-C", str(stage)], check=True)
-    for sub in ("lib/modules", "etc/init.d", "mnt/host", "run", "dev/pts"):
+    for sub in ("lib/modules", "etc/init.d", "mnt/host", "run", "dev/pts", "var/log"):
         (stage / sub).mkdir(parents=True, exist_ok=True)
     (stage / "tmp").chmod(0o1777)
 
@@ -430,22 +451,36 @@ def _build_rootfs_ext4(
     shutil.copyfile(initramfs_root / "etc" / "udhcpc.script", udhcpc_dst)
     udhcpc_dst.chmod(0o755)
 
-    # Copy guest rootfs configs from `scripts/linux_assets/rootfs/`.
-    rootfs_assets = ASSETS_DIR / "rootfs"
-    for src in rootfs_assets.rglob("*"):
-        if src.is_file():
-            dst = stage / src.relative_to(rootfs_assets)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dst)
-            if src.name == "rcS":
-                dst.chmod(0o755)
+    # Copy base CLI rootfs configs first, then apply optional desktop overlay.
+    asset_layers = [ASSETS_DIR / "rootfs"]
+    if overlay_dir is not None:
+        asset_layers.append(overlay_dir)
 
-    rootfs_tmp = work_dir / "rootfs.ext4"
-    _create_zero_image(rootfs_tmp, rootfs_mb)
+    for layer in asset_layers:
+        for src in layer.rglob("*"):
+            if src.is_file():
+                dst = stage / src.relative_to(layer)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+                if src.stat().st_mode & 0o111:
+                    dst.chmod(0o755)
+
+    if enable_community_repo:
+        base_mirror = mirror.rstrip("/")
+        repos_text = (
+            f"{base_mirror}/{branch}/main\n"
+            f"{base_mirror}/{branch}/community\n"
+        )
+        (stage / "etc" / "apk" / "repositories").write_text(
+            repos_text, encoding="utf-8"
+        )
+
+    img_tmp = work_dir / image_name
+    _create_zero_image(img_tmp, size_mb)
 
     if host_mke2fs:
         subprocess.run(
-            [host_mke2fs, "-q", "-t", "ext4", "-d", str(stage), "-F", str(rootfs_tmp)],
+            [host_mke2fs, "-q", "-t", "ext4", "-d", str(stage), "-F", str(img_tmp)],
             check=True,
         )
     else:
@@ -460,13 +495,13 @@ def _build_rootfs_ext4(
                 "host mke2fs not found and prism-rv/OpenSBI unavailable for VirtIO-fs rootfs bootstrap"
             )
 
-        print("  -> Formatting and populating rootfs.ext4 via prism-rv + VirtIO-fs")
+        print(f"  -> Formatting and populating {image_name} via prism-rv + VirtIO-fs")
         cmd = build_prism_cmd(
             prism_bin=prism_bin,
             bios=resolved_bios,
             kernel=out_dir / "Image",
             initrd=out_dir / "initramfs.cpio.gz",
-            disk=rootfs_tmp,
+            disk=img_tmp,
             net_mode=None,
             shares=[f"{stage}:stage:ro"],
         )
@@ -480,14 +515,130 @@ def _build_rootfs_ext4(
                 "sync && umount /stage && umount /mnt && "
                 "echo __ROOTFS''_OK__ || echo __ROOTFS''_FAIL__"
             )
-            runner.wait_for(b"\n__ROOTFS_OK__", timeout=90.0, start_pos=pos)
+            runner.wait_for(b"\n__ROOTFS_OK__", timeout=120.0, start_pos=pos)
             rc = runner.shutdown(timeout=15.0)
             if rc != 0:
                 raise RuntimeError(
-                    f"guest exited with status {rc} while building rootfs.ext4"
+                    f"guest exited with status {rc} while building {image_name}"
                 )
 
+    return img_tmp
+
+
+def _build_rootfs_ext4(
+    work_dir: Path,
+    out_dir: Path,
+    apks_dir: Path,
+    initramfs_root: Path,
+    *,
+    mirror: str,
+    branch: str,
+    rootfs_mb: int,
+    force: bool,
+    host_mke2fs: str | None,
+    bios: Path | None,
+) -> None:
+    """Download Alpine minirootfs and assemble minimal CLI `rootfs.ext4`."""
+    rootfs_tmp = _stage_and_format_alpine_image(
+        work_dir,
+        out_dir,
+        apks_dir,
+        initramfs_root,
+        image_name="rootfs.ext4",
+        stage_subdir="rootfs_stage",
+        overlay_dir=None,
+        enable_community_repo=False,
+        mirror=mirror,
+        branch=branch,
+        size_mb=rootfs_mb,
+        force=force,
+        host_mke2fs=host_mke2fs,
+        bios=bios,
+    )
     shutil.move(str(rootfs_tmp), str(out_dir / "rootfs.ext4"))
+
+
+def _build_desktop_ext4(
+    work_dir: Path,
+    out_dir: Path,
+    apks_dir: Path,
+    initramfs_root: Path,
+    *,
+    mirror: str,
+    branch: str,
+    desktop_mb: int,
+    force: bool,
+    host_mke2fs: str | None,
+    bios: Path | None,
+) -> None:
+    """Build standalone X11/JWM graphical `desktop.ext4` via native `apk add` in prism-rv."""
+    resolved_bios = resolve_bios(bios, out_dir)
+    prism_bin = default_prism_bin()
+    if resolved_bios is None or not resolved_bios.is_file():
+        raise RuntimeError(
+            "OpenSBI firmware not found (required to install Alpine desktop packages inside prism-rv)"
+        )
+    if not (prism_bin.is_file() and os.access(prism_bin, os.X_OK)):
+        raise RuntimeError(
+            f"prism-rv binary not found at '{prism_bin}' (build it first before fetch --desktop)"
+        )
+
+    desktop_tmp = _stage_and_format_alpine_image(
+        work_dir,
+        out_dir,
+        apks_dir,
+        initramfs_root,
+        image_name="desktop.ext4",
+        stage_subdir="desktop_stage",
+        overlay_dir=ASSETS_DIR / "desktop",
+        enable_community_repo=True,
+        mirror=mirror,
+        branch=branch,
+        size_mb=desktop_mb,
+        force=force,
+        host_mke2fs=host_mke2fs,
+        bios=resolved_bios,
+    )
+
+    # Boot the freshly staged `desktop.ext4` headless inside `prism-rv` with
+    # user-mode NAT networking to install the native riscv64 X11 + JWM packages.
+    pkg_list = " ".join(DESKTOP_PACKAGES)
+    print(f"==> Provisioning X11 + JWM desktop packages inside prism-rv ({pkg_list})")
+    cmd = build_prism_cmd(
+        prism_bin=prism_bin,
+        bios=resolved_bios,
+        kernel=out_dir / "Image",
+        initrd=out_dir / "initramfs.cpio.gz",
+        cmdline="console=ttyS0 earlycon=sbi root=/dev/vda",
+        ram_mb=512,
+        smp=4,
+        disk=desktop_tmp,
+        net_mode="user",
+        console="uart",
+    )
+
+    with PtyRunner(cmd) as runner:
+        pos = runner.wait_for(b"\n# ", timeout=60.0)
+        runner.send(
+            f"apk update && apk add --no-cache {pkg_list} && "
+            "test -x /usr/bin/Xorg && test -x /usr/bin/jwm && "
+            "sync && echo __DESKTOP''_OK__ || echo __DESKTOP''_FAIL__"
+        )
+        out_pos = runner.wait_for(b"__DESKTOP_", timeout=360.0, start_pos=pos)
+        runner.wait_for(b"\n# ", timeout=30.0, start_pos=out_pos)
+        if b"__DESKTOP_OK__" not in runner.buf[pos:]:
+            tail = runner.buf[max(0, len(runner.buf) - 2000) :].decode(
+                "utf-8", errors="replace"
+            )
+            raise RuntimeError(f"failed to install desktop packages in guest:\n{tail}")
+
+        rc = runner.shutdown(timeout=20.0)
+        if rc != 0:
+            raise RuntimeError(
+                f"guest exited with status {rc} after provisioning desktop.ext4"
+            )
+
+    shutil.move(str(desktop_tmp), str(out_dir / "desktop.ext4"))
 
 
 def run_fetch(
@@ -498,6 +649,8 @@ def run_fetch(
     disk_mb: int = 8,
     rootfs: bool = False,
     rootfs_mb: int = 256,
+    desktop: bool = False,
+    desktop_mb: int = 512,
     bios: Path | None = None,
     rebuild_initramfs: bool = False,
     force: bool = False,
@@ -517,6 +670,7 @@ def run_fetch(
         and not rebuild_initramfs
         and base_ready
         and (not rootfs or (out_dir / "rootfs.ext4").is_file())
+        and (not desktop or (out_dir / "desktop.ext4").is_file())
     ):
         print(
             f"==> Linux artifacts already present in {out_dir} (pass --rebuild-initramfs or --force to rebuild)."
@@ -543,6 +697,7 @@ def run_fetch(
             rebuild_initramfs
             and not force
             and not rootfs
+            and not desktop
             and (out_dir / "disk.ext4").is_file()
         ):
             print(f"==> Preserving existing {out_dir / 'disk.ext4'}")
@@ -563,12 +718,30 @@ def run_fetch(
                     host_mke2fs=host_mke2fs,
                     bios=bios,
                 )
+            if desktop and (force or not (out_dir / "desktop.ext4").is_file()):
+                _build_desktop_ext4(
+                    work_dir,
+                    out_dir,
+                    apks_dir,
+                    initramfs_root,
+                    mirror=mirror,
+                    branch=branch,
+                    desktop_mb=desktop_mb,
+                    force=force,
+                    host_mke2fs=host_mke2fs,
+                    bios=bios,
+                )
 
     print("==> Ready:")
-    for name in ("Image", "initramfs.cpio.gz", "disk.ext4", "rootfs.ext4"):
+    for name in ("Image", "initramfs.cpio.gz", "disk.ext4", "rootfs.ext4", "desktop.ext4"):
         p = out_dir / name
         if p.is_file():
             print(f"  {p} ({p.stat().st_size / (1024 * 1024):.1f} MiB)")
+    if (out_dir / "desktop.ext4").is_file():
+        print(
+            "==> Launch graphical X11/JWM desktop with: "
+            "./scripts/linux.py run --desktop --vnc 5900,password=prism"
+        )
     if (out_dir / "rootfs.ext4").is_file():
         print(
             "==> Launch persistent Alpine rootfs with: ./scripts/linux.py run --rootfs"
@@ -598,13 +771,24 @@ def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--rootfs",
         action="store_true",
-        help="Also build persistent Alpine rootfs.ext4.",
+        help="Also build persistent CLI Alpine rootfs.ext4.",
     )
     p.add_argument(
         "--rootfs-mb",
         type=int,
         default=256,
         help="Size of rootfs.ext4 in MiB (default: 256).",
+    )
+    p.add_argument(
+        "--desktop",
+        action="store_true",
+        help="Also build standalone graphical Alpine X11 + JWM desktop.ext4.",
+    )
+    p.add_argument(
+        "--desktop-mb",
+        type=int,
+        default=512,
+        help="Size of desktop.ext4 in MiB (default: 512).",
     )
     p.add_argument(
         "--bios", type=Path, help="OpenSBI firmware for guest ext4 self-bootstrap."
@@ -631,6 +815,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             disk_mb=args.disk_mb,
             rootfs=args.rootfs,
             rootfs_mb=args.rootfs_mb,
+            desktop=args.desktop,
+            desktop_mb=args.desktop_mb,
             bios=args.bios,
             rebuild_initramfs=args.rebuild_initramfs,
             force=args.force,

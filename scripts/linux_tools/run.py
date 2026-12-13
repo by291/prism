@@ -31,10 +31,16 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         ),
     )
     p.add_argument(
-        "--smp", type=int, default=1, help="Number of RISC-V harts (1..8, default: 1)."
+        "--smp",
+        type=int,
+        default=None,
+        help="Number of RISC-V harts (1..8, default: 2 with --desktop, else 1).",
     )
     p.add_argument(
-        "--ram-mb", type=int, default=256, help="Guest RAM in MiB (default: 256)."
+        "--ram-mb",
+        type=int,
+        default=None,
+        help="Guest RAM in MiB (default: 512 with --desktop, else 256).",
     )
     p.add_argument(
         "--stats", action="store_true", help="Print JIT stats on exit (prism-rv only)."
@@ -90,7 +96,15 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         const="",
         default=None,
         metavar="FILE",
-        help="Boot persistent Alpine ext4 rootfs (default: <linux-dir>/rootfs.ext4).",
+        help="Boot persistent CLI Alpine ext4 rootfs (default: <linux-dir>/rootfs.ext4).",
+    )
+    p.add_argument(
+        "--desktop",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="FILE",
+        help="Boot standalone graphical X11/JWM desktop rootfs (default: <linux-dir>/desktop.ext4; implies --vnc).",
     )
     p.add_argument(
         "--no-net", action="store_true", help="Disable user-mode VirtIO-net networking."
@@ -149,15 +163,26 @@ def cmd_run(args: argparse.Namespace) -> int:
         else default_linux_dir(prefer_existing=True)
     )
     use_rootfs = args.rootfs is not None
+    use_desktop = args.desktop is not None
+    if use_rootfs and use_desktop:
+        print("error: --rootfs and --desktop are mutually exclusive.", file=sys.stderr)
+        return 1
+
+    smp = args.smp if args.smp is not None else (2 if use_desktop else 1)
+    ram_mb = args.ram_mb if args.ram_mb is not None else (512 if use_desktop else 256)
+    vnc_spec = args.vnc if args.vnc is not None else ("5900" if use_desktop else None)
+
     kernel = args.kernel or (linux_dir / "Image")
     initrd = args.initrd or (linux_dir / "initramfs.cpio.gz")
     rootfs_path = Path(args.rootfs) if args.rootfs else (linux_dir / "rootfs.ext4")
+    desktop_path = Path(args.desktop) if args.desktop else (linux_dir / "desktop.ext4")
 
     if args.fetch:
         need_rootfs = use_rootfs and not rootfs_path.is_file()
+        need_desktop = use_desktop and not desktop_path.is_file()
         need_base = not kernel.is_file() or not initrd.is_file()
-        if need_rootfs or need_base:
-            rc = run_fetch(out_dir=linux_dir, rootfs=need_rootfs)
+        if need_rootfs or need_desktop or need_base:
+            rc = run_fetch(out_dir=linux_dir, rootfs=need_rootfs, desktop=need_desktop)
             if rc != 0:
                 return rc
 
@@ -165,7 +190,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     cmdline = args.cmdline
     persist = args.persist
 
-    if use_rootfs:
+    if use_desktop:
+        disk_path = desktop_path
+        persist = True
+        if "root=" not in cmdline:
+            cmdline = f"{cmdline} root=/dev/vda"
+        if not disk_path.is_file():
+            print(
+                f"error: graphical desktop rootfs image not found at '{disk_path}'.",
+                file=sys.stderr,
+            )
+            print(
+                "Run './scripts/linux.py fetch --desktop' first (or pass --desktop --fetch).",
+                file=sys.stderr,
+            )
+            return 1
+    elif use_rootfs:
         disk_path = rootfs_path
         persist = True
         if "root=" not in cmdline:
@@ -237,8 +277,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 kernel=kernel,
                 initrd=initrd,
                 cmdline=cmdline,
-                ram_mb=args.ram_mb,
-                smp=args.smp,
+                ram_mb=ram_mb,
+                smp=smp,
                 disk=active_disk,
                 enable_net=not args.no_net,
                 hostfwd=args.hostfwd,
@@ -252,14 +292,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                 kernel=kernel,
                 initrd=initrd,
                 cmdline=cmdline,
-                ram_mb=args.ram_mb,
-                smp=args.smp,
+                ram_mb=ram_mb,
+                smp=smp,
                 disk=active_disk,
                 net_mode=None if args.no_net else "user",
                 hostfwd=args.hostfwd,
                 shares=args.share,
                 console=args.console,
-                vnc=args.vnc,
+                vnc=vnc_spec,
                 display=args.display,
                 stats=args.stats,
                 no_reboot=args.no_reboot,
@@ -269,10 +309,15 @@ def cmd_run(args: argparse.Namespace) -> int:
             engine = "prism-rv"
 
         print(
-            f"==> Booting Linux with {engine} (smp={args.smp}, ram={args.ram_mb} MiB, disk={disk_mode})",
+            f"==> Booting Linux with {engine} (smp={smp}, ram={ram_mb} MiB, disk={disk_mode})",
             file=sys.stderr,
         )
-        if use_rootfs:
+        if use_desktop:
+            print(
+                "==> Graphical Alpine X11/JWM desktop mounted at / (/dev/vda); 'poweroff -f' to exit cleanly.",
+                file=sys.stderr,
+            )
+        elif use_rootfs:
             print(
                 "==> Persistent Alpine rootfs mounted at / (/dev/vda); 'poweroff -f' to exit cleanly.",
                 file=sys.stderr,
@@ -287,14 +332,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "==> Tip: mount shared dir inside Linux with 'mount -t virtiofs <tag> /mnt/host'.",
                 file=sys.stderr,
             )
-        if args.vnc and not args.qemu:
-            addr_part = args.vnc.split(",", 1)[0]
+        if vnc_spec and not args.qemu:
+            addr_part = vnc_spec.split(",", 1)[0]
             host_port = addr_part if ":" in addr_part else f"127.0.0.1:{addr_part}"
             if host_port.startswith(":"):
                 host_port = f"127.0.0.1{host_port}"
             print(
                 f"==> Tip: connect a VNC viewer to vnc://{host_port} "
-                "(for macOS Screen Sharing, pass --vnc 5901,password=<pwd>).",
+                "(for macOS Screen Sharing, pass --vnc 5900,password=<pwd>).",
                 file=sys.stderr,
             )
 

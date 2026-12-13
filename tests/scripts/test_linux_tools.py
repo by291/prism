@@ -32,6 +32,13 @@ class TestLinuxAssets(unittest.TestCase):
             ("rootfs/etc/inittab", False),
             ("rootfs/etc/profile", False),
             ("rootfs/etc/init.d/rcS", True),
+            ("desktop/etc/hostname", False),
+            ("desktop/etc/inittab", False),
+            ("desktop/etc/init.d/rcS", True),
+            ("desktop/etc/X11/xorg.conf", False),
+            ("desktop/usr/local/bin/start-desktop", True),
+            ("desktop/root/.xinitrc", True),
+            ("desktop/root/.jwmrc", False),
         )
         for rel, expect_exec in required:
             path = env.ASSETS_DIR / rel
@@ -206,15 +213,30 @@ class TestCliParsing(unittest.TestCase):
         self.assertEqual(args2.vnc, "5900")
         self.assertEqual(args2.display, "640x480")
 
+        args3 = parser.parse_args(["run", "--desktop", "--vnc", "5900,password=prism"])
+        self.assertEqual(args3.desktop, "")
+        self.assertEqual(args3.vnc, "5900,password=prism")
+
     def test_fetch_and_bench_subcommands(self) -> None:
         parser = linux.build_parser()
 
         f_args = parser.parse_args(
-            ["fetch", "--rootfs", "--rootfs-mb", "512", "--force"]
+            [
+                "fetch",
+                "--rootfs",
+                "--rootfs-mb",
+                "512",
+                "--desktop",
+                "--desktop-mb",
+                "768",
+                "--force",
+            ]
         )
         self.assertEqual(f_args.command, "fetch")
         self.assertTrue(f_args.rootfs)
         self.assertEqual(f_args.rootfs_mb, 512)
+        self.assertTrue(f_args.desktop)
+        self.assertEqual(f_args.desktop_mb, 768)
         self.assertTrue(f_args.force)
 
         b_args = parser.parse_args(

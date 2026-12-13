@@ -1,0 +1,35 @@
+#!/bin/sh
+# =============================================================================
+# `/usr/local/bin/start-desktop` — Launches Xorg + JWM on `tty1` when `/dev/fb0`
+# is present; exits cleanly to an idle shell when booted headless.
+# =============================================================================
+
+export HOME=/root
+export USER=root
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export TERM=xterm-256color
+export DISPLAY=:0
+
+# If booted without `--vnc` (no `/dev/fb0`), drop to a plain shell on `tty1`.
+if [ ! -c /dev/fb0 ] || [ ! -x /usr/bin/Xorg ] || [ ! -x /usr/bin/xinit ]; then
+  exec /bin/sh
+fi
+
+# Refresh evdev symlinks in case input devices finished probing after `rcS`.
+for ev in /sys/class/input/event*; do
+  [ -r "$ev/device/name" ] || continue
+  dev="/dev/input/$(basename "$ev")"
+  name="$(cat "$ev/device/name")"
+  case "$name" in
+    *"VirtIO Keyboard"*) ln -sf "$dev" /dev/input/prism-kbd ;;
+    *"VirtIO Tablet"*)   ln -sf "$dev" /dev/input/prism-tablet ;;
+  esac
+done
+
+mkdir -p /tmp/.X11-unix /var/log
+chmod 1777 /tmp/.X11-unix
+
+/usr/bin/xinit /root/.xinitrc -- /usr/bin/Xorg :0 vt1 -nolisten tcp -config /etc/X11/xorg.conf \
+  >/var/log/xorg-session.log 2>&1
+
+sleep 1

@@ -55,7 +55,7 @@ if [ -n "$ROOT_DEV" ]; then
     if [ -f /newroot/etc/inittab ] && grep -q '# prism-rv-console' /newroot/etc/inittab; then
       sed -i "s|^[^:]*::respawn:-/bin/sh # prism-rv-console|${CONSOLE_DEV}::respawn:-/bin/sh # prism-rv-console|" /newroot/etc/inittab
       sed -i '/# prism-rv-fbcon$/d' /newroot/etc/inittab
-      if [ -c /dev/fb0 ] && [ -c /dev/tty1 ]; then
+      if [ -c /dev/fb0 ] && [ -c /dev/tty1 ] && ! grep -q '# prism-rv-desktop' /newroot/etc/inittab; then
         echo "tty1::respawn:-/bin/sh # prism-rv-fbcon" >> /newroot/etc/inittab
       fi
     fi
