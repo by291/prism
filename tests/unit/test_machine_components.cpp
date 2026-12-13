@@ -51,10 +51,13 @@
 #include "io/io_event_loop.hpp"
 #include "ir/ir_op.hpp"
 #include "jit/jit_target.hpp"
+#include "machine/board_factory.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/gdb_adapter.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"
+#include "machine/machine.hpp"
+#include "machine/sifive_u_board.hpp"
 #include "machine/smp_coordinator.hpp"
 #include "machine/virt_board.hpp"
 #include "mmu/mmu.hpp"
@@ -2163,6 +2166,168 @@ TEST(VirtBoardTest, MountsPlicAplicAndAplicImsicPerAiaMode) {
     const uint64_t topei = hart1_imsic->ClaimTopei(/*is_machine=*/false);
     EXPECT_EQ(topei, (7ULL << 16) | 7ULL);
     EXPECT_FALSE(board.IrqCtrl().SeipPending(1U));
+  }
+}
+
+TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
+  const prism::IsaConfig default_isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+
+  // 1. `CreateBoard(BoardKind::VIRT)` produces a homogeneous `virt` board.
+  {
+    prism::PlatformBoardConfig cfg{};
+    cfg.kind = prism::BoardKind::VIRT;
+    cfg.ram_mb = 16;
+    cfg.num_harts = 2U;
+    cfg.isa = default_isa;
+    auto res = prism::CreateBoard(cfg);
+    ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+    const prism::PlatformBoard& board = *res.Value();
+    EXPECT_EQ(board.Kind(), prism::BoardKind::VIRT);
+    EXPECT_EQ(board.Name(), "virt");
+    EXPECT_EQ(board.HartCount(), 2U);
+    EXPECT_EQ(board.PrimaryAppHartId(), 0U);
+    EXPECT_EQ(board.HartIsaProfile(0U), 0U);
+    EXPECT_EQ(board.HartIsaProfile(1U), 0U);
+    EXPECT_TRUE(board.HartIsa(0U).HasSupervisor());
+    EXPECT_EQ(board.HartIsa(0U).MaxSatpMode(), 10U);
+    EXPECT_NE(board.PrimaryConsole(), nullptr);
+  }
+
+  // 2. `CreateBoard(BoardKind::SIFIVE_U)` produces a heterogeneous FU540 board
+  //    with E51 Hart 0 (M-only, no F/D, `satp` capped at 0) and U54 Harts 1..2
+  //    (Sv39 ceiling = 8, `isa_profile = 1`), plus working GPIO reset/poweroff.
+  {
+    int reset_count = 0;
+    int poweroff_code = -1;
+    std::string uart_out;
+
+    prism::PlatformBoardConfig cfg{};
+    cfg.kind = prism::BoardKind::SIFIVE_U;
+    cfg.ram_mb = 16;
+    cfg.num_harts = 3U;
+    cfg.isa = default_isa;
+    cfg.uart_tx_callback = [&](uint8_t b) { uart_out.push_back(static_cast<char>(b)); };
+    cfg.on_reset = [&]() { ++reset_count; };
+    cfg.on_poweroff = [&](int code) { poweroff_code = code; };
+
+    auto res = prism::CreateBoard(cfg);
+    ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+    prism::PlatformBoard& board = *res.Value();
+
+    EXPECT_EQ(board.Kind(), prism::BoardKind::SIFIVE_U);
+    EXPECT_EQ(board.Name(), "sifive_u");
+    EXPECT_EQ(board.HartCount(), 3U);
+    EXPECT_EQ(board.PrimaryAppHartId(), 1U);
+    EXPECT_EQ(board.DefaultBootCmdline(), "console=ttySIF0 earlycon=sbi");
+    EXPECT_NE(board.PrimaryConsole(), nullptr);
+
+    // Heterogeneous ISA profiles: Hart 0 = E51, Harts 1..2 = U54.
+    EXPECT_EQ(board.HartIsaProfile(0U), 0U);
+    EXPECT_EQ(board.HartIsaProfile(1U), 1U);
+    EXPECT_EQ(board.HartIsaProfile(2U), 1U);
+    EXPECT_FALSE(board.HartIsa(0U).HasSupervisor());
+    EXPECT_FALSE(board.HartIsa(0U).Has(prism::IsaExt::F));
+    EXPECT_EQ(board.HartIsa(0U).MaxSatpMode(), 0U);
+    EXPECT_TRUE(board.HartIsa(1U).HasSupervisor());
+    EXPECT_TRUE(board.HartIsa(1U).Has(prism::IsaExt::D));
+    EXPECT_EQ(board.HartIsa(1U).MaxSatpMode(), 8U);  // Sv39 cap.
+
+    // Verify MMIO routing to SiFive UART0, CCache, PRCI, and GPIO pin 10/11.
+    namespace sm = prism::sifive_u_map;
+    ASSERT_TRUE(board.Bus().WritePhys(sm::kUart0Base + prism::SifiveUart::kRegTxData, 4U, 'U'));
+    EXPECT_EQ(uart_out, "U");
+
+    uint64_t ccache_cfg = 0ULL;
+    ASSERT_TRUE(
+        board.Bus().ReadPhys(sm::kCCacheBase + prism::SifiveCCache::kRegConfig, 4U, ccache_cfg));
+    EXPECT_EQ(ccache_cfg, prism::SifiveCCache::kConfigValue);
+
+    // Driving GPIO pin 10 LOW fires warm reset; pin 11 LOW fires poweroff(0).
+    const uint32_t pin10 = 1U << sm::kGpioResetPin;
+    const uint32_t pin11 = 1U << sm::kGpioPoweroffPin;
+    ASSERT_TRUE(
+        board.Bus().WritePhys(sm::kGpioBase + prism::SifiveGpio::kRegOutputEn, 4U, pin10 | pin11));
+    EXPECT_EQ(reset_count, 0);
+    EXPECT_EQ(poweroff_code, -1);
+
+    ASSERT_TRUE(board.Bus().WritePhys(sm::kGpioBase + prism::SifiveGpio::kRegOutputVal, 4U, pin11));
+    EXPECT_EQ(reset_count, 1);
+    EXPECT_EQ(poweroff_code, -1);
+
+    ASSERT_TRUE(board.Bus().WritePhys(sm::kGpioBase + prism::SifiveGpio::kRegOutputVal, 4U, pin10));
+    EXPECT_EQ(poweroff_code, 0);
+
+    // Heterogeneous GDB adapter: enumerates U54 Hart 1 CSRs and returns 0 on
+    // E51 Hart 0 FPR/S-mode reads while rejecting writes to E51-unimplemented regs.
+    const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+    std::vector<std::unique_ptr<prism::HartContext>> harts;
+    for (uint32_t h = 0U; h < board.HartCount(); ++h) {
+      harts.push_back(std::make_unique<prism::HartContext>(h, board.HartIsa(h), helpers,
+                                                           board.Bus(), nullptr, true));
+    }
+    prism::MachineGdbAdapter gdb_adapter(harts, board.HartIsa(board.PrimaryAppHartId()), nullptr,
+                                         nullptr, board.PrimaryAppHartId());
+    std::vector<uint8_t> reg_bytes;
+    EXPECT_TRUE(gdb_adapter.ReadReg(/*hart_id=*/0U, prism::kGdbRegFprBase, reg_bytes));
+    EXPECT_EQ(reg_bytes, std::vector<uint8_t>(8U, 0U));
+    EXPECT_FALSE(gdb_adapter.WriteReg(/*hart_id=*/0U, prism::kGdbRegFprBase, reg_bytes));
+    EXPECT_TRUE(
+        gdb_adapter.ReadReg(/*hart_id=*/0U, prism::kGdbRegCsrBase + prism::csr::kSatp, reg_bytes));
+    EXPECT_EQ(reg_bytes, std::vector<uint8_t>(8U, 0U));
+    EXPECT_FALSE(
+        gdb_adapter.WriteReg(/*hart_id=*/0U, prism::kGdbRegCsrBase + prism::csr::kSatp, reg_bytes));
+  }
+
+  // 3. `ValidateBoardConfig` rejects invalid `sifive_u` hart counts and
+  //    `virt`-only flags (`--aia`, `--drive`, `--net`, `--vnc`, `--share`,
+  //    `--audio`, `--console virtio`, explicit `--virtio-transport`).
+  {
+    prism::MachineConfig base{};
+    base.platform.board_kind = prism::BoardKind::SIFIVE_U;
+    base.platform.num_harts = 2U;
+    EXPECT_TRUE(prism::ValidateBoardConfig(base).IsOk());
+
+    auto expect_invalid = [](const prism::MachineConfig& bad) {
+      const prism::Status st = prism::ValidateBoardConfig(bad);
+      EXPECT_FALSE(st.IsOk());
+      EXPECT_EQ(st.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+    };
+
+    auto bad_smp1 = base;
+    bad_smp1.platform.num_harts = 1U;
+    expect_invalid(bad_smp1);
+
+    auto bad_smp6 = base;
+    bad_smp6.platform.num_harts = 6U;
+    expect_invalid(bad_smp6);
+
+    auto bad_aia = base;
+    bad_aia.platform.aia_mode = prism::AiaMode::APLIC;
+    expect_invalid(bad_aia);
+
+    auto bad_disk = base;
+    bad_disk.boot.disk_path = "disk.img";
+    expect_invalid(bad_disk);
+
+    auto bad_net = base;
+    bad_net.platform.net_mode = prism::MachineConfig::NetMode::USER;
+    expect_invalid(bad_net);
+
+    auto bad_vnc = base;
+    bad_vnc.platform.vnc_listen = "5900";
+    expect_invalid(bad_vnc);
+
+    auto bad_audio = base;
+    bad_audio.platform.audio_spec = "null";
+    expect_invalid(bad_audio);
+
+    auto bad_con = base;
+    bad_con.platform.console_mode = prism::MachineConfig::ConsoleMode::VIRTIO;
+    expect_invalid(bad_con);
+
+    auto bad_vt = base;
+    bad_vt.platform.virtio_transport_explicit = true;
+    expect_invalid(bad_vt);
   }
 }
 

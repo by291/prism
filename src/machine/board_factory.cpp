@@ -10,6 +10,7 @@
 #include "core/platform_config.hpp"
 #include "core/sifive_u_map.hpp"
 #include "machine/machine.hpp"
+#include "machine/sifive_u_board.hpp"
 #include "machine/virt_board.hpp"
 
 namespace prism {
@@ -42,7 +43,8 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
         return Status::Error(ErrorCode::INVALID_ARGUMENT,
                              "sifive_u: --disk (VirtIO-blk) is not supported on this board");
       }
-      if (cfg.platform.net_mode != MachineConfig::NetMode::NONE) {
+      if (cfg.platform.net_mode != MachineConfig::NetMode::NONE ||
+          !cfg.platform.hostfwd_rules.empty()) {
         return Status::Error(ErrorCode::INVALID_ARGUMENT,
                              "sifive_u: --net user (VirtIO-net) is not supported on this board");
       }
@@ -85,8 +87,13 @@ Result<std::unique_ptr<PlatformBoard>> CreateBoard(const PlatformBoardConfig& cf
       return std::unique_ptr<PlatformBoard>(std::move(res).Value());
     }
 
-    case BoardKind::SIFIVE_U:
-      return Status::Error(ErrorCode::UNIMPLEMENTED, "sifive_u board is not yet registered");
+    case BoardKind::SIFIVE_U: {
+      auto res = SifiveUBoard::Create(cfg);
+      if (!res.IsOk()) {
+        return res.GetStatus();
+      }
+      return std::unique_ptr<PlatformBoard>(std::move(res).Value());
+    }
   }
 
   return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",

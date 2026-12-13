@@ -460,6 +460,7 @@ add_library(prism_machine STATIC
   src/machine/hart_context.cpp
   src/machine/host_console.cpp
   src/machine/machine.cpp
+  src/machine/sifive_u_board.cpp
   src/machine/smp_coordinator.cpp
   src/machine/virt_board.cpp
 )

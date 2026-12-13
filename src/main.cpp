@@ -11,6 +11,8 @@
 #include <CLI/CLI.hpp>
 
 #include "audio/audio_config.hpp"
+#include "core/platform_config.hpp"
+#include "core/sifive_u_map.hpp"
 #include "display/vnc_config.hpp"
 #include "fs/share_config.hpp"
 #include "machine/machine.hpp"
@@ -20,6 +22,7 @@ int main(int argc, char** argv) {
   CLI::App app{"prism-rv — RISC-V RV64 full-system QEMU-inspired JIT emulator", "prism-rv"};
 
   prism::MachineConfig cfg;
+  std::string machine_name = "virt";
   std::string exec_mode = "jit";
   std::string virtio_transport = "pci";
   std::string aia_mode = "none";
@@ -29,6 +32,10 @@ int main(int argc, char** argv) {
   std::vector<std::string> hostfwd_specs;
   std::vector<std::string> share_specs;
 
+  app.add_option("-M,--machine", machine_name,
+                 "Target hardware board: virt (default, QEMU virt) or sifive_u (FU540)")
+      ->default_val("virt")
+      ->check(CLI::IsMember({"virt", "sifive_u"}));
   app.add_option("--bios", cfg.boot.bios_path,
                  "Path to M-mode firmware (OpenSBI fw_dynamic.bin / fw_jump.bin)")
       ->check(CLI::ExistingFile);
@@ -39,9 +46,8 @@ int main(int argc, char** argv) {
   app.add_option("--initrd", cfg.boot.initrd_path,
                  "Path to Linux initramfs archive (cpio / cpio.gz, requires --bios)")
       ->check(CLI::ExistingFile);
-  app.add_option(
-      "--cmdline", cfg.boot.cmdline,
-      "Kernel command line for DTB /chosen/bootargs (default: console=ttyS0 earlycon=sbi)");
+  app.add_option("--cmdline", cfg.boot.cmdline,
+                 "Kernel command line for DTB /chosen/bootargs (default: board serial console)");
   app.add_option("--dtb-dump", cfg.boot.dtb_dump_path,
                  "Optional output path to dump generated DTB binary for inspection");
   app.add_option("--drive", cfg.boot.disk_path, "Path to VirtIO-blk raw disk image")
@@ -49,26 +55,27 @@ int main(int argc, char** argv) {
   app.add_option("--ram-mb", cfg.platform.ram_mb, "Guest DRAM size in MiB (default: 128)")
       ->default_val(128)
       ->check(CLI::PositiveNumber);
-  app.add_option("--smp", cfg.platform.num_harts, "Number of RISC-V harts (1..8, default: 1)")
-      ->default_val(1U)
-      ->check(CLI::Range(1U, prism::Machine::kMaxHarts));
+  auto* smp_opt =
+      app.add_option("--smp", cfg.platform.num_harts,
+                     "Number of RISC-V harts (virt: 1..8 default 1; sifive_u: 2..5 default 2)");
+  smp_opt->default_val(1U)->check(CLI::Range(1U, prism::Machine::kMaxHarts));
   app.add_option("--isa", cfg.platform.isa_str, "RV64 ISA string")
       ->default_val("rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt");
   app.add_option("--exec", exec_mode, "Execution mode: jit or ir-interp")
       ->default_val("jit")
       ->check(CLI::IsMember({"jit", "ir-interp"}));
-  app.add_option("--virtio-transport", virtio_transport,
-                 "VirtIO transport bus: pci (default, QEMU virt) or mmio")
-      ->default_val("pci")
-      ->check(CLI::IsMember({"pci", "mmio"}));
+  auto* virtio_transport_opt =
+      app.add_option("--virtio-transport", virtio_transport,
+                     "VirtIO transport bus: pci (default, QEMU virt) or mmio");
+  virtio_transport_opt->default_val("pci")->check(CLI::IsMember({"pci", "mmio"}));
   app.add_option("--aia", aia_mode,
                  "RISC-V AIA interrupt mode: none (PLIC, default), aplic, or aplic-imsic")
       ->default_val("none")
       ->check(CLI::IsMember({"none", "aplic", "aplic-imsic"}));
-  app.add_option("--console", console_mode,
-                 "Console input routing: auto (UART -> VirtIO-console), uart, or virtio")
-      ->default_val("auto")
-      ->check(CLI::IsMember({"auto", "uart", "virtio"}));
+  auto* console_opt =
+      app.add_option("--console", console_mode,
+                     "Console input routing: auto (UART -> VirtIO-console), uart, or virtio");
+  console_opt->default_val("auto")->check(CLI::IsMember({"auto", "uart", "virtio"}));
   auto* net_opt = app.add_option(
       "--net", net_spec,
       "Networking mode: none, user, or user,hostfwd=tcp:[bind]:<hport>-[gip]:<gport>");
@@ -118,6 +125,22 @@ int main(int argc, char** argv) {
   if (cfg.debug.enable_inline_stats) {
     cfg.debug.print_stats = true;
   }
+
+  const auto parsed_board = prism::ParseBoardKind(machine_name);
+  if (!parsed_board.has_value()) {
+    fmt::print(stderr, "Error: unknown --machine '{}'\n", machine_name);
+    return 1;
+  }
+  cfg.platform.board_kind = *parsed_board;
+
+  // Match QEMU `sifive_u`'s default 2-hart topology (Hart 0 E51 + Hart 1 U54)
+  // when `--machine sifive_u` is selected without an explicit `--smp`.
+  if (cfg.platform.board_kind == prism::BoardKind::SIFIVE_U && smp_opt->count() == 0U) {
+    cfg.platform.num_harts = prism::sifive_u_map::kDefaultHarts;
+  }
+
+  cfg.platform.virtio_transport_explicit = (virtio_transport_opt->count() > 0U);
+  cfg.platform.console_virtio_explicit = (console_opt->count() > 0U && console_mode == "virtio");
 
   cfg.platform.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IR_INTERP
                                                       : prism::MachineConfig::ExecMode::JIT;
