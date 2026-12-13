@@ -72,13 +72,13 @@ if [ -n "$ROOT_DEV" ]; then
     tries=$((tries + 1))
   done
   if [ -b "$ROOT_DEV" ] && mount -t ext4 -o rw "$ROOT_DEV" /newroot; then
-    if [ -f /newroot/etc/inittab ] && grep -q '# prism-rv-console' /newroot/etc/inittab; then
-      sed -i "/# prism-rv-console$/s|^[^:]*::|${CONSOLE_DEV}::|" /newroot/etc/inittab
-      sed -i '/# prism-rv-fbcon$/d' /newroot/etc/inittab
-      if [ -c /dev/fb0 ] && [ -c /dev/tty1 ] && ! grep -q '# prism-rv-desktop' /newroot/etc/inittab; then
+    if [ -f /newroot/etc/inittab ] && grep -q '# prism-console' /newroot/etc/inittab; then
+      sed -i "/# prism-console$/s|^[^:]*::|${CONSOLE_DEV}::|" /newroot/etc/inittab
+      sed -i '/# prism-fbcon$/d' /newroot/etc/inittab
+      if [ -c /dev/fb0 ] && [ -c /dev/tty1 ] && ! grep -q '# prism-desktop' /newroot/etc/inittab; then
         FB_SH="/bin/sh"
         [ -x /newroot/bin/bash ] && FB_SH="/bin/bash"
-        echo "tty1::respawn:-${FB_SH} # prism-rv-fbcon" >> /newroot/etc/inittab
+        echo "tty1::respawn:-${FB_SH} # prism-fbcon" >> /newroot/etc/inittab
       fi
     fi
     umount /proc 2>/dev/null || true
@@ -86,7 +86,7 @@ if [ -n "$ROOT_DEV" ]; then
     umount /dev 2>/dev/null || true
     exec switch_root /newroot /sbin/init
   else
-    echo "prism-rv init: failed to mount persistent root '$ROOT_DEV', falling back to initramfs" >&2
+    echo "prism init: failed to mount persistent root '$ROOT_DEV', falling back to initramfs" >&2
   fi
 fi
 

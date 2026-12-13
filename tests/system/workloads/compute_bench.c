@@ -1,5 +1,5 @@
 /*
- * Freestanding RV64IMAC compute microbenchmark for prism-rv vs QEMU TCG.
+ * Freestanding RV64IMAC compute microbenchmark for prism vs QEMU TCG.
  *
  * Exercises 4 representative integer kernels and prints a deterministic
  * 64-bit checksum plus retired instruction count (`rdinstret`) to UART0,

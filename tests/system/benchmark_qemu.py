@@ -1,4 +1,4 @@
-"""Side-by-side benchmark comparing prism-rv against qemu-system-riscv64."""
+"""Side-by-side benchmark comparing prism against qemu-system-riscv64."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from typing import Optional
 from conftest import (
     PtyConsole,
     parse_prism_stats,
-    resolve_prism_rv_path,
+    resolve_prism_path,
     resolve_xv6_dir,
 )
 
@@ -94,12 +94,12 @@ def _parse_compute_output(stdout_text: str, label: str) -> tuple[str, Optional[i
 
 
 def run_prism_compute(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     elf_path: Path,
     inline_stats: bool,
     timeout: float,
 ) -> RunResult:
-    cmd = [str(prism_rv_bin), "--kernel", str(elf_path), "--stats"]
+    cmd = [str(prism_bin), "--kernel", str(elf_path), "--stats"]
     if inline_stats:
         cmd.append("--inline-stats")
 
@@ -116,13 +116,13 @@ def run_prism_compute(
     elapsed = time.monotonic() - t_start
     if proc.returncode != 0:
         raise RuntimeError(
-            f"prism-rv failed on compute_bench with code {proc.returncode}:\n{proc.stderr}"
+            f"prism failed on compute_bench with code {proc.returncode}:\n{proc.stderr}"
         )
 
-    checksum, _ = _parse_compute_output(proc.stdout, "prism-rv")
+    checksum, _ = _parse_compute_output(proc.stdout, "prism")
     stats = parse_prism_stats(proc.stderr)
     return RunResult(
-        emulator="prism-rv (jit)",
+        emulator="prism (jit)",
         wall_sec=float(stats.get("wall_sec", elapsed)),
         guest_insns=int(stats["guest_insns"]),
         mips=float(stats["mips"]),
@@ -185,7 +185,7 @@ def run_qemu_compute(
 
 
 def run_prism_xv6(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     xv6_dir: Path,
     run_usertests: bool,
     quick_usertests: bool,
@@ -199,7 +199,7 @@ def run_prism_xv6(
         shutil.copyfile(xv6_dir / "fs.img", disk_copy)
 
         cmd = [
-            str(prism_rv_bin),
+            str(prism_bin),
             "--kernel",
             str(kernel),
             "--drive",
@@ -225,13 +225,13 @@ def run_prism_xv6(
             total_wall = time.monotonic() - t_start
             exit_code = console.shutdown_ctrl_a_x(timeout=10.0)
             if exit_code != 0:
-                raise RuntimeError(f"prism-rv exited with {exit_code}:\n{console.stderr_text}")
+                raise RuntimeError(f"prism exited with {exit_code}:\n{console.stderr_text}")
             stats = parse_prism_stats(console.stderr_text)
 
     guest_insns = int(stats["guest_insns"])
     wall_sec = float(stats.get("wall_sec", total_wall))
     return RunResult(
-        emulator="prism-rv (jit)",
+        emulator="prism (jit)",
         wall_sec=wall_sec,
         boot_sec=boot_sec,
         guest_insns=guest_insns,
@@ -305,12 +305,12 @@ def run_qemu_xv6(
 
 
 def run_prism_elf(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     elf_path: Path,
     inline_stats: bool,
     timeout: float,
 ) -> RunResult:
-    cmd = [str(prism_rv_bin), "--kernel", str(elf_path), "--htif", "--stats"]
+    cmd = [str(prism_bin), "--kernel", str(elf_path), "--htif", "--stats"]
     if inline_stats:
         cmd.append("--inline-stats")
     t_start = time.monotonic()
@@ -326,11 +326,11 @@ def run_prism_elf(
     elapsed = time.monotonic() - t_start
     if proc.returncode != 0:
         raise RuntimeError(
-            f"prism-rv failed on {elf_path} with code {proc.returncode}:\n{proc.stderr}"
+            f"prism failed on {elf_path} with code {proc.returncode}:\n{proc.stderr}"
         )
     stats = parse_prism_stats(proc.stderr)
     return RunResult(
-        emulator="prism-rv (jit)",
+        emulator="prism (jit)",
         wall_sec=float(stats.get("wall_sec", elapsed)),
         guest_insns=int(stats["guest_insns"]),
         mips=float(stats["mips"]),
@@ -345,8 +345,8 @@ def run_prism_elf(
 
 
 def print_report(workload_label: str, prism: RunResult, qemu: Optional[RunResult]) -> None:
-    print(f"\n=== prism-rv vs qemu-system-riscv64 Benchmark ({workload_label}) ===")
-    print(f"{'Metric':<28} | {'prism-rv (jit)':>18} | {'qemu-system-riscv64':>20}")
+    print(f"\n=== prism vs qemu-system-riscv64 Benchmark ({workload_label}) ===")
+    print(f"{'Metric':<28} | {'prism (jit)':>18} | {'qemu-system-riscv64':>20}")
     print("-" * 72)
     qemu_wall = f"{qemu.wall_sec:.3f} s" if qemu else "N/A"
     print(f"{'Total wall time':<28} | {prism.wall_sec:>16.3f} s | {qemu_wall:>20}")
@@ -382,7 +382,7 @@ def print_report(workload_label: str, prism: RunResult, qemu: Optional[RunResult
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Benchmark prism-rv vs qemu-system-riscv64.")
+    parser = argparse.ArgumentParser(description="Benchmark prism vs qemu-system-riscv64.")
     parser.add_argument(
         "--xv6-dir",
         type=Path,
@@ -393,13 +393,13 @@ def main() -> int:
         "--elf",
         type=Path,
         default=None,
-        help="Optional standalone HTIF ELF to benchmark with prism-rv",
+        help="Optional standalone HTIF ELF to benchmark with prism",
     )
     parser.add_argument(
-        "--prism-rv",
+        "--prism",
         type=Path,
-        default=resolve_prism_rv_path(),
-        help="Path to prism-rv binary",
+        default=resolve_prism_path(),
+        help="Path to prism binary",
     )
     parser.add_argument(
         "--qemu",
@@ -422,7 +422,7 @@ def main() -> int:
     parser.add_argument(
         "--inline-stats",
         action="store_true",
-        help="Pass --inline-stats to prism-rv to record SoftTLB/JumpCache hit counters",
+        help="Pass --inline-stats to prism to record SoftTLB/JumpCache hit counters",
     )
     parser.add_argument("--timeout", type=float, default=900.0, help="Per-run timeout in seconds")
     args = parser.parse_args()
@@ -431,15 +431,15 @@ def main() -> int:
         print(f"Error: --smp must be in range 1..8 (got {args.smp})", file=sys.stderr)
         return 1
 
-    if not args.prism_rv.is_file():
-        print(f"Error: prism-rv binary not found at {args.prism_rv}", file=sys.stderr)
+    if not args.prism.is_file():
+        print(f"Error: prism binary not found at {args.prism}", file=sys.stderr)
         return 1
 
     if args.elf is not None:
         if not args.elf.is_file():
             print(f"Error: ELF not found at {args.elf}", file=sys.stderr)
             return 1
-        prism_res = run_prism_elf(args.prism_rv, args.elf, args.inline_stats, args.timeout)
+        prism_res = run_prism_elf(args.prism, args.elf, args.inline_stats, args.timeout)
         print_report(args.elf.name, prism_res, None)
         return 0
 
@@ -449,8 +449,8 @@ def main() -> int:
             print("Compiling freestanding compute_bench.c...", flush=True)
             compile_compute_bench(elf_path)
 
-            print("Running prism-rv (compute)...", flush=True)
-            prism_res = run_prism_compute(args.prism_rv, elf_path, args.inline_stats, args.timeout)
+            print("Running prism (compute)...", flush=True)
+            prism_res = run_prism_compute(args.prism, elf_path, args.inline_stats, args.timeout)
 
             qemu_res: Optional[RunResult] = None
             if shutil.which(args.qemu) or os.path.isfile(args.qemu):
@@ -460,7 +460,7 @@ def main() -> int:
                 )
                 if prism_res.checksum != qemu_res.checksum:
                     print(
-                        f"Error: CHECKSUM mismatch! prism-rv={prism_res.checksum} vs "
+                        f"Error: CHECKSUM mismatch! prism={prism_res.checksum} vs "
                         f"qemu={qemu_res.checksum}",
                         file=sys.stderr,
                     )
@@ -482,9 +482,9 @@ def main() -> int:
     run_usertests = args.workload in ("usertests", "usertests-q")
     quick_usertests = args.workload == "usertests-q"
 
-    print(f"Running prism-rv ({args.workload}, smp={args.smp})...", flush=True)
+    print(f"Running prism ({args.workload}, smp={args.smp})...", flush=True)
     prism_res = run_prism_xv6(
-        args.prism_rv,
+        args.prism,
         xv6_dir,
         run_usertests,
         quick_usertests,

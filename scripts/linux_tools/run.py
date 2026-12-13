@@ -1,4 +1,4 @@
-"""Interactive Linux + BusyBox / Alpine rootfs launcher for prism-rv and QEMU."""
+"""Interactive Linux + BusyBox / Alpine rootfs launcher for prism and QEMU."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from .fetch import run_fetch
 def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
     p = subparsers.add_parser(
         "run",
-        help="Boot interactive Linux in prism-rv (or QEMU with --qemu).",
+        help="Boot interactive Linux in prism (or QEMU with --qemu).",
         description=(
             "Boot OpenSBI + Linux + BusyBox + ext4 directly in the current terminal. "
             "Pass extra emulator flags after `--`."
@@ -51,7 +51,7 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Guest RAM in MiB (default: 512 with --desktop, else 256).",
     )
     p.add_argument(
-        "--stats", action="store_true", help="Print JIT stats on exit (prism-rv only)."
+        "--stats", action="store_true", help="Print JIT stats on exit (prism only)."
     )
     p.add_argument(
         "--qemu", action="store_true", help="Launch in qemu-system-riscv64 instead."
@@ -62,13 +62,13 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         const="1234",
         default=None,
         metavar="ADDR",
-        help="Start GDB stub on ADDR (default: 1234; prism-rv only).",
+        help="Start GDB stub on ADDR (default: 1234; prism only).",
     )
     p.add_argument(
         "--console",
         choices=("auto", "uart", "virtio"),
         default=None,
-        help="Console routing (prism-rv only).",
+        help="Console routing (prism only).",
     )
     p.add_argument(
         "--aia",
@@ -96,13 +96,13 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         const="5900",
         default=None,
         metavar="SPEC",
-        help="Enable VNC display server (<port|host:port>[,password=<pwd>], default: 5900; prism-rv only).",
+        help="Enable VNC display server (<port|host:port>[,password=<pwd>], default: 5900; prism only).",
     )
     p.add_argument(
         "--display",
         default=None,
         metavar="WxH",
-        help="Initial VirtIO-GPU resolution <W>x<H> (default: 1024x768; prism-rv only).",
+        help="Initial VirtIO-GPU resolution <W>x<H> (default: 1024x768; prism only).",
     )
     p.add_argument(
         "--audio",
@@ -110,7 +110,7 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         metavar="SPEC",
         help=(
             "Enable VirtIO-snd audio backend (none, auto, coreaudio, null, wav:<path>; "
-            "default: auto with --desktop; prism-rv only)."
+            "default: auto with --desktop; prism only)."
         ),
     )
     p.add_argument(
@@ -267,7 +267,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     prism_bin = default_prism_bin()
     if not args.qemu and not (prism_bin.is_file() and os.access(prism_bin, os.X_OK)):
-        print(f"error: prism-rv binary not found at '{prism_bin}'.", file=sys.stderr)
+        print(f"error: prism binary not found at '{prism_bin}'.", file=sys.stderr)
         print("Build it first with: cmake --build --preset default", file=sys.stderr)
         return 1
     if args.qemu and not shutil.which("qemu-system-riscv64"):
@@ -306,7 +306,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 active_disk = disk_path
                 disk_mode = f"persistent ({active_disk})"
             else:
-                fd, tmp_name = tempfile.mkstemp(prefix="prism-rv-disk.ext4.")
+                fd, tmp_name = tempfile.mkstemp(prefix="prism-disk.ext4.")
                 os.close(fd)
                 tmp_disk = Path(tmp_name)
                 shutil.copyfile(disk_path, tmp_disk)
@@ -358,7 +358,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 gdb=args.gdb,
                 extra_args=extra,
             )
-            engine = "prism-rv"
+            engine = "prism"
 
         print(
             f"==> Booting Linux with {engine} (machine={machine}, smp={smp}, ram={ram_mb} MiB, disk={disk_mode})",

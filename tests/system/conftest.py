@@ -1,4 +1,4 @@
-"""Shared fixtures, PTY console driver, and stats parser for prism-rv system tests."""
+"""Shared fixtures, PTY console driver, and stats parser for prism system tests."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from typing import Optional
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_PRISM_RV = REPO_ROOT / "build" / "prism-rv"
+DEFAULT_PRISM = REPO_ROOT / "build" / "prism"
 
 RISCV_TESTS_SUITES = (
     "rv64ui-p-",
@@ -46,10 +46,10 @@ _STATS_FLOAT_FIELDS = {"wall_sec", "mips"}
 _STATS_LINE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)$")
 
 
-def resolve_prism_rv_path() -> Path:
-    """Resolve the prism-rv binary path from PRISM_RV_BIN or ./build/prism-rv."""
-    override = os.environ.get("PRISM_RV_BIN", "").strip()
-    return Path(override).expanduser() if override else DEFAULT_PRISM_RV
+def resolve_prism_path() -> Path:
+    """Resolve the prism binary path from PRISM_BIN or ./build/prism."""
+    override = os.environ.get("PRISM_BIN", "").strip()
+    return Path(override).expanduser() if override else DEFAULT_PRISM
 
 
 def resolve_riscv_tests_dir() -> Optional[Path]:
@@ -75,11 +75,11 @@ def resolve_xv6_dir() -> Optional[Path]:
 
 
 def resolve_linux_workload_dir() -> Optional[Path]:
-    """Return configured LINUX_WORKLOAD_DIR (or tmp/linux, then /tmp/prism-rv-workloads/linux)."""
+    """Return configured LINUX_WORKLOAD_DIR (or tmp/linux, then /tmp/prism-workloads/linux)."""
     raw = os.environ.get("LINUX_WORKLOAD_DIR", "").strip()
     if raw:
         return Path(raw).expanduser()
-    for candidate in (REPO_ROOT / "tmp" / "linux", Path("/tmp/prism-rv-workloads/linux")):
+    for candidate in (REPO_ROOT / "tmp" / "linux", Path("/tmp/prism-workloads/linux")):
         if (candidate / "Image").is_file():
             return candidate
     return None
@@ -112,12 +112,12 @@ def resolve_opensbi_bios(linux_dir: Optional[Path] = None) -> Optional[Path]:
 
 
 def parse_prism_stats(stderr_text: str) -> dict[str, float | int]:
-    """Parse `prism-rv --stats` output from stderr into a typed dictionary."""
+    """Parse `prism --stats` output from stderr into a typed dictionary."""
     stats: dict[str, float | int] = {}
     in_block = False
     for raw_line in stderr_text.splitlines():
         line = raw_line.strip()
-        if line == "--- prism-rv stats ---":
+        if line == "--- prism stats ---":
             in_block = True
             stats.clear()
             continue
@@ -346,11 +346,11 @@ class PtyConsole:
 
 
 @pytest.fixture(scope="session")
-def prism_rv_bin() -> Path:
-    path = resolve_prism_rv_path()
+def prism_bin() -> Path:
+    path = resolve_prism_path()
     if not path.is_file() or not os.access(path, os.X_OK):
         pytest.fail(
-            f"prism-rv binary not found or not executable at {path}. "
+            f"prism binary not found or not executable at {path}. "
             "Build it first with: cmake --build build"
         )
     return path
@@ -398,7 +398,7 @@ def linux_artifacts() -> dict[str, Path]:
     linux_dir = resolve_linux_workload_dir()
     if linux_dir is None:
         pytest.skip(
-            "LINUX_WORKLOAD_DIR is not set and /tmp/prism-rv-workloads/linux does not exist."
+            "LINUX_WORKLOAD_DIR is not set and /tmp/prism-workloads/linux does not exist."
         )
     if not linux_dir.is_dir():
         pytest.fail(f"LINUX_WORKLOAD_DIR points to a non-existent directory: {linux_dir}")

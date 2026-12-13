@@ -26,9 +26,9 @@ _SYSTEM_BIOS_CANDIDATES = (
 
 
 def default_prism_bin() -> Path:
-    """Resolve `prism-rv` executable path (honoring `PRISM_RV_BIN`)."""
-    env_bin = os.environ.get("PRISM_RV_BIN")
-    return Path(env_bin) if env_bin else REPO_ROOT / "build" / "prism-rv"
+    """Resolve `prism` executable path (honoring `PRISM_BIN`)."""
+    env_bin = os.environ.get("PRISM_BIN")
+    return Path(env_bin) if env_bin else REPO_ROOT / "build" / "prism"
 
 
 def default_linux_dir(prefer_existing: bool = True) -> Path:
@@ -41,7 +41,7 @@ def default_linux_dir(prefer_existing: bool = True) -> Path:
     if not prefer_existing or (primary / "Image").is_file():
         return primary
 
-    legacy = Path("/tmp/prism-rv-workloads/linux")
+    legacy = Path("/tmp/prism-workloads/linux")
     return legacy if (legacy / "Image").is_file() else primary
 
 
@@ -90,7 +90,7 @@ def build_prism_cmd(
     gdb: str | None = None,
     extra_args: list[str] | None = None,
 ) -> list[str]:
-    """Assemble a `prism-rv` CLI invocation from structured launch options."""
+    """Assemble a `prism` CLI invocation from structured launch options."""
     cmd = [str(prism_bin)]
     if machine and machine != "virt":
         cmd.extend(["--machine", machine])

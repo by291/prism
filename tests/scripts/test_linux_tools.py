@@ -202,7 +202,7 @@ class TestFetchParsers(unittest.TestCase):
 
 
 class TestEnvAndCommandBuilders(unittest.TestCase):
-    """Verify OpenSBI resolution and prism-rv / QEMU command assembly."""
+    """Verify OpenSBI resolution and prism / QEMU command assembly."""
 
     def test_resolve_bios_prefers_explicit_then_env_then_linux_dir(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -224,7 +224,7 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
 
     def test_build_prism_cmd_includes_all_flags(self) -> None:
         cmd = env.build_prism_cmd(
-            prism_bin=Path("/bin/prism-rv"),
+            prism_bin=Path("/bin/prism"),
             bios=Path("/fw.bin"),
             kernel=Path("/Image"),
             initrd=Path("/initrd.gz"),
@@ -244,7 +244,7 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
             gdb="1234",
             extra_args=["--exec", "ir-interp"],
         )
-        self.assertEqual(cmd[0], "/bin/prism-rv")
+        self.assertEqual(cmd[0], "/bin/prism")
         self.assertIn("--smp", cmd)
         self.assertEqual(cmd[cmd.index("--smp") + 1], "3")
         self.assertIn("--drive", cmd)
@@ -283,7 +283,7 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
 
     def test_build_prism_and_qemu_cmd_for_sifive_u(self) -> None:
         prism_cmd = env.build_prism_cmd(
-            prism_bin=Path("/bin/prism-rv"),
+            prism_bin=Path("/bin/prism"),
             bios=Path("/fw.bin"),
             kernel=Path("/Image-sifive"),
             initrd=Path("/initramfs-sifive.cpio.gz"),

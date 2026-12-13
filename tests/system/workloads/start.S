@@ -15,7 +15,7 @@ _start:
 2:
     call main
 
-    /* Power off cleanly via QEMU virt / prism-rv sifive_test (0x100000). */
+    /* Power off cleanly via QEMU virt / prism sifive_test (0x100000). */
     li t0, 0x100000
     li t1, 0x5555
     sw t1, 0(t0)

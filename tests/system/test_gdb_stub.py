@@ -39,7 +39,7 @@ def _pick_free_port() -> int:
 
 
 def _wait_for_gdb_banner(console: PtyConsole, port: int, timeout: float = 5.0) -> None:
-    """Wait until `prism-rv` logs its bound GDB listen address on stderr."""
+    """Wait until `prism` logs its bound GDB listen address on stderr."""
     assert console.proc is not None and console.proc.stderr is not None
     deadline = time.monotonic() + timeout
     stderr_banner = ""
@@ -47,24 +47,24 @@ def _wait_for_gdb_banner(console: PtyConsole, port: int, timeout: float = 5.0) -
         rem = deadline - time.monotonic()
         if rem <= 0:
             raise TimeoutError(
-                f"prism-rv did not print GDB listen banner.\nstderr:\n{stderr_banner}"
+                f"prism did not print GDB listen banner.\nstderr:\n{stderr_banner}"
             )
         ready, _, _ = select.select([console.proc.stderr], [], [], min(rem, 0.2))
         if ready:
             chunk = os.read(console.proc.stderr.fileno(), 4096)
             if not chunk:
                 raise RuntimeError(
-                    f"prism-rv exited prematurely.\nstderr:\n{stderr_banner}"
+                    f"prism exited prematurely.\nstderr:\n{stderr_banner}"
                 )
             stderr_banner += chunk.decode("utf-8", errors="replace")
 
 
 def test_gdb_stub_xv6_breakpoints_backtrace_regs_stepi_and_detach(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     xv6_dir: Path,
     xv6_disk_copy: Path,
 ) -> None:
-    """Attach real riscv64-elf-gdb to prism-rv booting xv6-riscv and verify full workflow."""
+    """Attach real riscv64-elf-gdb to prism booting xv6-riscv and verify full workflow."""
     gdb_bin = _find_riscv_gdb()
     if gdb_bin is None:
         pytest.skip("riscv64-elf-gdb / gdb-multiarch not installed")
@@ -73,7 +73,7 @@ def test_gdb_stub_xv6_breakpoints_backtrace_regs_stepi_and_detach(
     port = _pick_free_port()
 
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--kernel",
         str(kernel),
         "--drive",
@@ -160,11 +160,11 @@ def test_gdb_stub_xv6_breakpoints_backtrace_regs_stepi_and_detach(
     m_satp = re.search(r"SCHED_SATP=(0x[0-9a-f]+)", proc.stdout)
     assert m_satp and int(m_satp.group(1), 16) != 0, proc.stdout
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
 
 
 def test_gdb_stub_xv6_smp3_threads_breakpoints_stepi_and_detach(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     xv6_dir: Path,
     xv6_disk_copy: Path,
 ) -> None:
@@ -177,7 +177,7 @@ def test_gdb_stub_xv6_smp3_threads_breakpoints_stepi_and_detach(
     port = _pick_free_port()
 
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--kernel",
         str(kernel),
         "--drive",
@@ -293,11 +293,11 @@ def test_gdb_stub_xv6_smp3_threads_breakpoints_stepi_and_detach(
                 f"Sibling thread {tid} moved during stepi on thread {sched_tid}: {pre_pcs} -> {post_pcs}"
             )
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
 
 
 def test_gdb_stub_xv6_smp3_watchpoints_rwatch_and_detach(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     xv6_dir: Path,
     xv6_disk_copy: Path,
 ) -> None:
@@ -310,7 +310,7 @@ def test_gdb_stub_xv6_smp3_watchpoints_rwatch_and_detach(
     port = _pick_free_port()
 
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--kernel",
         str(kernel),
         "--drive",
@@ -382,4 +382,4 @@ def test_gdb_stub_xv6_smp3_watchpoints_rwatch_and_detach(
     assert "Hardware watchpoint" in proc.stdout, proc.stdout
     assert "Old value = 0" in proc.stdout and "New value = 1" in proc.stdout, proc.stdout
     assert "WATCH_VAL=1" in proc.stdout, proc.stdout
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"

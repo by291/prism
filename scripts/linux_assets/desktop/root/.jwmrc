@@ -2,7 +2,7 @@
 <JWM>
     <!-- Root start menu -->
     <RootMenu onroot="12">
-        <Program label="Terminal">xterm -fa "DejaVu Sans Mono" -fs 11 -bg "#0f172a" -fg "#e2e8f0" -title "prism-rv Terminal"</Program>
+        <Program label="Terminal">xterm -fa "DejaVu Sans Mono" -fs 11 -bg "#0f172a" -fg "#e2e8f0" -title "prism Terminal"</Program>
         <Program label="File Manager">pcmanfm</Program>
         <Program label="Calculator">xcalc</Program>
         <Program label="Clock">xclock -bg "#1e293b" -fg "#38bdf8"</Program>
@@ -15,9 +15,9 @@
 
     <!-- Bottom taskbar -->
     <Tray x="0" y="-1" height="30" autohide="off">
-        <TrayButton label="prism-rv">root:1</TrayButton>
+        <TrayButton label="prism">root:1</TrayButton>
         <Spacer width="4"/>
-        <TrayButton label="Term">exec:xterm -fa "DejaVu Sans Mono" -fs 11 -bg "#0f172a" -fg "#e2e8f0" -title "prism-rv Terminal"</TrayButton>
+        <TrayButton label="Term">exec:xterm -fa "DejaVu Sans Mono" -fs 11 -bg "#0f172a" -fg "#e2e8f0" -title "prism Terminal"</TrayButton>
         <TrayButton label="Files">exec:pcmanfm</TrayButton>
         <TrayButton label="Calc">exec:xcalc</TrayButton>
         <Spacer width="4"/>

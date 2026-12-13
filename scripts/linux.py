@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Unified Linux guest CLI for prism-rv (`fetch`, `run`, `bench`).
+"""Unified Linux guest CLI for prism (`fetch`, `run`, `bench`).
 
-Shares OpenSBI resolution, prism-rv/QEMU command builders, PTY automation, and
+Shares OpenSBI resolution, prism/QEMU command builders, PTY automation, and
 guest config templates under `scripts/linux_assets/`.
 
 Examples:
@@ -23,7 +23,7 @@ from linux_tools.run import add_run_parser
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="linux.py",
-        description="Download, run, and benchmark Alpine RISC-V Linux guests on prism-rv.",
+        description="Download, run, and benchmark Alpine RISC-V Linux guests on prism.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     add_fetch_parser(subparsers)

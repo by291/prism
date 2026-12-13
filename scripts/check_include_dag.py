@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify prism-rv's 6-module / 4-layer src/ include DAG and hygiene rules.
+"""Verify prism's 6-module / 4-layer src/ include DAG and hygiene rules.
 
 Enforces four architectural invariants across every `.hpp` and `.cpp` under
 `src/` (after comment and raw-string stripping that preserves exact line numbers):
@@ -429,7 +429,7 @@ def run_checks(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify prism-rv's 6-module src/ include DAG and header hygiene."
+        description="Verify prism's 6-module src/ include DAG and header hygiene."
     )
     parser.add_argument(
         "--src-root",

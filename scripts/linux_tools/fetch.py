@@ -934,7 +934,7 @@ def _build_disk_ext4(
                 disk=disk_tmp,
                 net_mode=None,
             )
-            print("  -> Formatting disk.ext4 via guest Linux in prism-rv")
+            print("  -> Formatting disk.ext4 via guest Linux in prism")
         elif shutil.which("qemu-system-riscv64"):
             cmd = build_qemu_cmd(
                 bios=resolved_bios,
@@ -946,7 +946,7 @@ def _build_disk_ext4(
             print("  -> Formatting disk.ext4 via guest Linux in qemu-system-riscv64")
         else:
             raise RuntimeError(
-                "build prism-rv or install e2fsprogs to format disk.ext4"
+                "build prism or install e2fsprogs to format disk.ext4"
             )
 
         with PtyRunner(cmd) as runner:
@@ -1062,10 +1062,10 @@ def _stage_and_format_alpine_image(
             or not (prism_bin.is_file() and os.access(prism_bin, os.X_OK))
         ):
             raise RuntimeError(
-                "host mke2fs not found and prism-rv/OpenSBI unavailable for VirtIO-fs rootfs bootstrap"
+                "host mke2fs not found and prism/OpenSBI unavailable for VirtIO-fs rootfs bootstrap"
             )
 
-        print(f"  -> Formatting and populating {image_name} via prism-rv + VirtIO-fs")
+        print(f"  -> Formatting and populating {image_name} via prism + VirtIO-fs")
         cmd = build_prism_cmd(
             prism_bin=prism_bin,
             bios=resolved_bios,
@@ -1146,11 +1146,11 @@ def _build_desktop_ext4(
     prism_bin = default_prism_bin()
     if resolved_bios is None or not resolved_bios.is_file():
         raise RuntimeError(
-            "OpenSBI firmware not found (required to install Alpine desktop packages inside prism-rv)"
+            "OpenSBI firmware not found (required to install Alpine desktop packages inside prism)"
         )
     if not (prism_bin.is_file() and os.access(prism_bin, os.X_OK)):
         raise RuntimeError(
-            f"prism-rv binary not found at '{prism_bin}' (build it first before fetch --desktop)"
+            f"prism binary not found at '{prism_bin}' (build it first before fetch --desktop)"
         )
 
     desktop_tmp = _stage_and_format_alpine_image(
@@ -1170,10 +1170,10 @@ def _build_desktop_ext4(
         bios=resolved_bios,
     )
 
-    # Boot the freshly staged `desktop.ext4` headless inside `prism-rv` with
+    # Boot the freshly staged `desktop.ext4` headless inside `prism` with
     # user-mode NAT networking to install the native riscv64 X11 + JWM packages.
     pkg_list = " ".join(DESKTOP_PACKAGES)
-    print(f"==> Provisioning Alpine X11 + JWM desktop packages inside prism-rv ({pkg_list})")
+    print(f"==> Provisioning Alpine X11 + JWM desktop packages inside prism ({pkg_list})")
     cmd = build_prism_cmd(
         prism_bin=prism_bin,
         bios=resolved_bios,
@@ -1188,7 +1188,7 @@ def _build_desktop_ext4(
     )
 
     with PtyRunner(cmd) as runner:
-        pos = runner.wait_for(b"prism-rv:~# ", timeout=60.0)
+        pos = runner.wait_for(b"prism:~# ", timeout=60.0)
         runner.send(
             f"apk update && apk add --no-cache {pkg_list} && "
             "fc-cache -f && "
@@ -1270,7 +1270,7 @@ def run_fetch(
 
     repo_url = f"{mirror.rstrip('/')}/{branch}/main/riscv64"
 
-    with tempfile.TemporaryDirectory(prefix="prism-rv-fetch-linux.") as td:
+    with tempfile.TemporaryDirectory(prefix="prism-fetch-linux.") as td:
         work_dir = Path(td)
         apks = _resolve_apks(
             apks_dir,

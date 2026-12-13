@@ -23,7 +23,7 @@ from conftest import PtyConsole, parse_prism_stats
 
 @pytest.mark.parametrize("smp", [1, 3], ids=["smp1", "smp3"])
 def test_linux_busybox_ext4_boot_and_poweroff(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     linux_artifacts: dict[str, Path],
     tmp_path: Path,
     smp: int,
@@ -33,7 +33,7 @@ def test_linux_busybox_ext4_boot_and_poweroff(
     shutil.copyfile(linux_artifacts["disk"], disk_copy)
 
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -128,7 +128,7 @@ def test_linux_busybox_ext4_boot_and_poweroff(
         stats = parse_prism_stats(console.stderr_text)
         full_output = console.output
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "can't access tty" not in full_output, (
         f"BusyBox shell lacked controlling TTY:\n{full_output[-2000:]}"
     )
@@ -143,12 +143,12 @@ def test_linux_busybox_ext4_boot_and_poweroff(
 
 
 def test_linux_interactive_ctrl_c_resize_and_warm_reboot(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     linux_artifacts: dict[str, Path],
 ) -> None:
     """Verify SIGWINCH resize sync, Ctrl+C passthrough, warm reboot, and --no-reboot."""
     base_cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -181,7 +181,7 @@ def test_linux_interactive_ctrl_c_resize_and_warm_reboot(
         resize_out = console.output[resize_start:pos]
         assert "42 120" in resize_out, f"Expected resized hvc0 dimensions 42 120:\n{resize_out}"
 
-        # 2. Ctrl+C (0x03) interrupts foreground guest `sleep 30` without killing prism-rv.
+        # 2. Ctrl+C (0x03) interrupts foreground guest `sleep 30` without killing prism.
         sigint_start = pos
         console.send_line("sleep 30")
         time.sleep(0.3)
@@ -207,7 +207,7 @@ def test_linux_interactive_ctrl_c_resize_and_warm_reboot(
         exit_code = console.wait_exit(timeout=15.0)
         full_output = console.output
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "can't access tty" not in full_output
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
@@ -229,7 +229,7 @@ def test_linux_interactive_ctrl_c_resize_and_warm_reboot(
         exit_code = console.wait_exit(timeout=15.0)
         no_reboot_output = console.output
 
-    assert exit_code == 0, f"prism-rv --no-reboot exited with {exit_code}"
+    assert exit_code == 0, f"prism --no-reboot exited with {exit_code}"
     assert no_reboot_output.count("OpenSBI") == 1, (
         f"Expected single OpenSBI boot under --no-reboot:\n{no_reboot_output[-2000:]}"
     )
@@ -243,7 +243,7 @@ def _pick_free_tcp_port() -> int:
 
 @pytest.mark.parametrize("smp", [1, 3], ids=["smp1", "smp3"])
 def test_linux_virtio_net_dhcp_outbound_wget_hostfwd_and_warm_reboot(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     linux_artifacts: dict[str, Path],
     smp: int,
 ) -> None:
@@ -274,7 +274,7 @@ def test_linux_virtio_net_dhcp_outbound_wget_hostfwd_and_warm_reboot(
     fwd_port = _pick_free_tcp_port()
 
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -374,7 +374,7 @@ def test_linux_virtio_net_dhcp_outbound_wget_hostfwd_and_warm_reboot(
         http_server.server_close()
         http_thread.join(timeout=5.0)
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
     assert "rcu_preempt detected stalls" not in full_output
@@ -382,7 +382,7 @@ def test_linux_virtio_net_dhcp_outbound_wget_hostfwd_and_warm_reboot(
 
 @pytest.mark.parametrize("smp", [1, 3], ids=["smp1", "smp3"])
 def test_linux_virtio_fs_bidirectional_ro_and_warm_reboot(
-    prism_rv_bin: Path, linux_artifacts: dict[str, Path], tmp_path: Path, smp: int
+    prism_bin: Path, linux_artifacts: dict[str, Path], tmp_path: Path, smp: int
 ) -> None:
     """Verify VirtIO-fs host directory sharing end-to-end (100% offline):
     - Multi-share mounting (`host` rw + `rodata` ro in Slots 4 & 5)
@@ -414,7 +414,7 @@ def test_linux_virtio_fs_bidirectional_ro_and_warm_reboot(
     os.symlink(secret_file, rw_dir / "escape_link")
 
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -513,18 +513,18 @@ def test_linux_virtio_fs_bidirectional_ro_and_warm_reboot(
         exit_code = console.wait_exit(timeout=15.0)
         full_output = console.output
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
     assert "rcu_preempt detected stalls" not in full_output
 
 
 def test_linux_persistent_ext4_switch_root_across_warm_reboot(
-    prism_rv_bin: Path, linux_artifacts: dict[str, Path], tmp_path: Path
+    prism_bin: Path, linux_artifacts: dict[str, Path], tmp_path: Path
 ) -> None:
     """Verify persistent ext4 rootfs boot (`root=/dev/vda` -> `switch_root`)
     completely offline by self-bootstrapping a temporary 16 MiB ext4 rootfs
-    via `prism-rv` + `VirtIO-fs`, booting into it, writing a file under `/etc`,
+    via `prism` + `VirtIO-fs`, booting into it, writing a file under `/etc`,
     warm-rebooting (`reboot -f`), and confirming persistence on `/`.
     """
     stage_dir = tmp_path / "rootfs_stage"
@@ -545,7 +545,7 @@ def test_linux_persistent_ext4_switch_root_across_warm_reboot(
 
     (stage_dir / "etc" / "inittab").write_text(
         "::sysinit:/etc/init.d/rcS\n"
-        "hvc0::respawn:-/bin/sh # prism-rv-console\n"
+        "hvc0::respawn:-/bin/sh # prism-console\n"
         "::ctrlaltdel:/sbin/reboot\n"
         "::shutdown:/bin/umount -a -r\n",
         encoding="utf-8",
@@ -564,7 +564,7 @@ def test_linux_persistent_ext4_switch_root_across_warm_reboot(
     # Phase A: Format and populate `test_rootfs.ext4` offline using guest `mke2fs`
     # + our `VirtIO-fs` staging share + static BusyBox from the initramfs.
     build_cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -612,7 +612,7 @@ def test_linux_persistent_ext4_switch_root_across_warm_reboot(
     # Phase B: Boot directly into persistent `root=/dev/vda`, verify `/` is ext4,
     # write a marker file, warm reboot, and confirm the file persists across reboot.
     boot_cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -661,13 +661,13 @@ def test_linux_persistent_ext4_switch_root_across_warm_reboot(
         exit_code = console.wait_exit(timeout=15.0)
         full_output = console.output
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
 
 
 def test_linux_virtio_mmio_transport_smoke(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     linux_artifacts: dict[str, Path],
     tmp_path: Path,
 ) -> None:
@@ -676,7 +676,7 @@ def test_linux_virtio_mmio_transport_smoke(
     shutil.copyfile(linux_artifacts["disk"], disk_copy)
 
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -721,7 +721,7 @@ def test_linux_virtio_mmio_transport_smoke(
         exit_code = console.wait_exit(timeout=15.0)
         full_output = console.output
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
 
@@ -788,13 +788,13 @@ def _parse_linux_input_events(hex_text: str) -> list[tuple[int, int, int]]:
 
 
 def test_linux_virtio_gpu_input_vnc_framebuffer_and_events(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     linux_artifacts: dict[str, Path],
 ) -> None:
     """Boot Linux with `--vnc --display 640x480`, verify `/dev/fb0` pixels & `/dev/input` over RFB."""
     vnc_port = _pick_free_tcp_port()
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -834,8 +834,8 @@ def test_linux_virtio_gpu_input_vnc_framebuffer_and_events(
         assert "/dev/fb0" in probe_out and "/dev/dri/card0" in probe_out, probe_out
         assert "FB_SIZE=640,480" in probe_out, probe_out
 
-        kbd_match = re.search(r"INPUT:(event\d+):prism-rv VirtIO Keyboard", probe_out)
-        tab_match = re.search(r"INPUT:(event\d+):prism-rv VirtIO Tablet", probe_out)
+        kbd_match = re.search(r"INPUT:(event\d+):prism VirtIO Keyboard", probe_out)
+        tab_match = re.search(r"INPUT:(event\d+):prism VirtIO Tablet", probe_out)
         assert kbd_match is not None, f"VirtIO Keyboard evdev missing:\n{probe_out}"
         assert tab_match is not None, f"VirtIO Tablet evdev missing:\n{probe_out}"
         kbd_dev = f"/dev/input/{kbd_match.group(1)}"
@@ -860,7 +860,7 @@ def test_linux_virtio_gpu_input_vnc_framebuffer_and_events(
         sock, fb_w, fb_h, vnc_name = _rfb38_connect(vnc_port)
         try:
             assert (fb_w, fb_h) == (640, 480)
-            assert vnc_name == "prism-rv"
+            assert vnc_name == "prism"
 
             # Wait briefly for Linux DRM fbdev deferred I/O to flush `/dev/fb0` to VirtIO-GPU.
             deadline = time.monotonic() + 5.0
@@ -931,13 +931,13 @@ def test_linux_virtio_gpu_input_vnc_framebuffer_and_events(
         exit_code = console.wait_exit(timeout=15.0)
         full_output = console.output
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
 
 
 def test_linux_virtio_snd_alsa_probe_playback_wav_and_warm_reboot(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     linux_artifacts: dict[str, Path],
     tmp_path: Path,
 ) -> None:
@@ -947,7 +947,7 @@ def test_linux_virtio_snd_alsa_probe_playback_wav_and_warm_reboot(
     use_desktop = desktop_src.is_file()
 
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -969,7 +969,7 @@ def test_linux_virtio_snd_alsa_probe_playback_wav_and_warm_reboot(
     else:
         cmd.extend(["--cmdline", "console=ttyS0 earlycon=sbi"])
 
-    prompt = "prism-rv:~# " if use_desktop else "\n# "
+    prompt = "prism:~# " if use_desktop else "\n# "
     with PtyConsole(cmd) as console:
         sbi_pos = console.wait_for("OpenSBI", timeout=15.0)
         linux_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi_pos)
@@ -1025,7 +1025,7 @@ def test_linux_virtio_snd_alsa_probe_playback_wav_and_warm_reboot(
         exit_code = console.wait_exit(timeout=15.0)
         full_output = console.output
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
 
@@ -1058,7 +1058,7 @@ def test_linux_virtio_snd_alsa_probe_playback_wav_and_warm_reboot(
 
 
 def test_linux_aia_aplic_direct_smp_and_warm_reboot(
-    prism_rv_bin: Path, linux_artifacts: dict[str, Path], tmp_path: Path
+    prism_bin: Path, linux_artifacts: dict[str, Path], tmp_path: Path
 ) -> None:
     """Verify Linux 6.12 SMP with `--aia aplic` (Direct Delivery M/S APLIC):
     - Boots 2 harts cleanly under OpenSBI + Linux `irq-riscv-aplic-direct`
@@ -1070,7 +1070,7 @@ def test_linux_aia_aplic_direct_smp_and_warm_reboot(
     shutil.copyfile(linux_artifacts["disk"], disk_copy)
 
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -1134,14 +1134,14 @@ def test_linux_aia_aplic_direct_smp_and_warm_reboot(
         exit_code = console.wait_exit(timeout=15.0)
         full_output = console.output
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
     assert "rcu_preempt detected stalls" not in full_output
 
 
 def test_linux_aia_aplic_imsic_msix_smp_and_warm_reboot(
-    prism_rv_bin: Path, linux_artifacts: dict[str, Path], tmp_path: Path
+    prism_bin: Path, linux_artifacts: dict[str, Path], tmp_path: Path
 ) -> None:
     """Verify Linux 6.12 SMP with `--aia aplic-imsic` (M/S APLIC + M/S IMSIC + PCIe MSI-X):
     - Boots 2 harts cleanly with `smaia` & `ssaia` advertised in `/proc/cpuinfo`
@@ -1154,7 +1154,7 @@ def test_linux_aia_aplic_imsic_msix_smp_and_warm_reboot(
     shutil.copyfile(linux_artifacts["disk"], disk_copy)
 
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -1233,14 +1233,14 @@ def test_linux_aia_aplic_imsic_msix_smp_and_warm_reboot(
         exit_code = console.wait_exit(timeout=15.0)
         full_output = console.output
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
     assert "rcu_preempt detected stalls" not in full_output
 
 
 def test_linux_sifive_u_boot_smp_warm_reboot_and_poweroff(
-    prism_rv_bin: Path, sifive_linux_artifacts: dict[str, Path], tmp_path: Path
+    prism_bin: Path, sifive_linux_artifacts: dict[str, Path], tmp_path: Path
 ) -> None:
     """Verify full SiFive HiFive Unleashed (`--machine sifive_u --smp 3`) Linux closed loop:
     - Boots OpenSBI (`fw_dynamic`, `boot_hart = 1`) + Debian 6.12 `Image-sifive`
@@ -1280,7 +1280,7 @@ def test_linux_sifive_u_boot_smp_warm_reboot_and_poweroff(
     fwd_port = _pick_free_tcp_port()
 
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--machine",
         "sifive_u",
         "--bios",
@@ -1423,14 +1423,14 @@ def test_linux_sifive_u_boot_smp_warm_reboot_and_poweroff(
         http_server.server_close()
         http_thread.join(timeout=5.0)
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
     assert "rcu_preempt detected stalls" not in full_output
 
 
 def test_linux_virtio_fs_dax_multiqueue_msix_and_warm_reboot(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     sifive_linux_artifacts: dict[str, Path],
     tmp_path: Path,
 ) -> None:
@@ -1444,7 +1444,7 @@ def test_linux_virtio_fs_dax_multiqueue_msix_and_warm_reboot(
     (ro_dir / "ro_note.txt").write_text("prism-dax-readonly-data\n", encoding="utf-8")
 
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--bios",
         str(sifive_linux_artifacts["bios"]),
         "--kernel",
@@ -1537,7 +1537,7 @@ def test_linux_virtio_fs_dax_multiqueue_msix_and_warm_reboot(
         exit_code = console.wait_exit(timeout=15.0)
         full_output = console.output
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
     assert "rcu_preempt detected stalls" not in full_output

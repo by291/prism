@@ -8,14 +8,14 @@ from conftest import PtyConsole, parse_prism_stats
 
 
 def test_xv6_boot_shell_and_usertests(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     xv6_dir: Path,
     xv6_disk_copy: Path,
 ) -> None:
     """Boot xv6-riscv cleanly, verify shell commands, and pass full usertests."""
     kernel = xv6_dir / "kernel" / "kernel"
     cmd = [
-        str(prism_rv_bin),
+        str(prism_bin),
         "--kernel",
         str(kernel),
         "--drive",
@@ -45,7 +45,7 @@ def test_xv6_boot_shell_and_usertests(
         exit_code = console.shutdown_ctrl_a_x(timeout=10.0)
         stats = parse_prism_stats(console.stderr_text)
 
-    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert stats.get("guest_insns", 0) > 0, f"Expected --stats output in stderr:\n{console.stderr_text}"
     assert stats.get("tlb_hit_rate", 0.0) >= 0.90, (
         f"Unexpectedly low SoftTLB hit rate ({stats.get('tlb_hit_rate'):.2%}): {stats}"

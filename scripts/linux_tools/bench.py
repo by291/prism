@@ -1,4 +1,4 @@
-"""Head-to-head Linux wall-clock benchmark suite: prism-rv vs. QEMU."""
+"""Head-to-head Linux wall-clock benchmark suite: prism vs. QEMU."""
 
 from __future__ import annotations
 
@@ -116,7 +116,7 @@ def _run_once(
 def add_bench_parser(subparsers: argparse._SubParsersAction) -> None:
     p = subparsers.add_parser(
         "bench",
-        help="Run head-to-head Linux benchmarks (prism-rv vs. qemu-system-riscv64).",
+        help="Run head-to-head Linux benchmarks (prism vs. qemu-system-riscv64).",
     )
     p.add_argument(
         "--runs", type=int, default=3, help="Timed runs per case (default: 3)."
@@ -131,13 +131,13 @@ def add_bench_parser(subparsers: argparse._SubParsersAction) -> None:
         "--stats",
         default="",
         metavar="CASE",
-        help="Run one prism-rv case with --stats and print JIT counters.",
+        help="Run one prism case with --stats and print JIT counters.",
     )
     p.add_argument(
         "--prism-bin",
         type=Path,
         default=default_prism_bin(),
-        help="Override prism-rv binary path.",
+        help="Override prism binary path.",
     )
     p.add_argument(
         "--linux-dir",
@@ -155,7 +155,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     bios = resolve_bios(args.bios, args.linux_dir)
     if not (args.prism_bin.is_file() and os.access(args.prism_bin, os.X_OK)):
         print(
-            f"error: prism-rv binary not found at '{args.prism_bin}'", file=sys.stderr
+            f"error: prism binary not found at '{args.prism_bin}'", file=sys.stderr
         )
         return 1
     if bios is None or not bios.is_file():
@@ -194,7 +194,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
             linux_dir=args.linux_dir,
             stats=True,
         )
-        print(f"=== prism-rv --stats ({args.stats}): {elapsed:.3f} s ===")
+        print(f"=== prism --stats ({args.stats}): {elapsed:.3f} s ===")
         print(stats_out.strip())
         return 0
 
@@ -208,9 +208,9 @@ def cmd_bench(args: argparse.Namespace) -> int:
         cases = list(ALL_CASES)
 
     other = "(skipped)" if args.prism_only else "qemu-system-riscv64"
-    print(f"Benchmarking ({args.runs}-run median): prism-rv vs. {other}")
+    print(f"Benchmarking ({args.runs}-run median): prism vs. {other}")
     print("-" * 86)
-    print(f"{'Workload':<30} | {'prism-rv':>18} | {'QEMU':>18} | {'Ratio':>8}")
+    print(f"{'Workload':<30} | {'prism':>18} | {'QEMU':>18} | {'Ratio':>8}")
     print("-" * 86)
 
     for case in cases:

@@ -105,12 +105,12 @@ def test_riscv_tests_suites_complete(riscv_tests_dir: Path) -> None:
 
 @pytest.mark.parametrize("test_name,elf_path,exec_mode", _discover_cases())
 def test_riscv_test_elf(
-    prism_rv_bin: Path,
+    prism_bin: Path,
     test_name: str,
     elf_path: Path,
     exec_mode: str,
 ) -> None:
-    """Execute one riscv-tests ELF under prism-rv --htif and assert HTIF tohost == 1 (exit 0)."""
+    """Execute one riscv-tests ELF under prism --htif and assert HTIF tohost == 1 (exit 0)."""
     if test_name == "invalid-dir":
         pytest.fail(f"RISCV_TESTS_DIR does not exist: {elf_path}")
     if test_name == "no-elfs-found":
@@ -120,7 +120,7 @@ def test_riscv_test_elf(
 
     proc = subprocess.run(
         [
-            str(prism_rv_bin),
+            str(prism_bin),
             "--kernel",
             str(elf_path),
             "--exec",
