@@ -44,6 +44,8 @@ Matching upstream `qemu-system-riscv64 -M virt`, `--virtio-transport` defaults t
 | Console | `3` | `0x1043` (`0x078000`) | Slot `2` / IRQ `3` | `VirtioConsoleBackend` (`/dev/hvc0`; mounted unless `--console uart`) |
 | Network | `1` | `0x1041` (`0x020000`) | Slot `3` / IRQ `4` | `VirtioNetBackend` (mounted when `--net user` or `--hostfwd`) |
 | Filesystem | `26` | `0x105A` (`0x018000`) | Slots `4..7` / IRQs `5..8` | `VirtioFsBackend` (`--share <dir>[:<tag>][:ro\|:rw]`, up to **16** PCI / **4** MMIO) |
+| GPU (2D) | `16` | `0x1050` (`0x038000`) | Next free slot | `VirtioGpuBackend` (mounted when `--vnc` is specified) |
+| Input (Keyboard & Tablet) | `18` | `0x1052` (`0x098000`) | Next 2 free slots | 2× `VirtioInputBackend` (`KEYBOARD` + `TABLET`, mounted when `--vnc` is specified) |
 
 `VirtBoard::ResetDevices()` resets `pci_host_` and any MMIO VirtIO slots first (`pci_host_` / `virtio_mmio_slots_` → `rtc_` → `uart_` → `sifive_test_`) so every peripheral deasserts its PLIC lines before `plic_.Reset()` and `clint_.Reset()`.
 
@@ -122,7 +124,7 @@ Non-template asynchronous queue dispatcher (`kMaxQueues = 4`) shared by `VirtioB
 
 ---
 
-## 5. VirtIO Block, RNG, Console & Networking Backends
+## 5. VirtIO Block, RNG, Console, Networking, GPU, Input & Display Backends
 
 ### `VirtioBlkBackend` (`src/devices/virtio_blk.{hpp,cpp}`)
 
@@ -150,3 +152,18 @@ Non-template asynchronous queue dispatcher (`kMaxQueues = 4`) shared by `VirtioB
   - **100% event-driven on `IoEventLoop`:** All `libslirp` calls run strictly on the single I/O loop thread. `SyncSlirpPollState()` reconciles `slirp_pollfds_fill_socket()` onto `IoEventLoop` watches and arms a one-shot timer only when `timeout_ms != UINT32_MAX`. `OnUnregisterPollSocket` removes the `libuv` watch synchronously before `libslirp` closes the fd.
   - **Non-blocking TX & safe detach:** `SendFrame()` queues under `tx_mu_` (cap `256` frames) and posts a token-guarded drain task (`VirtioMmioDevice::mu_ → tx_mu_ → IoEventLoop::task_mu_`). `DetachFromEventLoop()` invalidates the token and runs a synchronous `RunOnLoopSync` barrier before `slirp_cleanup()`.
   - **`--hostfwd` & warm reboot:** Supports repeatable `--hostfwd tcp:[bind_addr]:<host_port>-[guest_ip]:<guest_port>` (including ephemeral `host_port = 0`, queried via `BoundHostFwdPorts()`). `UserNetBackend::Reset()` (called during warm reboot while `IoEventLoop` is stopped) recreates `Slirp*` and re-binds every rule on its exact pinned host port.
+
+### `VirtioGpuBackend`, `VirtioInputBackend`, & Zero-Dependency `VncServer` (`src/devices/virtio_{gpu,input}.{hpp,cpp}`, `src/display/`)
+
+- **`DisplaySink` contract (`src/devices/display_backend.hpp`):** Decouples Layer 2 VirtIO GPU/Input devices from Layer 3 host display servers via a canonical 32-bpp little-endian `B8G8R8X8` framebuffer interface (`PresentFrame`, `BlankDisplay`, `SetKeyboardCallback`, `SetPointerCallback`, `Reset`).
+- **`VirtioGpuBackend` (VirtIO 1.2 §5.7 2D, DeviceID `16`, PCI `0x1AF4:0x1050`):**
+  - Implements `controlq` (queue `0`, `max_size = 64`) and `cursorq` (queue `1`, `max_size = 16`), advertising 1 scanout (`num_scanouts = 1`) seeded from `DisplaySink::PreferredWidth()/PreferredHeight()`.
+  - Handles the full 2D command lifecycle (`GET_DISPLAY_INFO`, `RESOURCE_CREATE_2D`, `RESOURCE_UNREF`, `SET_SCANOUT`, `RESOURCE_FLUSH`, `TRANSFER_TO_HOST_2D`, `RESOURCE_ATTACH_BACKING`, `RESOURCE_DETACH_BACKING`, plus `UPDATE_CURSOR`/`MOVE_CURSOR` acknowledgements), echoing `VIRTIO_GPU_FLAG_FENCE` + `fence_id` on every response.
+  - Supports all 8 VirtIO-GPU 32-bpp pixel formats with a zero-conversion fast path for `B8G8R8X8_UNORM` / `B8G8R8A8_UNORM`, scatter-gather guest backing DMA, and host OOM guards (`256` resources, `4096×4096` max surface, `128 MiB` total VRAM, `16,384` backing entries).
+- **`VirtioInputBackend` (VirtIO 1.2 §5.8, DeviceID `18`, PCI `0x1AF4:0x1052`):**
+  - Instantiated twice when `--vnc` is active: `VirtioInputKind::KEYBOARD` (`"prism-rv VirtIO Keyboard"`, `EV_KEY` keys `1..127`) and `VirtioInputKind::TABLET` (`"prism-rv VirtIO Tablet"`, `EV_ABS` `ABS_X`/`ABS_Y` in `0..32767`, `BTN_LEFT`/`MIDDLE`/`RIGHT`, `EV_REL` `REL_WHEEL`).
+  - Serves the 136-byte `select`/`subsel` config space (`ID_NAME`, `ID_SERIAL`, `ID_DEVIDS`, `PROP_BITS`, `EV_BITS`, `ABS_INFO`) and delivers 8-byte `virtio_input_event` structs over `eventq` (bounded 512-event FIFO, plus `statusq` LED acks).
+- **`VncServer` (`src/display/vnc_{config,keymap,server}.{hpp,cpp}`):**
+  - Pure C++20 RFC 6143 (RFB 3.3 / 3.7 / 3.8) server with **zero new external dependencies**, driven strictly by `IoEventLoop` non-blocking POSIX TCP watches (`--vnc <port|host:port>`, `--display <WxH>` default `1024x768`, even dimensions `320x200..3840x2160`).
+  - Supports native 32-bpp little-endian BGRX zero-conversion updates, generic `SetPixelFormat` translation (8/16/32-bpp LE/BE), `DesktopSize (-223)` dynamic resize, dirty-rectangle coalescing under `fb_mu_`, bounded 32 MiB TX queue, X11 keysym → Linux `KEY_*` translation, absolute tablet coordinate scaling + wheel events, and warm-reboot `Reset()` preserving the bound listening socket.
+  - **Lock ordering:** `VirtioTransport::mu_ → VncServer::fb_mu_ → IoEventLoop::task_mu_`; input callbacks copy under leaf lock `cb_mu_` and execute strictly on the `IoEventLoop` thread outside `fb_mu_`/`cb_mu_`, while a dedicated loop-thread `loop_on_thread_` pointer keeps `RemoveFd` / `::close` strictly race-free across `DetachFromEventLoop()`.
