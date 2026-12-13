@@ -2830,8 +2830,9 @@ TEST(VirtioAsyncDispatcherTest, CapacityWatcherRedrainAndStaleResetGenDrop) {
   // Minimal 2-queue test backend composing `VirtioAsyncDispatcher` as its last member.
   class DispatcherTestBackend final : public VirtioDeviceBackend {
    public:
-    using PrepareHook = std::function<VirtioAsyncDispatcher::PreparedWork(
-        uint32_t, const VirtqChain&, VirtioTransportAccess&, uint64_t)>;
+    using PrepareHook = std::function<VirtioAsyncDispatcher::PrepareResult(
+        uint32_t, const VirtqChain&, VirtioTransportAccess&, uint64_t,
+        std::function<void(prism::AsyncTask)>)>;
 
     explicit DispatcherTestBackend(PrepareHook prepare_hook)
         : prepare_hook_(std::move(prepare_hook)) {}
@@ -2872,8 +2873,10 @@ TEST(VirtioAsyncDispatcherTest, CapacityWatcherRedrainAndStaleResetGenDrop) {
     void DrainQueue(uint32_t queue_idx, VirtioTransportAccess& transport) {
       dispatcher_.DrainQueue(
           queue_idx, transport,
-          [this, queue_idx](const VirtqChain& chain, VirtioTransportAccess& access, uint64_t gen) {
-            return prepare_hook_(queue_idx, chain, access, gen);
+          [this, queue_idx](const VirtqChain& chain, VirtioTransportAccess& access, uint64_t gen,
+                            auto&& submit) {
+            return prepare_hook_(queue_idx, chain, access, gen,
+                                 [&](prism::AsyncTask task) { submit(std::move(task)); });
           });
     }
 
@@ -2897,20 +2900,20 @@ TEST(VirtioAsyncDispatcherTest, CapacityWatcherRedrainAndStaleResetGenDrop) {
     DispatcherTestBackend* backend = nullptr;
     auto backend_ptr = std::make_unique<DispatcherTestBackend>(
         [&](uint32_t queue_idx, const VirtqChain& chain, VirtioTransportAccess& /*access*/,
-            uint64_t gen) -> VirtioAsyncDispatcher::PreparedWork {
+            uint64_t gen,
+            std::function<void(prism::AsyncTask)> submit) -> VirtioAsyncDispatcher::PrepareResult {
           const uint64_t dst_addr = chain.descs[0].addr;
           const uint16_t head_idx = chain.head_idx;
           const uint8_t marker = static_cast<uint8_t>(0x40U + queue_idx * 0x10U + head_idx);
-          return VirtioAsyncDispatcher::PreparedWork{
+          submit(prism::AsyncTask([backend, gen, queue_idx, head_idx, dst_addr, marker]() {
+            backend->Dispatcher().CompleteOnTransport(
+                gen, queue_idx, head_idx, [&](VirtioTransportAccess& access) -> uint32_t {
+                  return access.DmaWrite(dst_addr, &marker, 1U) ? 1U : 0U;
+                });
+          }));
+          return VirtioAsyncDispatcher::PrepareResult{
               .outcome = VirtioAsyncDispatcher::PrepareOutcome::SUBMIT,
               .inline_bytes_written = 0U,
-              .worker_task =
-                  [backend, gen, queue_idx, head_idx, dst_addr, marker]() {
-                    backend->Dispatcher().CompleteOnTransport(
-                        gen, queue_idx, head_idx, [&](VirtioTransportAccess& access) -> uint32_t {
-                          return access.DmaWrite(dst_addr, &marker, 1U) ? 1U : 0U;
-                        });
-                  },
           };
         });
     backend = backend_ptr.get();
@@ -2994,28 +2997,28 @@ TEST(VirtioAsyncDispatcherTest, CapacityWatcherRedrainAndStaleResetGenDrop) {
     DispatcherTestBackend* backend = nullptr;
     auto backend_ptr = std::make_unique<DispatcherTestBackend>(
         [&](uint32_t queue_idx, const VirtqChain& chain, VirtioTransportAccess& /*access*/,
-            uint64_t gen) -> VirtioAsyncDispatcher::PreparedWork {
+            uint64_t gen,
+            std::function<void(prism::AsyncTask)> submit) -> VirtioAsyncDispatcher::PrepareResult {
           const uint64_t dst_addr = chain.descs[0].addr;
           const uint16_t head_idx = chain.head_idx;
-          return VirtioAsyncDispatcher::PreparedWork{
+          submit(prism::AsyncTask([&, backend, gen, queue_idx, head_idx, dst_addr]() {
+            if (head_idx == 0U) {
+              chain0_started.set_value();
+              allow_chain0_finish.get_future().wait();
+            } else {
+              chain1_task_calls.fetch_add(1U, std::memory_order_acq_rel);
+            }
+
+            backend->Dispatcher().CompleteOnTransport(
+                gen, queue_idx, head_idx, [&](VirtioTransportAccess& access) -> uint32_t {
+                  writeback_calls.fetch_add(1U, std::memory_order_acq_rel);
+                  const uint8_t bad_byte = 0xEEU;
+                  return access.DmaWrite(dst_addr, &bad_byte, 1U) ? 1U : 0U;
+                });
+          }));
+          return VirtioAsyncDispatcher::PrepareResult{
               .outcome = VirtioAsyncDispatcher::PrepareOutcome::SUBMIT,
               .inline_bytes_written = 0U,
-              .worker_task =
-                  [&, backend, gen, queue_idx, head_idx, dst_addr]() {
-                    if (head_idx == 0U) {
-                      chain0_started.set_value();
-                      allow_chain0_finish.get_future().wait();
-                    } else {
-                      chain1_task_calls.fetch_add(1U, std::memory_order_acq_rel);
-                    }
-
-                    backend->Dispatcher().CompleteOnTransport(
-                        gen, queue_idx, head_idx, [&](VirtioTransportAccess& access) -> uint32_t {
-                          writeback_calls.fetch_add(1U, std::memory_order_acq_rel);
-                          const uint8_t bad_byte = 0xEEU;
-                          return access.DmaWrite(dst_addr, &bad_byte, 1U) ? 1U : 0U;
-                        });
-                  },
           };
         });
     backend = backend_ptr.get();
@@ -3184,6 +3187,51 @@ TEST(VirtioBlkAsyncTest, FlushBarrierResetWithQueuedWritesWakesWithoutDeadlock) 
 
   backend->AttachAsyncIo(nullptr, nullptr);
   pool.Shutdown();
+}
+
+TEST(AsyncIoPoolTest, AsyncTaskInlineSboAndHeapOverflowMoveLifecycle) {
+  int live_inline = 0;
+  int live_heap = 0;
+
+  struct Tracked {
+    int* counter = nullptr;
+    Tracked(int* c) noexcept : counter(c) { ++(*counter); }
+    Tracked(Tracked&& other) noexcept : counter(other.counter) { other.counter = nullptr; }
+    Tracked& operator=(Tracked&&) = delete;
+    ~Tracked() {
+      if (counter != nullptr) {
+        --(*counter);
+      }
+    }
+  };
+
+  int sum = 0;
+  {
+    auto small_fn = [&sum, t = Tracked(&live_inline), v = 42]() mutable { sum += v; };
+    static_assert(prism::AsyncTask::FitsInline<decltype(small_fn)>());
+    prism::AsyncTask t1(std::move(small_fn));
+    prism::AsyncTask t2(std::move(t1));
+    EXPECT_FALSE(static_cast<bool>(t1));
+    EXPECT_TRUE(static_cast<bool>(t2));
+    t2();
+
+    std::array<uint64_t, 48> big_payload{};
+    big_payload[47] = 100ULL;
+    auto big_fn = [&sum, t = Tracked(&live_heap), big_payload]() mutable {
+      sum += static_cast<int>(big_payload[47]);
+    };
+    static_assert(!prism::AsyncTask::FitsInline<decltype(big_fn)>());
+    prism::AsyncTask h1(std::move(big_fn));
+    prism::AsyncTask h2;
+    h2 = std::move(h1);
+    EXPECT_FALSE(static_cast<bool>(h1));
+    EXPECT_TRUE(static_cast<bool>(h2));
+    h2();
+  }
+
+  EXPECT_EQ(sum, 142);
+  EXPECT_EQ(live_inline, 0);
+  EXPECT_EQ(live_heap, 0);
 }
 
 }  // namespace

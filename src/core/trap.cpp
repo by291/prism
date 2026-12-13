@@ -176,10 +176,13 @@ bool ExecSret(CpuState& cpu, CsrBank& csrs) {
 std::optional<TrapCause> CheckPendingInterrupt(const CpuState& cpu, const CsrBank& csrs) {
   const uint64_t mstatus = csrs.Mstatus();
   const uint64_t mideleg = csrs.Mideleg();
+  // Sample `EffectiveMip()` once so `Sstc` timer reads (`ReadMtime()`) do not
+  // run twice back-to-back across M-mode and S-mode interrupt checks.
+  const uint64_t effective_mip = csrs.EffectiveMip();
 
   // M-mode (non-delegated) interrupts are globally enabled in U/S-mode, and in
   // M-mode when `mstatus.MIE == 1`. They strictly outrank S-mode IRQs.
-  const uint64_t m_pending = csrs.EffectiveMip() & csrs.Mie() & ~mideleg;
+  const uint64_t m_pending = effective_mip & csrs.Mie() & ~mideleg;
   const bool m_enabled = (cpu.priv != PrivMode::MACHINE) || ((mstatus & csr::kMstatusMie) != 0);
   if (m_enabled && m_pending != 0ULL) {
     if (const auto m_irq = PickHighestPriorityIrq(m_pending)) {
@@ -191,7 +194,7 @@ std::optional<TrapCause> CheckPendingInterrupt(const CpuState& cpu, const CsrBan
   // are globally enabled in U-mode, enabled in S-mode when `sstatus.SIE == 1`,
   // and never taken while executing in M-mode.
   if (csrs.Isa().HasSupervisor() && cpu.priv != PrivMode::MACHINE) {
-    const uint64_t s_pending = csrs.EffectiveSip() & csrs.EffectiveSie();
+    const uint64_t s_pending = csrs.EffectiveSipFromMip(effective_mip) & csrs.EffectiveSie();
     const bool s_enabled = (cpu.priv == PrivMode::USER) || ((mstatus & csr::kMstatusSie) != 0);
     if (s_enabled && s_pending != 0ULL) {
       if (const auto s_irq = PickHighestPriorityIrq(s_pending)) {

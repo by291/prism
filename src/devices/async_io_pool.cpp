@@ -77,7 +77,7 @@ void AsyncIoPool::CancelReservation() noexcept {
   ReleaseActiveTask();
 }
 
-void AsyncIoPool::SubmitReserved(std::function<void()> task) {
+void AsyncIoPool::SubmitReserved(AsyncTask task) {
   bool wake_all = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -96,7 +96,7 @@ void AsyncIoPool::SubmitReserved(std::function<void()> task) {
   }
 }
 
-bool AsyncIoPool::TrySubmit(std::function<void()> task) {
+bool AsyncIoPool::TrySubmit(AsyncTask task) {
   if (!TryReserve()) {
     return false;
   }
@@ -190,7 +190,7 @@ void AsyncIoPool::NotifyCapacityWatchers() {
 
 void AsyncIoPool::WorkerLoop() {
   while (true) {
-    std::function<void()> task;
+    AsyncTask task;
     bool run_watchers = false;
 
     {

@@ -85,7 +85,13 @@ class Clint final : public Device {
     return mtimecmp_[hart_id].load(std::memory_order_acquire);
   }
 
-  bool MtipPending(uint32_t hart_id = 0U) const noexcept { return Mtime() >= Mtimecmp(hart_id); }
+  bool MtipPending(uint32_t hart_id = 0U) const noexcept {
+    // Fast short-circuit when `mtimecmp` is disarmed (`UINT64_MAX`, e.g. under
+    // Linux `Sstc` where OpenSBI delegates timer interrupts via `stimecmp`),
+    // avoiding a host `steady_clock` syscall on every slice exit.
+    const uint64_t cmp = Mtimecmp(hart_id);
+    return (cmp != std::numeric_limits<uint64_t>::max()) && (Mtime() >= cmp);
+  }
 
   bool MsipPending(uint32_t hart_id = 0U) const noexcept {
     if (hart_id >= num_harts_) {

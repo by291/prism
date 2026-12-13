@@ -371,6 +371,9 @@ class CsrBank {
 
   // Returns the architectural `sip` / `sie` views (including `Smaia` virtual
   // S-mode interrupts controlled by `mvien`/`mvip` when `mideleg[i] == 0`).
+  // Computes live S-mode interrupt pending (`sip`) from a precomputed
+  // `EffectiveMip()` value, avoiding a redundant `ReadMtime()` clock read.
+  uint64_t EffectiveSipFromMip(uint64_t effective_mip) const noexcept;
   uint64_t EffectiveSip() const;
   uint64_t EffectiveSie() const noexcept;
 

@@ -107,15 +107,14 @@ void VirtioFsBackend::OnQueueNotifySync(uint32_t queue_idx, VirtioTransportAcces
 void VirtioFsBackend::OnQueueNotifyAsync(uint32_t queue_idx, VirtioTransportAccess& transport) {
   dispatcher_.DrainQueue(
       queue_idx, transport,
-      [this, queue_idx](const VirtqChain& chain, VirtioTransportAccess& access,
-                        uint64_t gen) -> VirtioAsyncDispatcher::PreparedWork {
+      [this, queue_idx](const VirtqChain& chain, VirtioTransportAccess& access, uint64_t gen,
+                        auto&& submit) -> VirtioAsyncDispatcher::PrepareResult {
         VirtqDescriptorPartition part{};
         if (!chain.Partition(kMaxRequestBytes, kMaxResponseBytes, part) ||
             part.total_readable < sizeof(fuse::FuseInHeader)) {
-          return VirtioAsyncDispatcher::PreparedWork{
+          return VirtioAsyncDispatcher::PrepareResult{
               .outcome = VirtioAsyncDispatcher::PrepareOutcome::COMPLETED_INLINE,
               .inline_bytes_written = 0U,
-              .worker_task = {},
           };
         }
 
@@ -126,10 +125,9 @@ void VirtioFsBackend::OnQueueNotifyAsync(uint32_t queue_idx, VirtioTransportAcce
         job.total_out = part.total_writable;
 
         if (!chain.GatherReadable(access, job.in_buf, kMaxRequestBytes, 0U, part.write_start)) {
-          return VirtioAsyncDispatcher::PreparedWork{
+          return VirtioAsyncDispatcher::PrepareResult{
               .outcome = VirtioAsyncDispatcher::PrepareOutcome::COMPLETED_INLINE,
               .inline_bytes_written = 0U,
-              .worker_task = {},
           };
         }
 
@@ -141,11 +139,10 @@ void VirtioFsBackend::OnQueueNotifyAsync(uint32_t queue_idx, VirtioTransportAcce
           }
         }
 
-        return VirtioAsyncDispatcher::PreparedWork{
+        submit([this, job = std::move(job)]() mutable { ExecuteAsyncJob(std::move(job)); });
+        return VirtioAsyncDispatcher::PrepareResult{
             .outcome = VirtioAsyncDispatcher::PrepareOutcome::SUBMIT,
             .inline_bytes_written = 0U,
-            .worker_task = [this,
-                            job = std::move(job)]() mutable { ExecuteAsyncJob(std::move(job)); },
         };
       });
 }

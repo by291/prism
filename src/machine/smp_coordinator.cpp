@@ -379,8 +379,9 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(HartContext& hart,
   // Per RISC-V Privileged Spec §3.3.3 and AIA (`mvien`/`mvip`), any
   // locally-enabled M-mode or S-mode interrupt wakes WFI even when global
   // `mstatus.MIE` / `sstatus.SIE` is cleared.
-  if ((hart.csrs.EffectiveMip() & hart.csrs.Mie()) != 0ULL ||
-      (hart.csrs.EffectiveSip() & hart.csrs.EffectiveSie()) != 0ULL) {
+  const uint64_t mip = hart.csrs.EffectiveMip();
+  if ((mip & hart.csrs.Mie()) != 0ULL ||
+      (hart.csrs.EffectiveSipFromMip(mip) & hart.csrs.EffectiveSie()) != 0ULL) {
     hart.env.wfi_requested = false;
     return {.keep_running = true, .external_wake = false};
   }
@@ -514,8 +515,9 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(HartContext& hart,
 
   const bool ext_woke = extra_wake_ready && extra_wake_ready();
   board_.SyncHartIrqLines(hart.hart_id, hart.csrs);
-  if (ext_woke || (hart.csrs.EffectiveMip() & hart.csrs.Mie()) != 0ULL ||
-      (hart.csrs.EffectiveSip() & hart.csrs.EffectiveSie()) != 0ULL) {
+  const uint64_t post_mip = hart.csrs.EffectiveMip();
+  if (ext_woke || (post_mip & hart.csrs.Mie()) != 0ULL ||
+      (hart.csrs.EffectiveSipFromMip(post_mip) & hart.csrs.EffectiveSie()) != 0ULL) {
     hart.env.wfi_requested = false;
   }
 

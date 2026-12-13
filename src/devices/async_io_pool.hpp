@@ -33,12 +33,124 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace prism {
+
+// Move-only zero-overhead callable wrapper with 256-byte inline small-buffer
+// optimization (SBO). Avoids heap allocations for hot `VirtioBlkBackend` and
+// `VirtioFsBackend` async tasks while seamlessly falling back to heap storage
+// for oversized callables.
+class AsyncTask {
+ public:
+  static constexpr size_t kInlineSize = 256U;
+  static constexpr size_t kInlineAlign = alignof(std::max_align_t);
+
+  template <typename F>
+  static constexpr bool FitsInline() noexcept {
+    using Decay = std::decay_t<F>;
+    return sizeof(Decay) <= kInlineSize && alignof(Decay) <= kInlineAlign &&
+           std::is_nothrow_move_constructible_v<Decay>;
+  }
+
+  AsyncTask() noexcept = default;
+  AsyncTask(std::nullptr_t) noexcept {}
+
+  template <typename F, typename Decay = std::decay_t<F>,
+            std::enable_if_t<!std::is_same_v<Decay, AsyncTask>, int> = 0>
+  AsyncTask(F&& fn) {
+    if constexpr (FitsInline<Decay>()) {
+      ::new (&storage_) Decay(std::forward<F>(fn));
+      ops_ = &kInlineOps<Decay>;
+    } else {
+      auto* ptr = new Decay(std::forward<F>(fn));
+      ::new (&storage_) Decay*(ptr);
+      ops_ = &kHeapOps<Decay>;
+    }
+  }
+
+  AsyncTask(AsyncTask&& other) noexcept : ops_(other.ops_) {
+    if (ops_ != nullptr) {
+      ops_->move_construct(&storage_, &other.storage_);
+      other.ops_ = nullptr;
+    }
+  }
+
+  AsyncTask& operator=(AsyncTask&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      ops_ = other.ops_;
+      if (ops_ != nullptr) {
+        ops_->move_construct(&storage_, &other.storage_);
+        other.ops_ = nullptr;
+      }
+    }
+    return *this;
+  }
+
+  AsyncTask(const AsyncTask&) = delete;
+  AsyncTask& operator=(const AsyncTask&) = delete;
+
+  ~AsyncTask() { Reset(); }
+
+  explicit operator bool() const noexcept { return ops_ != nullptr; }
+
+  void operator()() {
+    if (ops_ != nullptr) {
+      ops_->invoke(&storage_);
+    }
+  }
+
+  void Reset() noexcept {
+    if (ops_ != nullptr) {
+      ops_->destroy(&storage_);
+      ops_ = nullptr;
+    }
+  }
+
+ private:
+  struct Ops {
+    void (*invoke)(void*);
+    void (*move_construct)(void* dst, void* src) noexcept;
+    void (*destroy)(void*) noexcept;
+  };
+
+  template <typename Decay>
+  static constexpr Ops kInlineOps = {
+      [](void* s) { (*std::launder(reinterpret_cast<Decay*>(s)))(); },
+      [](void* dst, void* src) noexcept {
+        Decay* src_obj = std::launder(reinterpret_cast<Decay*>(src));
+        ::new (dst) Decay(std::move(*src_obj));
+        src_obj->~Decay();
+      },
+      [](void* s) noexcept { std::launder(reinterpret_cast<Decay*>(s))->~Decay(); },
+  };
+
+  template <typename Decay>
+  static constexpr Ops kHeapOps = {
+      [](void* s) { (**std::launder(reinterpret_cast<Decay**>(s)))(); },
+      [](void* dst, void* src) noexcept {
+        Decay** src_ptr = std::launder(reinterpret_cast<Decay**>(src));
+        ::new (dst) Decay*(*src_ptr);
+        *src_ptr = nullptr;
+      },
+      [](void* s) noexcept {
+        Decay** ptr = std::launder(reinterpret_cast<Decay**>(s));
+        delete *ptr;
+        *ptr = nullptr;
+      },
+  };
+
+  alignas(kInlineAlign) std::byte storage_[kInlineSize];
+  const Ops* ops_ = nullptr;
+};
 
 // Shared bounded FIFO worker thread pool for host-side asynchronous VirtIO I/O.
 class AsyncIoPool {
@@ -70,10 +182,10 @@ class AsyncIoPool {
 
   // Enqueues `task` into a slot previously acquired via `TryReserve()`. Never
   // blocks and cannot fail. Workers execute queued tasks in strict FIFO pop order.
-  void SubmitReserved(std::function<void()> task);
+  void SubmitReserved(AsyncTask task);
 
   // Convenience wrapper (`TryReserve` + `SubmitReserved`) for standalone callers.
-  bool TrySubmit(std::function<void()> task);
+  bool TrySubmit(AsyncTask task);
 
   // Registers a callback invoked from worker threads whenever queue capacity
   // frees up after a `TryReserve()` backpressure event. Returns a non-zero ID.
@@ -107,7 +219,7 @@ class AsyncIoPool {
   std::condition_variable cv_;
   std::condition_variable watcher_cv_;
 
-  std::deque<std::function<void()>> queue_;
+  std::deque<AsyncTask> queue_;
   size_t reserved_ = 0U;
   bool had_backpressure_ = false;
   bool capacity_notify_pending_ = false;

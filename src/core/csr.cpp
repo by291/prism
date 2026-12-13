@@ -1540,17 +1540,22 @@ uint64_t CsrBank::EffectiveMip() const {
   }
 
   uint64_t mip = sw_mip | hw;
-  if (sstc_active && ReadMtime() >= stimecmp_) {
+  if (sstc_active && stimecmp_ != std::numeric_limits<uint64_t>::max() &&
+      ReadMtime() >= stimecmp_) {
     mip |= csr::kIrqStip;
   }
 
   return mip;
 }
 
-uint64_t CsrBank::EffectiveSip() const {
-  const uint64_t deleg_bits = EffectiveMip() & mideleg_ & kSupervisorIrqMask;
+uint64_t CsrBank::EffectiveSipFromMip(uint64_t effective_mip) const noexcept {
+  const uint64_t deleg_bits = effective_mip & mideleg_ & kSupervisorIrqMask;
   const uint64_t virt_bits = mvip_ & (~mideleg_) & mvien_ & kMvienWritableMask;
   return deleg_bits | virt_bits;
+}
+
+uint64_t CsrBank::EffectiveSip() const {
+  return EffectiveSipFromMip(EffectiveMip());
 }
 
 uint64_t CsrBank::EffectiveSie() const noexcept {
