@@ -1,6 +1,6 @@
 # `prism-rv`
 
-`prism-rv` is a C++20 full-system RISC-V 64-bit (RV64) JIT emulator supporting multiple hardware boards (`--machine virt` and `--machine sifive_u`) on macOS ARM64, Linux ARM64, and Linux `x86_64`. It boots upstream OpenSBI + a unified Debian 6.12 LTS multi-board kernel (BusyBox / persistent Alpine ext4 rootfs) and MIT `xv6-riscv` across homogeneous or heterogeneous SMP harts, with an interactive TTY console, rootless user-mode networking, sandboxed VirtIO-fs host directory sharing, and a multi-hart GDB remote stub.
+`prism-rv` is a C++20 full-system RISC-V 64-bit (RV64) JIT emulator supporting multiple hardware boards (`--machine virt` and `--machine sifive_u`) on macOS ARM64, Linux ARM64, and Linux `x86_64`. It boots upstream OpenSBI + a unified Debian Trixie 6.12 LTS multi-board kernel (BusyBox initramfs or zero-systemd persistent Debian Trixie ext4 rootfs/desktop) and MIT `xv6-riscv` across homogeneous or heterogeneous SMP harts, with an interactive TTY console, rootless user-mode networking, sandboxed VirtIO-fs host directory sharing, and a multi-hart GDB remote stub.
 
 ## Supported Architecture & Platform
 
@@ -78,11 +78,11 @@ find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 c
 ./scripts/linux.py run --smp 2 --aia aplic-imsic
 # Inspect MSI-X & APLIC-MSI interrupts inside Linux: cat /proc/interrupts
 
-# Optional: build and boot a persistent CLI Alpine ext4 rootfs
+# Optional: build and boot a persistent zero-systemd Debian Trixie CLI ext4 rootfs (with native apt/dpkg)
 ./scripts/linux.py fetch --rootfs
 ./scripts/linux.py run --rootfs --smp 3
 
-# Optional: build and boot a standalone graphical Alpine X11/JWM desktop rootfs over VNC (enables --audio auto)
+# Optional: build and boot a standalone graphical Debian Trixie X11/JWM desktop rootfs over VNC (enables --audio auto)
 ./scripts/linux.py fetch --desktop
 ./scripts/linux.py run --desktop --vnc 5900,password=prism --display 1024x768
 # Connect on macOS Screen Sharing: open vnc://:prism@127.0.0.1:5900
@@ -116,7 +116,7 @@ Detailed architectural and subsystem design references live under `docs/`:
 | [docs/jit-compiler.md](docs/jit-compiler.md) | `ir_ops.def` flat SSA IR, 4-pass optimizer & verifier, shared folding / linear-scan `RegAlloc` / trampoline ABI, native ARM64 & SysV `x86_64` lowering, W^X `CodeCache` |
 | [docs/smp-and-concurrency.md](docs/smp-and-concurrency.md) | Unified `TbKey` & `JitExecutionEngine<StorePolicy>`, `SharedTbStore`, wait-free Dekker SMC shootdown, `SmpCoordinator` safepoint barrier, unified WFI scheduling, and global lock-ordering table |
 | [docs/devices-and-networking.md](docs/devices-and-networking.md) | QEMU `virt` memory/IRQ map, platform MMIO peripherals, `VirtioMmioDevice` v2 & `VirtqChain`, `AsyncIoPool` & `VirtioAsyncDispatcher`, `VirtioBlk`/`Rng`/`Console`, and rootless `libslirp` networking |
-| [docs/virtio-fs.md](docs/virtio-fs.md) | Embedded sandboxed FUSE v7.31 server (`FuseCodec`, O(1) `SandboxInodeTable`, lock-split `FuseHandleTable`), `dir_fd` + `O_NOFOLLOW` confinement, lock-free `OPENDIR`, ABI translation, and persistent Alpine rootfs |
+| [docs/virtio-fs.md](docs/virtio-fs.md) | Embedded sandboxed FUSE v7.31 server (`FuseCodec`, O(1) `SandboxInodeTable`, lock-split `FuseHandleTable`), `dir_fd` + `O_NOFOLLOW` confinement, lock-free `OPENDIR`, ABI translation, and persistent Debian Trixie rootfs |
 | [docs/debugging.md](docs/debugging.md) | Multi-hart all-stop GDB RSP stub, static-CSR-driven Target XML, breakpoints, pre-access hardware watchpoints (`Z2`–`Z4`) & `lr`/`sc` preservation, `Sdtrig` priority, and Capstone disassembly |
 | [docs/roadmap.md](docs/roadmap.md) | Completed engineering milestones & verification history |
 | [docs/qemu-gaps.md](docs/qemu-gaps.md) | Living benchmark & feature gap tracker vs. `qemu-system-riscv64` |

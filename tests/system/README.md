@@ -1,6 +1,6 @@
 # `prism-rv` System Tests & QEMU Benchmarks
 
-Automated Python `pytest` suites verifying `prism-rv` end-to-end against official `riscv-tests` (in both `--exec=jit` and `--exec=ir-interp` modes), upstream MIT `xv6-riscv` (1-hart and 3-hart SMP), upstream OpenSBI + Linux 6.12 LTS (ext4, RTC, RNG, interactive TTY/resize, warm reboot, VirtIO-net DHCP/`hostfwd`, VirtIO-fs, and persistent Alpine ext4 `switch_root`), multi-hart `riscv64-elf-gdb` remote debugging + watchpoints, and side-by-side performance benchmarking against `qemu-system-riscv64`.
+Automated Python `pytest` suites verifying `prism-rv` end-to-end against official `riscv-tests` (in both `--exec=jit` and `--exec=ir-interp` modes), upstream MIT `xv6-riscv` (1-hart and 3-hart SMP), upstream OpenSBI + unified Debian Trixie Linux 6.12 LTS (ext4, RTC, RNG, interactive TTY/resize, warm reboot, VirtIO-net DHCP/`hostfwd`, VirtIO-fs, persistent ext4 `switch_root`, VirtIO-GPU/VNC, VirtIO-snd/ALSA, RISC-V AIA/MSI-X, and heterogeneous `sifive_u`), multi-hart `riscv64-elf-gdb` remote debugging + watchpoints, and side-by-side performance benchmarking against `qemu-system-riscv64`.
 
 ## 1. Build `prism-rv` and Python Virtual Environment Setup
 
@@ -56,8 +56,9 @@ make -C /tmp/prism-rv-workloads/xv6-riscv -j"$(sysctl -n hw.ncpu)" TOOLPREFIX=ri
 ### Upstream OpenSBI + Linux 6.12 LTS
 
 ```bash
-./scripts/linux.py fetch           # Downloads Image, initramfs.cpio.gz, disk.ext4 into tmp/linux/
-./scripts/linux.py fetch --rootfs  # Optional: builds persistent Alpine ext4 rootfs.ext4
+./scripts/linux.py fetch           # Downloads Debian 6.12 Image, initramfs.cpio.gz, disk.ext4 into tmp/linux/
+./scripts/linux.py fetch --rootfs  # Optional: builds persistent zero-systemd Debian Trixie rootfs.ext4
+./scripts/linux.py fetch --desktop # Optional: builds standalone Debian Trixie X11/JWM desktop.ext4
 ```
 
 ## 3. Running the Suites
