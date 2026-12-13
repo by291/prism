@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -83,6 +84,14 @@ VirtioPciDevice::VirtioPciDevice(AddressSpace& bus, std::unique_ptr<VirtioDevice
 
   (void)RegisterBar(kBarIndex, kBarSize, /*is_64bit=*/true, /*prefetchable=*/false);
   (void)RegisterBar(kMsixBarIndex, kMsixBarSize, /*is_64bit=*/true, /*prefetchable=*/false);
+
+  if (const auto shm = transport_.SharedMemoryRegion();
+      shm.has_value() && shm->size >= PciDevice::kMinBarSize && std::has_single_bit(shm->size)) {
+    if (RegisterBar(kShmBarIndex, shm->size, /*is_64bit=*/true, /*prefetchable=*/true)) {
+      shm_region_ = *shm;
+    }
+  }
+
   RegisterVirtioCapabilities();
 
   const uint16_t msix_vectors = static_cast<uint16_t>(
@@ -155,6 +164,21 @@ void VirtioPciDevice::RegisterVirtioCapabilities() {
 
   add_std_cap(kCapTypeIsrCfg, kIsrCfgOffset, kRegionLength);
   add_std_cap(kCapTypeDeviceCfg, kDeviceCfgOffset, kRegionLength);
+
+  // VirtIO 1.2 §4.1.4.7 `struct virtio_pci_cap64` (24 B total = 2 B header +
+  // 22 B body) advertising an optional shared memory window in BAR4.
+  if (shm_region_.has_value()) {
+    std::array<uint8_t, 22> body{};
+    body[0] = 24U;  // `cap_len`
+    body[1] = kCapTypeSharedMemoryCfg;
+    body[2] = kShmBarIndex;
+    body[3] = shm_region_->id;
+    WriteLe32(body.data() + 6U, 0U);   // `offset_lo`
+    WriteLe32(body.data() + 10U, static_cast<uint32_t>(shm_region_->size & 0xFFFF'FFFFULL));
+    WriteLe32(body.data() + 14U, 0U);  // `offset_hi`
+    WriteLe32(body.data() + 18U, static_cast<uint32_t>(shm_region_->size >> 32U));
+    (void)AddCapability(kPciCapIdVendor, body);
+  }
 }
 
 void VirtioPciDevice::OnReset() {
@@ -323,6 +347,14 @@ uint64_t VirtioPciDevice::BarRead(uint8_t bar_idx, uint64_t offset, uint8_t size
     return 0ULL;
   }
 
+  if (bar_idx == kShmBarIndex) {
+    if (!shm_region_.has_value() || offset >= shm_region_->size ||
+        static_cast<uint64_t>(size) > shm_region_->size - offset) {
+      return 0ULL;
+    }
+    return transport_.ReadShm(offset, size);
+  }
+
   if (bar_idx == kMsixBarIndex) {
     if (offset >= kMsixBarSize) {
       return 0ULL;
@@ -363,6 +395,14 @@ uint64_t VirtioPciDevice::BarPeek(uint8_t bar_idx, uint64_t offset, uint8_t size
     return 0ULL;
   }
 
+  if (bar_idx == kShmBarIndex) {
+    if (!shm_region_.has_value() || offset >= shm_region_->size ||
+        static_cast<uint64_t>(size) > shm_region_->size - offset) {
+      return 0ULL;
+    }
+    return transport_.PeekShm(offset, size);
+  }
+
   if (bar_idx == kMsixBarIndex) {
     if (offset >= kMsixBarSize) {
       return 0ULL;
@@ -401,6 +441,14 @@ void VirtioPciDevice::BarWrite(uint8_t bar_idx, uint64_t offset, uint8_t size, u
     return;
   }
 
+  if (bar_idx == kShmBarIndex) {
+    if (shm_region_.has_value() && offset < shm_region_->size &&
+        static_cast<uint64_t>(size) <= shm_region_->size - offset) {
+      transport_.WriteShm(offset, size, value);
+    }
+    return;
+  }
+
   if (bar_idx == kMsixBarIndex) {
     if (offset < kMsixPbaOffset) {
       WriteMsixTable(offset - kMsixTableOffset, size, value);
@@ -430,6 +478,15 @@ void VirtioPciDevice::BarWrite(uint8_t bar_idx, uint64_t offset, uint8_t size, u
   }
 
   transport_.WriteDeviceConfig(offset - kDeviceCfgOffset, size, value);
+}
+
+bool VirtioPciDevice::BarZeroBlock(uint8_t bar_idx, uint64_t offset, size_t len) {
+  if (bar_idx != kShmBarIndex || !shm_region_.has_value() || len == 0U ||
+      offset >= shm_region_->size || static_cast<uint64_t>(len) > shm_region_->size - offset) {
+    return false;
+  }
+
+  return transport_.ZeroShmBlock(offset, len);
 }
 
 }  // namespace prism

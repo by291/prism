@@ -4,11 +4,15 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <unistd.h>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -19,8 +23,11 @@
 #include "devices/imsic.hpp"
 #include "devices/plic.hpp"
 #include "devices/virtio_blk.hpp"
+#include "devices/virtio_fs.hpp"
 #include "devices/virtio_pci.hpp"
 #include "devices/virtio_rng.hpp"
+#include "fs/dax_window.hpp"
+#include "fs/fuse_server.hpp"
 #include "mmu/address_space.hpp"
 #include "pci/pci_device.hpp"
 #include "pci/pci_host.hpp"
@@ -790,6 +797,137 @@ TEST(PciMsixTest, CapabilityTablePbaMaskingAndVirtioPerQueueMsixIntoImsic) {
   ASSERT_TRUE(bus.WritePhys(kBar0 + VirtioPciDevice::kCommonDeviceStatus, 1U, 0U));
   ASSERT_TRUE(bus.ReadPhys(kBar0 + VirtioPciDevice::kCommonQueueMsixVector, 2U, val));
   EXPECT_EQ(val, VirtioPciDevice::kMsixNoVector);
+}
+
+TEST(PciTest, VirtioFsPciShmBar4CapabilityZeroBlockAndMultiQueueConfig) {
+  namespace vm = prism::virt_map;
+  using prism::DaxWindow;
+  using prism::FuseServer;
+  using prism::OwnedFd;
+  using prism::ShareConfig;
+  using prism::VirtioFsBackend;
+  using prism::VirtioPciDevice;
+
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() /
+      ("prism_pci_dax_test_" + std::to_string(static_cast<unsigned long long>(::getpid())));
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const std::filesystem::path data_file = dir / "blob.bin";
+  {
+    std::ofstream f(data_file, std::ios::binary);
+    std::string payload(128U, 'Z');
+    f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+  }
+
+  constexpr uint64_t kDaxSize = 4ULL * 1024ULL * 1024ULL;  // 4 MiB BAR4.
+  auto dax = std::make_shared<DaxWindow>(kDaxSize);
+  auto srv_res = FuseServer::Create(ShareConfig{dir.string(), "daxfs", false}, {}, dax);
+  ASSERT_TRUE(srv_res.IsOk()) << srv_res.GetStatus().Message();
+
+  AddressSpace bus(vm::kDramBase, 2U * 1024U * 1024U);
+  PciHostBridge pci(vm::kPcieMmio32Base, vm::kPcieMmio32Size, vm::kPcieMmio64DefaultBase,
+                    vm::kPcieMmio64Size, [](uint32_t, bool) {});
+  ASSERT_TRUE(bus.RegisterMmio(vm::kPcieEcamBase, vm::kPcieEcamSize, pci.EcamDevice()).IsOk());
+  ASSERT_TRUE(
+      bus.RegisterMmio(vm::kPcieMmio32Base, vm::kPcieMmio32Size, pci.Mmio32Device()).IsOk());
+  ASSERT_TRUE(
+      bus.RegisterMmio(vm::kPcieMmio64DefaultBase, vm::kPcieMmio64Size, pci.Mmio64Device()).IsOk());
+
+  // 4 request queues (+ 1 hiprio = 5 virtqueues total, 6 MSI-X vectors).
+  auto fs_backend = std::make_unique<VirtioFsBackend>(std::move(srv_res).Value(), 4U);
+  auto dev = std::make_unique<VirtioPciDevice>(bus, std::move(fs_backend));
+  auto slot_res = pci.AttachDevice(std::move(dev));
+  ASSERT_TRUE(slot_res.IsOk());
+  const uint8_t slot = slot_res.Value();
+
+  // Walk PCI capabilities to verify `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` (type 8, 24 B, BAR4, id 0).
+  uint64_t val = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgCapPtr), 1U, val));
+  uint16_t cap_off = static_cast<uint16_t>(val);
+  bool found_shm_cap = false;
+  uint16_t msix_vec_count = 0U;
+  while (cap_off != 0U) {
+    uint64_t cap_id = 0ULL;
+    uint64_t cap_next = 0ULL;
+    ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, cap_off), 1U, cap_id));
+    ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, cap_off + 1U), 1U, cap_next));
+    if (cap_id == VirtioPciDevice::kPciCapIdVendor) {
+      uint64_t cap_len = 0ULL;
+      uint64_t cfg_type = 0ULL;
+      ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, cap_off + 2U), 1U, cap_len));
+      ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, cap_off + 3U), 1U, cfg_type));
+      if (cfg_type == VirtioPciDevice::kCapTypeSharedMemoryCfg) {
+        found_shm_cap = true;
+        EXPECT_EQ(cap_len, 24U);
+        uint64_t bar = 0ULL;
+        uint64_t shm_id = 0ULL;
+        uint64_t len_lo = 0ULL;
+        uint64_t len_hi = 0ULL;
+        ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, cap_off + 4U), 1U, bar));
+        ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, cap_off + 5U), 1U, shm_id));
+        ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, cap_off + 12U), 4U, len_lo));
+        ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, cap_off + 20U), 4U, len_hi));
+        EXPECT_EQ(bar, VirtioPciDevice::kShmBarIndex);
+        EXPECT_EQ(shm_id, 0ULL);
+        EXPECT_EQ((len_hi << 32U) | len_lo, kDaxSize);
+      }
+    } else if (cap_id == PciDevice::kPciCapIdMsix) {
+      uint64_t ctrl = 0ULL;
+      ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, cap_off + 2U), 2U, ctrl));
+      msix_vec_count = static_cast<uint16_t>((ctrl & 0x7FFU) + 1U);
+    }
+    cap_off = static_cast<uint16_t>(cap_next);
+  }
+  EXPECT_TRUE(found_shm_cap);
+  EXPECT_EQ(msix_vec_count, 6U);  // 1 config + 5 virtqueues.
+
+  // Verify BAR4 sizing probe reports 64-bit prefetchable 4 MiB aperture.
+  const uint16_t bar4_reg = static_cast<uint16_t>(PciDevice::kCfgBar0 + 4U * 4U);
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, bar4_reg), 4U, 0xFFFF'FFFFULL));
+  ASSERT_TRUE(bus.ReadPhys(EcamAddr(0U, slot, 0U, bar4_reg), 4U, val));
+  EXPECT_EQ(val, (~(kDaxSize - 1ULL) & 0xFFFF'FFFFULL) | PciDevice::kBarFlag64Bit |
+                     PciDevice::kBarFlagPrefetchable);
+
+  // Program BAR0 (in MMIO32) and BAR4 (in MMIO64) and enable Memory Space.
+  constexpr uint64_t kBar0 = vm::kPcieMmio32Base + 0x10000ULL;
+  constexpr uint64_t kBar4 = vm::kPcieMmio64DefaultBase + 0x40'0000ULL;
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgBar0), 4U, kBar0));
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgBar0 + 4U), 4U, 0U));
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, bar4_reg), 4U, kBar4 & 0xFFFF'FFFFULL));
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, bar4_reg + 4U), 4U, kBar4 >> 32U));
+  ASSERT_TRUE(bus.WritePhys(EcamAddr(0U, slot, 0U, PciDevice::kCfgCommand), 2U,
+                            PciDevice::kCmdMemorySpace | PciDevice::kCmdBusMaster));
+
+  // Verify VirtIO-PCI `num_queues == 5` and `virtio_fs_config.num_request_queues == 4`.
+  ASSERT_TRUE(bus.ReadPhys(kBar0 + VirtioPciDevice::kCommonNumQueues, 2U, val));
+  EXPECT_EQ(val, 5ULL);
+  ASSERT_TRUE(bus.ReadPhys(kBar0 + VirtioPciDevice::kDeviceCfgOffset + 36ULL, 4U, val));
+  EXPECT_EQ(val, 4ULL);
+
+  // Map `blob.bin` into DAX slot 0 and exercise BAR4 Read/Peek/Write/ZeroBlock via `AddressSpace`.
+  const int raw_fd = ::open(data_file.c_str(), O_RDWR | O_CLOEXEC);
+  ASSERT_GE(raw_fd, 0);
+  ASSERT_EQ(dax->SetupMapping(2ULL, std::make_shared<OwnedFd>(raw_fd), 0ULL,
+                              2ULL * 1024ULL * 1024ULL, 0ULL, /*writable=*/true),
+            0);
+
+  ASSERT_TRUE(bus.ReadPhys(kBar4, 4U, val));
+  EXPECT_EQ(val, 0x5A5A5A5AULL);  // "ZZZZ"
+  ASSERT_TRUE(bus.WritePhys(kBar4, 4U, 0x34333231ULL));
+  ASSERT_TRUE(bus.PeekPhys(kBar4, 4U, val));
+  EXPECT_EQ(val, 0x34333231ULL);
+
+  // `ZeroMmioBlock` succeeds on BAR4 (DAX) and rejects BAR0 (register MMIO).
+  EXPECT_TRUE(bus.ZeroMmioBlock(kBar4, 64U));
+  ASSERT_TRUE(bus.ReadPhys(kBar4, 8U, val));
+  EXPECT_EQ(val, 0ULL);
+  ASSERT_TRUE(bus.ReadPhys(kBar4 + 64ULL, 4U, val));
+  EXPECT_EQ(val, 0x5A5A5A5AULL);
+  EXPECT_FALSE(bus.ZeroMmioBlock(kBar0, 64U));
+
+  dax->Reset();
+  std::filesystem::remove_all(dir);
 }
 
 }  // namespace

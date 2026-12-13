@@ -2329,4 +2329,75 @@ TEST(MmuTlbTest, GlobalPreservationMultiTagInstallAndFastTranslatePaths) {
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).exec_tag, prism::kInvalidTlbTag);
 }
 
+TEST(MmuTlbTest, CboZeroOptInDeviceZeroBlockVsRegisterMmioFault) {
+  class OptInZeroMemDevice final : public prism::Device {
+   public:
+    std::array<uint8_t, 4096> mem{};
+
+    OptInZeroMemDevice() { mem.fill(0xA5U); }
+
+    uint64_t Read(uint64_t offset, uint8_t size) override {
+      uint64_t out = 0ULL;
+      if (offset + size <= mem.size()) {
+        std::memcpy(&out, mem.data() + offset, size);
+      }
+      return out;
+    }
+
+    void Write(uint64_t offset, uint8_t size, uint64_t value) override {
+      if (offset + size <= mem.size()) {
+        std::memcpy(mem.data() + offset, &value, size);
+      }
+    }
+
+    bool ZeroBlock(uint64_t offset, size_t len) override {
+      if (offset + len > mem.size()) {
+        return false;
+      }
+      std::memset(mem.data() + offset, 0, len);
+      return true;
+    }
+  };
+
+  class RegOnlyMmioDevice final : public prism::Device {
+   public:
+    uint64_t Read(uint64_t, uint8_t) override { return 0ULL; }
+    void Write(uint64_t, uint8_t, uint64_t) override {}
+  };
+
+  AddressSpace bus(kDramBase, kDramSize);
+  OptInZeroMemDevice dax_like;
+  RegOnlyMmioDevice reg_mmio;
+  constexpr uint64_t kDaxPa = 0x2000'0000ULL;
+  constexpr uint64_t kRegPa = 0x2000'1000ULL;
+  ASSERT_TRUE(bus.RegisterMmio(kDaxPa, 4096ULL, &dax_like).IsOk());
+  ASSERT_TRUE(bus.RegisterMmio(kRegPa, 4096ULL, &reg_mmio).IsOk());
+
+  SoftTlb tlb;
+  Mmu mmu(bus, tlb);
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_zicboz").Value();
+  CsrBank csrs(isa);
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+  cpu.tlb_ptr = tlb.Data();
+
+  // Memory-like opt-in device succeeds on `CboZero` and zeroes the 64-byte block.
+  uint64_t zeroed_pa = 0ULL;
+  ASSERT_TRUE(mmu.CboZero(cpu, csrs, kDaxPa + 0x58ULL, &zeroed_pa));
+  EXPECT_EQ(zeroed_pa, kDaxPa + 0x40ULL);
+  EXPECT_EQ(dax_like.mem[0x3FU], 0xA5U);
+  for (size_t i = 0x40U; i < 0x80U; ++i) {
+    EXPECT_EQ(dax_like.mem[i], 0x00U);
+  }
+  EXPECT_EQ(dax_like.mem[0x80U], 0xA5U);
+
+  // Regular register MMIO continues to raise `STORE_AMO_ACCESS_FAULT` per CMO §2.3.
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.CboZero(cpu, csrs, kRegPa + 0x10ULL));
+  EXPECT_TRUE(cpu.trap_pending);
+  EXPECT_EQ(cpu.pending_trap.code,
+            static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(cpu.pending_trap.tval, kRegPa + 0x10ULL);
+}
+
 }  // namespace

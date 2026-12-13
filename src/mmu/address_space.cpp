@@ -189,6 +189,19 @@ bool AddressSpace::WritePhys(uint64_t paddr, uint8_t size, uint64_t val) {
   return false;
 }
 
+bool AddressSpace::ZeroMmioBlock(uint64_t paddr, size_t len) {
+  if (len == 0U) {
+    return false;
+  }
+
+  if (const MmioRegion* region = FindMmioRegion(paddr, len)) {
+    const uint64_t offset = paddr - region->base;
+    return region->dev->ZeroBlock(offset, len);
+  }
+
+  return false;
+}
+
 bool AddressSpace::CodePageIndex(uint64_t paddr, size_t& page_idx) const noexcept {
   if (num_pages_ == 0 || !code_page_harts_) {
     return false;

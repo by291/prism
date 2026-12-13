@@ -1013,4 +1013,26 @@ void VirtioTransport::WriteDeviceConfig(uint64_t offset, uint8_t size, uint64_t 
   backend_->WriteConfig(offset, size, value);
 }
 
+std::optional<VirtioShmRegion> VirtioTransport::SharedMemoryRegion() const noexcept {
+  return (backend_ != nullptr) ? backend_->SharedMemoryRegion() : std::nullopt;
+}
+
+uint64_t VirtioTransport::ReadShm(uint64_t offset, uint8_t size) {
+  return (backend_ != nullptr) ? backend_->ReadShm(offset, size) : 0ULL;
+}
+
+uint64_t VirtioTransport::PeekShm(uint64_t offset, uint8_t size) {
+  return (backend_ != nullptr) ? backend_->PeekShm(offset, size) : 0ULL;
+}
+
+void VirtioTransport::WriteShm(uint64_t offset, uint8_t size, uint64_t value) {
+  if (backend_ != nullptr) {
+    backend_->WriteShm(offset, size, value);
+  }
+}
+
+bool VirtioTransport::ZeroShmBlock(uint64_t offset, size_t len) {
+  return (backend_ != nullptr) ? backend_->ZeroShmBlock(offset, len) : false;
+}
+
 }  // namespace prism

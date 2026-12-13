@@ -872,11 +872,19 @@ bool Mmu::CboZero(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t* 
   }
 
   // Per RISC-V CMO Spec §2.3, memory regions that do not support cache-block
-  // zeroing (non-DRAM MMIO or unmapped gaps) raise `STORE_AMO_ACCESS_FAULT`.
+  // zeroing (register MMIO or unmapped gaps) raise `STORE_AMO_ACCESS_FAULT`,
+  // while memory-like MMIO apertures (e.g., PCIe DAX BARs) opt in via
+  // `Device::ZeroBlock`.
   uint8_t* dram_ptr = bus_.DramHostPtr(res.paddr, csr::kCacheBlockSize);
   if (dram_ptr == nullptr) {
-    SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
-    return false;
+    if (!bus_.ZeroMmioBlock(res.paddr, csr::kCacheBlockSize)) {
+      SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
+      return false;
+    }
+    if (paddr_out != nullptr) {
+      *paddr_out = res.paddr;
+    }
+    return true;
   }
 
   ZeroDramCacheBlockRelaxed(dram_ptr);

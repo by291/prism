@@ -13,29 +13,39 @@ namespace prism {
 
 namespace {
 
-constexpr std::array<VirtqueueConfig, 2> kFsQueues = {
-    VirtqueueConfig{.max_size = VirtioFsBackend::kHiprioQueueMax},
-    VirtqueueConfig{.max_size = VirtioFsBackend::kRequestQueueMax},
-};
+uint32_t ClampRequestQueueCount(uint32_t requested) noexcept {
+  return std::clamp(requested, 1U, VirtioFsBackend::kMaxRequestQueues);
+}
 
 // Cap thread-local FUSE response buffer retention at 4 MiB per worker thread.
 constexpr size_t kMaxRetainedScratchBytes = 4U * 1024U * 1024U;
 
 }  // namespace
 
-VirtioFsBackend::VirtioFsBackend(std::unique_ptr<FuseServer> server) : server_(std::move(server)) {
+VirtioFsBackend::VirtioFsBackend(std::unique_ptr<FuseServer> server, uint32_t num_request_queues)
+    : server_(std::move(server)),
+      dax_window_(server_ != nullptr ? server_->Dax() : nullptr),
+      num_request_queues_(ClampRequestQueueCount(num_request_queues)),
+      dispatcher_(1U + static_cast<size_t>(num_request_queues_)) {
   assert(server_ != nullptr);
+
+  // Queue `0` is `hiprio`; queues `1..num_request_queues_` are request queues.
+  queue_configs_.reserve(1U + static_cast<size_t>(num_request_queues_));
+  queue_configs_.push_back(VirtqueueConfig{.max_size = kHiprioQueueMax});
+  for (uint32_t i = 0U; i < num_request_queues_; ++i) {
+    queue_configs_.push_back(VirtqueueConfig{.max_size = kRequestQueueMax});
+  }
 
   // Populate VirtIO 1.2 §5.11.4 `struct virtio_fs_config`:
   //   [0..35]  UTF-8 mount tag (zero-padded when shorter than 36 bytes)
-  //   [36..39] little-endian `num_request_queues = 1`
+  //   [36..39] little-endian `num_request_queues` (`1..kMaxRequestQueues`)
   config_bytes_.fill(0U);
   const std::string& tag = server_->Config().tag;
   const size_t copy_len = std::min(tag.size(), fuse::kMaxTagLength);
   std::memcpy(config_bytes_.data(), tag.data(), copy_len);
 
-  const uint32_t num_queues = kNumRequestQueues;
-  std::memcpy(config_bytes_.data() + fuse::kMaxTagLength, &num_queues, sizeof(num_queues));
+  std::memcpy(config_bytes_.data() + fuse::kMaxTagLength, &num_request_queues_,
+              sizeof(num_request_queues_));
 }
 
 VirtioFsBackend::~VirtioFsBackend() {
@@ -71,7 +81,7 @@ uint64_t VirtioFsBackend::DeviceFeatures() const noexcept {
 }
 
 std::span<const VirtqueueConfig> VirtioFsBackend::QueueConfigs() const noexcept {
-  return kFsQueues;
+  return queue_configs_;
 }
 
 uint64_t VirtioFsBackend::ReadConfig(uint64_t offset, uint8_t size) const {
@@ -166,7 +176,7 @@ void VirtioFsBackend::ExecuteAsyncJob(AsyncFsJob job) {
 }
 
 void VirtioFsBackend::OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& transport) {
-  if (server_ == nullptr || (queue_idx != kQueueHiprio && queue_idx != kQueueRequest)) {
+  if (server_ == nullptr || queue_idx >= queue_configs_.size()) {
     return;
   }
 
@@ -176,6 +186,35 @@ void VirtioFsBackend::OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& t
   }
 
   OnQueueNotifyAsync(queue_idx, transport);
+}
+
+std::optional<VirtioShmRegion> VirtioFsBackend::SharedMemoryRegion() const noexcept {
+  if (dax_window_ == nullptr) {
+    return std::nullopt;
+  }
+
+  return VirtioShmRegion{
+      .id = kShmCapIdCache,
+      .size = dax_window_->Size(),
+  };
+}
+
+uint64_t VirtioFsBackend::ReadShm(uint64_t offset, uint8_t size) {
+  return (dax_window_ != nullptr) ? dax_window_->Read(offset, size) : 0ULL;
+}
+
+uint64_t VirtioFsBackend::PeekShm(uint64_t offset, uint8_t size) {
+  return (dax_window_ != nullptr) ? dax_window_->Peek(offset, size) : 0ULL;
+}
+
+void VirtioFsBackend::WriteShm(uint64_t offset, uint8_t size, uint64_t value) {
+  if (dax_window_ != nullptr) {
+    dax_window_->Write(offset, size, value);
+  }
+}
+
+bool VirtioFsBackend::ZeroShmBlock(uint64_t offset, size_t len) {
+  return (dax_window_ != nullptr) ? dax_window_->ZeroBlock(offset, len) : false;
 }
 
 void VirtioFsBackend::OnReset() {

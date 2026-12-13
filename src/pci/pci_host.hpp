@@ -121,6 +121,7 @@ class PciHostBridge final {
     uint64_t Read(uint64_t offset, uint8_t size) override;
     uint64_t Peek(uint64_t offset, uint8_t size) override;
     void Write(uint64_t offset, uint8_t size, uint64_t value) override;
+    bool ZeroBlock(uint64_t offset, size_t len) override;
     void Reset() override {}
 
    private:
@@ -134,7 +135,8 @@ class PciHostBridge final {
 
   uint64_t ReadBarWindow(uint64_t paddr, uint8_t size, bool peek);
   void WriteBarWindow(uint64_t paddr, uint8_t size, uint64_t value);
-  bool LookupActiveBar(uint64_t paddr, uint8_t size, PciDevice*& out_dev, uint8_t& out_bar_idx,
+  bool ZeroBarWindow(uint64_t paddr, size_t len);
+  bool LookupActiveBar(uint64_t paddr, size_t len, PciDevice*& out_dev, uint8_t& out_bar_idx,
                        uint64_t& out_offset) const;
 
   void RebuildActiveBarsLocked();

@@ -17,6 +17,7 @@
 // (Layer 2).
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
 
 namespace prism {
@@ -37,6 +38,16 @@ class Device {
 
   // Writes the low `size` bytes (`1`, `2`, `4`, or `8`) of `value` at byte `offset`.
   virtual void Write(uint64_t offset, uint8_t size, uint64_t value) = 0;
+
+  // Zeroes a naturally aligned `len`-byte cache block (e.g., `cbo.zero`, 64 B)
+  // for memory-like MMIO apertures such as PCIe DAX BARs. Register MMIO devices
+  // keep the default `false` return so `Mmu::CboZero` raises
+  // `STORE_AMO_ACCESS_FAULT` per RISC-V CMO §2.3.
+  virtual bool ZeroBlock(uint64_t offset, size_t len) {
+    (void)offset;
+    (void)len;
+    return false;
+  }
 
   // Restores guest-visible device registers, FIFOs, and latched interrupt state
   // to power-on reset defaults while preserving static host wiring (PLIC/bus

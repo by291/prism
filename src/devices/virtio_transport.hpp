@@ -43,6 +43,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -56,6 +57,13 @@ class VirtioTransportAccess;
 // Per-virtqueue static capabilities declared by a `VirtioDeviceBackend`.
 struct VirtqueueConfig {
   uint32_t max_size = 256U;  // Maximum ring size advertised to the guest driver.
+};
+
+// VirtIO 1.2 §2.10 / §4.1.4.7 shared memory region descriptor (e.g., VirtIO-fs
+// DAX cache window `VIRTIO_FS_SHMCAP_ID_CACHE = 0`).
+struct VirtioShmRegion {
+  uint8_t id = 0U;       // Device-specific shared memory region ID.
+  uint64_t size = 0ULL;  // Power-of-two byte length (`>= 4096`).
 };
 
 // Packed 16-byte split virtqueue descriptor (VirtIO 1.2 §2.7.5).
@@ -263,6 +271,29 @@ class VirtioDeviceBackend {
   // a reset (`Status = 0`, `Reset()`, or `~VirtioTransport()`). Async backends
   // block here until all in-flight worker tasks have exited.
   virtual void DrainAsync() {}
+
+  // Optional VirtIO 1.2 §2.10 shared memory region exposed over PCI BAR4.
+  // `ReadShm`/`PeekShm`/`WriteShm`/`ZeroShmBlock` are invoked WITHOUT holding
+  // `VirtioTransport::mu_` and must perform their own internal synchronization.
+  virtual std::optional<VirtioShmRegion> SharedMemoryRegion() const noexcept {
+    return std::nullopt;
+  }
+  virtual uint64_t ReadShm(uint64_t offset, uint8_t size) {
+    (void)offset;
+    (void)size;
+    return 0ULL;
+  }
+  virtual uint64_t PeekShm(uint64_t offset, uint8_t size) { return ReadShm(offset, size); }
+  virtual void WriteShm(uint64_t offset, uint8_t size, uint64_t value) {
+    (void)offset;
+    (void)size;
+    (void)value;
+  }
+  virtual bool ZeroShmBlock(uint64_t offset, size_t len) {
+    (void)offset;
+    (void)len;
+    return false;
+  }
 };
 
 // Transport-agnostic VirtIO 1.2 device engine shared by `VirtioMmioDevice` and
@@ -393,6 +424,15 @@ class VirtioTransport final {
 
   uint64_t ReadDeviceConfig(uint64_t offset, uint8_t size) const;
   void WriteDeviceConfig(uint64_t offset, uint8_t size, uint64_t value);
+
+  // Lock-free shared-memory region forwarders (safe because `backend_` is
+  // immutable for the lifetime of `VirtioTransport` and backends synchronize
+  // their own SHM windows independently of `mu_`).
+  std::optional<VirtioShmRegion> SharedMemoryRegion() const noexcept;
+  uint64_t ReadShm(uint64_t offset, uint8_t size);
+  uint64_t PeekShm(uint64_t offset, uint8_t size);
+  void WriteShm(uint64_t offset, uint8_t size, uint64_t value);
+  bool ZeroShmBlock(uint64_t offset, size_t len);
 
  private:
   friend class VirtioTransportAccess;

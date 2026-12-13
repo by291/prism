@@ -267,12 +267,14 @@ ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& ctx, Addr pc,
   bool is_global1 = false;
   bool is_superpage1 = false;
   bool pmp_uniform1 = false;
+  bool dram_backed1 = false;
   TranslateResult tr1{};
 
   if (hart.mmu.TryFastTranslateExec(hart.cpu, hart.csrs, pc, paddr1, is_global1, is_superpage1)) {
     // A SoftTLB `exec_tag` hit guarantees a valid DRAM mapping and uniform 4 KiB
     // execute PMP permission without repeating a multi-level page-table walk.
     pmp_uniform1 = true;
+    dram_backed1 = true;
   } else {
     tr1 = hart.mmu.Translate(hart.cpu, hart.csrs, pc, AccessType::FETCH, 2U);
     if (!tr1.ok) {
@@ -289,8 +291,9 @@ ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& ctx, Addr pc,
     paddr1 = tr1.paddr;
     is_global1 = tr1.is_global;
     is_superpage1 = tr1.is_superpage;
+    dram_backed1 = (ctx.bus.DramHostPtr(paddr1, 2) != nullptr);
     pmp_uniform1 = hart.csrs.CheckPmpPageUniform(paddr1, hart.cpu.priv, csr::kPmpX);
-    if (pmp_uniform1) {
+    if (pmp_uniform1 && dram_backed1) {
       hart.mmu.InstallExecTlb(hart.cpu, hart.csrs, pc, tr1);
     }
   }
@@ -315,6 +318,7 @@ ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& ctx, Addr pc,
   bool is_global2 = true;
   bool is_superpage2 = false;
   bool pmp_uniform2 = true;
+  bool dram_backed2 = true;
 
   if (at_straddle_offset) {
     uint64_t lo16 = 0;
@@ -329,6 +333,7 @@ ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& ctx, Addr pc,
       if (hart.mmu.TryFastTranslateExec(hart.cpu, hart.csrs, pc + 2ULL, paddr2, is_global2,
                                         is_superpage2)) {
         pmp_uniform2 = true;
+        dram_backed2 = true;
       } else {
         const TranslateResult tr2 =
             hart.mmu.Translate(hart.cpu, hart.csrs, pc + 2ULL, AccessType::FETCH, 2U);
@@ -345,8 +350,9 @@ ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& ctx, Addr pc,
         paddr2 = tr2.paddr;
         is_global2 = tr2.is_global;
         is_superpage2 = tr2.is_superpage;
+        dram_backed2 = (ctx.bus.DramHostPtr(paddr2, 2) != nullptr);
         pmp_uniform2 = hart.csrs.CheckPmpPageUniform(paddr2, hart.cpu.priv, csr::kPmpX);
-        if (pmp_uniform2) {
+        if (pmp_uniform2 && dram_backed2) {
           hart.mmu.InstallExecTlb(hart.cpu, hart.csrs, pc + 2ULL, tr2);
         }
       }
@@ -358,11 +364,11 @@ ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& ctx, Addr pc,
     }
   }
 
-  // Sub-page PMP execute boundary: if a PMP boundary splits this 4 KiB code
-  // page (or the second page of a `0x...FFE` straddle), execute a single
-  // instruction via the IR interpreter (which validates every 2-byte parcel
-  // via `FetchNoTrap`) without caching or chaining TBs.
-  if (!pmp_uniform1 || !pmp_uniform2) {
+  // Non-cacheable fetch fallback: if a PMP boundary splits this 4 KiB page OR
+  // the fetched bytes lie outside DRAM (e.g., VirtIO-fs PCIe DAX BAR4 where
+  // `AddressSpace::IsCodePage` does not track SMC/slot reclaim), execute a
+  // single instruction via the IR interpreter without caching or chaining TBs.
+  if (!pmp_uniform1 || !pmp_uniform2 || !dram_backed1 || !dram_backed2) {
     return ResolvedTbFrontend{.outcome = ResolvedTbFrontend::Outcome::PMP_SUBPAGE_FALLBACK};
   }
 

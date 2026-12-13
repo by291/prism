@@ -145,6 +145,15 @@ class PciDevice {
   virtual uint64_t BarPeek(uint8_t bar_idx, uint64_t offset, uint8_t size) = 0;
   virtual void BarWrite(uint8_t bar_idx, uint64_t offset, uint8_t size, uint64_t value) = 0;
 
+  // Optional cache-block zero (`cbo.zero`) hook for memory-like PCI BARs
+  // (e.g., VirtIO-fs DAX BAR4). Regular register BARs inherit `false`.
+  virtual bool BarZeroBlock(uint8_t bar_idx, uint64_t offset, size_t len) {
+    (void)bar_idx;
+    (void)offset;
+    (void)len;
+    return false;
+  }
+
  protected:
   // Registers an MMIO BAR at `bar_idx` (`0..5`). `size` must be a power of two
   // `>= 4096`. For `is_64bit == true`, `bar_idx` must be `<= 4` and consumes

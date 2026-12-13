@@ -158,6 +158,12 @@ class AddressSpace {
   // unsupported.
   bool WritePhys(uint64_t paddr, uint8_t size, uint64_t val);
 
+  // Dispatches a cache-block zero (`cbo.zero`) to a registered MMIO device
+  // covering `[paddr, paddr + len)`. Returns `true` iff the device explicitly
+  // supports memory-like block zeroing (e.g., PCIe DAX BARs); register MMIO
+  // and unmapped addresses return `false`.
+  bool ZeroMmioBlock(uint64_t paddr, size_t len);
+
   // Dedicated bit in `code_page_harts_` reserved exclusively for `SharedTbStore`
   // residency (per-hart bits `0..30` stay strictly isolated from bit 31).
   // Keeping bit 31 set while any live shared TB spans a page ensures

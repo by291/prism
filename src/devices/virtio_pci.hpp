@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "devices/virtio_transport.hpp"
@@ -46,6 +47,7 @@ class VirtioPciDevice final : public PciDevice {
   static constexpr uint8_t kCapTypeNotifyCfg = 2U;
   static constexpr uint8_t kCapTypeIsrCfg = 3U;
   static constexpr uint8_t kCapTypeDeviceCfg = 4U;
+  static constexpr uint8_t kCapTypeSharedMemoryCfg = 8U;
 
   // Single 16 KiB 64-bit MMIO BAR0 partitioned into four 4 KiB pages.
   static constexpr uint8_t kBarIndex = 0U;
@@ -62,6 +64,10 @@ class VirtioPciDevice final : public PciDevice {
   static constexpr uint64_t kMsixBarSize = 0x2000ULL;
   static constexpr uint32_t kMsixTableOffset = 0x0000U;
   static constexpr uint32_t kMsixPbaOffset = 0x1000U;
+
+  // Optional 64-bit prefetchable BAR4 (+ BAR5) hosting a backend SHM region
+  // (e.g., VirtIO-fs DAX cache window via `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`).
+  static constexpr uint8_t kShmBarIndex = 4U;
 
   // VirtIO-PCI `virtio_pci_common_cfg` field offsets (§4.1.4.3).
   static constexpr uint64_t kCommonDeviceFeatureSel = 0x00ULL;
@@ -107,6 +113,7 @@ class VirtioPciDevice final : public PciDevice {
   uint64_t BarRead(uint8_t bar_idx, uint64_t offset, uint8_t size) override;
   uint64_t BarPeek(uint8_t bar_idx, uint64_t offset, uint8_t size) override;
   void BarWrite(uint8_t bar_idx, uint64_t offset, uint8_t size, uint64_t value) override;
+  bool BarZeroBlock(uint8_t bar_idx, uint64_t offset, size_t len) override;
 
  protected:
   void OnReset() override;
@@ -122,6 +129,7 @@ class VirtioPciDevice final : public PciDevice {
   // Declared BEFORE `transport_` so reverse destruction drains async VirtIO
   // workers before atomic MSI-X vector assignments tear down.
   uint16_t num_queues_ = 0U;
+  std::optional<VirtioShmRegion> shm_region_;
   std::atomic<uint16_t> config_msix_vector_{kMsixNoVector};
   std::unique_ptr<std::atomic<uint16_t>[]> queue_msix_vectors_;
 

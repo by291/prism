@@ -80,6 +80,13 @@ void PciHostBridge::MmioWindowView::Write(uint64_t offset, uint8_t size, uint64_
   host_.WriteBarWindow(window_base_ + offset, size, value);
 }
 
+bool PciHostBridge::MmioWindowView::ZeroBlock(uint64_t offset, size_t len) {
+  if (len == 0U || offset >= window_size_ || static_cast<uint64_t>(len) > window_size_ - offset) {
+    return false;
+  }
+  return host_.ZeroBarWindow(window_base_ + offset, len);
+}
+
 // =============================================================================
 // PciHostBridge
 // =============================================================================
@@ -295,13 +302,17 @@ void PciHostBridge::WriteEcam(uint64_t offset, uint8_t size, uint64_t value) {
   slots_[slot]->ConfigWrite(reg, size, static_cast<uint32_t>(value));
 }
 
-bool PciHostBridge::LookupActiveBar(uint64_t paddr, uint8_t size, PciDevice*& out_dev,
+bool PciHostBridge::LookupActiveBar(uint64_t paddr, size_t len, PciDevice*& out_dev,
                                     uint8_t& out_bar_idx, uint64_t& out_offset) const {
+  if (len == 0U) {
+    return false;
+  }
+
   std::lock_guard<std::mutex> lock(bar_mu_);
   for (const ActiveBar& bar : active_bars_) {
     if (paddr >= bar.base) {
       const uint64_t off = paddr - bar.base;
-      if (off < bar.size && static_cast<uint64_t>(size) <= bar.size - off) {
+      if (off < bar.size && static_cast<uint64_t>(len) <= bar.size - off) {
         out_dev = bar.dev;
         out_bar_idx = bar.bar_idx;
         out_offset = off;
@@ -336,6 +347,18 @@ void PciHostBridge::WriteBarWindow(uint64_t paddr, uint8_t size, uint64_t value)
   }
 
   dev->BarWrite(bar_idx, bar_offset, size, value);
+}
+
+bool PciHostBridge::ZeroBarWindow(uint64_t paddr, size_t len) {
+  PciDevice* dev = nullptr;
+  uint8_t bar_idx = 0U;
+  uint64_t bar_offset = 0ULL;
+
+  if (!LookupActiveBar(paddr, len, dev, bar_idx, bar_offset)) {
+    return false;
+  }
+
+  return dev->BarZeroBlock(bar_idx, bar_offset, len);
 }
 
 }  // namespace prism

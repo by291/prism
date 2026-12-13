@@ -29,11 +29,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
+#include "core/virt_map.hpp"
 #include "devices/virtio_async_dispatcher.hpp"
 #include "devices/virtio_transport.hpp"
+#include "fs/dax_window.hpp"
 #include "fs/fuse_protocol.hpp"
 #include "fs/fuse_server.hpp"
 
@@ -49,10 +52,12 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
   static constexpr uint32_t kQueueRequest = 1U;
   static constexpr uint32_t kHiprioQueueMax = 128U;
   static constexpr uint32_t kRequestQueueMax = 256U;
+  static constexpr uint8_t kShmCapIdCache = 0U;  // `VIRTIO_FS_SHMCAP_ID_CACHE`.
 
   // VirtIO 1.2 §5.11.4 `struct virtio_fs_config`: `tag[36]` + `num_request_queues`.
   static constexpr size_t kConfigSize = fuse::kMaxTagLength + sizeof(uint32_t);
   static constexpr uint32_t kNumRequestQueues = 1U;
+  static constexpr uint32_t kMaxRequestQueues = virt_map::kVirtioFsMaxRequestQueues;
 
   // Defensive upper bound on a single gathered FUSE request buffer (header +
   // 128 KiB max write payload + generous headroom).
@@ -63,7 +68,12 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
   // totals so huge/wrapping descriptors cannot trigger host OOM.
   static constexpr size_t kMaxResponseBytes = 256U * 1024U + 4096U;
 
-  explicit VirtioFsBackend(std::unique_ptr<FuseServer> server);
+  // Constructs a VirtIO-fs backend hosting `server` with `num_request_queues`
+  // (`1..kMaxRequestQueues`) request virtqueues (plus queue `0` `hiprio`).
+  // If `server->Dax()` is non-null, its `DaxWindow` is exposed via
+  // `SharedMemoryRegion()` for VirtIO-PCI BAR4 DAX mounting.
+  explicit VirtioFsBackend(std::unique_ptr<FuseServer> server,
+                           uint32_t num_request_queues = kNumRequestQueues);
   ~VirtioFsBackend() override;
 
   VirtioFsBackend(const VirtioFsBackend&) = delete;
@@ -74,6 +84,7 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
   void AttachAsyncIo(AsyncIoPool* pool, VirtioTransport* transport);
 
   const ShareConfig& Config() const noexcept { return server_->Config(); }
+  uint32_t NumRequestQueues() const noexcept { return num_request_queues_; }
   FuseServer& Server() noexcept { return *server_; }
   const FuseServer& Server() const noexcept { return *server_; }
 
@@ -84,6 +95,12 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
   void OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& transport) override;
   void OnReset() override;
   void DrainAsync() override;
+
+  std::optional<VirtioShmRegion> SharedMemoryRegion() const noexcept override;
+  uint64_t ReadShm(uint64_t offset, uint8_t size) override;
+  uint64_t PeekShm(uint64_t offset, uint8_t size) override;
+  void WriteShm(uint64_t offset, uint8_t size, uint64_t value) override;
+  bool ZeroShmBlock(uint64_t offset, size_t len) override;
 
  private:
   // Self-contained FUSE work item executed on an `AsyncIoPool` worker thread.
@@ -102,6 +119,9 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
   uint32_t ProcessChainSync(const VirtqChain& chain, VirtioTransportAccess& transport);
 
   std::unique_ptr<FuseServer> server_;
+  std::shared_ptr<DaxWindow> dax_window_;
+  uint32_t num_request_queues_ = kNumRequestQueues;
+  std::vector<VirtqueueConfig> queue_configs_;
   std::array<uint8_t, kConfigSize> config_bytes_{};
 
   // Reusable per-device scratch buffers used exclusively in synchronous mode.
@@ -110,10 +130,10 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
 
   std::atomic<bool> needs_server_reset_{false};
 
-  // Shared async pool dispatcher for hiprio (0) and request (1) queues. MUST
+  // Shared async pool dispatcher for hiprio (0) and request (1..N) queues. MUST
   // remain the last member so any fallback destruction drains workers before
   // `server_` is destroyed (`~VirtioFsBackend()` also explicitly detaches first).
-  VirtioAsyncDispatcher dispatcher_{2U};
+  VirtioAsyncDispatcher dispatcher_;
 };
 
 }  // namespace prism

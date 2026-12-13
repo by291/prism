@@ -95,6 +95,11 @@ inline constexpr uint32_t kVirtioFsMaxShares =
     4U;  // Matches `kVirtioSlotCount - kVirtioFsSlotBase`.
 inline constexpr uint32_t kVirtioFsMaxSharesMmio = kVirtioFsMaxShares;
 inline constexpr uint32_t kVirtioFsMaxSharesPci = 16U;
+inline constexpr uint32_t kVirtioFsMaxRequestQueues = 16U;
+inline constexpr uint32_t kVirtioFsAutoMaxQueues = 4U;
+inline constexpr uint32_t kVirtioFsDefaultDaxMb = 64U;
+inline constexpr uint32_t kVirtioFsMinDaxMb = 2U;
+inline constexpr uint32_t kVirtioFsMaxDaxMb = 1024U;
 
 // QEMU `virt`-compatible PCIe ECAM host bridge physical map:
 //   - ECAM config space: `0x3000_0000` (256 MiB covering buses `0..255`).
