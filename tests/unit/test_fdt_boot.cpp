@@ -984,7 +984,7 @@ TEST(FdtBootTest, SifiveUFdtEmitsFu540HeterogeneousTopology) {
     EXPECT_NE(dts.find("linux,initrd-end"), std::string::npos);
     EXPECT_NE(dts.find("gpio-restart"), std::string::npos);
     EXPECT_NE(dts.find("gpio-poweroff"), std::string::npos);
-    EXPECT_NE(dts.find("input;"), std::string::npos);
+    EXPECT_EQ(dts.find("input;"), std::string::npos);
     EXPECT_NE(dts.find("hfclk"), std::string::npos);
     EXPECT_NE(dts.find("rtcclk"), std::string::npos);
     EXPECT_NE(dts.find("timebase-frequency = <0xf4240>"), std::string::npos);  // 1 MHz

@@ -107,8 +107,10 @@ Result<std::vector<uint8_t>> BuildSifiveUFdt(const SifiveUFdtConfig& cfg) {
   fdt.EndNode();
 
   // GPIO-driven warm reboot (pin 10 active-low, exact QEMU `sifive_u` wiring)
-  // and clean shutdown (pin 11 active-low with `input;` so Linux keeps pin 11
-  // tri-stated until poweroff instead of driving it during probe).
+  // and clean shutdown (pin 11 active-low). `SifiveGpio`'s reset pull-up mask
+  // keeps pins 10 and 11 physically HIGH until explicitly driven LOW, so both
+  // OpenSBI `fdt_reset_gpio` (SBI SRST) and Linux `gpio-poweroff` probe cleanly
+  // without spurious triggers.
   fdt.BeginNode("gpio-restart");
   fdt.PropString("compatible", "gpio-restart");
   const std::array<uint32_t, 3> restart_gpios{kGpioPhandle, sm::kGpioResetPin, kGpioActiveLow};
@@ -119,7 +121,6 @@ Result<std::vector<uint8_t>> BuildSifiveUFdt(const SifiveUFdtConfig& cfg) {
   fdt.PropString("compatible", "gpio-poweroff");
   const std::array<uint32_t, 3> poweroff_gpios{kGpioPhandle, sm::kGpioPoweroffPin, kGpioActiveLow};
   fdt.PropU32Array("gpios", poweroff_gpios);
-  fdt.PropEmpty("input");
   fdt.EndNode();
 
   // Fixed board crystal oscillators feeding PRCI (`hfclk` 33.333 MHz, `rtcclk` 1 MHz).
@@ -169,6 +170,12 @@ Result<std::vector<uint8_t>> BuildSifiveUFdt(const SifiveUFdtConfig& cfg) {
     }
     if (!is_e51) {
       fdt.PropString("mmu-type", "riscv,sv39");
+      if (cfg.u54_isa.Has(IsaExt::ZICBOZ)) {
+        fdt.PropU32("riscv,cboz-block-size", 64U);
+      }
+      if (cfg.u54_isa.Has(IsaExt::ZICBOM)) {
+        fdt.PropU32("riscv,cbom-block-size", 64U);
+      }
     }
 
     fdt.BeginNode("interrupt-controller");

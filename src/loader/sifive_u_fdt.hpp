@@ -7,7 +7,7 @@
 // Synthesizes a QEMU `sifive_u`-compatible Devicetree Blob (DTB v17) for the
 // SiFive HiFive Unleashed (FU540-C000) heterogeneous SoC:
 //   - `/` (`sifive,hifive-unleashed-a00`, `sifive,fu540-c000`)
-//   - `/gpio-restart` (pin 10 active-low), `/gpio-poweroff` (pin 11 active-low + `input`)
+//   - `/gpio-restart` (pin 10 active-low), `/gpio-poweroff` (pin 11 active-low)
 //   - `/hfclk` (33.333 MHz), `/rtcclk` (1 MHz)
 //   - `/memory@80000000`
 //   - `/cpus` (`timebase-frequency = 1 MHz`):
