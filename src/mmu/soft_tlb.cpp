@@ -5,6 +5,7 @@
 #include "mmu/soft_tlb.hpp"
 
 #include <atomic>
+#include <bit>
 
 namespace prism {
 
@@ -18,20 +19,72 @@ void SoftTlb::FlushBank(TlbBank bank) noexcept {
     return;
   }
 
+  // Use relaxed atomic stores across the 1024 slots followed by a single
+  // trailing release fence (replacing 1024 ARM64 `stlr` instructions with one
+  // `dmb ish`) while staying strictly TSan-clean against concurrent remote
+  // `InvalidateAllWriteTags()` shootdowns.
   for (SoftTlbEntry& entry : banks_[bank_idx]) {
     entry.read_tag = kInvalidTlbTag;
-    std::atomic_ref<uint64_t>(entry.write_tag).store(kInvalidTlbTag, std::memory_order_release);
+    std::atomic_ref<uint64_t>(entry.write_tag).store(kInvalidTlbTag, std::memory_order_relaxed);
     entry.exec_tag = kInvalidTlbTag;
     entry.host_addend = 0;
   }
+  std::atomic_thread_fence(std::memory_order_release);
 
+  global_bits_[bank_idx].fill(0ULL);
+  superpage_bits_[bank_idx].fill(0ULL);
+  has_global_[bank_idx] = false;
   dirty_[bank_idx] = false;
+}
+
+void SoftTlb::FlushNonGlobalBank(TlbBank bank) noexcept {
+  const size_t bank_idx = BankIndex(bank);
+  if (!dirty_[bank_idx]) {
+    return;
+  }
+
+  // Fast path: when no global mappings exist in this bank (e.g. `USER` bank or
+  // guests like `xv6` whose kernel PTEs have `G == 0`), clear the whole bank.
+  if (!has_global_[bank_idx]) {
+    FlushBank(bank);
+    return;
+  }
+
+  auto& slots = banks_[bank_idx];
+  const auto& gbits = global_bits_[bank_idx];
+  auto& spbits = superpage_bits_[bank_idx];
+
+  for (size_t word = 0U; word < kBitmapWords; ++word) {
+    uint64_t non_global = ~gbits[word];
+    if (non_global == 0ULL) {
+      continue;
+    }
+
+    spbits[word] &= gbits[word];
+    const size_t base_slot = word * 64U;
+    while (non_global != 0ULL) {
+      const size_t bit = static_cast<size_t>(std::countr_zero(non_global));
+      SoftTlbEntry& entry = slots[base_slot + bit];
+      entry.read_tag = kInvalidTlbTag;
+      std::atomic_ref<uint64_t>(entry.write_tag).store(kInvalidTlbTag, std::memory_order_relaxed);
+      entry.exec_tag = kInvalidTlbTag;
+      entry.host_addend = 0;
+      non_global &= (non_global - 1ULL);
+    }
+  }
+  std::atomic_thread_fence(std::memory_order_release);
 }
 
 void SoftTlb::FlushSv39() noexcept {
   FlushBank(TlbBank::USER);
   FlushBank(TlbBank::SUPERVISOR);
   FlushBank(TlbBank::SUPERVISOR_SUM);
+}
+
+void SoftTlb::FlushNonGlobalSv39() noexcept {
+  FlushNonGlobalBank(TlbBank::USER);
+  FlushNonGlobalBank(TlbBank::SUPERVISOR);
+  FlushNonGlobalBank(TlbBank::SUPERVISOR_SUM);
 }
 
 void SoftTlb::FlushAll() noexcept {
@@ -59,6 +112,9 @@ void SoftTlb::FlushVaddr(uint64_t vaddr) noexcept {
       write_tag_atom.store(kInvalidTlbTag, std::memory_order_release);
       entry.exec_tag = kInvalidTlbTag;
       entry.host_addend = 0;
+      const uint64_t mask = ~(uint64_t{1} << (slot_idx & 63U));
+      global_bits_[bank_idx][slot_idx >> 6U] &= mask;
+      superpage_bits_[bank_idx][slot_idx >> 6U] &= mask;
     }
   };
 
@@ -100,32 +156,36 @@ uint64_t SoftTlb::LoadWriteTagAtomic(uint64_t vaddr) noexcept {
       .load(std::memory_order_relaxed);
 }
 
-void SoftTlb::InstallRead(uint64_t vaddr, uint8_t* page_host_ptr) noexcept {
-  InstallTag(vaddr, page_host_ptr, &SoftTlbEntry::read_tag);
+void SoftTlb::InstallRead(uint64_t vaddr, uint8_t* page_host_ptr, bool is_global,
+                          bool is_superpage) noexcept {
+  InstallTags(vaddr, page_host_ptr, kTagRead, is_global, is_superpage);
 }
 
-void SoftTlb::InstallWrite(uint64_t vaddr, uint8_t* page_host_ptr) noexcept {
-  InstallTag(vaddr, page_host_ptr, &SoftTlbEntry::write_tag);
+void SoftTlb::InstallWrite(uint64_t vaddr, uint8_t* page_host_ptr, bool is_global,
+                           bool is_superpage) noexcept {
+  InstallTags(vaddr, page_host_ptr, kTagWrite, is_global, is_superpage);
 }
 
-void SoftTlb::InstallExec(uint64_t vaddr, uint8_t* page_host_ptr) noexcept {
-  InstallTag(vaddr, page_host_ptr, &SoftTlbEntry::exec_tag);
+void SoftTlb::InstallExec(uint64_t vaddr, uint8_t* page_host_ptr, bool is_global,
+                          bool is_superpage) noexcept {
+  InstallTags(vaddr, page_host_ptr, kTagExec, is_global, is_superpage);
 }
 
-void SoftTlb::InstallTag(uint64_t vaddr, uint8_t* page_host_ptr,
-                         uint64_t SoftTlbEntry::* tag_field) noexcept {
-  if (page_host_ptr == nullptr) {
+void SoftTlb::InstallTags(uint64_t vaddr, uint8_t* page_host_ptr, uint8_t tag_mask, bool is_global,
+                          bool is_superpage) noexcept {
+  if (page_host_ptr == nullptr || tag_mask == 0U) {
     return;
   }
 
   const size_t bank_idx = BankIndex(active_bank_);
+  const size_t slot_idx = IndexFor(vaddr);
   const uint64_t page_vaddr = vaddr & ~kPageMask;
   // Unsigned `uintptr_t` subtraction wraps modulo 2^64 so `vaddr + addend`
   // recovers `page_host_ptr + (vaddr & 0xFFF)` even for negative/high-half VAs.
   const uintptr_t addend =
       reinterpret_cast<uintptr_t>(page_host_ptr) - static_cast<uintptr_t>(page_vaddr);
 
-  SoftTlbEntry& entry = banks_[bank_idx][IndexFor(vaddr)];
+  SoftTlbEntry& entry = banks_[bank_idx][slot_idx];
   std::atomic_ref<uint64_t> write_tag_atom(entry.write_tag);
   const uint64_t cur_write_tag = write_tag_atom.load(std::memory_order_relaxed);
 
@@ -139,10 +199,29 @@ void SoftTlb::InstallTag(uint64_t vaddr, uint8_t* page_host_ptr,
     entry.host_addend = addend;
   }
 
-  if (tag_field == &SoftTlbEntry::write_tag) {
+  if ((tag_mask & kTagRead) != 0U) {
+    entry.read_tag = page_vaddr;
+  }
+  if ((tag_mask & kTagExec) != 0U) {
+    entry.exec_tag = page_vaddr;
+  }
+  if ((tag_mask & kTagWrite) != 0U) {
     write_tag_atom.store(page_vaddr, std::memory_order_release);
+  }
+
+  const size_t word = slot_idx >> 6U;
+  const uint64_t bit = uint64_t{1} << (slot_idx & 63U);
+  if (is_global) {
+    global_bits_[bank_idx][word] |= bit;
+    has_global_[bank_idx] = true;
   } else {
-    entry.*tag_field = page_vaddr;
+    global_bits_[bank_idx][word] &= ~bit;
+  }
+
+  if (is_superpage) {
+    superpage_bits_[bank_idx][word] |= bit;
+  } else {
+    superpage_bits_[bank_idx][word] &= ~bit;
   }
 
   dirty_[bank_idx] = true;

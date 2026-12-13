@@ -456,49 +456,66 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
                      pc, insns);
   }
 
-  // AMOs always require read+write permission (and set both A and D bits in
-  // Sv39/48/57; under base PMP WARL legalization `W=1` implies `R=1`, and
-  // passing `size` enforces exact 4/8-byte PMP boundary checks).
-  const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::STORE, size);
-  if (!tr.ok) {
-    return RaiseTrap(cpu, tr.fault, pc, insns);
+  // Fast path: probe SoftTLB `write_tag` first so naturally-aligned DRAM AMOs
+  // skip 5-level `Sv57` page-table walks on hot spinlocks / refcounts / futexes.
+  uint64_t paddr = 0;
+  uint8_t* dram_ptr = nullptr;
+  TranslateResult tr{};
+  bool used_fast_tlb = false;
+
+  if (env->bus != nullptr &&
+      env->mmu->TryFastTranslateWrite(*cpu, *env->csrs, vaddr, paddr, dram_ptr)) {
+    used_fast_tlb = true;
+  } else {
+    // AMOs always require read+write permission (and set both A and D bits in
+    // Sv39/48/57; under base PMP WARL legalization `W=1` implies `R=1`, and
+    // passing `size` enforces exact 4/8-byte PMP boundary checks).
+    tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::STORE, size);
+    if (!tr.ok) {
+      return RaiseTrap(cpu, tr.fault, pc, insns);
+    }
+    paddr = tr.paddr;
+    if (env->bus != nullptr) {
+      dram_ptr = env->bus->DramHostPtr(paddr, size);
+    }
   }
 
   // Fast SMP-safe hardware atomic path directly on naturally aligned guest DRAM.
-  if (env->bus != nullptr) {
-    if (uint8_t* dram_ptr = env->bus->DramHostPtr(tr.paddr, size)) {
-      if ((reinterpret_cast<uintptr_t>(dram_ptr) & (static_cast<uintptr_t>(size) - 1U)) == 0U) {
-        const std::memory_order order =
-            (aq && rl) ? std::memory_order_seq_cst : std::memory_order_acq_rel;
+  if (dram_ptr != nullptr &&
+      (reinterpret_cast<uintptr_t>(dram_ptr) & (static_cast<uintptr_t>(size) - 1U)) == 0U) {
+    const std::memory_order order =
+        (aq && rl) ? std::memory_order_seq_cst : std::memory_order_acq_rel;
 
-        uint64_t ret_val = 0;
-        if (size == 4U) {
-          uint32_t old32 = 0;
-          if (!ExecDramAtomicAmo<uint32_t, int32_t>(op, dram_ptr, static_cast<uint32_t>(src_val),
-                                                    order, old32)) {
-            return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, 0), pc,
-                             insns);
-          }
-          ret_val = Sext32(old32);
-        } else {
-          uint64_t old64 = 0;
-          if (!ExecDramAtomicAmo<uint64_t, int64_t>(op, dram_ptr, src_val, order, old64)) {
-            return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, 0), pc,
-                             insns);
-          }
-          ret_val = old64;
-        }
-
-        InvalidateReservationIfOverlapping(*cpu, tr.paddr, size);
-        // Full fence before checking `IsCodePage` matches `HandleStoreTlbAndSmc`
-        // under the C++20 memory model for Dekker SMP SMC coherence.
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (env->bus->IsCodePage(tr.paddr) && env->on_code_page_write) {
-          env->on_code_page_write(tr.paddr & ~kPageMask);
-        }
-        return ret_val;
+    uint64_t ret_val = 0;
+    if (size == 4U) {
+      uint32_t old32 = 0;
+      if (!ExecDramAtomicAmo<uint32_t, int32_t>(op, dram_ptr, static_cast<uint32_t>(src_val), order,
+                                                old32)) {
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, 0), pc,
+                         insns);
       }
+      ret_val = Sext32(old32);
+    } else {
+      uint64_t old64 = 0;
+      if (!ExecDramAtomicAmo<uint64_t, int64_t>(op, dram_ptr, src_val, order, old64)) {
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, 0), pc,
+                         insns);
+      }
+      ret_val = old64;
     }
+
+    InvalidateReservationIfOverlapping(*cpu, paddr, size);
+    // Full fence before checking `IsCodePage` matches `HandleStoreTlbAndSmc`
+    // under the C++20 memory model for Dekker SMP SMC coherence.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (env->bus->IsCodePage(paddr)) {
+      if (env->on_code_page_write) {
+        env->on_code_page_write(paddr & ~kPageMask);
+      }
+    } else if (!used_fast_tlb) {
+      env->mmu->InstallDataTlbFromTranslate(*cpu, *env->csrs, vaddr, tr, /*is_write=*/true);
+    }
+    return ret_val;
   }
 
   // Fallback path for MMIO atomics or standalone unit harnesses without `env->bus`:
@@ -510,7 +527,7 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
   }
 
   uint64_t raw_old = 0;
-  if (!env->mmu->ReadTranslatedPhys(tr.paddr, size, raw_old)) {
+  if (!env->mmu->ReadTranslatedPhys(paddr, size, raw_old)) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr), pc,
                      insns);
   }
@@ -532,8 +549,7 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     ret_val = raw_old;
   }
 
-  if (!env->mmu->StoreTranslatedPhys(*cpu, *env->csrs, vaddr, tr.paddr, size, new_val,
-                                     tr.is_napot)) {
+  if (!env->mmu->StoreTranslatedPhys(*cpu, *env->csrs, vaddr, paddr, size, new_val, tr.is_napot)) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr), pc,
                      insns);
   }
@@ -542,7 +558,7 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     mmio_lock.unlock();
   }
 
-  InvalidateReservationIfOverlapping(*cpu, tr.paddr, size);
+  InvalidateReservationIfOverlapping(*cpu, paddr, size);
   SyncAfterSlowStore(*cpu, *env);
   return ret_val;
 }
@@ -576,37 +592,51 @@ uint64_t HelperLr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
                      insns);
   }
 
-  const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::LOAD, size);
-  if (!tr.ok) {
-    return RaiseTrap(cpu, tr.fault, pc, insns);
+  uint64_t paddr = 0;
+  uint8_t* dram_ptr = nullptr;
+  TranslateResult tr{};
+  bool used_fast_tlb = false;
+
+  if (env->bus != nullptr &&
+      env->mmu->TryFastTranslateRead(*cpu, *env->csrs, vaddr, paddr, dram_ptr)) {
+    used_fast_tlb = true;
+  } else {
+    tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::LOAD, size);
+    if (!tr.ok) {
+      return RaiseTrap(cpu, tr.fault, pc, insns);
+    }
+    paddr = tr.paddr;
+    if (env->bus != nullptr) {
+      dram_ptr = env->bus->DramHostPtr(paddr, size);
+    }
   }
 
   uint64_t raw = 0;
   bool loaded_dram = false;
-  if (env->bus != nullptr) {
-    if (uint8_t* dram_ptr = env->bus->DramHostPtr(tr.paddr, size)) {
-      if ((reinterpret_cast<uintptr_t>(dram_ptr) & (static_cast<uintptr_t>(size) - 1U)) == 0U) {
-        const std::memory_order order =
-            (aq || rl) ? std::memory_order_seq_cst : std::memory_order_acquire;
-        if (size == 4U) {
-          raw = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(dram_ptr)).load(order);
-        } else {
-          raw = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(dram_ptr)).load(order);
-        }
-        loaded_dram = true;
-      }
+  if (dram_ptr != nullptr &&
+      (reinterpret_cast<uintptr_t>(dram_ptr) & (static_cast<uintptr_t>(size) - 1U)) == 0U) {
+    const std::memory_order order =
+        (aq || rl) ? std::memory_order_seq_cst : std::memory_order_acquire;
+    if (size == 4U) {
+      raw = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(dram_ptr)).load(order);
+    } else {
+      raw = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(dram_ptr)).load(order);
+    }
+    loaded_dram = true;
+    if (!used_fast_tlb) {
+      env->mmu->InstallDataTlbFromTranslate(*cpu, *env->csrs, vaddr, tr, /*is_write=*/false);
     }
   }
 
   if (!loaded_dram) {
-    if (!env->mmu->ReadTranslatedPhys(tr.paddr, size, raw)) {
+    if (!env->mmu->ReadTranslatedPhys(paddr, size, raw)) {
       return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr), pc,
                        insns);
     }
   }
 
   cpu->reservation_valid = true;
-  cpu->reservation_paddr = tr.paddr;
+  cpu->reservation_paddr = paddr;
   cpu->reservation_value = raw;
   cpu->reservation_size = size;
   return NormalizeLoadValue(width, raw);
@@ -643,12 +673,26 @@ uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
                      pc, insns);
   }
 
-  const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::STORE, size);
-  if (!tr.ok) {
-    return RaiseTrap(cpu, tr.fault, pc, insns);
+  uint64_t paddr = 0;
+  uint8_t* dram_ptr = nullptr;
+  TranslateResult tr{};
+  bool used_fast_tlb = false;
+
+  if (env->bus != nullptr &&
+      env->mmu->TryFastTranslateWrite(*cpu, *env->csrs, vaddr, paddr, dram_ptr)) {
+    used_fast_tlb = true;
+  } else {
+    tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::STORE, size);
+    if (!tr.ok) {
+      return RaiseTrap(cpu, tr.fault, pc, insns);
+    }
+    paddr = tr.paddr;
+    if (env->bus != nullptr) {
+      dram_ptr = env->bus->DramHostPtr(paddr, size);
+    }
   }
 
-  const bool reserved = cpu->reservation_valid && (cpu->reservation_paddr == tr.paddr) &&
+  const bool reserved = cpu->reservation_valid && (cpu->reservation_paddr == paddr) &&
                         (cpu->reservation_size == size);
   const uint64_t expected_val = cpu->reservation_value;
   cpu->reservation_valid = false;
@@ -662,39 +706,38 @@ uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
 
   // QEMU MTTCG-style hardware CAS on guest DRAM: succeeds iff no other hart
   // mutated the reserved word since `lr.w`/`lr.d`.
-  if (env->bus != nullptr) {
-    if (uint8_t* dram_ptr = env->bus->DramHostPtr(tr.paddr, size)) {
-      if ((reinterpret_cast<uintptr_t>(dram_ptr) & (static_cast<uintptr_t>(size) - 1U)) == 0U) {
-        const std::memory_order succ =
-            (aq || rl) ? std::memory_order_seq_cst : std::memory_order_acq_rel;
-        bool cas_ok = false;
-        if (size == 4U) {
-          uint32_t expected32 = static_cast<uint32_t>(expected_val);
-          cas_ok = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(dram_ptr))
-                       .compare_exchange_strong(expected32, static_cast<uint32_t>(src_val), succ,
-                                                std::memory_order_acquire);
-        } else {
-          uint64_t expected64 = expected_val;
-          cas_ok =
-              std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(dram_ptr))
-                  .compare_exchange_strong(expected64, src_val, succ, std::memory_order_acquire);
-        }
-
-        if (!cas_ok) {
-          return 1ULL;
-        }
-
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (env->bus->IsCodePage(tr.paddr) && env->on_code_page_write) {
-          env->on_code_page_write(tr.paddr & ~kPageMask);
-        }
-        return 0ULL;
-      }
+  if (dram_ptr != nullptr &&
+      (reinterpret_cast<uintptr_t>(dram_ptr) & (static_cast<uintptr_t>(size) - 1U)) == 0U) {
+    const std::memory_order succ =
+        (aq || rl) ? std::memory_order_seq_cst : std::memory_order_acq_rel;
+    bool cas_ok = false;
+    if (size == 4U) {
+      uint32_t expected32 = static_cast<uint32_t>(expected_val);
+      cas_ok = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(dram_ptr))
+                   .compare_exchange_strong(expected32, static_cast<uint32_t>(src_val), succ,
+                                            std::memory_order_acquire);
+    } else {
+      uint64_t expected64 = expected_val;
+      cas_ok = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(dram_ptr))
+                   .compare_exchange_strong(expected64, src_val, succ, std::memory_order_acquire);
     }
+
+    if (!cas_ok) {
+      return 1ULL;
+    }
+
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (env->bus->IsCodePage(paddr)) {
+      if (env->on_code_page_write) {
+        env->on_code_page_write(paddr & ~kPageMask);
+      }
+    } else if (!used_fast_tlb) {
+      env->mmu->InstallDataTlbFromTranslate(*cpu, *env->csrs, vaddr, tr, /*is_write=*/true);
+    }
+    return 0ULL;
   }
 
-  if (!env->mmu->StoreTranslatedPhys(*cpu, *env->csrs, vaddr, tr.paddr, size, src_val,
-                                     tr.is_napot)) {
+  if (!env->mmu->StoreTranslatedPhys(*cpu, *env->csrs, vaddr, paddr, size, src_val, tr.is_napot)) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr), pc,
                      insns);
   }

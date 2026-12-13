@@ -17,6 +17,7 @@ constexpr uint64_t kPteR = uint64_t{1} << 1;
 constexpr uint64_t kPteW = uint64_t{1} << 2;
 constexpr uint64_t kPteX = uint64_t{1} << 3;
 constexpr uint64_t kPteU = uint64_t{1} << 4;
+constexpr uint64_t kPteG = uint64_t{1} << 5;
 constexpr uint64_t kPteA = uint64_t{1} << 6;
 constexpr uint64_t kPteD = uint64_t{1} << 7;
 
@@ -115,11 +116,13 @@ constexpr bool IsCanonicalPagedVaddr(uint64_t vaddr, uint32_t va_bits) noexcept 
 
 // Atomically reads an 8-byte Sv39/Sv48/Sv57 PTE from DRAM so concurrent
 // `CommitAdUpdate` CAS writes on other harts never cause a C++20 data race.
+// Relaxed ordering suffices because page-table visibility is ordered by
+// `sfence.vma` / `CommitAdUpdate` CAS fences, avoiding 5 `ldar` barriers per walk.
 bool ReadPteAtomic(AddressSpace& bus, uint64_t pte_addr, uint64_t& out_pte) {
   if (uint8_t* ptr = bus.DramHostPtr(pte_addr, 8U)) {
     if ((reinterpret_cast<uintptr_t>(ptr) & 7ULL) == 0ULL) {
       out_pte = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ptr))
-                    .load(std::memory_order_acquire);
+                    .load(std::memory_order_relaxed);
       return true;
     }
   }
@@ -200,18 +203,34 @@ PageWalkResult PageTableWalker::Walk(const CpuState& cpu, const CsrBank& csrs, A
   const uint64_t mode = satp >> csr::kSatpModeShift;
 
   if (eff_priv == PrivMode::MACHINE || mode == csr::kSatpModeBare) {
-    return PageWalkResult{TranslateResult{true, vaddr, {}, false}, 0, 0, 0, false};
+    constexpr uint8_t kAllPerms =
+        translate_perm::kRead | translate_perm::kWrite | translate_perm::kExec;
+    return PageWalkResult{
+        TranslateResult{true, vaddr, {}, false, false, false, kAllPerms}, 0, 0, 0, false, kAllPerms,
+    };
   }
 
   const auto make_page_fault = [&]() noexcept {
     return PageWalkResult{
-        TranslateResult{false, 0, TrapCause::Exception(page_fault_code, fault_tval), false}, 0, 0,
-        0, false};
+        TranslateResult{false, 0, TrapCause::Exception(page_fault_code, fault_tval), false, false,
+                        false, 0U},
+        0,
+        0,
+        0,
+        false,
+        0U,
+    };
   };
   const auto make_access_fault = [&]() noexcept {
     return PageWalkResult{
-        TranslateResult{false, 0, TrapCause::Exception(access_fault_code, fault_tval), false}, 0, 0,
-        0, false};
+        TranslateResult{false, 0, TrapCause::Exception(access_fault_code, fault_tval), false, false,
+                        false, 0U},
+        0,
+        0,
+        0,
+        false,
+        0U,
+    };
   };
 
   const std::optional<PagedModeGeometry> geom = ResolvePagedMode(mode);
@@ -220,19 +239,22 @@ PageWalkResult PageTableWalker::Walk(const CpuState& cpu, const CsrBank& csrs, A
   }
 
   const bool debug_mode = (policy == WalkAccessPolicy::DEBUG);
+  const bool check_pmp = !debug_mode && csrs.HasActivePmp();
   const uint64_t sstatus = csrs.Sstatus();
   const bool sum = (sstatus & csr::kSstatusSum) != 0ULL;
   const bool mxr = (sstatus & csr::kSstatusMxr) != 0ULL;
 
   uint64_t table_paddr = (satp & kSatpPpnMask) << kPageShift;
+  bool is_global = false;
 
   for (int level = geom->root_level; level >= 0; --level) {
     const uint64_t vpn = (vaddr >> (kPageShift + (static_cast<uint64_t>(level) * 9ULL))) & 0x1FFULL;
     const uint64_t pte_addr = table_paddr + (vpn * 8ULL);
 
     // Per RISC-V Privileged Spec §3.7.1, implicit page-table reads are checked
-    // against PMP using S-mode privilege; failure raises an Access Fault.
-    if (!debug_mode && !csrs.CheckPmpRange(pte_addr, 8ULL, PrivMode::SUPERVISOR, csr::kPmpR)) {
+    // against PMP using S-mode privilege; skip the loop check when PMP has 0
+    // active rules (default Linux/QEMU configuration).
+    if (check_pmp && !csrs.CheckPmpRange(pte_addr, 8ULL, PrivMode::SUPERVISOR, csr::kPmpR)) {
       return make_access_fault();
     }
 
@@ -244,6 +266,12 @@ PageWalkResult PageTableWalker::Walk(const CpuState& cpu, const CsrBank& csrs, A
     // Invalid PTE (`V == 0`) or reserved `R == 0 && W == 1` immediately fault.
     if ((pte & kPteV) == 0ULL || ((pte & kPteR) == 0ULL && (pte & kPteW) != 0ULL)) {
       return make_page_fault();
+    }
+
+    // Per RISC-V Privileged Spec §4.3.1.1, `G == 1` on any non-leaf PTE marks
+    // all descendant mappings global as well.
+    if ((pte & kPteG) != 0ULL) {
+      is_global = true;
     }
 
     const uint64_t ppn = (pte >> kPtePpnShift) & kPtePpnMask;
@@ -265,10 +293,15 @@ PageWalkResult PageTableWalker::Walk(const CpuState& cpu, const CsrBank& csrs, A
       return make_page_fault();
     }
 
+    const bool is_superpage = (level > 0);
+    const bool user_page = (pte & kPteU) != 0ULL;
+    const bool can_read = (pte & kPteR) != 0ULL || (mxr && (pte & kPteX) != 0ULL);
+    const bool can_write = (pte & kPteW) != 0ULL;
+    const bool can_exec = (pte & kPteX) != 0ULL;
+
     // Architectural walks enforce `PTE.U` / `sstatus.SUM` / `sstatus.MXR` and
     // `R`/`W`/`X` permissions; debugger walks bypass permission traps.
     if (!debug_mode) {
-      const bool user_page = (pte & kPteU) != 0ULL;
       if (eff_priv == PrivMode::USER && !user_page) {
         return make_page_fault();
       }
@@ -277,12 +310,10 @@ PageWalkResult PageTableWalker::Walk(const CpuState& cpu, const CsrBank& csrs, A
         return make_page_fault();
       }
 
-      const bool can_read = (pte & kPteR) != 0ULL || (mxr && (pte & kPteX) != 0ULL);
-      const bool can_write = (pte & kPteW) != 0ULL;
       bool perm_ok = false;
       switch (policy) {
         case WalkAccessPolicy::FETCH:
-          perm_ok = (pte & kPteX) != 0ULL;
+          perm_ok = can_exec;
           break;
         case WalkAccessPolicy::LOAD:
           perm_ok = can_read;
@@ -307,14 +338,45 @@ PageWalkResult PageTableWalker::Walk(const CpuState& cpu, const CsrBank& csrs, A
     // operations so neither debuggers nor `cbo.{clean,flush,inval}` mutate PTEs.
     if (debug_mode || policy == WalkAccessPolicy::CBO_READ_OR_WRITE ||
         policy == WalkAccessPolicy::CBO_WRITE) {
-      return PageWalkResult{TranslateResult{true, decoded.paddr, {}, decoded.is_napot}, pte_addr,
-                            pte, 0ULL, false};
+      return PageWalkResult{
+          TranslateResult{true, decoded.paddr, {}, decoded.is_napot, is_global, is_superpage, 0U},
+          pte_addr,
+          pte,
+          0ULL,
+          false,
+          0U,
+      };
     }
 
     const uint64_t required_ad = kPteA | ((policy == WalkAccessPolicy::STORE) ? kPteD : 0ULL);
     const bool needs_ad_write = (pte & required_ad) != required_ad;
-    return PageWalkResult{TranslateResult{true, decoded.paddr, {}, decoded.is_napot}, pte_addr, pte,
-                          required_ad, needs_ad_write};
+
+    // Precompute which permission tags will be ready for SoftTLB installation
+    // once `CommitAdUpdate()` has committed `required_ad`.
+    const uint64_t post_ad_pte = pte | required_ad;
+    const bool priv_allows_data = (eff_priv == PrivMode::USER) ? user_page : (!user_page || sum);
+    const bool priv_allows_exec = (eff_priv == PrivMode::USER) ? user_page : !user_page;
+
+    uint8_t ready_perms = 0U;
+    if (priv_allows_data && can_read && (post_ad_pte & kPteA) != 0ULL) {
+      ready_perms |= translate_perm::kRead;
+    }
+    if (priv_allows_data && can_write && (post_ad_pte & (kPteA | kPteD)) == (kPteA | kPteD)) {
+      ready_perms |= translate_perm::kWrite;
+    }
+    if (priv_allows_exec && can_exec && (post_ad_pte & kPteA) != 0ULL) {
+      ready_perms |= translate_perm::kExec;
+    }
+
+    return PageWalkResult{
+        TranslateResult{
+            true, decoded.paddr, {}, decoded.is_napot, is_global, is_superpage, ready_perms},
+        pte_addr,
+        pte,
+        required_ad,
+        needs_ad_write,
+        ready_perms,
+    };
   }
 
   return make_page_fault();

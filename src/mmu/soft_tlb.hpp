@@ -81,6 +81,12 @@ class SoftTlb {
   static constexpr size_t kIndexMask = kSize - 1U;
   static constexpr size_t kNumBanks = 4;
   static constexpr size_t kSv39BankCount = 3;
+  static constexpr size_t kBitmapWords = kSize / 64U;
+
+  // Permission-tag bitmask accepted by `InstallTags`.
+  static constexpr uint8_t kTagRead = 1U << 0;
+  static constexpr uint8_t kTagWrite = 1U << 1;
+  static constexpr uint8_t kTagExec = 1U << 2;
 
   SoftTlb() noexcept;
 
@@ -91,9 +97,16 @@ class SoftTlb {
   // Invalidates every entry in a single bank (no-op if that bank is already clean).
   void FlushBank(TlbBank bank) noexcept;
 
+  // Invalidates only non-global (`PTE.G == 0`) entries in `bank`, preserving
+  // global kernel mappings across `csrw satp` / `sfence.vma x0, asid`.
+  void FlushNonGlobalBank(TlbBank bank) noexcept;
+
   // Invalidates all three Sv39 banks (`USER`, `SUPERVISOR`, `SUPERVISOR_SUM`)
   // while keeping the bare `MACHINE` bank warm across `satp`/`sfence.vma`.
   void FlushSv39() noexcept;
+
+  // Invalidates only non-global entries across all three paged banks.
+  void FlushNonGlobalSv39() noexcept;
 
   // Invalidates every entry across all 4 banks.
   void FlushAll() noexcept;
@@ -115,11 +128,34 @@ class SoftTlb {
   // Atomically loads `write_tag` from the active bank for the slot indexed by `vaddr`.
   uint64_t LoadWriteTagAtomic(uint64_t vaddr) noexcept;
 
-  // Installs `read_tag`, `write_tag`, or `exec_tag` into the active bank for
-  // the 4 KiB virtual page containing `vaddr`.
-  void InstallRead(uint64_t vaddr, uint8_t* page_host_ptr) noexcept;
-  void InstallWrite(uint64_t vaddr, uint8_t* page_host_ptr) noexcept;
-  void InstallExec(uint64_t vaddr, uint8_t* page_host_ptr) noexcept;
+  // Installs one or more permission tags (`kTagRead | kTagWrite | kTagExec`)
+  // into the active bank for the 4 KiB virtual page containing `vaddr`,
+  // recording its `PTE.G` global bit and superpage provenance (`level > 0`).
+  void InstallTags(uint64_t vaddr, uint8_t* page_host_ptr, uint8_t tag_mask, bool is_global = false,
+                   bool is_superpage = false) noexcept;
+
+  // Convenience single-tag installers forwarding to `InstallTags`.
+  void InstallRead(uint64_t vaddr, uint8_t* page_host_ptr, bool is_global = false,
+                   bool is_superpage = false) noexcept;
+  void InstallWrite(uint64_t vaddr, uint8_t* page_host_ptr, bool is_global = false,
+                    bool is_superpage = false) noexcept;
+  void InstallExec(uint64_t vaddr, uint8_t* page_host_ptr, bool is_global = false,
+                   bool is_superpage = false) noexcept;
+
+  // Queries whether the cached slot for `vaddr` in `bank` (or the active bank)
+  // belongs to a `PTE.G == 1` global mapping or a superpage (`level > 0`).
+  bool IsSlotGlobal(TlbBank bank, uint64_t vaddr) const noexcept {
+    const size_t idx = IndexFor(vaddr);
+    return (global_bits_[BankIndex(bank)][idx >> 6U] & (uint64_t{1} << (idx & 63U))) != 0ULL;
+  }
+  bool IsSlotSuperpage(TlbBank bank, uint64_t vaddr) const noexcept {
+    const size_t idx = IndexFor(vaddr);
+    return (superpage_bits_[BankIndex(bank)][idx >> 6U] & (uint64_t{1} << (idx & 63U))) != 0ULL;
+  }
+  bool IsSlotGlobal(uint64_t vaddr) const noexcept { return IsSlotGlobal(active_bank_, vaddr); }
+  bool IsSlotSuperpage(uint64_t vaddr) const noexcept {
+    return IsSlotSuperpage(active_bank_, vaddr);
+  }
 
   SoftTlbEntry* Data() noexcept { return banks_[BankIndex(active_bank_)].data(); }
   const SoftTlbEntry* Data() const noexcept { return banks_[BankIndex(active_bank_)].data(); }
@@ -148,10 +184,10 @@ class SoftTlb {
   static constexpr size_t BankIndex(TlbBank bank) noexcept { return static_cast<size_t>(bank); }
 
  private:
-  void InstallTag(uint64_t vaddr, uint8_t* page_host_ptr,
-                  uint64_t SoftTlbEntry::* tag_field) noexcept;
-
   alignas(32) std::array<std::array<SoftTlbEntry, kSize>, kNumBanks> banks_{};
+  std::array<std::array<uint64_t, kBitmapWords>, kNumBanks> global_bits_{};
+  std::array<std::array<uint64_t, kBitmapWords>, kNumBanks> superpage_bits_{};
+  std::array<bool, kNumBanks> has_global_{false, false, false, false};
   std::array<bool, kNumBanks> dirty_{true, true, true, true};
   TlbBank active_bank_ = TlbBank::MACHINE;
 };

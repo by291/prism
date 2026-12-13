@@ -234,6 +234,8 @@ struct ResolvedTbFrontend {
   TbSpecFlags spec{};
   TbKey key{};
   bool is_straddle = false;
+  bool is_global = false;
+  bool is_superpage = false;
 };
 
 // Runs the shared architectural TB-resolution frontend for a vaddr-cache miss:
@@ -258,58 +260,95 @@ ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& ctx, Addr pc,
     return {};
   }
 
-  const TranslateResult tr = hart.mmu.Translate(hart.cpu, hart.csrs, pc, AccessType::FETCH, 2U);
-  if (!tr.ok) {
-    DeliverTrapToHart(hart, tr.fault, ctx.opts.trace_trap, ctx.opts.logger.get());
-    return {};
-  }
+  Addr paddr1 = 0;
+  bool is_global1 = false;
+  bool is_superpage1 = false;
+  bool pmp_uniform1 = false;
+  TranslateResult tr1{};
 
-  if (!ctx.bus.IsPhysMapped(tr.paddr, 2)) {
-    DeliverTrapToHart(hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc),
-                      ctx.opts.trace_trap, ctx.opts.logger.get());
-    return {};
+  if (hart.mmu.TryFastTranslateExec(hart.cpu, hart.csrs, pc, paddr1, is_global1, is_superpage1)) {
+    // A SoftTLB `exec_tag` hit guarantees a valid DRAM mapping and uniform 4 KiB
+    // execute PMP permission without repeating a multi-level page-table walk.
+    pmp_uniform1 = true;
+  } else {
+    tr1 = hart.mmu.Translate(hart.cpu, hart.csrs, pc, AccessType::FETCH, 2U);
+    if (!tr1.ok) {
+      DeliverTrapToHart(hart, tr1.fault, ctx.opts.trace_trap, ctx.opts.logger.get());
+      return {};
+    }
+
+    if (!ctx.bus.IsPhysMapped(tr1.paddr, 2)) {
+      DeliverTrapToHart(hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc),
+                        ctx.opts.trace_trap, ctx.opts.logger.get());
+      return {};
+    }
+
+    paddr1 = tr1.paddr;
+    is_global1 = tr1.is_global;
+    is_superpage1 = tr1.is_superpage;
+    pmp_uniform1 = hart.csrs.CheckPmpPageUniform(paddr1, hart.cpu.priv, csr::kPmpX);
+    if (pmp_uniform1) {
+      hart.mmu.InstallExecTlb(hart.cpu, hart.csrs, pc, tr1);
+    }
   }
 
   const bool at_straddle_offset = TbSpecFlags::IsStraddlePc(pc);
 
   // CRITICAL SMP ORDERING:
-  // - For `0x...FFE` starts, mark `tr.paddr` (and shoot down remote
+  // - For `0x...FFE` starts, mark `paddr1` (and shoot down remote
   //   `write_tag`s) BEFORE reading `lo16` so a remote hart cannot concurrently
   //   turn a 16-bit RVC at `0x...FFE` into a 32-bit straddling instruction whose
   //   second page escapes SMC tracking.
   // - When `mark_before_lookup` is true (`SharedTbPolicy` and post-flush
-  //   re-resolution), mark `tr.paddr` unconditionally BEFORE probing
+  //   re-resolution), mark `paddr1` unconditionally BEFORE probing
   //   `SharedTbStore::LookupPhys` or snapshotting `(FlushGen, SmcWriteSeq)` so
   //   even a shared physical-cache hit records this hart's bit in
   //   `CodePageHartMask()`.
   if ((mark_before_lookup || at_straddle_offset) && ctx.callbacks.mark_code_page) {
-    ctx.callbacks.mark_code_page(hart, tr.paddr);
+    ctx.callbacks.mark_code_page(hart, paddr1);
   }
 
   std::optional<Addr> straddle_paddr2;
+  bool is_global2 = true;
+  bool is_superpage2 = false;
+  bool pmp_uniform2 = true;
+
   if (at_straddle_offset) {
     uint64_t lo16 = 0;
-    if (!ctx.bus.ReadPhys(tr.paddr, 2, lo16)) {
+    if (!ctx.bus.ReadPhys(paddr1, 2, lo16)) {
       DeliverTrapToHart(hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc),
                         ctx.opts.trace_trap, ctx.opts.logger.get());
       return {};
     }
 
     if ((lo16 & 0x3ULL) == 0x3ULL) {
-      const TranslateResult tr2 =
-          hart.mmu.Translate(hart.cpu, hart.csrs, pc + 2ULL, AccessType::FETCH, 2U);
-      if (!tr2.ok) {
-        DeliverTrapToHart(hart, tr2.fault, ctx.opts.trace_trap, ctx.opts.logger.get());
-        return {};
-      }
-      if (!ctx.bus.IsPhysMapped(tr2.paddr, 2)) {
-        DeliverTrapToHart(hart,
-                          TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc + 2ULL),
-                          ctx.opts.trace_trap, ctx.opts.logger.get());
-        return {};
+      Addr paddr2 = 0;
+      if (hart.mmu.TryFastTranslateExec(hart.cpu, hart.csrs, pc + 2ULL, paddr2, is_global2,
+                                        is_superpage2)) {
+        pmp_uniform2 = true;
+      } else {
+        const TranslateResult tr2 =
+            hart.mmu.Translate(hart.cpu, hart.csrs, pc + 2ULL, AccessType::FETCH, 2U);
+        if (!tr2.ok) {
+          DeliverTrapToHart(hart, tr2.fault, ctx.opts.trace_trap, ctx.opts.logger.get());
+          return {};
+        }
+        if (!ctx.bus.IsPhysMapped(tr2.paddr, 2)) {
+          DeliverTrapToHart(
+              hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc + 2ULL),
+              ctx.opts.trace_trap, ctx.opts.logger.get());
+          return {};
+        }
+        paddr2 = tr2.paddr;
+        is_global2 = tr2.is_global;
+        is_superpage2 = tr2.is_superpage;
+        pmp_uniform2 = hart.csrs.CheckPmpPageUniform(paddr2, hart.cpu.priv, csr::kPmpX);
+        if (pmp_uniform2) {
+          hart.mmu.InstallExecTlb(hart.cpu, hart.csrs, pc + 2ULL, tr2);
+        }
       }
 
-      straddle_paddr2 = tr2.paddr;
+      straddle_paddr2 = paddr2;
       if (ctx.callbacks.mark_code_page) {
         ctx.callbacks.mark_code_page(hart, *straddle_paddr2);
       }
@@ -320,11 +359,7 @@ ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& ctx, Addr pc,
   // page (or the second page of a `0x...FFE` straddle), execute a single
   // instruction via the IR interpreter (which validates every 2-byte parcel
   // via `FetchNoTrap`) without caching or chaining TBs.
-  const bool pmp_exec_uniform =
-      hart.csrs.CheckPmpPageUniform(tr.paddr, hart.cpu.priv, csr::kPmpX) &&
-      (!straddle_paddr2.has_value() ||
-       hart.csrs.CheckPmpPageUniform(*straddle_paddr2, hart.cpu.priv, csr::kPmpX));
-  if (!pmp_exec_uniform) {
+  if (!pmp_uniform1 || !pmp_uniform2) {
     return ResolvedTbFrontend{.outcome = ResolvedTbFrontend::Outcome::PMP_SUBPAGE_FALLBACK};
   }
 
@@ -336,16 +371,17 @@ ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& ctx, Addr pc,
                            ((hart.csrs.Satp() >> csr::kSatpModeShift) != 0ULL);
   const TbSpecFlags spec =
       TbSpecFlags::Capture(hart.csrs, hart.cpu, pc, allow_pcrel, ctx.opts.isa_profile);
-  const TbKey key{tr.paddr, hart.cpu.priv, spec.ToRaw(),
-                  straddle_paddr2.value_or(kInvalidPhysPage)};
+  const TbKey key{paddr1, hart.cpu.priv, spec.ToRaw(), straddle_paddr2.value_or(kInvalidPhysPage)};
 
   return ResolvedTbFrontend{
       .outcome = ResolvedTbFrontend::Outcome::READY,
-      .paddr = tr.paddr,
+      .paddr = paddr1,
       .straddle_paddr2 = straddle_paddr2,
       .spec = spec,
       .key = key,
       .is_straddle = at_straddle_offset,
+      .is_global = is_global1 && is_global2,
+      .is_superpage = is_superpage1 || is_superpage2,
   };
 }
 

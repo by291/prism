@@ -592,11 +592,13 @@ TEST(IrVsJitDiffTest, InlineSoftTlbHitMissMmioAndCrossPageReviewFocus1) {
     ir_env.WriteBytes(kDramBase, prog);
     jit_env.WriteBytes(kDramBase, prog);
 
-    // Pass 1 (cold SoftTLB): DRAM sd + ld miss once each (lh hits!), MMIO sw + lwu miss.
+    // Pass 1 (cold SoftTLB): DRAM `sd` populates both `write_tag` and `read_tag`
+    // in a single walk so both `ld` and `lh` hit inline; only `sd` and the two
+    // MMIO accesses (`sw`, `lwu`) hit the slow path.
     ir_env.StepIrTb();
     jit_env.StepJitTb();
     AssertStatesIdentical(ir_env, jit_env, "pass1");
-    EXPECT_EQ(jit_env.stats.tlb_misses, 4ULL);  // sd, ld, mmio sw, mmio lwu
+    EXPECT_EQ(jit_env.stats.tlb_misses, 3ULL);  // sd, mmio sw, mmio lwu
 
     // Pass 2 (warm SoftTLB for DRAM): DRAM sd, ld, lh ALL hit fast path! Only 2 MMIO misses.
     jit_env.stats.tlb_misses = 0;

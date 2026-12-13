@@ -2240,4 +2240,93 @@ TEST(MmuTlbTest, GuestMemoryInspectorIsSideEffectFreeAndNotifiesCodePageWrites) 
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_data).write_tag, prism::kInvalidTlbTag);
 }
 
+TEST(MmuTlbTest, GlobalPreservationMultiTagInstallAndFastTranslatePaths) {
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  Mmu mmu(bus, tlb, {}, /*smp_mode=*/true);
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+  cpu.tlb_ptr = tlb.Data();
+
+  constexpr uint64_t kPteG = uint64_t{1} << 5;
+  const uint64_t l2_pt = kDramBase + 0x1000ULL;
+  const uint64_t l1_pt = kDramBase + 0x2000ULL;
+  const uint64_t l0_pt = kDramBase + 0x3000ULL;
+  const uint64_t global_pa = kDramBase + 0x4000ULL;
+  const uint64_t local_pa = kDramBase + 0x5000ULL;
+  const uint64_t code_pa = kDramBase + 0x6000ULL;
+
+  const uint64_t va_global = 0x10000ULL;
+  const uint64_t va_local = 0x11000ULL;
+  const uint64_t va_code = 0x12000ULL;
+
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_global, global_pa,
+            kPteV | kPteR | kPteW | kPteX | kPteG | kPteA | kPteD);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_local, local_pa, kPteV | kPteR | kPteW | kPteA | kPteD);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_code, code_pa,
+            kPteV | kPteR | kPteW | kPteX | kPteG | kPteA | kPteD);
+  bus.MarkCodePage(code_pa);
+
+  WriteU64Dram(bus, global_pa, 0x1122'3344'5566'7788ULL);
+  WriteU64Dram(bus, local_pa, 0x99AA'BBCC'DDEE'FF00ULL);
+  WriteU64Dram(bus, code_pa, 0x0000'0013'0000'0013ULL);
+
+  cpu.priv = PrivMode::SUPERVISOR;
+  bool ctx_changed = false;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+
+  // 1. Single LOAD on a writable `R|W|A|D` non-code page installs BOTH `read_tag` and `write_tag`.
+  uint64_t val = 0;
+  ASSERT_TRUE(mmu.Load(cpu, csrs, va_global, 8, val));
+  EXPECT_EQ(val, 0x1122'3344'5566'7788ULL);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).read_tag, va_global);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).write_tag, va_global);
+  EXPECT_TRUE(tlb.IsSlotGlobal(prism::TlbBank::SUPERVISOR, va_global));
+
+  // 2. Single LOAD on a compiled code page must install ONLY `read_tag` (never `write_tag`).
+  ASSERT_TRUE(mmu.Load(cpu, csrs, va_code, 8, val));
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_code).read_tag, va_code);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_code).write_tag, prism::kInvalidTlbTag);
+
+  // 3. Single STORE on a non-global `R|W|A|D` page installs BOTH `write_tag` and `read_tag`.
+  ASSERT_TRUE(mmu.Store(cpu, csrs, va_local, 8, 0xCAFE'BABE'1234'5678ULL));
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_local).write_tag, va_local);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_local).read_tag, va_local);
+  EXPECT_FALSE(tlb.IsSlotGlobal(prism::TlbBank::SUPERVISOR, va_local));
+
+  // 4. `InstallExecTlb` + `TryFastTranslateExec` / `TryFastTranslateRead` /
+  // `TryFastTranslateWrite`.
+  const prism::TranslateResult exec_tr = mmu.Translate(cpu, csrs, va_global, AccessType::FETCH, 2U);
+  ASSERT_TRUE(exec_tr.ok);
+  EXPECT_TRUE(exec_tr.is_global);
+  EXPECT_FALSE(exec_tr.is_superpage);
+  mmu.InstallExecTlb(cpu, csrs, va_global, exec_tr);
+
+  uint64_t fast_paddr = 0;
+  bool fast_global = false;
+  bool fast_superpage = true;
+  ASSERT_TRUE(mmu.TryFastTranslateExec(cpu, csrs, va_global + 4ULL, fast_paddr, fast_global,
+                                       fast_superpage));
+  EXPECT_EQ(fast_paddr, global_pa + 4ULL);
+  EXPECT_TRUE(fast_global);
+  EXPECT_FALSE(fast_superpage);
+
+  uint8_t* dram_ptr = nullptr;
+  ASSERT_TRUE(mmu.TryFastTranslateWrite(cpu, csrs, va_global + 8ULL, fast_paddr, dram_ptr));
+  EXPECT_EQ(fast_paddr, global_pa + 8ULL);
+  EXPECT_NE(dram_ptr, nullptr);
+
+  // 5. `FlushNonGlobalSv39Tlb` preserves `PTE.G == 1` (`va_global`) and evicts `PTE.G == 0`
+  //    (`va_local`), while full `FlushSv39Tlb` evicts both.
+  mmu.FlushNonGlobalSv39Tlb(csrs);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).read_tag, va_global);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).exec_tag, va_global);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_local).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_local).write_tag, prism::kInvalidTlbTag);
+
+  mmu.FlushSv39Tlb();
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).exec_tag, prism::kInvalidTlbTag);
+}
+
 }  // namespace

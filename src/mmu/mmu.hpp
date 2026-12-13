@@ -144,6 +144,11 @@ class Mmu {
   // `MACHINE` bank warm.
   void FlushSv39Tlb() noexcept;
 
+  // Invalidates only non-global (`PTE.G == 0`) entries across all three paged
+  // `SoftTlb` banks (used on same-mode `csrw satp` context switches and
+  // ASID-scoped `sfence.vma x0, asid`), keeping global kernel mappings warm.
+  void FlushNonGlobalSv39Tlb(const CsrBank& csrs) noexcept;
+
   // Invalidates all four `SoftTlb` banks (including `MACHINE`) and resets every
   // cached bank context. Used when PMP configuration (`pmpcfg*`/`pmpaddr*`)
   // mutates, since locked PMP rules also constrain M-mode accesses.
@@ -155,9 +160,38 @@ class Mmu {
   // block; otherwise flushes only the single 4 KiB slot for `vaddr`.
   void FlushTlbVaddr(uint64_t vaddr) noexcept;
 
+  // Returns `true` if any 64 KiB `Svnapot` mapping has been installed since the
+  // last full TLB flush.
+  bool HasNapotTlbEntry() const noexcept { return has_napot_tlb_entry_; }
+
+  // Fast O(1) SoftTLB translation lookup for instruction fetch (`ResolveTbFrontend`).
+  // On hit, guarantees valid DRAM physical address, uniform 4 KiB execute PMP,
+  // and returns the cached `is_global` and `is_superpage` flags without walking
+  // guest page tables.
+  bool TryFastTranslateExec(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t& paddr_out,
+                            bool& is_global_out, bool& is_superpage_out) noexcept;
+
+  // Installs an already-validated DRAM execute translation (and optionally its
+  // piggybacked `read_tag`) into `SoftTlb` after a `ResolveTbFrontend` miss.
+  void InstallExecTlb(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                      const TranslateResult& tr) noexcept;
+
+  // Fast O(1) SoftTLB DRAM lookup for naturally-aligned atomic helpers
+  // (`HelperLr`, `HelperSc`, `HelperAmo`) after watchpoint and alignment checks.
+  bool TryFastTranslateRead(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t& paddr_out,
+                            uint8_t*& dram_ptr_out) noexcept;
+  bool TryFastTranslateWrite(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                             uint64_t& paddr_out, uint8_t*& dram_ptr_out) noexcept;
+
+  // Populates `SoftTlb` after a DRAM miss in `HelperLr` / `HelperSc` / `HelperAmo`
+  // when watchpoint, PMP uniformity, and code-page SMC invariants allow it.
+  void InstallDataTlbFromTranslate(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                                   const TranslateResult& tr, bool is_write) noexcept;
+
  private:
   struct BankContext {
     uint64_t satp = 0;
+    uint64_t satp_mode = 0;
     bool mxr = false;
     bool valid = false;
 
@@ -188,7 +222,8 @@ class Mmu {
   bool ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst) const;
   bool WritePhysBytes(uint64_t paddr, size_t len, const uint8_t* src);
   void HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb, bool can_install_tlb,
-                            bool is_napot);
+                            bool is_napot, bool is_global = false, bool is_superpage = false,
+                            bool also_install_read = false);
 
   // Returns `true` when `SoftTlb` must skip installing `read_tag` (`!is_write`)
   // or `write_tag` (`is_write`) on `vaddr`'s 4 KiB page due to an active guest

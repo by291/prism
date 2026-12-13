@@ -99,12 +99,17 @@ TlbBank Mmu::PrepareTlbBank(const CpuState& cpu, const CsrBank& csrs) noexcept {
   }
 
   if (bank != TlbBank::MACHINE) {
-    const BankContext current{satp, (sstatus & csr::kSstatusMxr) != 0ULL, true};
+    const bool mxr = (sstatus & csr::kSstatusMxr) != 0ULL;
+    const BankContext current{satp, mode, mxr, true};
     BankContext& cached = bank_ctx_[SoftTlb::BankIndex(bank)];
     if (!cached.valid) {
       cached = current;
     } else if (cached != current) {
-      tlb_.FlushBank(bank);
+      if (cached.satp_mode == mode && cached.mxr == mxr && mode != csr::kSatpModeBare) {
+        tlb_.FlushNonGlobalBank(bank);
+      } else {
+        tlb_.FlushBank(bank);
+      }
       cached = current;
     }
   }
@@ -127,6 +132,24 @@ void Mmu::FlushSv39Tlb() noexcept {
     bank_ctx_[b].valid = false;
   }
   has_napot_tlb_entry_ = false;
+}
+
+void Mmu::FlushNonGlobalSv39Tlb(const CsrBank& csrs) noexcept {
+  tlb_.FlushNonGlobalSv39();
+  const uint64_t satp = csrs.Satp();
+  const uint64_t mode = satp >> csr::kSatpModeShift;
+  const bool mxr = (csrs.Sstatus() & csr::kSstatusMxr) != 0ULL;
+
+  // Stamp already-compatible paged bank contexts with the new `satp` so the
+  // following `SyncActiveTlb` does not redundantly re-scan non-global slots.
+  for (size_t b = 0U; b < SoftTlb::kSv39BankCount; ++b) {
+    BankContext& ctx = bank_ctx_[b];
+    if (ctx.valid && ctx.satp_mode == mode && ctx.mxr == mxr && mode != csr::kSatpModeBare) {
+      ctx.satp = satp;
+    } else {
+      ctx.valid = false;
+    }
+  }
 }
 
 void Mmu::FlushAllTlb() noexcept {
@@ -296,13 +319,44 @@ bool Mmu::ReadSinglePageSliceCore(const CpuState& cpu, const CsrBank& csrs, uint
       (type == AccessType::LOAD) && IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/false);
   if (use_tlb && !data_watched && csrs.CheckPmpPageUniform(res.paddr, eff_priv, PmpPermFor(type))) {
     if (uint8_t* page_host = bus_.DramHostPtr(res.paddr & ~kPageMask, kPageSize)) {
-      if (type == AccessType::FETCH) {
-        tlb_.InstallExec(vaddr, page_host);
-      } else {
-        tlb_.InstallRead(vaddr, page_host);
+      uint8_t tag_mask = (type == AccessType::FETCH) ? SoftTlb::kTagExec : SoftTlb::kTagRead;
+      bool installed_speculative_write = false;
+
+      if (type == AccessType::LOAD) {
+        // Piggyback `write_tag` when the leaf PTE already has `W|A|D` set, PMP
+        // is uniform for write, no write watchpoint/trigger covers the page,
+        // and the page is not a compiled code page.
+        if ((res.ready_perms & translate_perm::kWrite) != 0U && !bus_.IsCodePage(res.paddr) &&
+            !IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/true) &&
+            csrs.CheckPmpPageUniform(res.paddr, eff_priv, csr::kPmpW)) {
+          tag_mask |= SoftTlb::kTagWrite;
+          installed_speculative_write = true;
+        }
+      } else if (type == AccessType::FETCH) {
+        // Only piggyback `read_tag` on `FETCH` when fetch and data privilege
+        // agree (guarding M-mode `MPRV == 1` with `MPP < M` so U/S `Sdtrig`
+        // load triggers are never bypassed).
+        const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
+        if (eff_priv == data_priv && (res.ready_perms & translate_perm::kRead) != 0U &&
+            !IsPageWatchedForData(csrs, vaddr, data_priv, /*is_write=*/false) &&
+            csrs.CheckPmpPageUniform(res.paddr, data_priv, csr::kPmpR)) {
+          tag_mask |= SoftTlb::kTagRead;
+        }
       }
+
+      tlb_.InstallTags(vaddr, page_host, tag_mask, res.is_global, res.is_superpage);
       if (res.is_napot) {
         has_napot_tlb_entry_ = true;
+      }
+
+      // Dekker SMP safety for speculative `write_tag` on `LOAD`: clear ONLY
+      // `write_tag` if a peer hart concurrently marked this page as code; never
+      // fire `on_code_page_write_` on a load.
+      if (installed_speculative_write && smp_mode_) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (bus_.IsCodePage(res.paddr)) {
+          tlb_.ClearWriteTagAtomic(vaddr);
+        }
       }
     }
   }
@@ -355,7 +409,8 @@ bool Mmu::ReadMem(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t si
 }
 
 void Mmu::HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb, bool can_install_tlb,
-                               bool is_napot) {
+                               bool is_napot, bool is_global, bool is_superpage,
+                               bool also_install_read) {
   if (bus_.IsCodePage(paddr)) {
     // Code pages MUST NEVER have a `write_tag` installed in SoftTLB so every
     // write continues hitting this invalidation hook.
@@ -370,7 +425,9 @@ void Mmu::HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb, boo
 
   if (use_tlb && can_install_tlb) {
     if (uint8_t* page_host = bus_.DramHostPtr(paddr & ~kPageMask, kPageSize)) {
-      tlb_.InstallWrite(vaddr, page_host);
+      const uint8_t tag_mask =
+          also_install_read ? (SoftTlb::kTagWrite | SoftTlb::kTagRead) : SoftTlb::kTagWrite;
+      tlb_.InstallTags(vaddr, page_host, tag_mask, is_global, is_superpage);
       if (is_napot) {
         has_napot_tlb_entry_ = true;
       }
@@ -388,6 +445,166 @@ void Mmu::HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb, boo
           }
         }
       }
+    }
+  }
+}
+
+bool Mmu::TryFastTranslateExec(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                               uint64_t& paddr_out, bool& is_global_out,
+                               bool& is_superpage_out) noexcept {
+  if (!CanUseTlb(cpu, csrs, AccessType::FETCH)) {
+    return false;
+  }
+
+  SyncActiveTlb(cpu, csrs);
+  const uint64_t page_vaddr = vaddr & ~kPageMask;
+  const SoftTlbEntry& slot = tlb_.EntryFor(vaddr);
+  if (slot.exec_tag != page_vaddr) {
+    return false;
+  }
+
+  const uintptr_t host_addr = static_cast<uintptr_t>(vaddr) + slot.host_addend;
+  const uintptr_t dram_base_host =
+      reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0));
+  paddr_out = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
+  is_global_out = tlb_.IsSlotGlobal(vaddr);
+  is_superpage_out = tlb_.IsSlotSuperpage(vaddr);
+  return true;
+}
+
+void Mmu::InstallExecTlb(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                         const TranslateResult& tr) noexcept {
+  if (!tr.ok || !CanUseTlb(cpu, csrs, AccessType::FETCH)) {
+    return;
+  }
+
+  uint8_t* const page_host = bus_.DramHostPtr(tr.paddr & ~kPageMask, kPageSize);
+  if (page_host == nullptr) {
+    return;
+  }
+
+  SyncActiveTlb(cpu, csrs);
+  uint8_t tag_mask = SoftTlb::kTagExec;
+  const PrivMode fetch_priv = ResolveEffectivePriv(cpu, csrs, AccessType::FETCH);
+  const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
+  if (fetch_priv == data_priv && (tr.ready_perms & translate_perm::kRead) != 0U &&
+      !IsPageWatchedForData(csrs, vaddr, data_priv, /*is_write=*/false) &&
+      csrs.CheckPmpPageUniform(tr.paddr, data_priv, csr::kPmpR)) {
+    tag_mask |= SoftTlb::kTagRead;
+  }
+
+  tlb_.InstallTags(vaddr, page_host, tag_mask, tr.is_global, tr.is_superpage);
+  if (tr.is_napot) {
+    has_napot_tlb_entry_ = true;
+  }
+}
+
+bool Mmu::TryFastTranslateRead(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                               uint64_t& paddr_out, uint8_t*& dram_ptr_out) noexcept {
+  if (!SyncTlbContext(cpu, csrs, AccessType::LOAD)) {
+    return false;
+  }
+
+  const uint64_t page_vaddr = vaddr & ~kPageMask;
+  const SoftTlbEntry& slot = tlb_.EntryFor(vaddr);
+  if (slot.read_tag != page_vaddr) {
+    return false;
+  }
+
+  const uintptr_t host_addr = static_cast<uintptr_t>(vaddr) + slot.host_addend;
+  const uintptr_t dram_base_host =
+      reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0));
+  paddr_out = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
+  dram_ptr_out = reinterpret_cast<uint8_t*>(host_addr);
+  return true;
+}
+
+bool Mmu::TryFastTranslateWrite(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                                uint64_t& paddr_out, uint8_t*& dram_ptr_out) noexcept {
+  if (!SyncTlbContext(cpu, csrs, AccessType::STORE)) {
+    return false;
+  }
+
+  const uint64_t page_vaddr = vaddr & ~kPageMask;
+  const SoftTlbEntry& slot = tlb_.EntryFor(vaddr);
+  if (tlb_.LoadWriteTagAtomic(vaddr) != page_vaddr) {
+    return false;
+  }
+
+  const uintptr_t host_addr = static_cast<uintptr_t>(vaddr) + slot.host_addend;
+  const uintptr_t dram_base_host =
+      reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0));
+  paddr_out = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
+  dram_ptr_out = reinterpret_cast<uint8_t*>(host_addr);
+  return true;
+}
+
+void Mmu::InstallDataTlbFromTranslate(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                                      const TranslateResult& tr, bool is_write) noexcept {
+  if (!tr.ok) {
+    return;
+  }
+
+  const AccessType type = is_write ? AccessType::STORE : AccessType::LOAD;
+  if (!SyncTlbContext(cpu, csrs, type)) {
+    return;
+  }
+
+  uint8_t* const page_host = bus_.DramHostPtr(tr.paddr & ~kPageMask, kPageSize);
+  if (page_host == nullptr) {
+    return;
+  }
+
+  const PrivMode eff_priv = ResolveEffectivePriv(cpu, csrs, type);
+  if (is_write) {
+    if (bus_.IsCodePage(tr.paddr)) {
+      return;
+    }
+    const bool can_write = !IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/true) &&
+                           csrs.CheckPmpPageUniform(tr.paddr, eff_priv, csr::kPmpW);
+    if (!can_write) {
+      return;
+    }
+    const bool also_read = (tr.ready_perms & translate_perm::kRead) != 0U &&
+                           !IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/false) &&
+                           csrs.CheckPmpPageUniform(tr.paddr, eff_priv, csr::kPmpR);
+    const uint8_t tag_mask =
+        also_read ? (SoftTlb::kTagWrite | SoftTlb::kTagRead) : SoftTlb::kTagWrite;
+    tlb_.InstallTags(vaddr, page_host, tag_mask, tr.is_global, tr.is_superpage);
+    if (tr.is_napot) {
+      has_napot_tlb_entry_ = true;
+    }
+    if (smp_mode_) {
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (bus_.IsCodePage(tr.paddr)) {
+        tlb_.ClearWriteTagAtomic(vaddr);
+      }
+    }
+    return;
+  }
+
+  if (IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/false) ||
+      !csrs.CheckPmpPageUniform(tr.paddr, eff_priv, csr::kPmpR)) {
+    return;
+  }
+
+  uint8_t tag_mask = SoftTlb::kTagRead;
+  bool speculative_write = false;
+  if ((tr.ready_perms & translate_perm::kWrite) != 0U && !bus_.IsCodePage(tr.paddr) &&
+      !IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/true) &&
+      csrs.CheckPmpPageUniform(tr.paddr, eff_priv, csr::kPmpW)) {
+    tag_mask |= SoftTlb::kTagWrite;
+    speculative_write = true;
+  }
+
+  tlb_.InstallTags(vaddr, page_host, tag_mask, tr.is_global, tr.is_superpage);
+  if (tr.is_napot) {
+    has_napot_tlb_entry_ = true;
+  }
+  if (speculative_write && smp_mode_) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (bus_.IsCodePage(tr.paddr)) {
+      tlb_.ClearWriteTagAtomic(vaddr);
     }
   }
 }
@@ -504,7 +721,11 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
 
     const bool can_install_tlb = !IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/true) &&
                                  csrs.CheckPmpPageUniform(res.paddr, eff_priv, csr::kPmpW);
-    HandleStoreTlbAndSmc(vaddr, res.paddr, use_tlb, can_install_tlb, res.is_napot);
+    const bool also_read = (res.ready_perms & translate_perm::kRead) != 0U &&
+                           !IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/false) &&
+                           csrs.CheckPmpPageUniform(res.paddr, eff_priv, csr::kPmpR);
+    HandleStoreTlbAndSmc(vaddr, res.paddr, use_tlb, can_install_tlb, res.is_napot, res.is_global,
+                         res.is_superpage, also_read);
     if (phys_out != nullptr) {
       phys_out->paddr1 = res.paddr;
       phys_out->len1 = size;
@@ -603,9 +824,11 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
   const bool can_install_2 = !IsPageWatchedForData(csrs, vaddr2, eff_priv, /*is_write=*/true) &&
                              csrs.CheckPmpPageUniform(walk2.translate.paddr, eff_priv, csr::kPmpW);
   HandleStoreTlbAndSmc(vaddr, walk1.translate.paddr, use_tlb, can_install_1,
-                       walk1.translate.is_napot);
+                       walk1.translate.is_napot, walk1.translate.is_global,
+                       walk1.translate.is_superpage);
   HandleStoreTlbAndSmc(vaddr2, walk2.translate.paddr, use_tlb, can_install_2,
-                       walk2.translate.is_napot);
+                       walk2.translate.is_napot, walk2.translate.is_global,
+                       walk2.translate.is_superpage);
   if (phys_out != nullptr) {
     phys_out->paddr1 = walk1.translate.paddr;
     phys_out->len1 = static_cast<uint8_t>(first_len);
@@ -660,7 +883,8 @@ bool Mmu::CboZero(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t* 
   const bool can_install_tlb =
       !IsPageWatchedForData(csrs, vaddr_base, eff_priv, /*is_write=*/true) &&
       csrs.CheckPmpPageUniform(res.paddr, eff_priv, csr::kPmpW);
-  HandleStoreTlbAndSmc(vaddr_base, res.paddr, use_tlb, can_install_tlb, res.is_napot);
+  HandleStoreTlbAndSmc(vaddr_base, res.paddr, use_tlb, can_install_tlb, res.is_napot, res.is_global,
+                       res.is_superpage);
 
   if (paddr_out != nullptr) {
     *paddr_out = res.paddr;

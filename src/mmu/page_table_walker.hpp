@@ -55,12 +55,24 @@ enum class AccessType : uint8_t {
   STORE,
 };
 
+// Bitmask of access permissions already satisfied by a translated leaf PTE
+// (including privilege checks and already-set hardware `A`/`D` bits) so `Mmu`
+// can install multiple SoftTLB tags from a single page-table walk.
+namespace translate_perm {
+inline constexpr uint8_t kRead = 1U << 0;
+inline constexpr uint8_t kWrite = 1U << 1;
+inline constexpr uint8_t kExec = 1U << 2;
+}  // namespace translate_perm
+
 // Output of a single-page virtual-to-physical translation (`Translate`).
 struct TranslateResult {
   bool ok = false;
   uint64_t paddr = 0;
   TrapCause fault{};
   bool is_napot = false;
+  bool is_global = false;
+  bool is_superpage = false;
+  uint8_t ready_perms = 0U;
 };
 
 // Fine-grained permission and side-effect policy parameterizing `Walk`.
@@ -81,6 +93,7 @@ struct PageWalkResult {
   uint64_t original_pte = 0;
   uint64_t required_ad = 0;
   bool needs_ad_write = false;
+  uint8_t post_ad_ready_perms = 0U;
 };
 
 // RISC-V Sv39/Sv48/Sv57 page-table walker shared by `Mmu` and `GuestMemoryInspector`.
