@@ -1,3 +1,12 @@
+# =============================================================================
+# CMakeLists.txt — `prism-rv` Top-Level Build Configuration
+# =============================================================================
+#
+# Configures C++20 toolchain flags, validates pinned vcpkg dependencies,
+# builds the 6 layered domain libraries under `src/`, links the `prism-rv`
+# CLI executable, and registers the layered CTest suite under `tests/`.
+# =============================================================================
+
 cmake_minimum_required(VERSION 3.24)
 
 project(prism-rv VERSION 0.1.0 LANGUAGES CXX)
@@ -7,7 +16,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Locate all third-party dependencies provisioned by vcpkg manifest mode.
+# -----------------------------------------------------------------------------
+# Third-Party Dependencies (Provisioned via vcpkg Manifest Mode)
+# -----------------------------------------------------------------------------
+
 find_package(asmjit CONFIG REQUIRED)
 find_package(berkeley-softfloat-riscv CONFIG REQUIRED)
 find_package(capstone CONFIG REQUIRED)
@@ -26,7 +38,7 @@ find_package(unordered_dense CONFIG REQUIRED)
 pkg_check_modules(SLIRP REQUIRED IMPORTED_TARGET slirp)
 pkg_check_modules(FDT QUIET IMPORTED_TARGET libfdt)
 
-# Normalize static vs. shared `libuv` target names behind a single internal alias.
+# Normalize static vs. shared `libuv` target names behind one internal alias.
 add_library(prism_libuv INTERFACE)
 if(TARGET libuv::uv_a)
   target_link_libraries(prism_libuv INTERFACE libuv::uv_a)
@@ -47,8 +59,8 @@ else()
   target_link_libraries(prism_libfdt INTERFACE "${PRISM_FDT_LIBRARY}")
 endif()
 
-# Verify every imported vcpkg and wrapper target name at configure time so downstream
-# subsystems can link them directly without target-name mismatches.
+# Verify every imported vcpkg and wrapper target name at configure time so
+# downstream modules fail fast rather than producing obscure linker errors.
 foreach(_prism_dep IN ITEMS
     asmjit::asmjit
     berkeley-softfloat-riscv::softfloat
@@ -68,10 +80,13 @@ foreach(_prism_dep IN ITEMS
   endif()
 endforeach()
 
+# -----------------------------------------------------------------------------
+# First-Party Compiler Warning Policy
+# -----------------------------------------------------------------------------
+
 # Opt-in strict mode used by CI to prevent new compiler warnings from entering `main`.
 option(PRISM_WARNINGS_AS_ERRORS "Treat first-party compiler warnings as errors" OFF)
 
-# Shared warning flags applied strictly to prism-rv first-party targets.
 add_library(prism_warnings INTERFACE)
 target_compile_options(prism_warnings INTERFACE
   -Wall
@@ -82,329 +97,14 @@ if(PRISM_WARNINGS_AS_ERRORS)
   target_compile_options(prism_warnings INTERFACE -Werror)
 endif()
 
-# Core architectural state, ISA configuration, CSR, trap, MMU/SoftTLB, and C-ABI runtime helpers.
-add_library(prism_core STATIC
-  src/core/host_entropy.cpp
-  src/core/cpu/csr.cpp
-  src/core/cpu/isa_config.cpp
-  src/core/cpu/pmp_unit.cpp
-  src/core/cpu/trap.cpp
-  src/core/cpu/trigger_unit.cpp
-  src/core/mmu/address_space.cpp
-  src/core/mmu/guest_memory_inspector.cpp
-  src/core/mmu/mmu.cpp
-  src/core/mmu/page_table_walker.cpp
-  src/core/mmu/soft_tlb.cpp
-  src/core/runtime/fp_helpers.cpp
-  src/core/runtime/runtime_helpers.cpp
-)
-target_include_directories(prism_core PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-target_link_libraries(prism_core
-  PUBLIC
-    fmt::fmt
-    Threads::Threads
-  PRIVATE
-    berkeley-softfloat-riscv::softfloat
-    prism_warnings
-)
-# Paged PTE reads, atomic A/D CAS updates, and RV64A AMO/LR/SC helpers use
-# `std::atomic_ref<uint32_t/uint64_t>` over `uint8_t`-backed guest DRAM.
-target_compile_options(prism_core PRIVATE -fno-strict-aliasing)
+# -----------------------------------------------------------------------------
+# Domain Libraries (6 Static Modules in 4 Layers) & Top-Level CLI Executable
+# -----------------------------------------------------------------------------
 
-# Unified host platform & I/O backends: libuv event loop, sandboxed FUSE/DAX
-# filesystem, libslirp user-mode networking, RFB 3.8 VNC display, and host audio.
-set(PRISM_HOST_EXTRA_LIBS)
-if(APPLE)
-  find_library(PRISM_AUDIOTOOLBOX_FRAMEWORK AudioToolbox REQUIRED)
-  list(APPEND PRISM_HOST_EXTRA_LIBS ${PRISM_AUDIOTOOLBOX_FRAMEWORK})
-endif()
+add_subdirectory(src)
 
-add_library(prism_host STATIC
-  src/host/io/io_event_loop.cpp
-
-  src/host/fs/dax_window.cpp
-  src/host/fs/fuse_codec.cpp
-  src/host/fs/fuse_handle_table.cpp
-  src/host/fs/fuse_server.cpp
-  src/host/fs/sandbox_inode_table.cpp
-  src/host/fs/share_config.cpp
-
-  src/host/net/net_config.cpp
-  src/host/net/user_net_backend.cpp
-
-  src/host/display/vnc_auth.cpp
-  src/host/display/vnc_config.cpp
-  src/host/display/vnc_keymap.cpp
-  src/host/display/vnc_server.cpp
-
-  src/host/audio/audio_config.cpp
-  src/host/audio/host_audio_backend.cpp
-)
-target_link_libraries(prism_host
-  PUBLIC
-    prism_core
-    unordered_dense::unordered_dense
-  PRIVATE
-    PkgConfig::SLIRP
-    prism_libuv
-    prism_warnings
-    ${PRISM_HOST_EXTRA_LIBS}
-)
-# `DaxWindow` uses `std::atomic_ref<uint16_t/uint32_t/uint64_t>` over `uint8_t`-backed
-# `MAP_SHARED` host buffers.
-set_source_files_properties(src/host/fs/dax_window.cpp
-  PROPERTIES COMPILE_OPTIONS "-fno-strict-aliasing"
-)
-
-# Emulated hardware peripherals & buses organized by hardware domain:
-# interrupt controllers, PCIe ECAM host bridge, VirtIO transports & devices,
-# SiFive FU540 SoC peripherals, and generic serial/RTC devices.
-add_library(prism_hw STATIC
-  # Interrupt controllers & timers.
-  src/hw/intc/aia_controller.cpp
-  src/hw/intc/aplic.cpp
-  src/hw/intc/clint.cpp
-  src/hw/intc/imsic.cpp
-  src/hw/intc/plic.cpp
-
-  # PCIe ECAM host bridge & Type 0 config space.
-  src/hw/pci/pci_device.cpp
-  src/hw/pci/pci_host.cpp
-
-  # VirtIO transports, async I/O engine, and device backends.
-  src/hw/virtio/async_io_pool.cpp
-  src/hw/virtio/virtio_async_dispatcher.cpp
-  src/hw/virtio/virtio_blk.cpp
-  src/hw/virtio/virtio_console.cpp
-  src/hw/virtio/virtio_fs.cpp
-  src/hw/virtio/virtio_gpu.cpp
-  src/hw/virtio/virtio_input.cpp
-  src/hw/virtio/virtio_mmio.cpp
-  src/hw/virtio/virtio_net.cpp
-  src/hw/virtio/virtio_pci.cpp
-  src/hw/virtio/virtio_rng.cpp
-  src/hw/virtio/virtio_snd.cpp
-  src/hw/virtio/virtio_transport.cpp
-
-  # SiFive FU540 SoC peripherals, SPI NOR/SD, and Cadence GEM Ethernet.
-  src/hw/sifive/cadence_gem.cpp
-  src/hw/sifive/sd_spi_card.cpp
-  src/hw/sifive/sifive_ccache.cpp
-  src/hw/sifive/sifive_gpio.cpp
-  src/hw/sifive/sifive_lim_sram.cpp
-  src/hw/sifive/sifive_otp.cpp
-  src/hw/sifive/sifive_pdma.cpp
-  src/hw/sifive/sifive_prci.cpp
-  src/hw/sifive/sifive_pwm.cpp
-  src/hw/sifive/sifive_qspi.cpp
-  src/hw/sifive/sifive_test.cpp
-  src/hw/sifive/sifive_uart.cpp
-  src/hw/sifive/spi_nor_flash.cpp
-
-  # Generic platform peripherals.
-  src/hw/misc/goldfish_rtc.cpp
-  src/hw/misc/uart16550.cpp
-)
-target_link_libraries(prism_hw
-  PUBLIC
-    prism_core
-    prism_host
-  PRIVATE
-    prism_warnings
-)
-# VirtIO ring indices use `std::atomic_ref<uint16_t>` over `uint8_t`-backed DRAM.
-target_compile_options(prism_hw PRIVATE -fno-strict-aliasing)
-
-# Build-time RV64 ISA code generation from `src/jit/frontend/rv64_isa.def`.
-set(PRISM_ISA_DEF ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/frontend/rv64_isa.def)
-set(PRISM_GEN_DECODER ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_decoder.py)
-set(PRISM_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
-set(PRISM_GEN_OPCODES_HPP ${PRISM_GENERATED_DIR}/jit/frontend/rv64_opcodes_gen.hpp)
-set(PRISM_GEN_DECODE_TABLE_HPP ${PRISM_GENERATED_DIR}/jit/frontend/rv64_decode_table_gen.hpp)
-set(PRISM_GEN_ASM_HPP ${PRISM_GENERATED_DIR}/tests/rv64_asm_gen.hpp)
-
-add_custom_command(
-  OUTPUT
-    ${PRISM_GEN_OPCODES_HPP}
-    ${PRISM_GEN_DECODE_TABLE_HPP}
-    ${PRISM_GEN_ASM_HPP}
-  COMMAND ${Python3_EXECUTABLE} ${PRISM_GEN_DECODER}
-    --input ${PRISM_ISA_DEF}
-    --out-opcodes ${PRISM_GEN_OPCODES_HPP}
-    --out-table ${PRISM_GEN_DECODE_TABLE_HPP}
-    --out-asm ${PRISM_GEN_ASM_HPP}
-  DEPENDS
-    ${PRISM_ISA_DEF}
-    ${PRISM_GEN_DECODER}
-  COMMENT "Generating RV64 ISA opcode, decode table, and test assembler headers"
-  VERBATIM
-)
-
-add_custom_target(prism_generate_isa
-  DEPENDS
-    ${PRISM_GEN_OPCODES_HPP}
-    ${PRISM_GEN_DECODE_TABLE_HPP}
-    ${PRISM_GEN_ASM_HPP}
-)
-
-# Header-only INTERFACE target propagating both the generated include root and
-# build-order dependency to `prism_jit` and test binaries.
-add_library(prism_isa_codegen INTERFACE)
-add_dependencies(prism_isa_codegen prism_generate_isa)
-target_include_directories(prism_isa_codegen INTERFACE ${PRISM_GENERATED_DIR})
-
-# Select OS-specific W^X JIT memory implementation and host-architecture backend.
-set(PRISM_JIT_EXTRA_LIBS)
-if(APPLE)
-  set(PRISM_JIT_MEMORY_SRC src/jit/backend/jit_memory_macos.cpp)
-elseif(UNIX)
-  set(PRISM_JIT_MEMORY_SRC src/jit/backend/jit_memory_linux.cpp)
-  include(CheckSymbolExists)
-  check_symbol_exists(shm_open "sys/mman.h" PRISM_SHM_OPEN_IN_LIBC)
-  if(NOT PRISM_SHM_OPEN_IN_LIBC)
-    list(APPEND PRISM_JIT_EXTRA_LIBS rt)
-  endif()
-else()
-  message(FATAL_ERROR "Unsupported host OS for prism_jit JitMemory implementation.")
-endif()
-
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _prism_host_arch)
-if(_prism_host_arch MATCHES "^(arm64|aarch64)$")
-  set(PRISM_HOST_ARCH_DEFINE PRISM_HOST_ARM64=1)
-  set(PRISM_JIT_BACKEND_SRCS
-    src/jit/backend/arm64/arm64_backend.cpp
-    src/jit/backend/arm64/arm64_folding.cpp
-    src/jit/backend/arm64/arm64_lower.cpp
-    src/jit/backend/arm64/arm64_stubs.cpp
-    src/jit/backend/arm64/trampoline.cpp
-  )
-elseif(_prism_host_arch MATCHES "^(x86_64|amd64)$")
-  set(PRISM_HOST_ARCH_DEFINE PRISM_HOST_X86_64=1)
-  set(PRISM_JIT_BACKEND_SRCS
-    src/jit/backend/x86_64/trampoline.cpp
-    src/jit/backend/x86_64/x86_64_backend.cpp
-    src/jit/backend/x86_64/x86_64_folding.cpp
-    src/jit/backend/x86_64/x86_64_lower.cpp
-    src/jit/backend/x86_64/x86_64_stubs.cpp
-  )
-else()
-  message(FATAL_ERROR "Unsupported host architecture '${CMAKE_SYSTEM_PROCESSOR}' for prism_jit.")
-endif()
-
-# Unified RV64 translation & execution engine: flat SSA IR, declarative decoder
-# & per-extension translators, linear-scan register allocator, and ARM64/x86_64
-# JIT compilation backends.
-add_library(prism_jit STATIC
-  # Flat SSA IR, verifier, optimizer, printer, and reference interpreter.
-  src/jit/ir/ir_builder.cpp
-  src/jit/ir/ir_interpreter.cpp
-  src/jit/ir/ir_optimizer.cpp
-  src/jit/ir/ir_printer.cpp
-  src/jit/ir/ir_verifier.cpp
-
-  # RV64 frontend: RVC expander, 32-bit decode table, and extension translators.
-  src/jit/frontend/decode_table.cpp
-  src/jit/frontend/rvc_decoder.cpp
-  src/jit/frontend/trans_priv.cpp
-  src/jit/frontend/trans_rva.cpp
-  src/jit/frontend/trans_rvb.cpp
-  src/jit/frontend/trans_rvd.cpp
-  src/jit/frontend/trans_rvf.cpp
-  src/jit/frontend/trans_rvi.cpp
-  src/jit/frontend/trans_rvm.cpp
-  src/jit/frontend/trans_zicsr.cpp
-  src/jit/frontend/translator.cpp
-
-  # Host-independent JIT code cache, register allocator, TB store, and backend.
-  src/jit/backend/code_cache.cpp
-  src/jit/backend/folding.cpp
-  src/jit/backend/jit_backend.cpp
-  src/jit/backend/jit_target.cpp
-  src/jit/backend/jit_trampoline.cpp
-  ${PRISM_JIT_MEMORY_SRC}
-  src/jit/backend/phys_tb_index.cpp
-  src/jit/backend/reg_alloc.cpp
-  src/jit/backend/shared_tb_store.cpp
-  src/jit/backend/tb_cache.cpp
-  src/jit/backend/trampoline_common.cpp
-  ${PRISM_JIT_BACKEND_SRCS}
-)
-target_compile_definitions(prism_jit PUBLIC ${PRISM_HOST_ARCH_DEFINE})
-target_link_libraries(prism_jit
-  PUBLIC
-    prism_core
-    prism_isa_codegen
-    unordered_dense::unordered_dense
-  PRIVATE
-    asmjit::asmjit
-    prism_warnings
-    ${PRISM_JIT_EXTRA_LIBS}
-)
-# Atomic 32-bit direct-jump patching (`CodeCache::PatchU32Atomic`) uses
-# `std::atomic_ref<uint32_t>` over `uint8_t`-backed executable JIT memory.
-target_compile_options(prism_jit PRIVATE -fno-strict-aliasing)
-
-# Capstone-backed RV64 & host (ARM64/x86_64) disassembler and GDB Remote Serial Protocol stub.
-add_library(prism_debug STATIC
-  src/debug/disassembler.cpp
-  src/debug/gdb_rsp.cpp
-  src/debug/gdb_stub.cpp
-  src/debug/gdb_target_xml.cpp
-)
-target_link_libraries(prism_debug
-  PUBLIC
-    prism_core
-  PRIVATE
-    capstone::capstone
-    prism_warnings
-    spdlog::spdlog
-)
-
-# Full-system RISC-V machine orchestration, boot/ELF/FDT loaders, self-contained
-# hardware boards (`virt`, `sifive_u`), execution engines, and SMP runtime.
-add_library(prism_machine STATIC
-  # Core orchestration, SMP, interactive console, and GDB session control.
-  src/machine/board_factory.cpp
-  src/machine/execution_engine.cpp
-  src/machine/gdb_adapter.cpp
-  src/machine/gdb_session_controller.cpp
-  src/machine/hart_context.cpp
-  src/machine/host_console.cpp
-  src/machine/machine.cpp
-  src/machine/smp_coordinator.cpp
-
-  # ELF64 / firmware boot loaders and generic `libfdt` v17 builder.
-  src/machine/boot/boot_loader.cpp
-  src/machine/boot/elf_loader.cpp
-  src/machine/boot/fdt_builder.cpp
-
-  # QEMU `virt` platform board & Devicetree builder.
-  src/machine/boards/virt/virt_board.cpp
-  src/machine/boards/virt/virt_fdt.cpp
-
-  # SiFive HiFive Unleashed (`sifive_u` / FU540) board & Devicetree builder.
-  src/machine/boards/sifive_u/sifive_u_board.cpp
-  src/machine/boards/sifive_u/sifive_u_fdt.cpp
-)
-target_link_libraries(prism_machine
-  PUBLIC
-    prism_core
-    prism_host
-  PRIVATE
-    elfio::elfio
-    prism_debug
-    prism_hw
-    prism_jit
-    prism_libfdt
-    prism_warnings
-    spdlog::spdlog
-)
-# HTIF `tohost` polling uses `std::atomic_ref<uint64_t>` over `uint8_t`-backed DRAM.
-target_compile_options(prism_machine PRIVATE -fno-strict-aliasing)
-
-# Top-level full-system RISC-V emulator executable.
+# Keep `prism-rv` at the top-level binary directory (`build/prism-rv`) to match
+# `scripts/linux_tools/` and developer workflows.
 add_executable(prism-rv
   src/main.cpp
 )
@@ -414,119 +114,9 @@ target_link_libraries(prism-rv PRIVATE
   prism_warnings
 )
 
+# -----------------------------------------------------------------------------
+# Layered Unit & Differential Test Suite
+# -----------------------------------------------------------------------------
+
 enable_testing()
-include(GoogleTest)
-
-# Helper registering a layered unit-test binary linked strictly against the
-# minimal library slice for its architectural layer so missing dependencies
-# surface at link time rather than hiding behind a monolithic test binary.
-function(prism_add_unit_test_target TARGET_NAME)
-  cmake_parse_arguments(ARG "NO_STRICT_ALIASING" "" "SOURCES;LIBS" ${ARGN})
-
-  add_executable(${TARGET_NAME} ${ARG_SOURCES})
-  target_include_directories(${TARGET_NAME} PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests
-  )
-  if(ARG_NO_STRICT_ALIASING)
-    # Required by targets whose tests or headers inspect `uint8_t`-backed DRAM
-    # or shared memory buffers through `std::atomic_ref` (e.g., VirtIO rings,
-    # MMU/SMP memory helpers, and HTIF `tohost` polling).
-    target_compile_options(${TARGET_NAME} PRIVATE -fno-strict-aliasing)
-  endif()
-  target_link_libraries(${TARGET_NAME} PRIVATE
-    ${ARG_LIBS}
-    prism_warnings
-    GTest::gtest_main
-  )
-  gtest_discover_tests(${TARGET_NAME})
-endfunction()
-
-# Layer 0/1 base tests: core CPU/CSR/trap/FP semantics and disassembler checks.
-prism_add_unit_test_target(prism_core_tests
-  NO_STRICT_ALIASING
-  SOURCES
-    tests/unit/test_core.cpp
-    tests/unit/test_csr_trap.cpp
-    tests/unit/test_fp_helpers.cpp
-  LIBS
-    prism_core
-    prism_debug
-)
-
-# Layer 1 JIT tests: SSA IR, decoder/translators, register allocator, host code
-# cache/trampoline/backend, TB chaining, and SMP shared TB store. Only this test
-# target links `asmjit::asmjit` directly.
-prism_add_unit_test_target(prism_jit_tests
-  SOURCES
-    tests/unit/test_ir.cpp
-    tests/unit/test_decoder.cpp
-    tests/unit/test_translators.cpp
-    tests/unit/test_translator_tb.cpp
-    tests/unit/test_reg_alloc.cpp
-    tests/unit/test_jit_runtime.cpp
-    tests/unit/test_chaining.cpp
-    tests/unit/test_shared_tb_store.cpp
-  LIBS
-    prism_jit
-    asmjit::asmjit
-)
-
-# Layer 0/2 MMU tests: Sv39/Sv48 page-table walker, SoftTLB, and side-effect-free debug peek.
-prism_add_unit_test_target(prism_mmu_tests
-  NO_STRICT_ALIASING
-  SOURCES
-    tests/unit/test_mmu_tlb.cpp
-  LIBS
-    prism_core
-    prism_hw
-)
-
-# Layer 1/2 host backend & emulated hardware peripheral tests.
-prism_add_unit_test_target(prism_hw_host_tests
-  NO_STRICT_ALIASING
-  SOURCES
-    tests/unit/test_aia.cpp
-    tests/unit/test_audio.cpp
-    tests/unit/test_devices.cpp
-    tests/unit/test_display.cpp
-    tests/unit/test_net.cpp
-    tests/unit/test_pci.cpp
-    tests/unit/test_sifive_u.cpp
-    tests/unit/test_virtio_fs.cpp
-  LIBS
-    prism_hw
-    prism_host
-)
-
-# Layer 3 full-machine, ELF/FDT boot, SMP coordinator, and GDB remote stub tests.
-prism_add_unit_test_target(prism_machine_tests
-  NO_STRICT_ALIASING
-  SOURCES
-    tests/unit/test_fdt_boot.cpp
-    tests/unit/test_gdb_stub.cpp
-    tests/unit/test_machine_components.cpp
-    tests/unit/test_machine_elf.cpp
-    tests/unit/test_smp.cpp
-  LIBS
-    prism_machine
-    prism_debug
-    prism_hw
-    prism_isa_codegen
-    prism_jit
-    elfio::elfio
-)
-
-add_executable(prism_diff_tests
-  tests/diff/test_ir_vs_jit.cpp
-)
-target_include_directories(prism_diff_tests PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/tests
-)
-target_link_libraries(prism_diff_tests PRIVATE
-  prism_debug
-  prism_jit
-  prism_warnings
-  GTest::gtest_main
-)
-
-gtest_discover_tests(prism_diff_tests)
+add_subdirectory(tests)

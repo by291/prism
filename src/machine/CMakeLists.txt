@@ -1,0 +1,54 @@
+# =============================================================================
+# src/machine/CMakeLists.txt — Layer 3 Full-System Machine & Board Library
+# =============================================================================
+#
+# Builds `prism_machine`: top-level `Machine` orchestrator, SMP coordinator,
+# interactive host console, GDB session controller, ELF64/OpenSBI boot loaders,
+# generic `libfdt` builder, and self-contained hardware boards (`virt` and
+# `sifive_u`). Exposes a minimal `PUBLIC` link surface (`prism_core`,
+# `prism_host`) while encapsulating JIT, hardware, debug, ELF, and FDT privately.
+# =============================================================================
+
+add_library(prism_machine STATIC
+  # Machine orchestration, execution engines, SMP, console, and GDB control.
+  board_factory.cpp
+  execution_engine.cpp
+  gdb_adapter.cpp
+  gdb_session_controller.cpp
+  hart_context.cpp
+  host_console.cpp
+  machine.cpp
+  smp_coordinator.cpp
+
+  # Firmware/ELF64 boot image loaders and generic `libfdt` v17 builder.
+  boot/boot_loader.cpp
+  boot/elf_loader.cpp
+  boot/fdt_builder.cpp
+
+  # Self-contained QEMU `virt` board assembly and Devicetree builder.
+  boards/virt/virt_board.cpp
+  boards/virt/virt_fdt.cpp
+
+  # Self-contained SiFive HiFive Unleashed (`sifive_u` / FU540) board & FDT.
+  boards/sifive_u/sifive_u_board.cpp
+  boards/sifive_u/sifive_u_fdt.cpp
+)
+
+target_link_libraries(prism_machine
+  PUBLIC
+    prism_core
+    prism_host
+  PRIVATE
+    elfio::elfio
+    prism_debug
+    prism_hw
+    prism_jit
+    prism_libfdt
+    prism_warnings
+    spdlog::spdlog
+)
+
+# HTIF `tohost` polling uses `std::atomic_ref<uint64_t>` over `uint8_t`-backed DRAM.
+set_source_files_properties(machine.cpp
+  PROPERTIES COMPILE_OPTIONS "-fno-strict-aliasing"
+)
