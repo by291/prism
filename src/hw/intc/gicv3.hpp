@@ -158,6 +158,7 @@ class Gicv3 final : public PlatformIrqController {
     uint8_t icc_bpr1 = 3U;
     bool icc_igrpen1 = false;
     bool icc_eoi_mode = false;
+    std::array<uint32_t, 4> icc_ap0r{};
     std::array<uint32_t, 4> icc_ap1r{};
     std::array<uint8_t, 32> active_prio_stack{};
     uint32_t active_prio_depth = 0U;

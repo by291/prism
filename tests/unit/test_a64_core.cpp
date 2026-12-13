@@ -426,6 +426,18 @@ TEST(A64CoreTest, AsimdNeonVectorOpsAndStructureLdSt) {
                            0x4D40'C968U, 0x1018U, 1U);
   EXPECT_EQ(cpu.fpr[8], 0x0000'000B'0000'000BULL);
   EXPECT_EQ(cpu.vreg_hi[8], 0x0000'000B'0000'000BULL);
+
+  // 7. Regression: scalar AdvSIMD shift-by-immediate `USHR D31, D31, #32`
+  //    (`0x7F6007FF`, where `immh = 0b1100` sets bit 21 and must NOT collide
+  //    with `simd_scalar_three_same` in `A64SimdGroup::SCALAR_OPS`).
+  cpu.fpr[31] = 0x1234'5678'9ABC'DEF0ULL;
+  cpu.vreg_hi[31] = 0xFFFF'FFFF'FFFF'FFFFULL;
+  cpu.trap_pending = false;
+  prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::SCALAR_OPS),
+                           0x7F60'07FFU, 0x101CU, 1U);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(cpu.fpr[31], 0x0000'0000'1234'5678ULL);
+  EXPECT_EQ(cpu.vreg_hi[31], 0ULL);
 }
 
 TEST(A64CoreTest, RuntimeHelpersMrsMsrSysDcZvaPsciAndLse) {

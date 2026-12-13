@@ -36,6 +36,8 @@ constexpr uint16_t kIccIar0El1 = EncodeA64SysRegKey(3, 0, 12, 8, 0);
 constexpr uint16_t kIccEoir0El1 = EncodeA64SysRegKey(3, 0, 12, 8, 1);
 constexpr uint16_t kIccHppir0El1 = EncodeA64SysRegKey(3, 0, 12, 8, 2);
 constexpr uint16_t kIccBpr0El1 = EncodeA64SysRegKey(3, 0, 12, 8, 3);
+constexpr uint16_t kIccAp0r0El1 = EncodeA64SysRegKey(3, 0, 12, 8, 4);
+constexpr uint16_t kIccAp0r3El1 = EncodeA64SysRegKey(3, 0, 12, 8, 7);
 constexpr uint16_t kIccAp1r0El1 = EncodeA64SysRegKey(3, 0, 12, 9, 0);
 constexpr uint16_t kIccAp1r3El1 = EncodeA64SysRegKey(3, 0, 12, 9, 3);
 constexpr uint16_t kIccDirEl1 = EncodeA64SysRegKey(3, 0, 12, 11, 1);
@@ -685,6 +687,10 @@ bool Gicv3::ReadIcc(uint32_t cpu_id, uint16_t key, uint64_t& val_out) noexcept {
       return true;
     }
     default:
+      if (key >= kIccAp0r0El1 && key <= kIccAp0r3El1) {
+        val_out = cs.icc_ap0r[key - kIccAp0r0El1];
+        return true;
+      }
       if (key >= kIccAp1r0El1 && key <= kIccAp1r3El1) {
         val_out = cs.icc_ap1r[key - kIccAp1r0El1];
         return true;
@@ -791,7 +797,9 @@ bool Gicv3::WriteIcc(uint32_t cpu_id, uint16_t key, uint64_t val) noexcept {
         break;
       }
       default:
-        if (key >= kIccAp1r0El1 && key <= kIccAp1r3El1) {
+        if (key >= kIccAp0r0El1 && key <= kIccAp0r3El1) {
+          cs.icc_ap0r[key - kIccAp0r0El1] = static_cast<uint32_t>(val);
+        } else if (key >= kIccAp1r0El1 && key <= kIccAp1r3El1) {
           cs.icc_ap1r[key - kIccAp1r0El1] = static_cast<uint32_t>(val);
         } else {
           ok = false;

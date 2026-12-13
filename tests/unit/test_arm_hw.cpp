@@ -68,6 +68,18 @@ TEST(ArmHwTest, Gicv3DistributorRedistributorPriorityMaskingEoiModeAndSgiIpi) {
   uint64_t val = 0ULL;
   ASSERT_TRUE(cpu1->ReadIccSysReg(kIccSreEl1, val));
   EXPECT_EQ(val & 1ULL, 1ULL);
+
+  // Verify `ICC_AP0R0..3_EL1` (`3,0,12,8,4..7`) read/write (probed by Linux
+  // 6.12 `gic_cpu_sys_reg_init` when `ICC_CTLR_EL1.PRIbits == 7`).
+  for (uint8_t op2 = 4U; op2 <= 7U; ++op2) {
+    const uint16_t key = prism::EncodeA64SysRegKey(3, 0, 12, 8, op2);
+    const uint64_t pattern = 0x10U + op2;
+    ASSERT_TRUE(cpu1->WriteIccSysReg(key, pattern));
+    ASSERT_TRUE(cpu1->ReadIccSysReg(key, val));
+    EXPECT_EQ(val, pattern);
+    ASSERT_TRUE(cpu1->WriteIccSysReg(key, 0ULL));
+  }
+
   ASSERT_TRUE(cpu1->WriteIccSysReg(kIccPmrEl1, 0x80ULL));
   ASSERT_TRUE(cpu1->WriteIccSysReg(kIccIgrpen1El1, 1ULL));
 

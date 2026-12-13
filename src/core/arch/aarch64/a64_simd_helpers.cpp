@@ -1924,15 +1924,26 @@ uint64_t HelperA64SimdExec(CpuState* cpu, uint64_t group, uint64_t raw_insn, uin
       ExecSimdIndexedElem(cpu, insn, /*is_scalar=*/false, pc, insns);
       break;
     case A64SimdGroup::SCALAR_OPS: {
-      // Dispatch scalar AdvSIMD encodings cleanly by their fixed bit pattern.
-      if (((insn >> 21) & 1U) != 0U && ((insn >> 10) & 1U) != 0U) {
-        ExecSimdThreeSame(cpu, insn, /*is_scalar=*/true, pc, insns);
-      } else if (((insn >> 24) & 0x1FU) == 0x1FU) {
-        ExecSimdShiftImm(cpu, insn, /*is_scalar=*/true, pc, insns);
-      } else if (((insn >> 21) & 1U) == 0U && ((insn >> 10) & 3U) == 2U) {
-        ExecSimdTwoRegMisc(cpu, insn, /*is_scalar=*/true, pc, insns);
-      } else if (((insn >> 10) & 1U) == 0U) {
-        ExecSimdIndexedElem(cpu, insn, /*is_scalar=*/true, pc, insns);
+      // Dispatch scalar AdvSIMD encodings strictly by their architectural fixed
+      // bit signatures: `bits[28:24] == 0x1F` (`shift_imm` / `indexed_elem`) vs
+      // `0x1E` (`three_same` / `two_reg_misc`). Checking `bits[28:24]` first
+      // prevents `simd_scalar_shift_imm` with `immh<2> == 1` (bit 21) from
+      // colliding with `simd_scalar_three_same`.
+      const uint32_t op_hi = (insn >> 24) & 0x1FU;
+      if (op_hi == 0x1FU) {
+        if (((insn >> 10) & 1U) != 0U) {
+          ExecSimdShiftImm(cpu, insn, /*is_scalar=*/true, pc, insns);
+        } else {
+          ExecSimdIndexedElem(cpu, insn, /*is_scalar=*/true, pc, insns);
+        }
+      } else if (op_hi == 0x1EU) {
+        if (((insn >> 10) & 1U) != 0U) {
+          ExecSimdThreeSame(cpu, insn, /*is_scalar=*/true, pc, insns);
+        } else if (((insn >> 10) & 3U) == 2U && ((insn >> 17) & 0x1FU) == 0x10U) {
+          ExecSimdTwoRegMisc(cpu, insn, /*is_scalar=*/true, pc, insns);
+        } else {
+          TrapUnknownFpSimd(cpu, pc, insns);
+        }
       } else {
         TrapUnknownFpSimd(cpu, pc, insns);
       }

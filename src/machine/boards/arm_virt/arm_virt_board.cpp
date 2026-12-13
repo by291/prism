@@ -17,6 +17,7 @@
 #include "machine/arch/aarch64/aarch64_cpu.hpp"
 #include "machine/boards/arm_virt/arm_virt_fdt.hpp"
 #include "machine/boot/boot_loader.hpp"
+#include "machine/host_console.hpp"
 
 namespace prism {
 namespace {
@@ -128,7 +129,9 @@ ArmVirtBoard::ArmVirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg)
       counter_(arm_virt_map::kTimerFreqHz),
       gic_(cfg.num_cpus, arm_virt_map::kGicdBase, arm_virt_map::kGicrBase),
       rtc_(gic_, arm_virt_map::kIntidRtc),
-      uart_(gic_, arm_virt_map::kIntidUart, cfg.uart_tx_callback),
+      uart_(gic_, arm_virt_map::kIntidUart,
+            cfg.uart_tx_callback ? cfg.uart_tx_callback
+                                 : std::function<void(uint8_t)>(HostConsole::WriteStdoutByte)),
       psci_(cfg.num_cpus, cfg.on_poweroff, cfg.on_reset, cfg.on_irq_wake),
       num_cpus_(cfg.num_cpus),
       kernel_path_(cfg.kernel_path),
