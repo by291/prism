@@ -107,6 +107,8 @@ struct MachineConfig {
     NetMode net_mode = NetMode::NONE;
     std::vector<HostFwdRule> hostfwd_rules;
     std::vector<ShareConfig> shares;  // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares (`--share`).
+    uint32_t virtio_fs_queues = 0U;   // 0 = auto (`clamp(num_harts, 1, 4)`), else `1..16`.
+    uint32_t virtio_fs_dax_mb = virt_map::kVirtioFsDefaultDaxMb;  // PCI DAX window size in MiB.
     std::string vnc_listen;           // Non-empty enables VNC server + VirtIO-GPU + VirtIO-Input.
     uint32_t display_width = 1024U;   // Initial VirtIO-GPU scanout width (`--display`).
     uint32_t display_height = 768U;   // Initial VirtIO-GPU scanout height (`--display`).

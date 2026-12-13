@@ -23,6 +23,13 @@ namespace prism {
 // Maximum supported SMP harts across all boards.
 inline constexpr uint32_t kMaxHarts = 8U;
 
+// VirtIO-fs multi-queue and PCI DAX window sizing limits.
+inline constexpr uint32_t kVirtioFsMaxRequestQueues = 16U;
+inline constexpr uint32_t kVirtioFsAutoMaxQueues = 4U;
+inline constexpr uint32_t kVirtioFsDefaultDaxMb = 64U;
+inline constexpr uint32_t kVirtioFsMinDaxMb = 2U;
+inline constexpr uint32_t kVirtioFsMaxDaxMb = 1024U;
+
 // Target emulated RISC-V hardware platform (`--machine` / `-M`).
 enum class BoardKind : uint8_t {
   VIRT = 0,      // QEMU `virt` generic VirtIO/PCIe platform (default).

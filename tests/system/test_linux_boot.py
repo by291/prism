@@ -1427,3 +1427,117 @@ def test_linux_sifive_u_boot_smp_warm_reboot_and_poweroff(
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
     assert "rcu_preempt detected stalls" not in full_output
+
+
+def test_linux_virtio_fs_dax_multiqueue_msix_and_warm_reboot(
+    prism_rv_bin: Path,
+    sifive_linux_artifacts: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    """End-to-end Linux 6.12 VirtIO-fs PCI DAX (`-o dax=always`) + multi-queue MSI-X test."""
+    rw_dir = tmp_path / "dax_rw"
+    ro_dir = tmp_path / "dax_ro"
+    rw_dir.mkdir()
+    ro_dir.mkdir()
+
+    (rw_dir / "host_seed.txt").write_text("prism-dax-seed-payload\n", encoding="utf-8")
+    (ro_dir / "ro_note.txt").write_text("prism-dax-readonly-data\n", encoding="utf-8")
+
+    cmd = [
+        str(prism_rv_bin),
+        "--bios",
+        str(sifive_linux_artifacts["bios"]),
+        "--kernel",
+        str(sifive_linux_artifacts["kernel"]),
+        "--initrd",
+        str(sifive_linux_artifacts["initrd"]),
+        "--cmdline",
+        "console=ttyS0 earlycon=sbi",
+        "--ram-mb",
+        "256",
+        "--smp",
+        "3",
+        "--aia",
+        "aplic-imsic",
+        "--virtio-fs-queues",
+        "3",
+        "--virtio-fs-dax-mb",
+        "64",
+        "--share",
+        f"{rw_dir}:daxrw",
+        "--share",
+        f"{ro_dir}:daxro:ro",
+    ]
+
+    with PtyConsole(cmd) as console:
+        sbi_pos = console.wait_for("OpenSBI", timeout=20.0)
+        linux_pos = console.wait_for("Linux version", timeout=25.0, start_pos=sbi_pos)
+        pos = console.wait_for("\n# ", timeout=35.0, start_pos=linux_pos)
+
+        # 1. Verify PCIe 64-bit prefetchable BAR4 DAX cache discovery, 3 per-queue
+        #    MSI-X request vectors, `-o dax=always` mounts, read/write, `dd`,
+        #    shrink/extend `truncate`, `sync`, and `:ro` enforcement.
+        boot1_start = pos
+        console.send_line(
+            'dmesg | grep -E "Cache len: 0x4000000|BAR 4 .*64bit pref"; '
+            'cat /proc/interrupts | grep virtio; '
+            "mkdir -p /mnt/rw /mnt/ro && "
+            "mount -t virtiofs -o dax=always daxrw /mnt/rw && "
+            "mount -t virtiofs -o dax=always,ro daxro /mnt/ro && "
+            "grep virtiofs /proc/mounts && "
+            'echo "SEED=$(cat /mnt/rw/host_seed.txt)" && '
+            'echo "RO=$(cat /mnt/ro/ro_note.txt)" && '
+            "echo guest-dax-boot1 > /mnt/rw/guest_out.txt && "
+            "dd if=/dev/zero of=/mnt/rw/dax_zero.bin bs=4096 count=4 2>/dev/null && "
+            "truncate -s 1024 /mnt/rw/dax_zero.bin && "
+            "truncate -s 8192 /mnt/rw/dax_zero.bin && "
+            "sync && "
+            'echo "ZERO_SZ=$(wc -c < /mnt/rw/dax_zero.bin)" && '
+            "(! echo denied > /mnt/ro/fail.txt 2>/dev/null) && "
+            "umount /mnt/rw /mnt/ro && echo DAX_BOOT1''_OK"
+        )
+        pos = console.wait_for("\nDAX_BOOT1_OK\n", timeout=30.0, start_pos=boot1_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        boot1_out = console.output[boot1_start:pos]
+
+        assert "Cache len: 0x4000000" in boot1_out, f"Missing 64 MiB DAX cache:\n{boot1_out}"
+        assert "requests.0" in boot1_out and "requests.1" in boot1_out and "requests.2" in boot1_out, (
+            f"Expected 3 VirtIO-fs MSI-X request queues:\n{boot1_out}"
+        )
+        assert "dax=always" in boot1_out, f"Missing dax=always in /proc/mounts:\n{boot1_out}"
+        assert "SEED=prism-dax-seed-payload" in boot1_out, boot1_out
+        assert "RO=prism-dax-readonly-data" in boot1_out, boot1_out
+        assert "ZERO_SZ=8192" in boot1_out, boot1_out
+
+        assert (rw_dir / "guest_out.txt").read_text(encoding="utf-8") == "guest-dax-boot1\n"
+        assert (rw_dir / "dax_zero.bin").stat().st_size == 8192
+        assert not (ro_dir / "fail.txt").exists()
+
+        # 2. Warm reboot and verify `DaxWindow::Reset()` + remount `-o dax=always` works cleanly.
+        rb_start = pos
+        console.send_line("reboot -f")
+        sbi2_pos = console.wait_for("OpenSBI", timeout=20.0, start_pos=rb_start)
+        linux2_pos = console.wait_for("Linux version", timeout=25.0, start_pos=sbi2_pos)
+        pos = console.wait_for("\n# ", timeout=35.0, start_pos=linux2_pos)
+
+        boot2_start = pos
+        console.send_line(
+            "mkdir -p /mnt/rw && mount -t virtiofs -o dax=always daxrw /mnt/rw && "
+            'echo "AFTER_REBOOT=$(cat /mnt/rw/guest_out.txt)" && '
+            "echo guest-dax-boot2 > /mnt/rw/guest_out2.txt && "
+            "sync && umount /mnt/rw && echo DAX_BOOT2''_OK"
+        )
+        pos = console.wait_for("\nDAX_BOOT2_OK\n", timeout=30.0, start_pos=boot2_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        boot2_out = console.output[boot2_start:pos]
+        assert "AFTER_REBOOT=guest-dax-boot1" in boot2_out, boot2_out
+        assert (rw_dir / "guest_out2.txt").read_text(encoding="utf-8") == "guest-dax-boot2\n"
+
+        console.send_line("poweroff -f")
+        exit_code = console.wait_exit(timeout=15.0)
+        full_output = console.output
+
+    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert "Kernel panic" not in full_output
+    assert "Oops" not in full_output
+    assert "rcu_preempt detected stalls" not in full_output

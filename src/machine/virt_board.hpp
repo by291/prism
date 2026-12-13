@@ -93,6 +93,8 @@ struct VirtBoardConfig {
   DisplaySink* display_sink = nullptr;  // Non-null mounts GPU + Keyboard + Tablet.
   AudioSink* audio_sink = nullptr;      // Non-null mounts `VirtioSndBackend`.
   std::vector<ShareConfig> shares;      // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares.
+  uint32_t virtio_fs_queues = 0U;       // 0 = auto (`clamp(num_harts, 1, 4)`), else `1..16`.
+  uint32_t virtio_fs_dax_mb = virt_map::kVirtioFsDefaultDaxMb;  // PCI DAX window size in MiB.
 
   std::function<void(uint8_t)> uart_tx_callback;
   std::function<void(int)> on_poweroff;

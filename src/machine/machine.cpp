@@ -229,6 +229,8 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   board_cfg.display_sink = machine->vnc_server_.get();
   board_cfg.audio_sink = machine->audio_backend_.get();
   board_cfg.shares = cfg.platform.shares;
+  board_cfg.virtio_fs_queues = cfg.platform.virtio_fs_queues;
+  board_cfg.virtio_fs_dax_mb = cfg.platform.virtio_fs_dax_mb;
   board_cfg.uart_tx_callback = cfg.runtime.uart_tx_callback;
   board_cfg.on_poweroff = [raw = machine.get()](int exit_code) {
     if (raw->smp_ != nullptr) {

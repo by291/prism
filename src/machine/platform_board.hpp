@@ -82,6 +82,8 @@ struct PlatformBoardConfig {
   DisplaySink* display_sink = nullptr;
   AudioSink* audio_sink = nullptr;
   std::vector<ShareConfig> shares;
+  uint32_t virtio_fs_queues = 0U;  // 0 = auto (`clamp(num_harts, 1, 4)`), else `1..16`.
+  uint32_t virtio_fs_dax_mb = kVirtioFsDefaultDaxMb;  // 0 = disable, else power of 2 in `2..1024`.
 
   std::function<void(uint8_t)> uart_tx_callback;
   std::function<void(int)> on_poweroff;

@@ -86,6 +86,13 @@ int main(int argc, char** argv) {
   app.add_option("--share", share_specs,
                  "Host directory to share via VirtIO-fs (repeatable, max 16 PCI / 4 MMIO): "
                  "<host_dir>[:<tag>][:ro|:rw]");
+  app.add_option("--virtio-fs-queues", cfg.platform.virtio_fs_queues,
+                 "Request virtqueues per VirtIO-fs share (0 = auto match --smp up to 4, max 16)")
+      ->default_val(0);
+  app.add_option("--virtio-fs-dax-mb", cfg.platform.virtio_fs_dax_mb,
+                 "VirtIO-fs PCI DAX cache window size in MiB per share (0 = disable, power of two "
+                 "2..1024)")
+      ->default_val(prism::virt_map::kVirtioFsDefaultDaxMb);
   app.add_option("--vnc", cfg.platform.vnc_listen,
                  "Enable VNC (RFB 3.8) display server with VirtIO-GPU & VirtIO-Input on "
                  "<port|host:port>[,password=<pwd>] (0 = ephemeral port)");

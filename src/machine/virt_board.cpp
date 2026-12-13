@@ -4,7 +4,9 @@
 
 #include "machine/virt_board.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +31,7 @@
 #include "devices/virtio_snd.hpp"
 #include "devices/virtio_transport.hpp"
 #include "display/vnc_server.hpp"
+#include "fs/dax_window.hpp"
 #include "io/io_event_loop.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/elf_loader.hpp"
@@ -464,6 +467,20 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
     snd_raw->AttachTransport(snd_res.Value());
   }
 
+  if (cfg.virtio_fs_queues > virt_map::kVirtioFsMaxRequestQueues) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "VirtBoard: virtio_fs_queues must be 0 (auto) or in range 1..{} (got {})",
+                          virt_map::kVirtioFsMaxRequestQueues, cfg.virtio_fs_queues);
+  }
+  if (cfg.virtio_fs_dax_mb != 0U && (cfg.virtio_fs_dax_mb < virt_map::kVirtioFsMinDaxMb ||
+                                     cfg.virtio_fs_dax_mb > virt_map::kVirtioFsMaxDaxMb ||
+                                     !std::has_single_bit(cfg.virtio_fs_dax_mb))) {
+    return Status::Errorf(
+        ErrorCode::INVALID_ARGUMENT,
+        "VirtBoard: virtio_fs_dax_mb must be 0 or a power of two in {}..{} MiB (got {})",
+        virt_map::kVirtioFsMinDaxMb, virt_map::kVirtioFsMaxDaxMb, cfg.virtio_fs_dax_mb);
+  }
+
   // Optionally install VirtIO-fs host shares (up to 16 over PCI, 4 over MMIO).
   if (!cfg.shares.empty()) {
     const size_t max_shares = (cfg.virtio_transport == virt_map::VirtioTransportMode::PCI)
@@ -473,14 +490,33 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
       return st;
     }
 
+    const uint32_t num_request_queues =
+        (cfg.virtio_fs_queues == 0U)
+            ? std::clamp(cfg.num_harts, 1U, virt_map::kVirtioFsAutoMaxQueues)
+            : cfg.virtio_fs_queues;
+    const uint64_t dax_bytes =
+        (cfg.virtio_transport == virt_map::VirtioTransportMode::PCI && cfg.virtio_fs_dax_mb > 0U)
+            ? (static_cast<uint64_t>(cfg.virtio_fs_dax_mb) << 20U)
+            : 0ULL;
+    if (dax_bytes > 0ULL &&
+        static_cast<uint64_t>(cfg.shares.size()) * dax_bytes > virt_map::kPcieMmio64Size / 2ULL) {
+      return Status::Errorf(
+          ErrorCode::INVALID_ARGUMENT,
+          "VirtBoard: combined VirtIO-fs DAX BAR size ({} x {} MiB) exceeds PCIe MMIO64 budget",
+          cfg.shares.size(), cfg.virtio_fs_dax_mb);
+    }
+
     for (size_t i = 0U; i < cfg.shares.size(); ++i) {
-      auto srv_res = FuseServer::Create(cfg.shares[i]);
+      std::shared_ptr<DaxWindow> dax_window =
+          (dax_bytes > 0ULL) ? std::make_shared<DaxWindow>(dax_bytes) : nullptr;
+      auto srv_res = FuseServer::Create(cfg.shares[i], {}, std::move(dax_window));
       if (!srv_res.IsOk()) {
         return srv_res.GetStatus();
       }
 
       const uint32_t mmio_slot = virt_map::kVirtioFsSlotBase + static_cast<uint32_t>(i);
-      auto fs_backend = std::make_unique<VirtioFsBackend>(std::move(srv_res).Value());
+      auto fs_backend =
+          std::make_unique<VirtioFsBackend>(std::move(srv_res).Value(), num_request_queues);
       VirtioFsBackend* const fs_raw = fs_backend.get();
       auto fs_res = board->AttachVirtioBackend(std::move(fs_backend), mmio_slot);
       if (!fs_res.IsOk()) {
@@ -518,6 +554,8 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::CreateFromPlatformConfig(
   virt_cfg.display_sink = cfg.display_sink;
   virt_cfg.audio_sink = cfg.audio_sink;
   virt_cfg.shares = cfg.shares;
+  virt_cfg.virtio_fs_queues = cfg.virtio_fs_queues;
+  virt_cfg.virtio_fs_dax_mb = cfg.virtio_fs_dax_mb;
   virt_cfg.uart_tx_callback = cfg.uart_tx_callback;
   virt_cfg.on_poweroff = cfg.on_poweroff;
   virt_cfg.on_reset = cfg.on_reset;
