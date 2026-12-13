@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// jit/frontend/rvc_decoder.hpp — RV64C 16-Bit Compressed Instruction Expander
+// jit/frontend/riscv/rvc_decoder.hpp — RV64C 16-Bit Compressed Instruction Expander
 // =============================================================================
 //
 // Expands 16-bit RISC-V "C" extension halfwords (`(halfword & 0x3) != 0x3`)
@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <optional>
 
-#include "jit/frontend/decoded_inst.hpp"
+#include "jit/frontend/riscv/decoded_inst.hpp"
 
 namespace prism {
 

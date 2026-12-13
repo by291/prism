@@ -65,26 +65,26 @@ void TbCache::FlushVaddrCache() {
 }
 
 void TbCache::FlushNonGlobalVaddrCache() {
-  const bool flush_user = vaddr_cache_.IsBankActive(PrivMode::USER);
-  const bool flush_sup = vaddr_cache_.HasNonGlobal(PrivMode::SUPERVISOR);
+  const bool flush_user = vaddr_cache_.IsBankActive(kPrivBankUser);
+  const bool flush_sup = vaddr_cache_.HasNonGlobal(kPrivBankSupervisor);
   if (!vaddr_cache_.FlushNonGlobal()) {
     return;
   }
   if (flush_user) {
-    phys_index_.UnchainCrossPagePriv(PrivMode::USER, backend_, code_cache_);
+    phys_index_.UnchainCrossPagePriv(kPrivBankUser, backend_, code_cache_);
   }
   if (flush_sup) {
-    phys_index_.UnchainCrossPagePriv(PrivMode::SUPERVISOR, backend_, code_cache_);
+    phys_index_.UnchainCrossPagePriv(kPrivBankSupervisor, backend_, code_cache_);
   }
 }
 
 void TbCache::FlushVaddrPage(uint64_t vaddr, bool napot_active, bool asid_scoped) {
   const uint8_t flushed_mask = vaddr_cache_.FlushPageBanks(vaddr, napot_active, asid_scoped);
-  if ((flushed_mask & (1U << PrivBankIndex(PrivMode::USER))) != 0U) {
-    phys_index_.UnchainCrossPagePriv(PrivMode::USER, backend_, code_cache_);
+  if ((flushed_mask & (1U << kPrivBankUser)) != 0U) {
+    phys_index_.UnchainCrossPagePriv(kPrivBankUser, backend_, code_cache_);
   }
-  if ((flushed_mask & (1U << PrivBankIndex(PrivMode::SUPERVISOR))) != 0U) {
-    phys_index_.UnchainCrossPagePriv(PrivMode::SUPERVISOR, backend_, code_cache_);
+  if ((flushed_mask & (1U << kPrivBankSupervisor)) != 0U) {
+    phys_index_.UnchainCrossPagePriv(kPrivBankSupervisor, backend_, code_cache_);
   }
 }
 

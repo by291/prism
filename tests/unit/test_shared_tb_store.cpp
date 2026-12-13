@@ -61,9 +61,11 @@ struct StoreFixture {
       return;
     }
 
-    auto patch_backend_res = prism::CreateHostJitBackend(*tramp_res.Value(), helpers);
+    auto patch_backend_res =
+        prism::CreateHostJitBackend(*tramp_res.Value(), helpers.SlowPathHelpers());
     EXPECT_TRUE(patch_backend_res.IsOk());
-    auto comp_backend_res = prism::CreateHostJitBackend(*tramp_res.Value(), helpers);
+    auto comp_backend_res =
+        prism::CreateHostJitBackend(*tramp_res.Value(), helpers.SlowPathHelpers());
     EXPECT_TRUE(comp_backend_res.IsOk());
     if (!patch_backend_res.IsOk() || !comp_backend_res.IsOk()) {
       return;
@@ -94,7 +96,7 @@ TEST(SharedTbStoreTest, EmitDeduplicationAndLookupPhys) {
   ASSERT_TRUE(prep_res.IsOk());
   const PreparedTb prep = prep_res.Value();
 
-  const TbKey key{pc0, PrivMode::SUPERVISOR, 0U};
+  const TbKey key{pc0, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::SUPERVISOR), 0U};
   const uint64_t gen = fx.store->FlushGen();
   const uint64_t smc_seq = fx.store->SmcWriteSeq();
 
@@ -139,7 +141,7 @@ TEST(SharedTbStoreTest, RetryStaleOnZeroTbInvalidatePhysPageReviewFocus1) {
   EXPECT_EQ(fx.store->InvalidatePhysPage(page0), 0U);
   EXPECT_GT(fx.store->SmcWriteSeq(), seq0);
 
-  const TbKey key{page0, PrivMode::MACHINE, 0U};
+  const TbKey key{page0, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE), 0U};
   const EmitResult stale = fx.store->EmitAndInsert(key, prep_res.Value(), gen0, seq0);
   EXPECT_EQ(stale.status, EmitStatus::RETRY_STALE);
   EXPECT_EQ(stale.tb, nullptr);
@@ -165,7 +167,7 @@ TEST(SharedTbStoreTest, SharedCodePageBitSurvivesPerHartUnmarksReviewFocus2) {
 
   // Hart 0 marks its own bit before inserting into `SharedTbStore`.
   fx.bus.MarkCodePage(page0, 0U);
-  const TbKey key{page0, PrivMode::SUPERVISOR, 0U};
+  const TbKey key{page0, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::SUPERVISOR), 0U};
   const EmitResult res =
       fx.store->EmitAndInsert(key, prep_res.Value(), fx.store->FlushGen(), fx.store->SmcWriteSeq());
   ASSERT_EQ(res.status, EmitStatus::INSERTED);
@@ -207,8 +209,10 @@ TEST(SharedTbStoreTest, StraddleCowPhysPage1IsolationReviewFocus3) {
   ASSERT_TRUE(prep_res.IsOk());
   const PreparedTb prep = prep_res.Value();
 
-  const TbKey key_q1{straddle_pc, PrivMode::USER, 0U, page_q1};
-  const TbKey key_q2{straddle_pc, PrivMode::USER, 0U, page_q2};
+  const TbKey key_q1{straddle_pc, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER),
+                     0U, page_q1};
+  const TbKey key_q2{straddle_pc, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER),
+                     0U, page_q2};
 
   const EmitResult r1 =
       fx.store->EmitAndInsert(key_q1, prep, fx.store->FlushGen(), fx.store->SmcWriteSeq());
@@ -255,7 +259,7 @@ TEST(SharedTbStoreTest, SamePageChainingCrossPageRejectionAndInvalidateUnchains)
     const IrBlock blk = fx.MakeDirectExitBlock(pc, target);
     auto prep_res = fx.compiler_backend->CompileToBuffer(blk);
     EXPECT_TRUE(prep_res.IsOk());
-    const TbKey key{pc, PrivMode::SUPERVISOR, 0U};
+    const TbKey key{pc, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::SUPERVISOR), 0U};
     const EmitResult res = fx.store->EmitAndInsert(key, prep_res.Value(), fx.store->FlushGen(),
                                                    fx.store->SmcWriteSeq());
     EXPECT_EQ(res.status, EmitStatus::INSERTED);
@@ -318,7 +322,7 @@ TEST(SharedTbStoreTest, TinyCacheExhaustionSignalsCacheFullAndFlushAllResets) {
     auto prep_res = fx.compiler_backend->CompileToBuffer(blk);
     ASSERT_TRUE(prep_res.IsOk());
 
-    const TbKey key{pc, PrivMode::MACHINE, 0U};
+    const TbKey key{pc, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE), 0U};
     const EmitResult res = fx.store->EmitAndInsert(key, prep_res.Value(), fx.store->FlushGen(),
                                                    fx.store->SmcWriteSeq());
     if (res.status == EmitStatus::CACHE_FULL) {
@@ -344,7 +348,7 @@ TEST(SharedTbStoreTest, TinyCacheExhaustionSignalsCacheFullAndFlushAllResets) {
   const IrBlock blk = fx.MakeDirectExitBlock(pc, pc + 4ULL);
   auto prep_res = fx.compiler_backend->CompileToBuffer(blk);
   ASSERT_TRUE(prep_res.IsOk());
-  const TbKey key{pc, PrivMode::MACHINE, 0U};
+  const TbKey key{pc, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE), 0U};
   const EmitResult after =
       fx.store->EmitAndInsert(key, prep_res.Value(), fx.store->FlushGen(), fx.store->SmcWriteSeq());
   EXPECT_EQ(after.status, EmitStatus::INSERTED);
@@ -362,23 +366,23 @@ TEST(SharedTbStoreTest, LocalVaddrCacheThreeBankIsolationAndInvalidatedFiltering
   tb_m.code.entry = reinterpret_cast<void*>(0x3000);
 
   constexpr uint64_t kSharedVa = 0x10000ULL;
-  local.SetActivePriv(PrivMode::USER);
+  local.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
   local.BindVaddr(kSharedVa, tb_u);
-  local.SetActivePriv(PrivMode::SUPERVISOR);
+  local.SetActivePriv(prism::PrivBankIndex(PrivMode::SUPERVISOR));
   local.BindVaddr(kSharedVa, tb_s);
-  local.SetActivePriv(PrivMode::MACHINE);
+  local.SetActivePriv(prism::PrivBankIndex(PrivMode::MACHINE));
   local.BindVaddr(kSharedVa, tb_m);
 
   // Each privilege bank maintains an independent vaddr map and inline JumpCache.
-  local.SetActivePriv(PrivMode::USER);
+  local.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
   EXPECT_EQ(local.LookupVaddr(kSharedVa), &tb_u);
   EXPECT_EQ(local.JumpCacheData()[prism::JumpCacheIndex(kSharedVa)].tb_entry, tb_u.code.entry);
 
-  local.SetActivePriv(PrivMode::SUPERVISOR);
+  local.SetActivePriv(prism::PrivBankIndex(PrivMode::SUPERVISOR));
   EXPECT_EQ(local.LookupVaddr(kSharedVa), &tb_s);
   EXPECT_EQ(local.JumpCacheData()[prism::JumpCacheIndex(kSharedVa)].tb_entry, tb_s.code.entry);
 
-  local.SetActivePriv(PrivMode::MACHINE);
+  local.SetActivePriv(prism::PrivBankIndex(PrivMode::MACHINE));
   EXPECT_EQ(local.LookupVaddr(kSharedVa), &tb_m);
   EXPECT_EQ(local.JumpCacheData()[prism::JumpCacheIndex(kSharedVa)].tb_entry, tb_m.code.entry);
 
@@ -390,11 +394,11 @@ TEST(SharedTbStoreTest, LocalVaddrCacheThreeBankIsolationAndInvalidatedFiltering
   // `FlushAll()` clears every bank's vaddr slots and inline `JumpCache`.
   local.FlushAll();
   EXPECT_EQ(local.VaddrFlushCount(), 1ULL);
-  local.SetActivePriv(PrivMode::USER);
+  local.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
   EXPECT_EQ(local.LookupVaddr(kSharedVa), nullptr);
   EXPECT_EQ(local.JumpCacheData()[prism::JumpCacheIndex(kSharedVa)].vaddr,
             prism::kInvalidJumpVaddr);
-  local.SetActivePriv(PrivMode::SUPERVISOR);
+  local.SetActivePriv(prism::PrivBankIndex(PrivMode::SUPERVISOR));
   EXPECT_EQ(local.LookupVaddr(kSharedVa), nullptr);
 }
 
@@ -416,8 +420,10 @@ TEST(SharedTbStoreTest, HeterogeneousIsaProfileIsolationAndSharedPageInvalidatio
   prism::TbSpecFlags u54_spec{};
   u54_spec.isa_profile = 1U;  // U54 application profile
 
-  const TbKey e51_key{pc0, PrivMode::MACHINE, e51_spec.ToRaw()};
-  const TbKey u54_key{pc0, PrivMode::MACHINE, u54_spec.ToRaw()};
+  const TbKey e51_key{pc0, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE),
+                      e51_spec.ToRaw()};
+  const TbKey u54_key{pc0, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE),
+                      u54_spec.ToRaw()};
   ASSERT_NE(e51_key, u54_key);
 
   const uint64_t gen = fx.store->FlushGen();
@@ -439,6 +445,36 @@ TEST(SharedTbStoreTest, HeterogeneousIsaProfileIsolationAndSharedPageInvalidatio
   EXPECT_EQ(fx.store->LiveTbCount(), 0U);
   EXPECT_EQ(fx.store->LookupPhys(e51_key, pc0, /*allow_pcrel=*/false), nullptr);
   EXPECT_EQ(fx.store->LookupPhys(u54_key, pc0, /*allow_pcrel=*/false), nullptr);
+}
+
+TEST(SharedTbStoreTest, GuestArchSeparatesTbKeysAtIdenticalPhysPcAndPrivBank) {
+  if (!prism::HostHasJitBackend()) {
+    GTEST_SKIP() << "Host architecture has no native JIT backend";
+  }
+
+  StoreFixture fx;
+  const Addr pc0 = kDramBase + 0x400ULL;
+  const IrBlock rv_block = fx.MakeDirectExitBlock(pc0, pc0 + 4ULL, /*pcrel=*/false);
+  const IrBlock arm_block = fx.MakeDirectExitBlock(pc0, pc0 + 8ULL, /*pcrel=*/false);
+
+  auto rv_prep = fx.compiler_backend->CompileToBuffer(rv_block);
+  auto arm_prep = fx.compiler_backend->CompileToBuffer(arm_block);
+  ASSERT_TRUE(rv_prep.IsOk());
+  ASSERT_TRUE(arm_prep.IsOk());
+
+  const TbKey rv_key{pc0, prism::GuestArch::RISCV64, prism::kPrivBankSupervisor, 0U};
+  const TbKey arm_key{pc0, prism::GuestArch::AARCH64, prism::kPrivBankSupervisor, 0U};
+  ASSERT_NE(rv_key, arm_key);
+
+  const uint64_t gen = fx.store->FlushGen();
+  const uint64_t smc_seq = fx.store->SmcWriteSeq();
+  const EmitResult rv_res = fx.store->EmitAndInsert(rv_key, rv_prep.Value(), gen, smc_seq);
+  const EmitResult arm_res = fx.store->EmitAndInsert(arm_key, arm_prep.Value(), gen, smc_seq);
+  ASSERT_EQ(rv_res.status, EmitStatus::INSERTED);
+  ASSERT_EQ(arm_res.status, EmitStatus::INSERTED);
+  EXPECT_NE(rv_res.tb, arm_res.tb);
+  EXPECT_EQ(fx.store->LookupPhys(rv_key, pc0, /*allow_pcrel=*/false), rv_res.tb);
+  EXPECT_EQ(fx.store->LookupPhys(arm_key, pc0, /*allow_pcrel=*/false), arm_res.tb);
 }
 
 }  // namespace

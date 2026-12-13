@@ -1,7 +1,7 @@
-"""Unit tests for `scripts/gen_decoder.py` and `src/jit/frontend/rv64_isa.def`.
+"""Unit tests for `scripts/gen_decoder.py` and `src/jit/frontend/riscv/rv64_isa.def`.
 
 Covers:
-1. Full parsing and validation of the live `src/jit/frontend/rv64_isa.def` (209 ops).
+1. Full parsing and validation of the live `src/jit/frontend/riscv/rv64_isa.def` (209 ops).
 2. Self-contained structural invariants on `rv64_isa.def`: total count, exact
    per-`InstGroup` and per-`IsaExt` counts, and representative known encodings.
 3. O(N^2) pairwise overlap detection with mnemonic, line number, and concrete
@@ -29,7 +29,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-ISA_DEF_PATH = REPO_ROOT / "src" / "jit" / "frontend" / "rv64_isa.def"
+ISA_DEF_PATH = REPO_ROOT / "src" / "jit" / "frontend" / "riscv" / "rv64_isa.def"
 GEN_SCRIPT_PATH = SCRIPTS_DIR / "gen_decoder.py"
 
 if str(SCRIPTS_DIR) not in sys.path:
@@ -45,7 +45,7 @@ def _write_temp_def(tmpdir: Path, content: str, name: str = "test.def") -> Path:
 
 
 class TestLiveIsaDef(unittest.TestCase):
-    """Validate `src/jit/frontend/rv64_isa.def` end-to-end."""
+    """Validate `src/jit/frontend/riscv/rv64_isa.def` end-to-end."""
 
     def test_live_def_parses_and_validates_209_entries(self) -> None:
         entries = gen_decoder.parse_isa_def(ISA_DEF_PATH)

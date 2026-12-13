@@ -24,7 +24,6 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "core/arch/riscv/tb_spec_flags.hpp"
 #include "core/types.hpp"
 #include "jit/backend/jit_backend.hpp"
 
@@ -39,23 +38,29 @@ inline constexpr uint64_t kInvalidJumpVaddr = ~uint64_t{0};
 inline constexpr size_t kJumpCacheSize = 2048;
 inline constexpr size_t kJumpCacheIndexMask = kJumpCacheSize - 1U;
 
-// Number of independent privilege-mode vaddr/`JumpCache` banks (`U`, `S`, `M`).
+// Number of independent privilege-mode vaddr/`JumpCache` banks:
+//   - Bank 0 (`kPrivBankUser`):       RV64 U-mode / AArch64 EL0
+//   - Bank 1 (`kPrivBankSupervisor`): RV64 S-mode / AArch64 EL1
+//   - Bank 2 (`kPrivBankMachine`):    RV64 M-mode / AArch64 EL2
 inline constexpr size_t kNumPrivBanks = 3;
+inline constexpr uint8_t kPrivBankUser = 0U;
+inline constexpr uint8_t kPrivBankSupervisor = 1U;
+inline constexpr uint8_t kPrivBankMachine = 2U;
 
 // Direct-mapped indirect-branch cache index for guest PC `vaddr`.
 constexpr size_t JumpCacheIndex(uint64_t vaddr) noexcept {
   return static_cast<size_t>((vaddr >> 1) & kJumpCacheIndexMask);
 }
 
-// Maps architectural `PrivMode` (`U=0`, `S=1`, `M=3`) onto dense bank `[0..2]`.
-constexpr size_t PrivBankIndex(PrivMode priv) noexcept {
+// Maps RISC-V `PrivMode` (`U=0`, `S=1`, `M=3`) onto dense bank `[0..2]`.
+constexpr uint8_t PrivBankIndex(PrivMode priv) noexcept {
   if (priv == PrivMode::USER) {
-    return 0U;
+    return kPrivBankUser;
   }
   if (priv == PrivMode::SUPERVISOR) {
-    return 1U;
+    return kPrivBankSupervisor;
   }
-  return 2U;
+  return kPrivBankMachine;
 }
 
 // Direct-mapped indirect-branch cache entry read inline by JIT `ExitIndirect`.
@@ -80,7 +85,9 @@ static_assert(offsetof(JumpCacheEntry, tb_entry) == 8);
 // physical pages (e.g., COW or separate address spaces) never collide.
 struct TbKey {
   uint64_t phys_pc = 0;
-  PrivMode priv = PrivMode::MACHINE;
+  GuestArch arch = GuestArch::RISCV64;
+  uint8_t priv_bank =
+      kPrivBankMachine;  // Dense bank 0..2 (`U/S/M` on RV64; `EL0/EL1/EL2` on AArch64).
   uint32_t flags = 0;
   uint64_t phys_page1 = kInvalidPhysPage;
 
@@ -102,7 +109,7 @@ constexpr TbKey NormalizeTbKey(const TbKey& key) noexcept {
     }
   }
 
-  return TbKey{key.phys_pc, key.priv, key.flags, norm_page1};
+  return TbKey{key.phys_pc, key.arch, key.priv_bank, key.flags, norm_page1};
 }
 
 // Full-avalanche hash functor for `TbKey` used by `PhysTbIndex::phys_table_`.
@@ -114,7 +121,8 @@ struct TbKeyHash {
 
   size_t operator()(const TbKey& key) const noexcept {
     uint64_t h = key.phys_pc;
-    h ^= (static_cast<uint64_t>(key.priv) << 56) | static_cast<uint64_t>(key.flags);
+    h ^= (static_cast<uint64_t>(key.arch) << 60) | (static_cast<uint64_t>(key.priv_bank) << 56) |
+         static_cast<uint64_t>(key.flags);
     h ^= h >> 30;
     h *= 0xbf58476d1ce4e5b9ULL;
     h ^= h >> 27;

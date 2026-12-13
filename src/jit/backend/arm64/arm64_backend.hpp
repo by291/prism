@@ -22,7 +22,7 @@
 
 #include <memory>
 
-#include "core/arch/riscv/runtime_helpers.hpp"
+#include "core/cpu/jit_helpers.hpp"
 #include "core/status.hpp"
 #include "jit/backend/code_cache.hpp"
 #include "jit/backend/jit_backend.hpp"
@@ -41,7 +41,7 @@ struct Arm64BackendConfig {
 // Apple Silicon / Darwin AAPCS64 JIT compilation backend.
 class Arm64Backend final : public JitBackend {
  public:
-  Arm64Backend(const JitTrampoline& trampoline, const RuntimeHelperTable& helpers,
+  Arm64Backend(const JitTrampoline& trampoline, const JitSlowPathHelpers& helpers,
                Arm64BackendConfig cfg = {});
   ~Arm64Backend() override;
 
@@ -66,7 +66,7 @@ class Arm64Backend final : public JitBackend {
   struct CompileScratch;
 
   const JitTrampoline& trampoline_;
-  RuntimeHelperTable helpers_;
+  JitSlowPathHelpers helpers_;
   Arm64BackendConfig cfg_;
   std::unique_ptr<CompileScratch> scratch_;
 };

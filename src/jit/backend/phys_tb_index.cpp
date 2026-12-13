@@ -242,7 +242,8 @@ Status PhysTbIndex::Chain(CachedTb& from_tb, uint8_t slot, const CachedTb& to_tb
   }
 
   const bool cross_page = (kind == TbChainKind::CROSS_PAGE);
-  const size_t priv_idx = PrivBankIndex(from_tb.key_.priv);
+  const size_t priv_idx =
+      (from_tb.key_.priv_bank < kNumPrivBanks) ? from_tb.key_.priv_bank : kPrivBankMachine;
   if (existing != active_patches_.end()) {
     void* const old_target = existing->second.target_entry;
     const size_t old_inc_idx = existing->second.incoming_idx;
@@ -286,8 +287,10 @@ Status PhysTbIndex::Chain(CachedTb& from_tb, uint8_t slot, const CachedTb& to_tb
   return Status::Ok();
 }
 
-void PhysTbIndex::UnchainCrossPagePriv(PrivMode priv, JitBackend& backend, CodeCache& code_cache) {
-  auto& addrs = cross_page_addrs_[PrivBankIndex(priv)];
+void PhysTbIndex::UnchainCrossPagePriv(uint8_t priv_bank, JitBackend& backend,
+                                       CodeCache& code_cache) {
+  const size_t bank_idx = (priv_bank < kNumPrivBanks) ? priv_bank : kPrivBankMachine;
+  auto& addrs = cross_page_addrs_[bank_idx];
   if (addrs.empty()) {
     return;
   }

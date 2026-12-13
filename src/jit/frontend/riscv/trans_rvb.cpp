@@ -1,5 +1,5 @@
 // =============================================================================
-// jit/frontend/trans_rvb.cpp — RV64 Bitmanip (`Zba`/`Zbb`/`Zbc`/`Zbs`) IR Translator
+// jit/frontend/riscv/trans_rvb.cpp — RV64 Bitmanip (`Zba`/`Zbb`/`Zbc`/`Zbs`) IR Translator
 // =============================================================================
 //
 // Translates all 43 ratified RV64 Bitmanip instructions into pure, side-effect-
@@ -17,7 +17,7 @@
 #include <cstdint>
 
 #include "core/arch/riscv/trap.hpp"
-#include "jit/frontend/trans_context.hpp"
+#include "jit/frontend/riscv/trans_context.hpp"
 
 namespace prism {
 

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// jit/frontend/translator.hpp — Translation Block (TB) Driver
+// jit/frontend/riscv/translator.hpp — Translation Block (TB) Driver
 // =============================================================================
 //
 // Defines `Translator`, the frontend driver that fetches guest instructions via

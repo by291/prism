@@ -11,14 +11,14 @@
 # =============================================================================
 
 # -----------------------------------------------------------------------------
-# Build-Time RV64 ISA Code Generation (`src/jit/frontend/rv64_isa.def`)
+# Build-Time RV64 ISA Code Generation (`src/jit/frontend/riscv/rv64_isa.def`)
 # -----------------------------------------------------------------------------
 
-set(PRISM_ISA_DEF ${CMAKE_CURRENT_SOURCE_DIR}/frontend/rv64_isa.def)
+set(PRISM_ISA_DEF ${CMAKE_CURRENT_SOURCE_DIR}/frontend/riscv/rv64_isa.def)
 set(PRISM_GEN_DECODER ${PROJECT_SOURCE_DIR}/scripts/gen_decoder.py)
 set(PRISM_GENERATED_DIR ${PROJECT_BINARY_DIR}/generated)
-set(PRISM_GEN_OPCODES_HPP ${PRISM_GENERATED_DIR}/jit/frontend/rv64_opcodes_gen.hpp)
-set(PRISM_GEN_DECODE_TABLE_HPP ${PRISM_GENERATED_DIR}/jit/frontend/rv64_decode_table_gen.hpp)
+set(PRISM_GEN_OPCODES_HPP ${PRISM_GENERATED_DIR}/jit/frontend/riscv/rv64_opcodes_gen.hpp)
+set(PRISM_GEN_DECODE_TABLE_HPP ${PRISM_GENERATED_DIR}/jit/frontend/riscv/rv64_decode_table_gen.hpp)
 set(PRISM_GEN_ASM_HPP ${PRISM_GENERATED_DIR}/tests/rv64_asm_gen.hpp)
 
 add_custom_command(
@@ -105,17 +105,17 @@ add_library(prism_jit STATIC
   ir/ir_verifier.cpp
 
   # RV64 frontend: RVC expander, 32-bit decode table, and extension translators.
-  frontend/decode_table.cpp
-  frontend/rvc_decoder.cpp
-  frontend/trans_priv.cpp
-  frontend/trans_rva.cpp
-  frontend/trans_rvb.cpp
-  frontend/trans_rvd.cpp
-  frontend/trans_rvf.cpp
-  frontend/trans_rvi.cpp
-  frontend/trans_rvm.cpp
-  frontend/trans_zicsr.cpp
-  frontend/translator.cpp
+  frontend/riscv/decode_table.cpp
+  frontend/riscv/rvc_decoder.cpp
+  frontend/riscv/trans_priv.cpp
+  frontend/riscv/trans_rva.cpp
+  frontend/riscv/trans_rvb.cpp
+  frontend/riscv/trans_rvd.cpp
+  frontend/riscv/trans_rvf.cpp
+  frontend/riscv/trans_rvi.cpp
+  frontend/riscv/trans_rvm.cpp
+  frontend/riscv/trans_zicsr.cpp
+  frontend/riscv/translator.cpp
 
   # Host-independent JIT code cache, register allocator, TB store, and backend.
   backend/code_cache.cpp

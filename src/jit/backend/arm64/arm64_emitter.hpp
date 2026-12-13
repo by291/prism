@@ -34,8 +34,8 @@
 #include <cstdint>
 #include <vector>
 
-#include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/cpu/cpu_state.hpp"
+#include "core/cpu/jit_helpers.hpp"
 #include "core/mmu/soft_tlb.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
@@ -90,7 +90,7 @@ struct EmitCtx {
   const IrBlock& block;
   const Arm64FoldingPlan& folding;
   const RegAllocResult& regalloc;
-  const RuntimeHelperTable& helpers;
+  const JitSlowPathHelpers& helpers;
   void* exit_epilogue_addr = nullptr;
   bool enable_inline_stats = false;
   bool has_pmull = false;
@@ -114,7 +114,7 @@ struct EmitCtx {
 
   EmitCtx(asmjit::a64::Assembler& assembler, const IrBlock& ir_block,
           const Arm64FoldingPlan& fold_plan, const RegAllocResult& ra,
-          const RuntimeHelperTable& helper_table, void* epilogue_addr, bool inline_stats,
+          const JitSlowPathHelpers& helper_table, void* epilogue_addr, bool inline_stats,
           bool pmull_supported, uint32_t frame_bytes, std::vector<asmjit::Label>& labels_scratch,
           std::vector<MemSlowStub>& stubs_scratch)
       : a(assembler),

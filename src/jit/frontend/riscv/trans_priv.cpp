@@ -1,5 +1,5 @@
 // =============================================================================
-// jit/frontend/trans_priv.cpp — Privileged & Synchronizing Instruction Translator
+// jit/frontend/riscv/trans_priv.cpp — Privileged & Synchronizing Instruction Translator
 // =============================================================================
 //
 // Lowers system, trap-return, and memory/instruction-stream synchronizing
@@ -19,7 +19,7 @@
 //   invalidations or bypass the dispatcher's `check_pending_interrupt` loop.
 // =============================================================================
 
-#include "jit/frontend/trans_context.hpp"
+#include "jit/frontend/riscv/trans_context.hpp"
 
 namespace prism {
 namespace {

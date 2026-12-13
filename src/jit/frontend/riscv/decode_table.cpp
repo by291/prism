@@ -1,13 +1,13 @@
 // =============================================================================
-// jit/frontend/decode_table.cpp — Declarative Table-Driven RISC-V Decoder
+// jit/frontend/riscv/decode_table.cpp — Declarative Table-Driven RISC-V Decoder
 // =============================================================================
 
-#include "jit/frontend/decode_table.hpp"
+#include "jit/frontend/riscv/decode_table.hpp"
 
 #include <array>
 #include <cstddef>
 
-#include "jit/frontend/rvc_decoder.hpp"
+#include "jit/frontend/riscv/rvc_decoder.hpp"
 
 namespace prism {
 namespace {

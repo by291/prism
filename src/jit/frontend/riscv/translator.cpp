@@ -1,8 +1,8 @@
 // =============================================================================
-// jit/frontend/translator.cpp — Translation Block (TB) Driver Implementation
+// jit/frontend/riscv/translator.cpp — Translation Block (TB) Driver Implementation
 // =============================================================================
 
-#include "jit/frontend/translator.hpp"
+#include "jit/frontend/riscv/translator.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -11,9 +11,9 @@
 #include <string>
 
 #include "core/arch/riscv/trap.hpp"
-#include "jit/frontend/decode_table.hpp"
-#include "jit/frontend/decoded_inst.hpp"
-#include "jit/frontend/trans_context.hpp"
+#include "jit/frontend/riscv/decode_table.hpp"
+#include "jit/frontend/riscv/decoded_inst.hpp"
+#include "jit/frontend/riscv/trans_context.hpp"
 #include "jit/ir/ir_builder.hpp"
 #include "jit/ir/ir_optimizer.hpp"
 #include "jit/ir/ir_verifier.hpp"

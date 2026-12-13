@@ -48,7 +48,7 @@ struct Arm64Backend::CompileScratch {
   std::vector<uint8_t> emit_buf;
 };
 
-Arm64Backend::Arm64Backend(const JitTrampoline& trampoline, const RuntimeHelperTable& helpers,
+Arm64Backend::Arm64Backend(const JitTrampoline& trampoline, const JitSlowPathHelpers& helpers,
                            Arm64BackendConfig cfg)
     : trampoline_(trampoline),
       helpers_(helpers),

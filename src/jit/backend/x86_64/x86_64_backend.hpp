@@ -22,7 +22,7 @@
 
 #include <memory>
 
-#include "core/arch/riscv/runtime_helpers.hpp"
+#include "core/cpu/jit_helpers.hpp"
 #include "core/status.hpp"
 #include "jit/backend/code_cache.hpp"
 #include "jit/backend/jit_backend.hpp"
@@ -42,7 +42,7 @@ struct X86_64BackendConfig {
 // System V AMD64 (Linux x86_64) JIT compilation backend.
 class X86_64Backend final : public JitBackend {
  public:
-  X86_64Backend(const JitTrampoline& trampoline, const RuntimeHelperTable& helpers,
+  X86_64Backend(const JitTrampoline& trampoline, const JitSlowPathHelpers& helpers,
                 X86_64BackendConfig cfg = {});
   ~X86_64Backend() override;
 
@@ -69,7 +69,7 @@ class X86_64Backend final : public JitBackend {
   struct CompileScratch;
 
   const JitTrampoline& trampoline_;
-  RuntimeHelperTable helpers_;
+  JitSlowPathHelpers helpers_;
   X86_64BackendConfig cfg_;
   std::unique_ptr<CompileScratch> scratch_;
 };

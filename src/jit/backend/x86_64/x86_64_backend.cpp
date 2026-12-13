@@ -50,7 +50,7 @@ struct X86_64Backend::CompileScratch {
   std::vector<uint8_t> emit_buf;
 };
 
-X86_64Backend::X86_64Backend(const JitTrampoline& trampoline, const RuntimeHelperTable& helpers,
+X86_64Backend::X86_64Backend(const JitTrampoline& trampoline, const JitSlowPathHelpers& helpers,
                              X86_64BackendConfig cfg)
     : trampoline_(trampoline),
       helpers_(helpers),

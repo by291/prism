@@ -690,7 +690,7 @@ TEST(JitRuntimeTest, Arm64BackendReadWriteFprAndLiveNzcvPreservation) {
   prism::CodeCache cache = std::move(cache_res).Value();
 
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  prism::Arm64Backend backend(trampoline, helpers);
+  prism::Arm64Backend backend(trampoline, helpers.SlowPathHelpers());
 
   // Build an IR block that reads `f0` (non-zero!), writes `f31`, computes a
   // `SET_COND` comparison, writes `f0` (must preserve live NZCV flags!), and
@@ -736,7 +736,7 @@ TEST(JitRuntimeTest, Arm64BackendLowersFenceToDmbIsh) {
   prism::CodeCache cache = std::move(cache_res).Value();
 
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  prism::Arm64Backend backend(trampoline, helpers);
+  prism::Arm64Backend backend(trampoline, helpers.SlowPathHelpers());
 
   prism::IrBuilder b(0x80000000ULL);
   const prism::IrTemp v = b.EmitConst(77ULL);
@@ -782,7 +782,7 @@ TEST(JitRuntimeTest, Arm64BackendReuseScratchCleanlyAfterCompileError) {
   prism::CodeCache cache = std::move(cache_res).Value();
 
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  prism::Arm64Backend backend(trampoline, helpers);
+  prism::Arm64Backend backend(trampoline, helpers.SlowPathHelpers());
 
   // 1. Trigger a `VerifyIr` failure (empty block without terminator).
   prism::IrBlock invalid_block{};
@@ -823,7 +823,7 @@ TEST(JitRuntimeTest, Arm64BackendRejectsOverflowedBlockEvenWithoutVerifyIr) {
   prism::Arm64BackendConfig cfg{};
   cfg.verify_ir = false;
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  prism::Arm64Backend backend(trampoline, helpers, cfg);
+  prism::Arm64Backend backend(trampoline, helpers.SlowPathHelpers(), cfg);
 
   prism::IrBlock overflow_block{};
   overflow_block.start_pc = 0x8000'0000ULL;
@@ -851,7 +851,7 @@ TEST(JitRuntimeTest, Arm64BackendExitTrapEmitsZeroDirectPatchSlots) {
   prism::CodeCache cache = std::move(cache_res).Value();
 
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  prism::Arm64Backend backend(trampoline, helpers);
+  prism::Arm64Backend backend(trampoline, helpers.SlowPathHelpers());
 
   // Synthetic no-op helper that leaves `trap_pending == false`, ensuring the
   // trailing `EXIT_TRAP` path itself still exits cleanly via `JitExitReason::TRAP`
@@ -889,7 +889,7 @@ TEST(JitRuntimeTest, Arm64BackendPcRelBackwardCrossPageExitDirect) {
   prism::CodeCache cache = std::move(cache_res).Value();
 
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  prism::Arm64Backend backend(trampoline, helpers);
+  prism::Arm64Backend backend(trampoline, helpers.SlowPathHelpers());
 
   // Compile a PC-relative block at `VA1 = 0x10000020` with two backward
   // cross-page direct exits:
@@ -973,7 +973,7 @@ TEST(JitRuntimeTest, Arm64BackendSpilledSoftTlbFastPathAndEdgeMisses) {
 
   prism::Arm64BackendConfig backend_cfg{};
   backend_cfg.enable_inline_stats = true;
-  prism::Arm64Backend backend(trampoline, helpers, backend_cfg);
+  prism::Arm64Backend backend(trampoline, helpers.SlowPathHelpers(), backend_cfg);
 
   // Build an IR block with 26 simultaneously live temps (24 pinned + `vaddr` +
   // `store_val`) so linear-scan regalloc is guaranteed to spill `vaddr` into a
@@ -1100,7 +1100,7 @@ TEST(JitRuntimeTest, Arm64BackendLiveNzcvClearsAcrossNonWhitelistedOp) {
   prism::CodeCache cache = std::move(cache_res).Value();
 
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  prism::Arm64Backend backend(trampoline, helpers);
+  prism::Arm64Backend backend(trampoline, helpers.SlowPathHelpers());
 
   // Case A: Non-whitelisted `DIV` (which clobbers ARM64 NZCV internally via
   // `cmp x, INT64_MIN`) sits between `SET_COND` and `BRANCH_COND`. `LiveNzcv`
@@ -1201,7 +1201,7 @@ TEST(JitRuntimeTest, SharedHostTrampolineAndBackendFactoryCompileAndRun) {
 
   const prism::JitTrampoline& trampoline = *tramp_res1.Value();
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  auto backend_res = prism::CreateHostJitBackend(trampoline, helpers);
+  auto backend_res = prism::CreateHostJitBackend(trampoline, helpers.SlowPathHelpers());
   ASSERT_TRUE(backend_res.IsOk()) << backend_res.GetStatus().Message();
   std::unique_ptr<prism::JitBackend> backend = std::move(backend_res).Value();
   ASSERT_NE(backend, nullptr);
@@ -1335,7 +1335,7 @@ TEST(JitRuntimeTest, Arm64BackendColdMemSlowStubPreservesLiveCallerSavedIncludin
   prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
   helpers.load_slow = &ClobberingLoadSlow;
   helpers.store_slow = &ClobberingStoreSlow;
-  prism::Arm64Backend backend(trampoline, helpers);
+  prism::Arm64Backend backend(trampoline, helpers.SlowPathHelpers());
 
   // Build an IR block with 12 simultaneously live temps spanning both
   // `GUEST_LOAD` and `GUEST_STORE`. Because ARM64 has only 6 callee-saved
@@ -1472,7 +1472,7 @@ TEST(JitRuntimeTest, Arm64BackendDynamicSpillFrameExceeds512BytesAndChainsCleanl
 
   prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
   helpers.load_slow = &ClobberingLoadSlow;
-  prism::Arm64Backend backend(trampoline, helpers);
+  prism::Arm64Backend backend(trampoline, helpers.SlowPathHelpers());
 
   // Build a normal `<= 512 B` follower TB at `0x8000'5000` that adds `0x1000`
   // to `x30` and stamps `x31 = 0xABCD` so we can verify SP restoration across
@@ -2191,7 +2191,7 @@ TEST(JitRuntimeTest, X86_64BackendReuseScratchCleanlyAfterCompileError) {
   prism::CodeCache cache = std::move(cache_res).Value();
 
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  prism::X86_64Backend backend(trampoline, helpers);
+  prism::X86_64Backend backend(trampoline, helpers.SlowPathHelpers());
 
   // 1. Trigger a `VerifyIr` failure (undefined temporary reference in `WRITE_GPR`).
   prism::IrBlock invalid_block{};
@@ -2245,7 +2245,7 @@ TEST(JitRuntimeTest, SharedHostTrampolineAndBackendFactoryCompileAndRun) {
 
   const prism::JitTrampoline& trampoline = *tramp_res1.Value();
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  auto backend_res = prism::CreateHostJitBackend(trampoline, helpers);
+  auto backend_res = prism::CreateHostJitBackend(trampoline, helpers.SlowPathHelpers());
   ASSERT_TRUE(backend_res.IsOk()) << backend_res.GetStatus().Message();
   std::unique_ptr<prism::JitBackend> backend = std::move(backend_res).Value();
   ASSERT_NE(backend, nullptr);
@@ -2328,7 +2328,7 @@ TEST(JitRuntimeTest, X86_64BackendFenceMfenceFprLiveFlagsAndEdgeCases) {
   prism::CodeCache cache = std::move(cache_res).Value();
 
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  prism::X86_64Backend backend(trampoline, helpers);
+  prism::X86_64Backend backend(trampoline, helpers.SlowPathHelpers());
 
   // 1. `FENCE` lowers to x86_64 `mfence` (`0F AE F0`).
   {
@@ -2440,7 +2440,7 @@ TEST(JitRuntimeTest, X86_64BackendFenceMfenceFprLiveFlagsAndEdgeCases) {
     EXPECT_EQ(trap_cpu.instret, 2ULL);
     EXPECT_EQ(trap_cpu.exec_budget, 8);
 
-    prism::X86_64Backend fast_backend(trampoline, helpers,
+    prism::X86_64Backend fast_backend(trampoline, helpers.SlowPathHelpers(),
                                       prism::X86_64BackendConfig{.verify_ir = false});
     prism::IrBlock overflow{};
     overflow.start_pc = 0x8000'0400ULL;
@@ -2476,7 +2476,7 @@ TEST(JitRuntimeTest, X86_64BackendColdMemSlowStubPreservesLiveCallerSavedIncludi
   prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
   helpers.load_slow = &X86ClobberingLoadSlow;
   helpers.store_slow = &X86ClobberingStoreSlow;
-  prism::X86_64Backend backend(trampoline, helpers);
+  prism::X86_64Backend backend(trampoline, helpers.SlowPathHelpers());
 
   // Build 7 live temps (2 callee-saved `rbx`/`r15` + 5 caller-saved including
   // `rax`, `rcx`, `rdx`, `rsi`, `rdi`) crossing BOTH a cold `GUEST_LOAD` and a
@@ -2563,7 +2563,7 @@ TEST(JitRuntimeTest, X86_64BackendSpilledSoftTlbFastPathAndEdgeMisses) {
   prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
   helpers.load_slow = &X86ClobberingLoadSlow;
   helpers.store_slow = &X86ClobberingStoreSlow;
-  prism::X86_64Backend backend(trampoline, helpers,
+  prism::X86_64Backend backend(trampoline, helpers.SlowPathHelpers(),
                                prism::X86_64BackendConfig{.enable_inline_stats = true});
 
   // Allocate 6 long-lived anchors BEFORE defining `vaddr` and `store_val` across
@@ -2664,7 +2664,7 @@ TEST(JitRuntimeTest, X86_64BackendDynamicSpillFrameExceeds512BytesAndChainsClean
 
   prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
   helpers.load_slow = &X86ClobberingLoadSlow;
-  prism::X86_64Backend backend(trampoline, helpers);
+  prism::X86_64Backend backend(trampoline, helpers.SlowPathHelpers());
 
   uint8_t* const check_rsp_stub = EmitCheckX86EntryRspStub(cache);
   ASSERT_NE(check_rsp_stub, nullptr);
@@ -2830,7 +2830,7 @@ TEST(JitRuntimeTest, UnimplementedHostJitReportsUnimplementedStatus) {
 
   DummyTrampoline dummy_trampoline;
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  const auto backend_res = prism::CreateHostJitBackend(dummy_trampoline, helpers);
+  const auto backend_res = prism::CreateHostJitBackend(dummy_trampoline, helpers.SlowPathHelpers());
   ASSERT_FALSE(backend_res.IsOk());
   EXPECT_EQ(backend_res.GetStatus().Code(), prism::ErrorCode::UNIMPLEMENTED);
 }

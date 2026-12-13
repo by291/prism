@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// jit/frontend/trans_context.hpp — Per-Extension Translator Context & Dispatch
+// jit/frontend/riscv/trans_context.hpp — Per-Extension Translator Context & Dispatch
 // =============================================================================
 //
 // Defines `TransStatus`, `TransContext`, the per-extension RISC-V IR translator
@@ -25,7 +25,7 @@
 #include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/arch/riscv/trap.hpp"
 #include "core/types.hpp"
-#include "jit/frontend/decoded_inst.hpp"
+#include "jit/frontend/riscv/decoded_inst.hpp"
 #include "jit/ir/ir_builder.hpp"
 
 namespace prism {

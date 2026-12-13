@@ -31,7 +31,7 @@
 #include "jit/backend/reg_alloc.hpp"
 #include "jit/backend/target_reg_info.hpp"
 #include "jit/backend/tb_cache.hpp"
-#include "jit/frontend/translator.hpp"
+#include "jit/frontend/riscv/translator.hpp"
 #include "jit/ir/ir_block.hpp"
 #include "jit/ir/ir_builder.hpp"
 #include "jit/ir/ir_verifier.hpp"
@@ -133,7 +133,7 @@ struct JitHarness {
   const JitTrampoline& trampoline = *prism::GetSharedHostTrampoline().Value();
   CodeCache code_cache = CodeCache::Create(4ULL * 1024ULL * 1024ULL).Value();
   std::unique_ptr<JitBackend> backend_ptr =
-      prism::CreateHostJitBackend(trampoline, helpers,
+      prism::CreateHostJitBackend(trampoline, helpers.SlowPathHelpers(),
                                   JitBackendOptions{.enable_inline_stats = true})
           .Value();
   JitBackend& backend = *backend_ptr;
@@ -186,7 +186,8 @@ struct JitHarness {
     const bool allow_pcrel = enable_pcrel && (cpu.priv == PrivMode::USER) &&
                              ((csrs.Satp() >> prism::csr::kSatpModeShift) != 0ULL);
     const prism::TbSpecFlags spec = prism::TbSpecFlags::Capture(csrs, cpu, pc, allow_pcrel);
-    const TbKey key{phys_pc, cpu.priv, spec.ToRaw(), phys_page1};
+    const TbKey key{phys_pc, prism::GuestArch::RISCV64, prism::PrivBankIndex(cpu.priv),
+                    spec.ToRaw(), phys_page1};
     if (CachedTb* phys_hit = tb_cache.LookupPhys(key)) {
       if (spec.pcrel || phys_hit->code.start_pc == pc) {
         tb_cache.BindVaddr(pc, *phys_hit);
@@ -899,7 +900,7 @@ TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
   ASSERT_TRUE(small_cache_res.IsOk()) << small_cache_res.GetStatus().Message();
   CodeCache small_cache = std::move(small_cache_res).Value();
   RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  auto backend_res = prism::CreateHostJitBackend(trampoline, helpers);
+  auto backend_res = prism::CreateHostJitBackend(trampoline, helpers.SlowPathHelpers());
   ASSERT_TRUE(backend_res.IsOk()) << backend_res.GetStatus().Message();
   JitBackend& backend = *backend_res.Value();
   ExecStats stats{};
@@ -910,7 +911,7 @@ TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
   static_assert(alignof(JumpCacheEntry) == 16);
   static_assert(prism::kJumpCacheSize == 2048);
 
-  const TbKey key{kDramBase, PrivMode::MACHINE, 0};
+  const TbKey key{kDramBase, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE), 0};
   CompiledTb empty_tb{};
   EXPECT_EQ(tb_cache.Insert(key, kDramBase, empty_tb), nullptr);
   EXPECT_EQ(tb_cache.LookupPhys(key), nullptr);
@@ -971,7 +972,8 @@ TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
     if (next_tb.entry == nullptr) {
       break;
     }
-    const TbKey k{kDramBase + (compiled_count * 4ULL), PrivMode::MACHINE, 0};
+    const TbKey k{kDramBase + (compiled_count * 4ULL), prism::GuestArch::RISCV64,
+                  prism::PrivBankIndex(PrivMode::MACHINE), 0};
     ASSERT_NE(tb_cache.Insert(k, kDramBase + (compiled_count * 4ULL), next_tb), nullptr);
     ++compiled_count;
   }
@@ -1023,10 +1025,11 @@ TEST(ChainingTest, PageGranularInvalidationPreservesOtherPagesAndUnchainsIncomin
   ASSERT_TRUE(h.cpu.trap_pending);
   EXPECT_EQ(h.cpu.gpr[11], 42ULL);
 
-  const TbKey key_a{p0, PrivMode::MACHINE, 0};
-  const TbKey key_b{p1, PrivMode::MACHINE, 0};
-  const TbKey key_c{p2, PrivMode::MACHINE, 0};
-  const TbKey key_d{p2 + 0x10ULL, PrivMode::MACHINE, 0};
+  const TbKey key_a{p0, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE), 0};
+  const TbKey key_b{p1, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE), 0};
+  const TbKey key_c{p2, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE), 0};
+  const TbKey key_d{p2 + 0x10ULL, prism::GuestArch::RISCV64,
+                    prism::PrivBankIndex(PrivMode::MACHINE), 0};
 
   CachedTb* const tb_a_before = h.tb_cache.LookupPhys(key_a);
   CachedTb* const tb_c_before = h.tb_cache.LookupPhys(key_c);
@@ -1097,11 +1100,14 @@ TEST(ChainingTest, PageGranularInvalidationHandlesStraddleTbReviewFocus2) {
   const auto compiled_res = h.backend.Compile(ir, h.code_cache);
   ASSERT_TRUE(compiled_res.IsOk());
 
-  const TbKey straddle_key{straddle_pc, PrivMode::MACHINE, 0, p1};
+  const TbKey straddle_key{straddle_pc, prism::GuestArch::RISCV64,
+                           prism::PrivBankIndex(PrivMode::MACHINE), 0, p1};
   CachedTb* const stored = h.tb_cache.Insert(straddle_key, straddle_pc, compiled_res.Value());
   ASSERT_NE(stored, nullptr);
   EXPECT_EQ(h.tb_cache.LookupPhys(straddle_key), stored);
-  EXPECT_EQ(h.tb_cache.LookupPhys(TbKey{straddle_pc, PrivMode::MACHINE, 0}), nullptr);
+  EXPECT_EQ(h.tb_cache.LookupPhys(TbKey{straddle_pc, prism::GuestArch::RISCV64,
+                                        prism::PrivBankIndex(PrivMode::MACHINE), 0}),
+            nullptr);
 
   // Invalidating the SECOND physical page (`p1`) MUST invalidate the straddling TB
   // and cleanly detach it from `p0` so a subsequent `InvalidatePhysPage(p0)` returns 0.
@@ -1133,7 +1139,7 @@ TEST(ChainingTest, SelfModifyingTbInvalidatesOnlyOwnPageReviewFocus1) {
   const IrBlock p2_ir = h.translator.TranslateBlock(h.cpu, h.csrs, pg_mmu, p2);
   const auto p2_tb_res = h.backend.Compile(p2_ir, h.code_cache);
   ASSERT_TRUE(p2_tb_res.IsOk());
-  const TbKey key_p2{p2, PrivMode::MACHINE, 0};
+  const TbKey key_p2{p2, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE), 0};
   CachedTb* const tb_p2 = h.tb_cache.Insert(key_p2, p2, p2_tb_res.Value());
   ASSERT_NE(tb_p2, nullptr);
   h.bus.MarkCodePage(p2);
@@ -1154,7 +1160,8 @@ TEST(ChainingTest, SelfModifyingTbInvalidatesOnlyOwnPageReviewFocus1) {
   const IrBlock stale_ir = h.translator.TranslateBlock(h.cpu, h.csrs, pg_mmu, p0 + 8ULL);
   const auto stale_tb_res = h.backend.Compile(stale_ir, h.code_cache);
   ASSERT_TRUE(stale_tb_res.IsOk());
-  const TbKey key_stale{p0 + 8ULL, PrivMode::MACHINE, 0};
+  const TbKey key_stale{p0 + 8ULL, prism::GuestArch::RISCV64,
+                        prism::PrivBankIndex(PrivMode::MACHINE), 0};
   ASSERT_NE(h.tb_cache.Insert(key_stale, p0 + 8ULL, stale_tb_res.Value()), nullptr);
   h.bus.MarkCodePage(p0);
   h.tlb.InvalidateAllWriteTags();
@@ -1169,7 +1176,7 @@ TEST(ChainingTest, SelfModifyingTbInvalidatesOnlyOwnPageReviewFocus1) {
   const IrBlock smc_ir = h.translator.TranslateBlock(h.cpu, h.csrs, pg_mmu, p0);
   const auto smc_tb_res = h.backend.Compile(smc_ir, h.code_cache);
   ASSERT_TRUE(smc_tb_res.IsOk());
-  const TbKey key_p0{p0, PrivMode::MACHINE, 0};
+  const TbKey key_p0{p0, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE), 0};
   CachedTb* const tb_p0 = h.tb_cache.Insert(key_p0, p0, smc_tb_res.Value());
   ASSERT_NE(tb_p0, nullptr);
 
@@ -1224,34 +1231,37 @@ TEST(ChainingTest, ThreeBankPrivVaddrJumpCacheIsolationAndPatchOwnerLookup) {
   tb_m.start_pc = kSharedVaddr;
 
   // Insert the exact same virtual PC into all 3 privilege banks (`U`, `S`, `M`).
-  h.tb_cache.SetActivePriv(PrivMode::USER);
-  CachedTb* stored_u =
-      h.tb_cache.Insert(TbKey{kDramBase + 0x1000ULL, PrivMode::USER, 1U}, kSharedVaddr, tb_u);
+  h.tb_cache.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
+  CachedTb* stored_u = h.tb_cache.Insert(TbKey{kDramBase + 0x1000ULL, prism::GuestArch::RISCV64,
+                                               prism::PrivBankIndex(PrivMode::USER), 1U},
+                                         kSharedVaddr, tb_u);
   ASSERT_NE(stored_u, nullptr);
 
-  h.tb_cache.SetActivePriv(PrivMode::SUPERVISOR);
-  CachedTb* stored_s =
-      h.tb_cache.Insert(TbKey{kDramBase + 0x2000ULL, PrivMode::SUPERVISOR, 1U}, kSharedVaddr, tb_s);
+  h.tb_cache.SetActivePriv(prism::PrivBankIndex(PrivMode::SUPERVISOR));
+  CachedTb* stored_s = h.tb_cache.Insert(TbKey{kDramBase + 0x2000ULL, prism::GuestArch::RISCV64,
+                                               prism::PrivBankIndex(PrivMode::SUPERVISOR), 1U},
+                                         kSharedVaddr, tb_s);
   ASSERT_NE(stored_s, nullptr);
 
-  h.tb_cache.SetActivePriv(PrivMode::MACHINE);
-  CachedTb* stored_m =
-      h.tb_cache.Insert(TbKey{kDramBase + 0x3000ULL, PrivMode::MACHINE, 0U}, kSharedVaddr, tb_m);
+  h.tb_cache.SetActivePriv(prism::PrivBankIndex(PrivMode::MACHINE));
+  CachedTb* stored_m = h.tb_cache.Insert(TbKey{kDramBase + 0x3000ULL, prism::GuestArch::RISCV64,
+                                               prism::PrivBankIndex(PrivMode::MACHINE), 0U},
+                                         kSharedVaddr, tb_m);
   ASSERT_NE(stored_m, nullptr);
 
   // Switching privilege banks preserves all 3 vaddr + JumpCache banks with zero flushes.
   EXPECT_EQ(h.tb_cache.VaddrFlushCount(), 0ULL);
   const size_t jc_idx = prism::TbCache::JumpCacheIndex(kSharedVaddr);
 
-  h.tb_cache.SetActivePriv(PrivMode::USER);
+  h.tb_cache.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
   EXPECT_EQ(h.tb_cache.LookupVaddr(kSharedVaddr), stored_u);
   EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].tb_entry, dummy_u);
 
-  h.tb_cache.SetActivePriv(PrivMode::SUPERVISOR);
+  h.tb_cache.SetActivePriv(prism::PrivBankIndex(PrivMode::SUPERVISOR));
   EXPECT_EQ(h.tb_cache.LookupVaddr(kSharedVaddr), stored_s);
   EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].tb_entry, dummy_s);
 
-  h.tb_cache.SetActivePriv(PrivMode::MACHINE);
+  h.tb_cache.SetActivePriv(prism::PrivBankIndex(PrivMode::MACHINE));
   EXPECT_EQ(h.tb_cache.LookupVaddr(kSharedVaddr), stored_m);
   EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].tb_entry, dummy_m);
 
@@ -1264,7 +1274,7 @@ TEST(ChainingTest, ThreeBankPrivVaddrJumpCacheIsolationAndPatchOwnerLookup) {
   // `FlushVaddrCache` invalidates all 3 privilege banks cleanly.
   h.tb_cache.FlushVaddrCache();
   for (PrivMode mode : {PrivMode::USER, PrivMode::SUPERVISOR, PrivMode::MACHINE}) {
-    h.tb_cache.SetActivePriv(mode);
+    h.tb_cache.SetActivePriv(prism::PrivBankIndex(mode));
     EXPECT_EQ(h.tb_cache.LookupVaddr(kSharedVaddr), nullptr);
     EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].vaddr, prism::kInvalidJumpVaddr);
   }
@@ -1278,8 +1288,10 @@ TEST(ChainingTest, StraddleMultiVaAliasesInvalidateIndependentlyAcrossPageAndVad
   constexpr uint64_t kP2 = kDramBase + 0x12000ULL;
   constexpr uint64_t kVa1 = 0x10FFEULL;
   constexpr uint64_t kVa2 = 0x20FFEULL;
-  const TbKey key1{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP1};
-  const TbKey key2{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP2};
+  const TbKey key1{kP0 + 0xFFEULL, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER),
+                   3U, kP1};
+  const TbKey key2{kP0 + 0xFFEULL, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER),
+                   3U, kP2};
 
   uint8_t code1[16]{};
   uint8_t code2[16]{};
@@ -1299,7 +1311,7 @@ TEST(ChainingTest, StraddleMultiVaAliasesInvalidateIndependentlyAcrossPageAndVad
   // Insert two distinct `0x...FFE` straddling TBs sharing `phys_page0 = kP0`
   // with distinct second physical pages (`kP1` vs `kP2`). Unified `TbKey`
   // keeps both resident without overwriting each other.
-  h.tb_cache.SetActivePriv(PrivMode::USER);
+  h.tb_cache.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
   CachedTb* stored1 = h.tb_cache.Insert(key1, kVa1, tb1);
   CachedTb* stored2 = h.tb_cache.Insert(key2, kVa2, tb2);
   ASSERT_NE(stored1, nullptr);
@@ -1417,7 +1429,7 @@ TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddres
   h.cpu.priv = PrivMode::SUPERVISOR;
   ASSERT_TRUE(h.csrs.Write(prism::csr::kSatp, h.cpu, MakeSv39Satp(l2_1), changed));
   h.cpu.priv = PrivMode::USER;
-  h.tb_cache.SetActivePriv(PrivMode::USER);
+  h.tb_cache.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
   h.cpu.jump_cache_ptr = h.tb_cache.JumpCacheData();
   h.mmu.SyncActiveTlb(h.cpu, h.csrs);
 
@@ -1597,9 +1609,12 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     constexpr uint64_t kP2 = kDramBase + 0x12000ULL;
     constexpr uint64_t kVa1 = 0x10FFEULL;
     constexpr uint64_t kVa2 = 0x20FFEULL;
-    const TbKey base_key{kP0 + 0xFFEULL, PrivMode::USER, 3U};
-    const TbKey key1{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP1};
-    const TbKey key2{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP2};
+    const TbKey base_key{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
+                         prism::PrivBankIndex(PrivMode::USER), 3U};
+    const TbKey key1{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
+                     prism::PrivBankIndex(PrivMode::USER), 3U, kP1};
+    const TbKey key2{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
+                     prism::PrivBankIndex(PrivMode::USER), 3U, kP2};
 
     alignas(4) uint8_t code1[16]{};
     alignas(4) uint8_t code2[16]{};
@@ -1617,7 +1632,7 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     tb2.exit_patch_addrs[0] = code2 + 4;
     tb2.exit_patch_addrs[1] = code2 + 8;
 
-    h.tb_cache.SetActivePriv(PrivMode::USER);
+    h.tb_cache.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
     CachedTb* s1 = h.tb_cache.Insert(base_key, kVa1, tb1, kP1);
     CachedTb* s2 = h.tb_cache.Insert(base_key, kVa2, tb2, kP2);
     ASSERT_NE(s1, nullptr);
@@ -1664,7 +1679,7 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     constexpr uint64_t kP0 = kDramBase + 0x14000ULL;
     constexpr uint64_t kVaA = 0x30000ULL;
     constexpr uint64_t kVaB = 0x40000ULL;
-    const TbKey alias_key{kP0, PrivMode::USER, 0U};
+    const TbKey alias_key{kP0, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER), 0U};
 
     alignas(4) uint8_t code_a[16]{};
     alignas(4) uint8_t code_b[16]{};
@@ -1682,7 +1697,7 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     tb_b.exit_patch_addrs[0] = code_b + 4;
     tb_b.exit_patch_addrs[1] = code_b + 8;
 
-    h.tb_cache.SetActivePriv(PrivMode::USER);
+    h.tb_cache.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
     CachedTb* const s_a = h.tb_cache.Insert(alias_key, kVaA, tb_a);
     CachedTb* const s_b = h.tb_cache.Insert(alias_key, kVaB, tb_b);
     ASSERT_NE(s_a, nullptr);
@@ -1755,13 +1770,14 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
   {
     constexpr size_t kSmcCycles = 9000U;
     constexpr uint64_t kSmcPage = kDramBase + 0x30000ULL;
-    const TbKey smc_key{kSmcPage, PrivMode::MACHINE, 0U};
+    const TbKey smc_key{kSmcPage, prism::GuestArch::RISCV64,
+                        prism::PrivBankIndex(PrivMode::MACHINE), 0U};
 
     // Synthetic distinct 4-byte-aligned addresses for each cycle so every
     // insert probes a fresh `patch_addr` and every invalidate leaves a tombstone.
     std::vector<uint32_t> fake_slots(kSmcCycles * 2U, 0U);
 
-    h.tb_cache.SetActivePriv(PrivMode::MACHINE);
+    h.tb_cache.SetActivePriv(prism::PrivBankIndex(PrivMode::MACHINE));
     for (size_t i = 0; i < kSmcCycles; ++i) {
       CompiledTb synth{};
       synth.entry = &fake_slots[i * 2U];
@@ -1843,11 +1859,14 @@ TEST(ChainingTest, VariableLengthFiveByteUnalignedChainingAndUnchaining) {
   const auto c3_res = x86_backend.Compile(b3, cache);
   ASSERT_TRUE(c1_res.IsOk() && c2_res.IsOk() && c3_res.IsOk());
 
-  CachedTb* const tb1 =
-      tb_cache.Insert(TbKey{kDramBase, PrivMode::MACHINE, 0U}, b1.start_pc, c1_res.Value());
-  CachedTb* const tb2 = tb_cache.Insert(TbKey{kDramBase + 0x1000ULL, PrivMode::MACHINE, 0U},
+  CachedTb* const tb1 = tb_cache.Insert(
+      TbKey{kDramBase, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE), 0U},
+      b1.start_pc, c1_res.Value());
+  CachedTb* const tb2 = tb_cache.Insert(TbKey{kDramBase + 0x1000ULL, prism::GuestArch::RISCV64,
+                                              prism::PrivBankIndex(PrivMode::MACHINE), 0U},
                                         b2.start_pc, c2_res.Value());
-  CachedTb* const tb3 = tb_cache.Insert(TbKey{kDramBase + 0x2000ULL, PrivMode::MACHINE, 0U},
+  CachedTb* const tb3 = tb_cache.Insert(TbKey{kDramBase + 0x2000ULL, prism::GuestArch::RISCV64,
+                                              prism::PrivBankIndex(PrivMode::MACHINE), 0U},
                                         b3.start_pc, c3_res.Value());
   ASSERT_NE(tb1, nullptr);
   ASSERT_NE(tb2, nullptr);
@@ -1908,7 +1927,7 @@ TEST(ChainingTest, PatchU32AtomicAndCompileToBufferMaterialize) {
   auto tramp_res = prism::GetSharedHostTrampoline();
   ASSERT_TRUE(tramp_res.IsOk());
   const RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  auto backend_res = prism::CreateHostJitBackend(*tramp_res.Value(), helpers);
+  auto backend_res = prism::CreateHostJitBackend(*tramp_res.Value(), helpers.SlowPathHelpers());
   ASSERT_TRUE(backend_res.IsOk());
   JitBackend& backend = *backend_res.Value();
 
@@ -1975,7 +1994,10 @@ TEST(PhysTbIndexTest, InsertIdempotencyAndCowStraddleIsolation) {
 
   // Reject null entry cleanly.
   CompiledTb null_tb{};
-  EXPECT_EQ(index.Insert(TbKey{kP0, PrivMode::MACHINE, 0U}, null_tb), nullptr);
+  EXPECT_EQ(index.Insert(
+                TbKey{kP0, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::MACHINE), 0U},
+                null_tb),
+            nullptr);
   EXPECT_EQ(index.LiveTbCount(), 0U);
   EXPECT_EQ(index.PatchOwnerCount(), 0U);
 
@@ -2004,9 +2026,12 @@ TEST(PhysTbIndexTest, InsertIdempotencyAndCowStraddleIsolation) {
   // Two `0x...FFE` straddles share `phys_page0 = kP0` with distinct second physical
   // pages (`kP1` vs `kP2`), simulating COW or separate address spaces. Pass an
   // unaligned `kP1 + 0x345` to verify `NormalizeTbKey` canonicalization.
-  const TbKey key1_unaligned{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP1 + 0x345ULL};
-  const TbKey key1_norm{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP1};
-  const TbKey key2{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP2};
+  const TbKey key1_unaligned{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
+                             prism::PrivBankIndex(PrivMode::USER), 3U, kP1 + 0x345ULL};
+  const TbKey key1_norm{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
+                        prism::PrivBankIndex(PrivMode::USER), 3U, kP1};
+  const TbKey key2{kP0 + 0xFFEULL, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER),
+                   3U, kP2};
 
   CachedTb* const s1 = index.Insert(key1_unaligned, tb1);
   ASSERT_NE(s1, nullptr);
@@ -2039,7 +2064,8 @@ TEST(PhysTbIndexTest, InsertIdempotencyAndCowStraddleIsolation) {
   EXPECT_EQ(index.LookupPatchOwner(code2 + 8U).second, 1U);
 
   // `NormalizeTbKey` collapses redundant `phys_page1 == phys_page0` to `kInvalidPhysPage`.
-  const TbKey redundant_same_page{kP0 + 0x10ULL, PrivMode::MACHINE, 0U, kP0 + 0x20ULL};
+  const TbKey redundant_same_page{kP0 + 0x10ULL, prism::GuestArch::RISCV64,
+                                  prism::PrivBankIndex(PrivMode::MACHINE), 0U, kP0 + 0x20ULL};
   EXPECT_EQ(prism::NormalizeTbKey(redundant_same_page).phys_page1, prism::kInvalidPhysPage);
 
   // Evicting `kP2` invalidates ONLY `s2`, leaves `s1` intact on `(kP0, kP1)`, and
@@ -2075,8 +2101,9 @@ TEST(PhysTbIndexTest, InsertIdempotencyAndCowStraddleIsolation) {
   // Verify `LocalVaddrCache::ClearEntries()` wipes vaddr + JumpCache without
   // incrementing `VaddrFlushCount()`, whereas `FlushAll()` increments it.
   prism::LocalVaddrCache local_vaddr;
-  local_vaddr.SetActivePriv(PrivMode::USER);
-  CachedTb* const s3 = index.Insert(TbKey{kP0, PrivMode::USER, 0U}, tb1);
+  local_vaddr.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
+  CachedTb* const s3 = index.Insert(
+      TbKey{kP0, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER), 0U}, tb1);
   ASSERT_NE(s3, nullptr);
   local_vaddr.BindVaddr(0x10000ULL, *s3);
   EXPECT_EQ(local_vaddr.LookupVaddr(0x10000ULL), s3);
@@ -2146,7 +2173,8 @@ TEST(PhysTbIndexTest, VaAliasCoexistenceAndPatchGraphChurn) {
   {
     constexpr uint64_t kP0 = kDramBase + 0x10000ULL;
     constexpr uint64_t kTargetPage = kDramBase + 0x20000ULL;
-    const TbKey shared_key{kP0, PrivMode::USER, 0U};
+    const TbKey shared_key{kP0, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER),
+                           0U};
 
     const auto [tb_a1, words_a1] = emit_tb(0x10000ULL, 0x1000'0001U, /*two_slots=*/false);
     const auto [tb_a2, words_a2] = emit_tb(0x20000ULL, 0x2000'0002U, /*two_slots=*/true);
@@ -2157,7 +2185,9 @@ TEST(PhysTbIndexTest, VaAliasCoexistenceAndPatchGraphChurn) {
 
     CachedTb* const a1 = index.Insert(shared_key, tb_a1);
     CachedTb* const a2 = index.Insert(shared_key, tb_a2);
-    CachedTb* const tgt = index.Insert(TbKey{kTargetPage, PrivMode::USER, 0U}, tb_tgt);
+    CachedTb* const tgt = index.Insert(
+        TbKey{kTargetPage, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER), 0U},
+        tb_tgt);
     ASSERT_NE(a1, nullptr);
     ASSERT_NE(a2, nullptr);
     ASSERT_NE(tgt, nullptr);
@@ -2229,8 +2259,12 @@ TEST(PhysTbIndexTest, VaAliasCoexistenceAndPatchGraphChurn) {
     (void)words_old;
     (void)words_new;
 
-    CachedTb* const older = index.Insert(TbKey{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP1}, tb_old);
-    CachedTb* const newer = index.Insert(TbKey{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP2}, tb_new);
+    CachedTb* const older = index.Insert(TbKey{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
+                                               prism::PrivBankIndex(PrivMode::USER), 3U, kP1},
+                                         tb_old);
+    CachedTb* const newer = index.Insert(TbKey{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
+                                               prism::PrivBankIndex(PrivMode::USER), 3U, kP2},
+                                         tb_new);
     ASSERT_NE(older, nullptr);
     ASSERT_NE(newer, nullptr);
     EXPECT_EQ(index.LiveTbCount(), 2U);
@@ -2288,11 +2322,18 @@ TEST(PhysTbIndexTest, VaAliasCoexistenceAndPatchGraphChurn) {
       patch_checks.push_back({c_b0.exit_patch_addrs[0], w_b0[1]});
       patch_checks.push_back({c_str.exit_patch_addrs[0], w_str[1]});
 
-      CachedTb* const a0 = index.Insert(TbKey{page_a + 0x00ULL, PrivMode::MACHINE, 0U}, c_a0);
-      CachedTb* const a1 = index.Insert(TbKey{page_a + 0x40ULL, PrivMode::MACHINE, 0U}, c_a1);
-      CachedTb* const b0 = index.Insert(TbKey{page_b + 0x00ULL, PrivMode::MACHINE, 0U}, c_b0);
-      CachedTb* const str =
-          index.Insert(TbKey{page_c + 0xFFEULL, PrivMode::MACHINE, 2U, page_d}, c_str);
+      CachedTb* const a0 = index.Insert(TbKey{page_a + 0x00ULL, prism::GuestArch::RISCV64,
+                                              prism::PrivBankIndex(PrivMode::MACHINE), 0U},
+                                        c_a0);
+      CachedTb* const a1 = index.Insert(TbKey{page_a + 0x40ULL, prism::GuestArch::RISCV64,
+                                              prism::PrivBankIndex(PrivMode::MACHINE), 0U},
+                                        c_a1);
+      CachedTb* const b0 = index.Insert(TbKey{page_b + 0x00ULL, prism::GuestArch::RISCV64,
+                                              prism::PrivBankIndex(PrivMode::MACHINE), 0U},
+                                        c_b0);
+      CachedTb* const str = index.Insert(TbKey{page_c + 0xFFEULL, prism::GuestArch::RISCV64,
+                                               prism::PrivBankIndex(PrivMode::MACHINE), 2U, page_d},
+                                         c_str);
       ASSERT_NE(a0, nullptr);
       ASSERT_NE(a1, nullptr);
       ASSERT_NE(b0, nullptr);
@@ -2384,45 +2425,45 @@ TEST(ChainingTest, SurgicalVaddrFlushBloomFilterAsidScopedAndInvalidatePhysPageS
   constexpr uint64_t kMachExecVa = 0x0000'0000'8000'0000ULL;
 
   // Bind a global superpage S-mode TB, a non-global 4 KiB U-mode TB, and an M-mode TB.
-  lvc.SetActivePriv(PrivMode::SUPERVISOR);
+  lvc.SetActivePriv(prism::PrivBankIndex(PrivMode::SUPERVISOR));
   lvc.BindVaddr(kSupExecVa, tb_sup_global, /*is_global=*/true, /*is_superpage=*/true);
-  lvc.SetActivePriv(PrivMode::USER);
+  lvc.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
   lvc.BindVaddr(kUserExecVa, tb_user_local, /*is_global=*/false, /*is_superpage=*/false);
-  lvc.SetActivePriv(PrivMode::MACHINE);
+  lvc.SetActivePriv(prism::PrivBankIndex(PrivMode::MACHINE));
   lvc.BindVaddr(kMachExecVa, tb_mach, /*is_global=*/false, /*is_superpage=*/false);
 
   // 1. ASID-scoped `sfence.vma` on a user DATA page (`asid_scoped=true`) must
   //    flush NEITHER `USER` (bloom miss) NOR global-only `SUPERVISOR` (even
   //    though `SUPERVISOR` has `has_superpage == true`!).
   EXPECT_EQ(lvc.FlushPageBanks(kUserDataVa, /*napot_active=*/false, /*asid_scoped=*/true), 0U);
-  lvc.SetActivePriv(PrivMode::USER);
+  lvc.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
   EXPECT_EQ(lvc.LookupVaddr(kUserExecVa), &tb_user_local);
-  lvc.SetActivePriv(PrivMode::SUPERVISOR);
+  lvc.SetActivePriv(prism::PrivBankIndex(PrivMode::SUPERVISOR));
   EXPECT_EQ(lvc.LookupVaddr(kSupExecVa), &tb_sup_global);
 
   // 2. Non-global flush (`csrw satp` / `sfence.vma x0, asid`) flushes `USER`
   //    while keeping global-only `SUPERVISOR` and `MACHINE` banks completely warm.
   EXPECT_TRUE(lvc.FlushNonGlobal());
-  lvc.SetActivePriv(PrivMode::USER);
+  lvc.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
   EXPECT_EQ(lvc.LookupVaddr(kUserExecVa), nullptr);
-  lvc.SetActivePriv(PrivMode::SUPERVISOR);
+  lvc.SetActivePriv(prism::PrivBankIndex(PrivMode::SUPERVISOR));
   EXPECT_EQ(lvc.LookupVaddr(kSupExecVa), &tb_sup_global);
-  lvc.SetActivePriv(PrivMode::MACHINE);
+  lvc.SetActivePriv(prism::PrivBankIndex(PrivMode::MACHINE));
   EXPECT_EQ(lvc.LookupVaddr(kMachExecVa), &tb_mach);
 
   // 3. `ClearEntries(reset_exec_tracking=false)` (used by `TbCache::InvalidatePhysPage`)
   //    clears lookup slots while preserving `has_non_global` and `exec_page_bloom`
   //    so surviving cross-page direct jumps remain trackable.
-  lvc.SetActivePriv(PrivMode::USER);
+  lvc.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
   lvc.BindVaddr(kUserExecVa, tb_user_local, /*is_global=*/false, /*is_superpage=*/false);
   lvc.ClearEntries(/*reset_exec_tracking=*/false);
   EXPECT_EQ(lvc.LookupVaddr(kUserExecVa), nullptr);
-  EXPECT_TRUE(lvc.MayContainExecPage(PrivMode::USER, kUserExecVa));
-  EXPECT_TRUE(lvc.HasNonGlobal(PrivMode::USER));
+  EXPECT_TRUE(lvc.MayContainExecPage(prism::PrivBankIndex(PrivMode::USER), kUserExecVa));
+  EXPECT_TRUE(lvc.HasNonGlobal(prism::PrivBankIndex(PrivMode::USER)));
 
   // 4. Global `sfence.vma vaddr, x0` (`asid_scoped=false`) conservatively flushes
   //    `SUPERVISOR` whenever `has_superpage == true` (protecting 2 MiB/1 GiB code pages).
-  lvc.SetActivePriv(PrivMode::SUPERVISOR);
+  lvc.SetActivePriv(prism::PrivBankIndex(PrivMode::SUPERVISOR));
   lvc.BindVaddr(kSupExecVa, tb_sup_global, /*is_global=*/true, /*is_superpage=*/true);
   const uint8_t flushed =
       lvc.FlushPageBanks(kSupExecVa + 0x2000ULL, /*napot_active=*/false, /*asid_scoped=*/false);

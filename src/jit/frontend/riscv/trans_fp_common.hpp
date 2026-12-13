@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// jit/frontend/trans_fp_common.hpp — Shared RV64F/D Translator Helpers
+// jit/frontend/riscv/trans_fp_common.hpp — Shared RV64F/D Translator Helpers
 // =============================================================================
 //
 // Centralizes the shared lowering logic used by both `trans_rvf.cpp` (RV64F)
@@ -19,7 +19,7 @@
 
 #include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/arch/riscv/trap.hpp"
-#include "jit/frontend/trans_context.hpp"
+#include "jit/frontend/riscv/trans_context.hpp"
 #include "jit/ir/ir_op.hpp"
 
 namespace prism {

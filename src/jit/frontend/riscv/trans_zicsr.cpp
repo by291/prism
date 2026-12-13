@@ -1,5 +1,5 @@
 // =============================================================================
-// jit/frontend/trans_zicsr.cpp — Zicsr CSR Read/Modify/Write IR Translator
+// jit/frontend/riscv/trans_zicsr.cpp — Zicsr CSR Read/Modify/Write IR Translator
 // =============================================================================
 //
 // Lowers `CSRRW`, `CSRRS`, `CSRRC`, `CSRRWI`, `CSRRSI`, and `CSRRCI` into
@@ -19,7 +19,7 @@
 //    Pure CSR reads (`rs1 == 0` on set/clear) continue the TB.
 // =============================================================================
 
-#include "jit/frontend/trans_context.hpp"
+#include "jit/frontend/riscv/trans_context.hpp"
 
 #include <optional>
 

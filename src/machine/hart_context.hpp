@@ -34,7 +34,7 @@
 #include "core/mmu/soft_tlb.hpp"
 #include "core/stats.hpp"
 #include "core/types.hpp"
-#include "jit/frontend/translator.hpp"
+#include "jit/frontend/riscv/translator.hpp"
 
 namespace prism {
 

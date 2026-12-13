@@ -37,7 +37,7 @@
 #include "core/types.hpp"
 #include "debug/disassembler.hpp"
 #include "jit/backend/code_cache.hpp"
-#include "jit/frontend/translator.hpp"
+#include "jit/frontend/riscv/translator.hpp"
 #include "jit/ir/ir_block.hpp"
 #include "jit/ir/ir_builder.hpp"
 #include "jit/ir/ir_interpreter.hpp"
@@ -223,7 +223,7 @@ struct ExecEnv {
   const JitTrampoline& trampoline = *prism::GetSharedHostTrampoline().Value();
   CodeCache code_cache = CodeCache::Create(4ULL * 1024ULL * 1024ULL).Value();
   std::unique_ptr<JitBackend> backend_ptr =
-      prism::CreateHostJitBackend(trampoline, helpers).Value();
+      prism::CreateHostJitBackend(trampoline, helpers.SlowPathHelpers()).Value();
   JitBackend& backend = *backend_ptr;
   int vaddr_flushes = 0;
 
@@ -1671,12 +1671,14 @@ TEST(IrVsJitDiffTest, LazyInstretOvershootNullTlbFallbackAndInlineStatsConfig) {
     IrBlock blk =
         env_off.translator.TranslateBlock(env_off.cpu, env_off.csrs, env_off.mmu, kDramBase);
 
-    auto backend_off = prism::CreateHostJitBackend(env_off.trampoline, env_off.helpers,
-                                                   JitBackendOptions{.enable_inline_stats = false})
-                           .Value();
-    auto backend_on = prism::CreateHostJitBackend(env_off.trampoline, env_off.helpers,
-                                                  JitBackendOptions{.enable_inline_stats = true})
-                          .Value();
+    auto backend_off =
+        prism::CreateHostJitBackend(env_off.trampoline, env_off.helpers.SlowPathHelpers(),
+                                    JitBackendOptions{.enable_inline_stats = false})
+            .Value();
+    auto backend_on =
+        prism::CreateHostJitBackend(env_off.trampoline, env_off.helpers.SlowPathHelpers(),
+                                    JitBackendOptions{.enable_inline_stats = true})
+            .Value();
 
     const auto tb_off_res = backend_off->Compile(blk, env_off.code_cache);
     const auto tb_on_res = backend_on->Compile(blk, env_off.code_cache);
@@ -1931,7 +1933,7 @@ TEST(IrVsJitDiffTest, Rv64BitmanipScalarFallbackParity) {
 
   // Force the inline scalar `CLMUL*` fallback on ARM64 to verify parity with `IrInterpreter`.
   prism::Arm64Backend scalar_backend(
-      *tramp_res.Value(), helpers,
+      *tramp_res.Value(), helpers.SlowPathHelpers(),
       prism::Arm64BackendConfig{
           .enable_inline_stats = false, .verify_ir = true, .force_scalar_clmul = true});
 
@@ -1993,7 +1995,7 @@ TEST(IrVsJitDiffTest, Rv64BitmanipScalarFallbackParity) {
   // Force pure baseline AMD64 fallbacks (`bsr`/`bsf`, SWAR popcount, `not+and`,
   // scalar `clmul*`) on x86_64 CI runners that support BMI1/LZCNT/POPCNT/PCLMULQDQ.
   prism::X86_64Backend baseline_backend(
-      *tramp_res.Value(), helpers,
+      *tramp_res.Value(), helpers.SlowPathHelpers(),
       prism::X86_64BackendConfig{
           .enable_inline_stats = false, .verify_ir = true, .force_baseline_bitmanip = true});
 

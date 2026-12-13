@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// jit/frontend/decode_table.hpp — Declarative 32-Bit RISC-V Decode Table
+// jit/frontend/riscv/decode_table.hpp — Declarative 32-Bit RISC-V Decode Table
 // =============================================================================
 //
 // Exposes the build-time generated 32-bit RV64 instruction decode table
@@ -20,7 +20,7 @@
 #include <cstdint>
 
 #include "core/arch/riscv/isa_config.hpp"
-#include "jit/frontend/decoded_inst.hpp"
+#include "jit/frontend/riscv/decoded_inst.hpp"
 
 namespace prism {
 
@@ -57,7 +57,7 @@ struct DecodeEntry {
 
 // Pull in the build-time generated `prism::kAllDecodeEntries` array at global
 // scope so standard includes inside the generated header stay out of `prism`.
-#include "jit/frontend/rv64_decode_table_gen.hpp"
+#include "jit/frontend/riscv/rv64_decode_table_gen.hpp"
 
 namespace prism {
 

@@ -1,5 +1,5 @@
 // =============================================================================
-// jit/frontend/trans_rvm.cpp — RV64M Multiplication & Division IR Translator
+// jit/frontend/riscv/trans_rvm.cpp — RV64M Multiplication & Division IR Translator
 // =============================================================================
 //
 // Lowers RV64M instructions (`Mul`, `Mulh`, `Mulhsu`, `Mulhu`, `Div`, `Divu`,
@@ -9,7 +9,7 @@
 // 32->64 sign extension.
 // =============================================================================
 
-#include "jit/frontend/trans_context.hpp"
+#include "jit/frontend/riscv/trans_context.hpp"
 
 #include <optional>
 

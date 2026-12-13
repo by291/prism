@@ -60,10 +60,10 @@ class TbCache {
   // direct-chained and whether the patched edge requires unchaining on vaddr flush.
   static ChainKind ClassifyChain(const CachedTb& from_tb, const CachedTb& to_tb) noexcept;
 
-  // Selects the active privilege bank (`USER`, `SUPERVISOR`, `MACHINE`) used by
+  // Selects the active privilege bank (`0..kNumPrivBanks-1`) used by
   // `LookupVaddr`, `BindVaddr`, and `JumpCacheData()` without flushing any bank.
-  void SetActivePriv(PrivMode priv) noexcept { vaddr_cache_.SetActivePriv(priv); }
-  PrivMode ActivePriv() const noexcept { return vaddr_cache_.ActivePriv(); }
+  void SetActivePriv(uint8_t priv_bank) noexcept { vaddr_cache_.SetActivePriv(priv_bank); }
+  uint8_t ActivePrivBank() const noexcept { return vaddr_cache_.ActivePrivBank(); }
 
   // Fast virtual-address lookup in the active privilege bank.
   CachedTb* LookupVaddr(uint64_t vaddr) const noexcept { return vaddr_cache_.LookupVaddr(vaddr); }
@@ -127,9 +127,11 @@ class TbCache {
   JumpCacheEntry* JumpCacheData() noexcept { return vaddr_cache_.JumpCacheData(); }
   const JumpCacheEntry* JumpCacheData() const noexcept { return vaddr_cache_.JumpCacheData(); }
 
-  JumpCacheEntry* JumpCacheData(PrivMode priv) noexcept { return vaddr_cache_.JumpCacheData(priv); }
-  const JumpCacheEntry* JumpCacheData(PrivMode priv) const noexcept {
-    return vaddr_cache_.JumpCacheData(priv);
+  JumpCacheEntry* JumpCacheData(uint8_t priv_bank) noexcept {
+    return vaddr_cache_.JumpCacheData(priv_bank);
+  }
+  const JumpCacheEntry* JumpCacheData(uint8_t priv_bank) const noexcept {
+    return vaddr_cache_.JumpCacheData(priv_bank);
   }
 
   // Exact count of live (non-invalidated) `CachedTb` instances in the cache,
@@ -148,7 +150,7 @@ class TbCache {
     return prism::JumpCacheIndex(vaddr);
   }
 
-  static constexpr size_t PrivBankIndex(PrivMode priv) noexcept {
+  static constexpr uint8_t PrivBankIndex(PrivMode priv) noexcept {
     return prism::PrivBankIndex(priv);
   }
 

@@ -1,5 +1,5 @@
 // =============================================================================
-// jit/frontend/trans_rvd.cpp — RV64D Double-Precision Floating-Point IR Translator
+// jit/frontend/riscv/trans_rvd.cpp — RV64D Double-Precision Floating-Point IR Translator
 // =============================================================================
 //
 // Translates all 32 RV64D instructions (plus compressed `C.FLD`/`C.FSD`/
@@ -28,8 +28,8 @@
 
 #include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/arch/riscv/trap.hpp"
-#include "jit/frontend/trans_context.hpp"
-#include "jit/frontend/trans_fp_common.hpp"
+#include "jit/frontend/riscv/trans_context.hpp"
+#include "jit/frontend/riscv/trans_fp_common.hpp"
 #include "jit/ir/ir_op.hpp"
 
 namespace prism {

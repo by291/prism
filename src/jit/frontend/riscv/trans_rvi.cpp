@@ -1,5 +1,5 @@
 // =============================================================================
-// jit/frontend/trans_rvi.cpp — RV64I Base Integer IR Translator
+// jit/frontend/riscv/trans_rvi.cpp — RV64I Base Integer IR Translator
 // =============================================================================
 //
 // Lowers canonical RV64I instructions (and RV64C instructions pre-expanded into
@@ -13,7 +13,7 @@
 //   - `Fence` (lowered to a host memory fence / IR barrier)
 // =============================================================================
 
-#include "jit/frontend/trans_context.hpp"
+#include "jit/frontend/riscv/trans_context.hpp"
 
 #include <cstddef>
 #include <cstdint>

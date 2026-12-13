@@ -69,7 +69,7 @@ Result<const JitTrampoline*> GetSharedHostTrampoline() {
 }
 
 Result<std::unique_ptr<JitBackend>> CreateHostJitBackend(const JitTrampoline& trampoline,
-                                                         const RuntimeHelperTable& helpers,
+                                                         const JitSlowPathHelpers& helpers,
                                                          JitBackendOptions opts) {
 #if defined(PRISM_HOST_ARM64)
   if (trampoline.Arch() != HostArch::ARM64) {

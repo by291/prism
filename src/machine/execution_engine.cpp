@@ -380,7 +380,8 @@ ResolvedTbFrontend ResolveTbFrontend(const TbResolveContext& ctx, Addr pc,
                            ((hart.csrs.Satp() >> csr::kSatpModeShift) != 0ULL);
   const TbSpecFlags spec =
       TbSpecFlags::Capture(hart.csrs, hart.cpu, pc, allow_pcrel, ctx.opts.isa_profile);
-  const TbKey key{paddr1, hart.cpu.priv, spec.ToRaw(), straddle_paddr2.value_or(kInvalidPhysPage)};
+  const TbKey key{paddr1, GuestArch::RISCV64, PrivBankIndex(hart.cpu.priv), spec.ToRaw(),
+                  straddle_paddr2.value_or(kInvalidPhysPage)};
 
   return ResolvedTbFrontend{
       .outcome = ResolvedTbFrontend::Outcome::READY,
@@ -417,7 +418,7 @@ class PrivateTbPolicy {
   void SyncBeforeResolve(HartContext& /*hart*/, const ExecutionCallbacks& /*callbacks*/) noexcept {}
   CachedTb* LookupVaddr(Addr pc) noexcept { return tb_cache_.LookupVaddr(pc); }
   void UpdateJumpCache(Addr pc, const CachedTb& tb) noexcept { tb_cache_.UpdateJumpCache(pc, tb); }
-  void SetActivePriv(PrivMode priv) noexcept { tb_cache_.SetActivePriv(priv); }
+  void SetActivePriv(uint8_t priv_bank) noexcept { tb_cache_.SetActivePriv(priv_bank); }
   JumpCacheEntry* JumpCacheData() noexcept { return tb_cache_.JumpCacheData(); }
   void OnInvalidatePhysPage(Addr page_base) { (void)tb_cache_.InvalidatePhysPage(page_base); }
   void OnFlushAll() { tb_cache_.FlushAll(); }
@@ -587,7 +588,7 @@ class SharedTbPolicy {
   void UpdateJumpCache(Addr pc, const CachedTb& tb) noexcept {
     local_vaddr_.UpdateJumpCache(pc, tb);
   }
-  void SetActivePriv(PrivMode priv) noexcept { local_vaddr_.SetActivePriv(priv); }
+  void SetActivePriv(uint8_t priv_bank) noexcept { local_vaddr_.SetActivePriv(priv_bank); }
   JumpCacheEntry* JumpCacheData() noexcept { return local_vaddr_.JumpCacheData(); }
   void OnFlushVaddr() { local_vaddr_.FlushAll(); }
   void OnFlushNonGlobalVaddr() { (void)local_vaddr_.FlushNonGlobal(); }
@@ -763,7 +764,7 @@ class JitExecutionEngine final : public ExecutionEngine {
         policy_(*backend_, std::forward<PolicyArgs>(policy_args)...) {}
 
   void BindInitialContext(HartContext& hart) noexcept {
-    policy_.SetActivePriv(PrivMode::MACHINE);
+    policy_.SetActivePriv(kPrivBankMachine);
     hart.cpu.jump_cache_ptr = policy_.JumpCacheData();
   }
 
@@ -997,7 +998,7 @@ class JitExecutionEngine final : public ExecutionEngine {
   }
 
   void SyncPriv(HartContext& hart, PrivMode priv) override {
-    policy_.SetActivePriv(priv);
+    policy_.SetActivePriv(PrivBankIndex(priv));
     hart.cpu.jump_cache_ptr = policy_.JumpCacheData();
   }
 
@@ -1076,7 +1077,8 @@ Result<std::unique_ptr<SharedTbStore>> CreateSharedTbStore(size_t capacity_bytes
       .enable_inline_stats = enable_inline_stats,
       .verify_ir = false,
   };
-  auto patch_backend_res = CreateHostJitBackend(*trampoline_res.Value(), helpers, backend_opts);
+  auto patch_backend_res =
+      CreateHostJitBackend(*trampoline_res.Value(), helpers.SlowPathHelpers(), backend_opts);
   if (!patch_backend_res.IsOk()) {
     return patch_backend_res.GetStatus();
   }
@@ -1098,7 +1100,8 @@ Result<std::unique_ptr<ExecutionEngine>> CreateJitExecutionEngine(
       .enable_inline_stats = opts.enable_inline_stats,
       .verify_ir = false,
   };
-  auto backend_res = CreateHostJitBackend(shared_trampoline, helpers, backend_opts);
+  auto backend_res =
+      CreateHostJitBackend(shared_trampoline, helpers.SlowPathHelpers(), backend_opts);
   if (!backend_res.IsOk()) {
     return backend_res.GetStatus();
   }

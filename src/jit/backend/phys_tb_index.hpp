@@ -83,8 +83,8 @@ class PhysTbIndex {
   // and clears all per-privilege `cross_page_addrs_` lists.
   void UnchainCrossPage(JitBackend& backend, CodeCache& code_cache);
 
-  // Restores only active cross-page direct-branch patches belonging to `priv`.
-  void UnchainCrossPagePriv(PrivMode priv, JitBackend& backend, CodeCache& code_cache);
+  // Restores only active cross-page direct-branch patches belonging to `priv_bank`.
+  void UnchainCrossPagePriv(uint8_t priv_bank, JitBackend& backend, CodeCache& code_cache);
 
   // Invalidates and unchains all live TBs spanning the 4 KiB physical page
   // containing `paddr`, leaving TBs on unaffected pages cached and chained.

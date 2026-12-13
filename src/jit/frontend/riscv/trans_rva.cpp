@@ -1,5 +1,5 @@
 // =============================================================================
-// jit/frontend/trans_rva.cpp — RV64A Atomic Memory Operations IR Translator
+// jit/frontend/riscv/trans_rva.cpp — RV64A Atomic Memory Operations IR Translator
 // =============================================================================
 //
 // Lowers RV64A load-reserved (`LR.W`/`LR.D`), store-conditional (`SC.W`/`SC.D`),
@@ -15,7 +15,7 @@
 //   modify memory and can raise alignment, access, or page faults.
 // =============================================================================
 
-#include "jit/frontend/trans_context.hpp"
+#include "jit/frontend/riscv/trans_context.hpp"
 
 #include <optional>
 

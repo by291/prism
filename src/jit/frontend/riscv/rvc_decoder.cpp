@@ -1,8 +1,8 @@
 // =============================================================================
-// jit/frontend/rvc_decoder.cpp — RV64C 16-Bit Compressed Instruction Expander
+// jit/frontend/riscv/rvc_decoder.cpp — RV64C 16-Bit Compressed Instruction Expander
 // =============================================================================
 
-#include "jit/frontend/rvc_decoder.hpp"
+#include "jit/frontend/riscv/rvc_decoder.hpp"
 
 #include "core/arch/riscv/isa_config.hpp"
 #include "core/types.hpp"

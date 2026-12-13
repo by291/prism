@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// jit/frontend/decoded_inst.hpp — Canonical Decoded RISC-V Instruction Metadata
+// jit/frontend/riscv/decoded_inst.hpp — Canonical Decoded RISC-V Instruction Metadata
 // =============================================================================
 //
 // Defines the frontend's canonical decoded instruction representation shared
@@ -23,7 +23,7 @@
 
 #include "core/arch/riscv/isa_config.hpp"
 #include "core/types.hpp"
-#include "jit/frontend/rv64_opcodes_gen.hpp"
+#include "jit/frontend/riscv/rv64_opcodes_gen.hpp"
 
 namespace prism {
 

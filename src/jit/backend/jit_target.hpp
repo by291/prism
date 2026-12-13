@@ -19,7 +19,7 @@
 
 #include <memory>
 
-#include "core/arch/riscv/runtime_helpers.hpp"
+#include "core/cpu/jit_helpers.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "jit/backend/jit_backend.hpp"
@@ -51,9 +51,9 @@ inline constexpr bool HostHasJitBackend() noexcept {
 // for the current host ISA (zero per-hart `JitMemory` duplication).
 Result<const JitTrampoline*> GetSharedHostTrampoline();
 
-// Creates a per-hart `JitBackend` bound to `trampoline` and `helpers`.
+// Creates a per-CPU `JitBackend` bound to `trampoline` and `helpers`.
 Result<std::unique_ptr<JitBackend>> CreateHostJitBackend(const JitTrampoline& trampoline,
-                                                         const RuntimeHelperTable& helpers,
+                                                         const JitSlowPathHelpers& helpers,
                                                          JitBackendOptions opts = {});
 
 }  // namespace prism

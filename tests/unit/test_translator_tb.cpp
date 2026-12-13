@@ -23,7 +23,7 @@
 #include "core/mmu/soft_tlb.hpp"
 #include "core/stats.hpp"
 #include "core/types.hpp"
-#include "jit/frontend/translator.hpp"
+#include "jit/frontend/riscv/translator.hpp"
 #include "jit/ir/ir_block.hpp"
 #include "jit/ir/ir_interpreter.hpp"
 #include "jit/ir/ir_op.hpp"

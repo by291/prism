@@ -5,9 +5,9 @@
 
 #include "common/rv64_asm.hpp"
 #include "core/arch/riscv/isa_config.hpp"
-#include "jit/frontend/decode_table.hpp"
-#include "jit/frontend/decoded_inst.hpp"
-#include "jit/frontend/rvc_decoder.hpp"
+#include "jit/frontend/riscv/decode_table.hpp"
+#include "jit/frontend/riscv/decoded_inst.hpp"
+#include "jit/frontend/riscv/rvc_decoder.hpp"
 
 namespace {
 
