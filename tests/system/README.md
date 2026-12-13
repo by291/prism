@@ -1,6 +1,6 @@
 # `prism-rv` System Tests & QEMU Benchmarks
 
-Automated Python `pytest` suites verifying `prism-rv` end-to-end against official `riscv-tests` (in both `--exec=jit` and `--exec=ir-interp` modes), upstream MIT `xv6-riscv` (1-hart and 3-hart SMP), upstream OpenSBI + Linux 6.12 LTS (Alpine `linux-lts` on `virt` covering ext4, RTC, RNG, interactive TTY/resize, warm reboot, VirtIO-net DHCP/`hostfwd`, VirtIO-fs, persistent Alpine ext4 `switch_root`, VirtIO-GPU/VNC, VirtIO-snd/ALSA, RISC-V AIA/MSI-X, plus on-demand Debian 6.12 `Image-sifive` for heterogeneous `sifive_u`), multi-hart `riscv64-elf-gdb` remote debugging + watchpoints, and side-by-side performance benchmarking against `qemu-system-riscv64`.
+Automated Python `pytest` suites verifying `prism-rv` end-to-end against official `riscv-tests` (in both `--exec=jit` and `--exec=ir-interp` modes), upstream MIT `xv6-riscv` (1-hart and 3-hart SMP), upstream OpenSBI + Linux 6.12 LTS (Alpine `linux-lts` on `virt` covering ext4, RTC, RNG, interactive TTY/resize, warm reboot, VirtIO-net DHCP/`hostfwd`, VirtIO-fs, persistent Alpine ext4 `switch_root`, VirtIO-GPU/VNC, VirtIO-snd/ALSA, RISC-V AIA/MSI-X, plus on-demand Debian 6.12 `Image-sifive` for heterogeneous `sifive_u` covering Cadence GEM DHCP/`wget`/`hostfwd`, QSPI2 SD SPI `/dev/mmcblk0` ext4 persistence, QSPI0 SPI NOR `mtd0`, and PWM0/1), multi-hart `riscv64-elf-gdb` remote debugging + watchpoints, and side-by-side performance benchmarking against `qemu-system-riscv64`.
 
 ## 1. Build `prism-rv` and Python Virtual Environment Setup
 

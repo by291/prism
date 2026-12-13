@@ -100,11 +100,17 @@ Matching upstream `qemu-system-riscv64 -M virt`, `--virtio-transport` defaults t
 |---|---|---|---|---|
 | `Clint` | `0x0200_0000` | `64 KiB` | Local `MSIP`/`MTIP` | `1 MHz` `rtcclk` wall-clock timebase |
 | `SifiveCCache` | `0x0201_0000` | `4 KiB` | `1..3` | `sifive_ccache.{hpp,cpp}` (`config = 0x060A1004`, monotonic `wayenable`, `flush64`/`flush32`) |
+| `SifivePdma` | `0x0300_0000` | `1 MiB` | `23..30` | `sifive_pdma.{hpp,cpp}` (4-channel synchronous memory-to-memory DMA engine with per-channel DONE/ERR IRQs and SMP SMC code-page broadcast) |
+| `SifiveLimSram` | `0x0800_0000` | `1.875 MiB` | — | `sifive_lim_sram.{hpp,cpp}` (L2 Loosely Integrated Memory SRAM, lazy-allocated on first non-zero write) |
 | `Plic` | `0x0C00_0000` | `64 MiB` | `MEIP`/`SEIP` | 53 sources, `PlicContextLayout::HART0_M_ONLY` |
 | `SifivePrci` | `0x1000_0000` | `4 KiB` | — | `sifive_prci.{hpp,cpp}` (`hfxosccfg` RDY=1, PLL `LOCK=1`, clock mux/reset regs) |
 | `SifiveUart` (UART0 / UART1) | `0x1001_0000` / `0x1001_1000` | `4 KiB` each | `4` / `5` | `sifive_uart.{hpp,cpp}` (`ConsoleDevice`, `/dev/ttySIF0`, 4096 B RX FIFO, `txwm`/`rxwm`) |
+| `SifivePwm` (PWM0 / PWM1) | `0x1002_0000` / `0x1002_1000` | `4 KiB` each | `42..45` / `46..49` | `sifive_pwm.{hpp,cpp}` (4 comparators per instance, lazy MMIO timebase evaluation, sticky/one-shot/zerocmp modes, Linux `pwm-sifive`) |
+| `SifiveQspi` QSPI0 + `SpiNorFlash` | `0x1004_0000` | `4 KiB` | `51` | `sifive_qspi.{hpp,cpp}` + `spi_nor_flash.{hpp,cpp}` (32 MiB IS25WP256 JEDEC `9D 70 19` SPI NOR with JESD216 Rev 1.0 SFDP and sparse 4 KiB pages, Linux `/proc/mtd` `mtd0`) |
+| `SifiveQspi` QSPI2 + `SdSpiCard` | `0x1005_0000` | `4 KiB` | `6` | `sifive_qspi.{hpp,cpp}` + `sd_spi_card.{hpp,cpp}` (SD v2.0 SDHC/SDSC SPI card behind `mmc-spi-slot`, wired to `--drive <disk.ext4>`, Linux `/dev/mmcblk0`) |
 | `SifiveGpio` | `0x1006_0000` | `4 KiB` | `7..22` | `sifive_gpio.{hpp,cpp}` (16 pins, pull-up mask on pins 10/11, active-low `gpio-restart` pin 10 & `gpio-poweroff` pin 11 callbacks fired outside `mu_`) |
 | `SifiveOtp` | `0x1007_0000` | `4 KiB` | — | `sifive_otp.{hpp,cpp}` (1024-word eFuse memory with deterministic board serial at `0xFC`/`0xFD`) |
+| `CadenceGem` + `SifiveGemGxl` | `0x1009_0000` / `0x100A_0000` | `8 KiB` / `4 KiB` | `53` | `cadence_gem.{hpp,cpp}` (Cadence MACB/GEM 64-bit scatter-gather TX/RX DMA, Clause-22 Gigabit GMII PHY at addr `0`, GEMGXL TX clock selector, reusing Layer 2 `NetBackend` / Layer 3 `UserNetBackend` `--net user` & `--hostfwd`) |
 
 ---
 

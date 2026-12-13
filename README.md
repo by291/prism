@@ -10,7 +10,7 @@
   - `ir-interp`: Direct flat-IR interpreter used for differential verification (`prism_diff_tests`) and debugging.
 - **Supported Boards (`-M` / `--machine`):**
   - **`virt` (default, `--smp 1..8`):** QEMU `virt` compatible platform with `CLINT` (10 MHz), `PLIC` or **RISC-V AIA** (`--aia none|aplic|aplic-imsic`: dual-domain M/S `APLIC` Direct/MSI modes + per-hart M/S `IMSIC`), `NS16550A` UART, `Goldfish RTC`, `SiFive Test` finisher (poweroff & true warm reboot / `--no-reboot`), PCIe ECAM Host Bridge with **MSI-X** (`--virtio-transport pci|mmio`, default `pci`), and VirtIO 1.2 Modern devices: `VirtIO-blk` (async worker pool), `VirtIO-rng`, `VirtIO-console` (`hvc0` + `SIGWINCH` live resize), `VirtIO-net` (rootless `libslirp` NAT/DHCP/DNS + `--hostfwd`), `VirtIO-fs` (`--share`, embedded sandboxed FUSE v7.31 server, up to 16 PCI / 4 MMIO mounts), `VirtIO-GPU` 2D + `VirtIO-Input` (zero-dependency RFB 3.8 VNC server with `VncAuth` + Hextile, `--vnc`/`--display`), and `VirtIO-snd` (macOS CoreAudio `AudioQueue`, paced `null`, and `wav:<path>` capture, `--audio`).
-  - **`sifive_u` (`--smp 2..5`, default `2`):** SiFive HiFive Unleashed (FU540-C000) heterogeneous SoC with Hart 0 = E51 M-only monitor (`rv64imac`, no MMU/F/D) + Harts `1..N-1` = U54 Sv39 application cores (`satp.MODE` capped at `Sv39`), 1 MHz `CLINT`, 53-source asymmetric `PLIC` (`HART0_M_ONLY`), `SifiveUart` (UART0 `/dev/ttySIF0` & UART1), `SifivePrci`, `SifiveGpio` (`gpio-restart` pin 10 warm reboot + `gpio-poweroff` pin 11 clean shutdown), `SifiveOtp`, and `SifiveCCache` L2 controller.
+  - **`sifive_u` (`--smp 2..5`, default `2`):** QEMU `sifive_u` (SiFive HiFive Unleashed / FU540-C000) heterogeneous SoC with Hart 0 = E51 M-only monitor (`rv64imac`, no MMU/F/D) + Harts `1..N-1` = U54 Sv39 application cores (`satp.MODE` capped at `Sv39`), 1 MHz `CLINT`, 53-source asymmetric `PLIC` (`HART0_M_ONLY`), `SifiveUart` (UART0 `/dev/ttySIF0` & UART1), `SifivePrci`, `SifiveGpio` (`gpio-restart` pin 10 warm reboot + `gpio-poweroff` pin 11 clean shutdown), `SifiveOtp`, `SifiveCCache` L2 controller + 1.875 MiB `SifiveLimSram`, `SifivePwm` (PWM0/PWM1), `SifivePdma` (4-channel DMA), `SifiveQspi` (QSPI0 + 32 MiB JEDEC/SFDP `SpiNorFlash` `/proc/mtd`, QSPI2 + `SdSpiCard` `/dev/mmcblk0` wired to `--drive`), and `CadenceGem` + Clause-22 Gigabit PHY + `SifiveGemGxl` (`eth0`, wired to `libslirp` `--net user` / `--hostfwd`).
 - **Host I/O & Debugging:**
   - `libuv`-backed host `IoEventLoop` and `libfdt`-generated per-board Devicetree (DTB).
   - All-stop multi-hart GDB RSP stub (`--gdb <port>`, `--gdb-nowait`) with heterogeneous ISA support, software breakpoints, and hardware watchpoints (`Z2`/`Z3`/`Z4`).
@@ -41,7 +41,7 @@ Source code under `src/` follows a strict 6-layer acyclic dependency graph enfor
 cmake --preset default
 cmake --build --preset default --parallel
 
-# Run all 7 layered CTest binaries (404 unit & IR-vs-JIT differential tests)
+# Run all 7 layered CTest binaries (410 unit & IR-vs-JIT differential tests)
 ctest --preset default --output-on-failure -j 8
 ```
 
@@ -71,9 +71,9 @@ find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 c
 # Boot 3-hart SMP Linux on QEMU virt with user-mode networking, host directory share, and exit stats
 ./scripts/linux.py run --smp 3 --share ./src:src:ro --hostfwd tcp::8080-:80 --stats
 
-# Optional: fetch Debian 6.12 kernel for SiFive HiFive Unleashed and boot 3-hart heterogeneous Linux (/dev/ttySIF0)
+# Optional: fetch Debian 6.12 kernel for SiFive HiFive Unleashed and boot 3-hart heterogeneous Linux (/dev/ttySIF0, GEM eth0, SD /dev/mmcblk0, SPI NOR mtd0, PWM0/1)
 ./scripts/linux.py fetch --sifive
-./scripts/linux.py run --machine sifive_u --smp 3
+./scripts/linux.py run --machine sifive_u --smp 3 --hostfwd tcp::8080-:80
 
 # Boot 2-hart SMP Linux with RISC-V AIA (APLIC + IMSIC) and per-queue VirtIO-PCI MSI-X
 ./scripts/linux.py run --smp 2 --aia aplic-imsic
