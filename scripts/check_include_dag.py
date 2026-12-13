@@ -22,34 +22,16 @@ ALLOWED_EDGES: dict[str, set[str]] = {
     # Layer 0: Core types, RV64 CPU state, MMU, and C-ABI runtime helpers.
     "core": set(),
     # Layer 1: Independent foundational subsystems depending only on `core`.
-    "io": {"core"},
-    "fs": {"core"},
     "debug": {"core"},
+    "host": {"core"},
     "jit": {"core"},
     "loader": {"core"},
-    "pci": {"core"},
-    # Layer 2: Emulated device models.
-    "devices": {"core", "fs", "pci"},
-    # Layer 3: Host networking, display, and audio backends bridging `devices` and `io`.
-    "audio": {"core", "devices", "io"},
-    "net": {"core", "devices", "io"},
-    "display": {"core", "devices", "io"},
-    # Layer 4: Full virtual machine composition and hart orchestration.
-    "machine": {
-        "audio",
-        "core",
-        "debug",
-        "devices",
-        "display",
-        "fs",
-        "io",
-        "jit",
-        "loader",
-        "net",
-        "pci",
-    },
-    # Layer 5: CLI entrypoint (`src/main.cpp`).
-    ".": {"audio", "core", "display", "fs", "machine", "net"},
+    # Layer 2: Emulated hardware peripherals & buses.
+    "hw": {"core", "host"},
+    # Layer 3: Full virtual machine composition and hart orchestration.
+    "machine": {"core", "debug", "host", "hw", "jit", "loader"},
+    # Layer 4: CLI entrypoint (`src/main.cpp`).
+    ".": {"core", "host", "machine"},
 }
 
 # External C/logging headers forbidden in any `.hpp` under `src/`.

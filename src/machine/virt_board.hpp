@@ -43,12 +43,12 @@
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "core/virt_map.hpp"
-#include "devices/clint.hpp"
-#include "devices/goldfish_rtc.hpp"
-#include "devices/irq_controller.hpp"
-#include "devices/sifive_test.hpp"
-#include "devices/uart16550.hpp"
-#include "fs/share_config.hpp"
+#include "host/fs/share_config.hpp"
+#include "hw/intc/clint.hpp"
+#include "hw/intc/irq_controller.hpp"
+#include "hw/misc/goldfish_rtc.hpp"
+#include "hw/misc/uart16550.hpp"
+#include "hw/sifive/sifive_test.hpp"
 #include "machine/platform_board.hpp"
 
 namespace prism {

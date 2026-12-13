@@ -21,16 +21,16 @@
 
 #include "core/mmu/address_space.hpp"
 #include "core/virt_map.hpp"
-#include "devices/display_backend.hpp"
-#include "devices/plic.hpp"
-#include "devices/virtio_gpu.hpp"
-#include "devices/virtio_input.hpp"
-#include "devices/virtio_mmio.hpp"
-#include "display/vnc_auth.hpp"
-#include "display/vnc_config.hpp"
-#include "display/vnc_keymap.hpp"
-#include "display/vnc_server.hpp"
-#include "io/io_event_loop.hpp"
+#include "host/display/display_backend.hpp"
+#include "host/display/vnc_auth.hpp"
+#include "host/display/vnc_config.hpp"
+#include "host/display/vnc_keymap.hpp"
+#include "host/display/vnc_server.hpp"
+#include "host/io/io_event_loop.hpp"
+#include "hw/intc/plic.hpp"
+#include "hw/virtio/virtio_gpu.hpp"
+#include "hw/virtio/virtio_input.hpp"
+#include "hw/virtio/virtio_mmio.hpp"
 
 namespace {
 

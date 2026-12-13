@@ -23,8 +23,8 @@
 #include "core/mmu/page_table_walker.hpp"
 #include "core/mmu/soft_tlb.hpp"
 #include "core/types.hpp"
-#include "devices/plic.hpp"
-#include "devices/uart16550.hpp"
+#include "hw/intc/plic.hpp"
+#include "hw/misc/uart16550.hpp"
 
 namespace {
 

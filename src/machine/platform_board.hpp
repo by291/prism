@@ -35,7 +35,7 @@
 #include "core/platform_config.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
-#include "fs/share_config.hpp"
+#include "host/fs/share_config.hpp"
 
 namespace prism {
 

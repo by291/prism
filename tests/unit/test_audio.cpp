@@ -19,17 +19,17 @@
 #include <utility>
 #include <vector>
 
-#include "audio/audio_config.hpp"
-#include "audio/host_audio_backend.hpp"
 #include "common/wait_helpers.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/virt_map.hpp"
-#include "devices/audio_backend.hpp"
-#include "devices/plic.hpp"
-#include "devices/virtio_mmio.hpp"
-#include "devices/virtio_pci.hpp"
-#include "devices/virtio_snd.hpp"
-#include "io/io_event_loop.hpp"
+#include "host/audio/audio_backend.hpp"
+#include "host/audio/audio_config.hpp"
+#include "host/audio/host_audio_backend.hpp"
+#include "host/io/io_event_loop.hpp"
+#include "hw/intc/plic.hpp"
+#include "hw/virtio/virtio_mmio.hpp"
+#include "hw/virtio/virtio_pci.hpp"
+#include "hw/virtio/virtio_snd.hpp"
 
 namespace {
 

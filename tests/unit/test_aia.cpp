@@ -11,9 +11,9 @@
 
 #include "core/mmu/address_space.hpp"
 #include "core/virt_map.hpp"
-#include "devices/aia_controller.hpp"
-#include "devices/aplic.hpp"
-#include "devices/imsic.hpp"
+#include "hw/intc/aia_controller.hpp"
+#include "hw/intc/aplic.hpp"
+#include "hw/intc/imsic.hpp"
 
 namespace {
 

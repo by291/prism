@@ -20,20 +20,21 @@
 #include <spdlog/logger.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
-#include "audio/audio_config.hpp"
-#include "audio/host_audio_backend.hpp"
 #include "core/cpu/csr.hpp"
 #include "core/cpu/trap.hpp"
 #include "core/mmu/address_space.hpp"
 #include "debug/gdb_target.hpp"
-#include "devices/clint.hpp"
-#include "devices/console_device.hpp"
-#include "devices/irq_controller.hpp"
-#include "devices/virtio_console.hpp"
-#include "devices/virtio_transport.hpp"
-#include "display/vnc_config.hpp"
-#include "display/vnc_server.hpp"
-#include "io/io_event_loop.hpp"
+#include "host/audio/audio_config.hpp"
+#include "host/audio/host_audio_backend.hpp"
+#include "host/display/vnc_config.hpp"
+#include "host/display/vnc_server.hpp"
+#include "host/io/io_event_loop.hpp"
+#include "host/net/user_net_backend.hpp"
+#include "hw/intc/clint.hpp"
+#include "hw/intc/irq_controller.hpp"
+#include "hw/misc/console_device.hpp"
+#include "hw/virtio/virtio_console.hpp"
+#include "hw/virtio/virtio_transport.hpp"
 #include "jit/backend/shared_tb_store.hpp"
 #include "machine/board_factory.hpp"
 #include "machine/execution_engine.hpp"
@@ -42,7 +43,6 @@
 #include "machine/host_console.hpp"
 #include "machine/platform_board.hpp"
 #include "machine/smp_coordinator.hpp"
-#include "net/user_net_backend.hpp"
 
 namespace prism {
 namespace {

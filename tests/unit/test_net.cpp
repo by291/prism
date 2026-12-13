@@ -21,9 +21,9 @@
 #include <thread>
 #include <vector>
 
-#include "io/io_event_loop.hpp"
-#include "net/net_config.hpp"
-#include "net/user_net_backend.hpp"
+#include "host/io/io_event_loop.hpp"
+#include "host/net/net_config.hpp"
+#include "host/net/user_net_backend.hpp"
 
 namespace {
 

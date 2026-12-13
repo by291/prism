@@ -113,84 +113,109 @@ target_link_libraries(prism_core
 # `std::atomic_ref<uint32_t/uint64_t>` over `uint8_t`-backed guest DRAM.
 target_compile_options(prism_core PRIVATE -fno-strict-aliasing)
 
-# Sandboxed cross-platform FUSE v7.31 server and VirtIO-fs share configuration.
-add_library(prism_fs STATIC
-  src/fs/dax_window.cpp
-  src/fs/fuse_codec.cpp
-  src/fs/fuse_handle_table.cpp
-  src/fs/fuse_server.cpp
-  src/fs/sandbox_inode_table.cpp
-  src/fs/share_config.cpp
+# Unified host platform & I/O backends: libuv event loop, sandboxed FUSE/DAX
+# filesystem, libslirp user-mode networking, RFB 3.8 VNC display, and host audio.
+set(PRISM_HOST_EXTRA_LIBS)
+if(APPLE)
+  find_library(PRISM_AUDIOTOOLBOX_FRAMEWORK AudioToolbox REQUIRED)
+  list(APPEND PRISM_HOST_EXTRA_LIBS ${PRISM_AUDIOTOOLBOX_FRAMEWORK})
+endif()
+
+add_library(prism_host STATIC
+  src/host/io/io_event_loop.cpp
+
+  src/host/fs/dax_window.cpp
+  src/host/fs/fuse_codec.cpp
+  src/host/fs/fuse_handle_table.cpp
+  src/host/fs/fuse_server.cpp
+  src/host/fs/sandbox_inode_table.cpp
+  src/host/fs/share_config.cpp
+
+  src/host/net/net_config.cpp
+  src/host/net/user_net_backend.cpp
+
+  src/host/display/vnc_auth.cpp
+  src/host/display/vnc_config.cpp
+  src/host/display/vnc_keymap.cpp
+  src/host/display/vnc_server.cpp
+
+  src/host/audio/audio_config.cpp
+  src/host/audio/host_audio_backend.cpp
 )
-target_link_libraries(prism_fs
+target_link_libraries(prism_host
   PUBLIC
     prism_core
     unordered_dense::unordered_dense
   PRIVATE
+    PkgConfig::SLIRP
+    prism_libuv
     prism_warnings
+    ${PRISM_HOST_EXTRA_LIBS}
 )
 # `DaxWindow` uses `std::atomic_ref<uint16_t/uint32_t/uint64_t>` over `uint8_t`-backed
 # `MAP_SHARED` host buffers.
-target_compile_options(prism_fs PRIVATE -fno-strict-aliasing)
-
-# Layer 1 PCIe ECAM host bridge, Type 0 config space, BAR router, and INTx aggregator.
-add_library(prism_pci STATIC
-  src/pci/pci_device.cpp
-  src/pci/pci_host.cpp
-)
-target_link_libraries(prism_pci
-  PUBLIC
-    prism_core
-  PRIVATE
-    prism_warnings
+set_source_files_properties(src/host/fs/dax_window.cpp
+  PROPERTIES COMPILE_OPTIONS "-fno-strict-aliasing"
 )
 
-# QEMU `virt` memory-mapped I/O peripherals (SiFive Test, CLINT, PLIC, UART, VirtIO-MMIO).
-add_library(prism_devices STATIC
-  src/devices/aia_controller.cpp
-  src/devices/aplic.cpp
-  src/devices/async_io_pool.cpp
-  src/devices/cadence_gem.cpp
-  src/devices/clint.cpp
-  src/devices/goldfish_rtc.cpp
-  src/devices/imsic.cpp
-  src/devices/plic.cpp
-  src/devices/sd_spi_card.cpp
-  src/devices/sifive_ccache.cpp
-  src/devices/sifive_gpio.cpp
-  src/devices/sifive_lim_sram.cpp
-  src/devices/sifive_otp.cpp
-  src/devices/sifive_pdma.cpp
-  src/devices/sifive_prci.cpp
-  src/devices/sifive_pwm.cpp
-  src/devices/sifive_qspi.cpp
-  src/devices/sifive_test.cpp
-  src/devices/sifive_uart.cpp
-  src/devices/spi_nor_flash.cpp
-  src/devices/uart16550.cpp
-  src/devices/virtio_async_dispatcher.cpp
-  src/devices/virtio_blk.cpp
-  src/devices/virtio_console.cpp
-  src/devices/virtio_fs.cpp
-  src/devices/virtio_gpu.cpp
-  src/devices/virtio_input.cpp
-  src/devices/virtio_mmio.cpp
-  src/devices/virtio_net.cpp
-  src/devices/virtio_pci.cpp
-  src/devices/virtio_rng.cpp
-  src/devices/virtio_snd.cpp
-  src/devices/virtio_transport.cpp
+# Emulated hardware peripherals & buses organized by hardware domain:
+# interrupt controllers, PCIe ECAM host bridge, VirtIO transports & devices,
+# SiFive FU540 SoC peripherals, and generic serial/RTC devices.
+add_library(prism_hw STATIC
+  # Interrupt controllers & timers.
+  src/hw/intc/aia_controller.cpp
+  src/hw/intc/aplic.cpp
+  src/hw/intc/clint.cpp
+  src/hw/intc/imsic.cpp
+  src/hw/intc/plic.cpp
+
+  # PCIe ECAM host bridge & Type 0 config space.
+  src/hw/pci/pci_device.cpp
+  src/hw/pci/pci_host.cpp
+
+  # VirtIO transports, async I/O engine, and device backends.
+  src/hw/virtio/async_io_pool.cpp
+  src/hw/virtio/virtio_async_dispatcher.cpp
+  src/hw/virtio/virtio_blk.cpp
+  src/hw/virtio/virtio_console.cpp
+  src/hw/virtio/virtio_fs.cpp
+  src/hw/virtio/virtio_gpu.cpp
+  src/hw/virtio/virtio_input.cpp
+  src/hw/virtio/virtio_mmio.cpp
+  src/hw/virtio/virtio_net.cpp
+  src/hw/virtio/virtio_pci.cpp
+  src/hw/virtio/virtio_rng.cpp
+  src/hw/virtio/virtio_snd.cpp
+  src/hw/virtio/virtio_transport.cpp
+
+  # SiFive FU540 SoC peripherals, SPI NOR/SD, and Cadence GEM Ethernet.
+  src/hw/sifive/cadence_gem.cpp
+  src/hw/sifive/sd_spi_card.cpp
+  src/hw/sifive/sifive_ccache.cpp
+  src/hw/sifive/sifive_gpio.cpp
+  src/hw/sifive/sifive_lim_sram.cpp
+  src/hw/sifive/sifive_otp.cpp
+  src/hw/sifive/sifive_pdma.cpp
+  src/hw/sifive/sifive_prci.cpp
+  src/hw/sifive/sifive_pwm.cpp
+  src/hw/sifive/sifive_qspi.cpp
+  src/hw/sifive/sifive_test.cpp
+  src/hw/sifive/sifive_uart.cpp
+  src/hw/sifive/spi_nor_flash.cpp
+
+  # Generic platform peripherals.
+  src/hw/misc/goldfish_rtc.cpp
+  src/hw/misc/uart16550.cpp
 )
-target_link_libraries(prism_devices
+target_link_libraries(prism_hw
   PUBLIC
     prism_core
-    prism_fs
-    prism_pci
+    prism_host
   PRIVATE
     prism_warnings
 )
 # VirtIO ring indices use `std::atomic_ref<uint16_t>` over `uint8_t`-backed DRAM.
-target_compile_options(prism_devices PRIVATE -fno-strict-aliasing)
+target_compile_options(prism_hw PRIVATE -fno-strict-aliasing)
 
 # Build-time RV64 ISA code generation from `src/jit/frontend/rv64_isa.def`.
 set(PRISM_ISA_DEF ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/frontend/rv64_isa.def)
@@ -354,69 +379,6 @@ target_link_libraries(prism_loader
     prism_warnings
 )
 
-# Cross-platform `libuv`-backed host async I/O event loop shared by `prism_machine` and `prism_net`.
-add_library(prism_io STATIC
-  src/io/io_event_loop.cpp
-)
-target_link_libraries(prism_io
-  PUBLIC
-    prism_core
-  PRIVATE
-    prism_libuv
-    prism_warnings
-)
-
-# Rootless cross-platform user-mode IPv4 NAT, DHCP, DNS, and TCP `hostfwd` (`libslirp`).
-add_library(prism_net STATIC
-  src/net/net_config.cpp
-  src/net/user_net_backend.cpp
-)
-target_link_libraries(prism_net
-  PUBLIC
-    prism_core
-    prism_devices
-    prism_io
-  PRIVATE
-    PkgConfig::SLIRP
-    prism_warnings
-)
-
-# Zero-external-dependency host audio backend (macOS CoreAudio, paced null, WAV capture).
-add_library(prism_audio STATIC
-  src/audio/audio_config.cpp
-  src/audio/host_audio_backend.cpp
-)
-set(PRISM_AUDIO_EXTRA_LIBS)
-if(APPLE)
-  find_library(PRISM_AUDIOTOOLBOX_FRAMEWORK AudioToolbox REQUIRED)
-  list(APPEND PRISM_AUDIO_EXTRA_LIBS ${PRISM_AUDIOTOOLBOX_FRAMEWORK})
-endif()
-target_link_libraries(prism_audio
-  PUBLIC
-    prism_core
-    prism_devices
-    prism_io
-  PRIVATE
-    prism_warnings
-    ${PRISM_AUDIO_EXTRA_LIBS}
-)
-
-# Zero-external-dependency RFB 3.8 (VNC) display server running on `IoEventLoop`.
-add_library(prism_display STATIC
-  src/display/vnc_auth.cpp
-  src/display/vnc_config.cpp
-  src/display/vnc_keymap.cpp
-  src/display/vnc_server.cpp
-)
-target_link_libraries(prism_display
-  PUBLIC
-    prism_core
-    prism_devices
-    prism_io
-  PRIVATE
-    prism_warnings
-)
-
 # Full-system RISC-V machine orchestration, boards, JIT/IR engines, and SMP runtime.
 add_library(prism_machine STATIC
   src/machine/board_factory.cpp
@@ -432,15 +394,11 @@ add_library(prism_machine STATIC
 )
 target_link_libraries(prism_machine
   PUBLIC
-    prism_audio
     prism_core
-    prism_display
-    prism_fs
-    prism_io
-    prism_net
+    prism_host
   PRIVATE
     prism_debug
-    prism_devices
+    prism_hw
     prism_jit
     prism_loader
     prism_warnings
@@ -523,31 +481,28 @@ prism_add_unit_test_target(prism_mmu_tests
     tests/unit/test_mmu_tlb.cpp
   LIBS
     prism_core
-    prism_devices
+    prism_hw
 )
 
-# Layer 2/3 peripheral, audio, display/VNC, VirtIO-FS, and networking tests (`prism_audio`,
-# `prism_net`, and `prism_display` transitively expose `prism_core`, `prism_devices`,
-# `prism_fs`, `prism_mmu`, and `prism_io`).
-prism_add_unit_test_target(prism_devices_fs_net_tests
+# Layer 1/2 host backend & emulated hardware peripheral tests.
+prism_add_unit_test_target(prism_hw_host_tests
   NO_STRICT_ALIASING
   SOURCES
     tests/unit/test_aia.cpp
     tests/unit/test_audio.cpp
     tests/unit/test_devices.cpp
     tests/unit/test_display.cpp
+    tests/unit/test_net.cpp
     tests/unit/test_pci.cpp
     tests/unit/test_sifive_u.cpp
     tests/unit/test_virtio_fs.cpp
-    tests/unit/test_net.cpp
   LIBS
-    prism_audio
-    prism_display
-    prism_net
+    prism_hw
+    prism_host
 )
 
-# Layer 4 full-machine, ELF/FDT boot, SMP coordinator, and GDB remote stub tests.
-prism_add_unit_test_target(prism_machine_gdb_tests
+# Layer 3 full-machine, ELF/FDT boot, SMP coordinator, and GDB remote stub tests.
+prism_add_unit_test_target(prism_machine_tests
   NO_STRICT_ALIASING
   SOURCES
     tests/unit/test_fdt_boot.cpp
@@ -558,7 +513,7 @@ prism_add_unit_test_target(prism_machine_gdb_tests
   LIBS
     prism_machine
     prism_debug
-    prism_devices
+    prism_hw
     prism_isa_codegen
     prism_jit
     prism_loader

@@ -38,16 +38,16 @@
 
 #include "common/wait_helpers.hpp"
 #include "core/mmu/address_space.hpp"
-#include "devices/async_io_pool.hpp"
-#include "devices/plic.hpp"
-#include "devices/virtio_fs.hpp"
-#include "devices/virtio_mmio.hpp"
-#include "fs/fuse_abi_translate.hpp"
-#include "fs/fuse_handle_table.hpp"
-#include "fs/fuse_protocol.hpp"
-#include "fs/fuse_server.hpp"
-#include "fs/sandbox_inode_table.hpp"
-#include "fs/share_config.hpp"
+#include "host/fs/fuse_abi_translate.hpp"
+#include "host/fs/fuse_handle_table.hpp"
+#include "host/fs/fuse_protocol.hpp"
+#include "host/fs/fuse_server.hpp"
+#include "host/fs/sandbox_inode_table.hpp"
+#include "host/fs/share_config.hpp"
+#include "hw/intc/plic.hpp"
+#include "hw/virtio/async_io_pool.hpp"
+#include "hw/virtio/virtio_fs.hpp"
+#include "hw/virtio/virtio_mmio.hpp"
 
 namespace prism {
 

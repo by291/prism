@@ -12,7 +12,7 @@
 #include <utility>
 
 #include "core/cpu/csr.hpp"
-#include "devices/net_backend.hpp"
+#include "host/net/net_backend.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/elf_loader.hpp"
 #include "loader/sifive_u_fdt.hpp"

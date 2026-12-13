@@ -36,8 +36,8 @@
 #include "core/stats.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
-#include "fs/share_config.hpp"
-#include "net/net_config.hpp"
+#include "host/fs/share_config.hpp"
+#include "host/net/net_config.hpp"
 
 namespace spdlog {
 class logger;

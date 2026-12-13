@@ -27,7 +27,7 @@
 #include "core/runtime/runtime_helpers.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
-#include "devices/uart16550.hpp"
+#include "hw/misc/uart16550.hpp"
 #include "jit/backend/jit_target.hpp"
 #include "loader/elf_loader.hpp"
 #include "machine/hart_context.hpp"

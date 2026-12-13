@@ -25,7 +25,7 @@
 #include "core/cpu/isa_config.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/status.hpp"
-#include "devices/sifive_test.hpp"
+#include "hw/sifive/sifive_test.hpp"
 #include "jit/backend/jit_target.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/fdt_builder.hpp"
