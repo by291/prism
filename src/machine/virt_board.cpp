@@ -16,6 +16,8 @@
 #include "devices/virtio_blk.hpp"
 #include "devices/virtio_console.hpp"
 #include "devices/virtio_fs.hpp"
+#include "devices/virtio_gpu.hpp"
+#include "devices/virtio_input.hpp"
 #include "devices/virtio_mmio.hpp"
 #include "devices/virtio_net.hpp"
 #include "devices/virtio_pci.hpp"
@@ -377,6 +379,37 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
 
     board->virtio_net_backend_ = net_raw;
     board->virtio_net_transport_ = net_res.Value();
+  }
+
+  // Optionally install VirtIO-GPU 2D + VirtIO-Input (keyboard & absolute tablet)
+  // when a host `DisplaySink` (e.g. `VncServer`) is provided.
+  if (cfg.display_sink != nullptr) {
+    auto gpu_backend = std::make_unique<VirtioGpuBackend>(cfg.display_sink);
+    VirtioGpuBackend* const gpu_raw = gpu_backend.get();
+    auto gpu_res = board->AttachVirtioBackend(std::move(gpu_backend));
+    if (!gpu_res.IsOk()) {
+      return gpu_res.GetStatus();
+    }
+    board->virtio_gpu_backend_ = gpu_raw;
+    board->virtio_gpu_transport_ = gpu_res.Value();
+
+    auto kbd_backend = std::make_unique<VirtioInputBackend>(VirtioInputKind::KEYBOARD);
+    VirtioInputBackend* const kbd_raw = kbd_backend.get();
+    auto kbd_res = board->AttachVirtioBackend(std::move(kbd_backend));
+    if (!kbd_res.IsOk()) {
+      return kbd_res.GetStatus();
+    }
+    board->virtio_kbd_backend_ = kbd_raw;
+    board->virtio_kbd_transport_ = kbd_res.Value();
+
+    auto tablet_backend = std::make_unique<VirtioInputBackend>(VirtioInputKind::TABLET);
+    VirtioInputBackend* const tablet_raw = tablet_backend.get();
+    auto tablet_res = board->AttachVirtioBackend(std::move(tablet_backend));
+    if (!tablet_res.IsOk()) {
+      return tablet_res.GetStatus();
+    }
+    board->virtio_tablet_backend_ = tablet_raw;
+    board->virtio_tablet_transport_ = tablet_res.Value();
   }
 
   // Optionally install VirtIO-fs host shares (up to 16 over PCI, 4 over MMIO).

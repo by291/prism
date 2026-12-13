@@ -57,6 +57,7 @@ class SmpCoordinator;
 class Uart16550;
 class UserNetBackend;
 class VirtBoard;
+class VncServer;
 
 // Configuration parameters controlling `Machine` instantiation and execution,
 // grouped into four semantic sub-structs (`boot`, `platform`, `debug`,
@@ -100,6 +101,9 @@ struct MachineConfig {
     NetMode net_mode = NetMode::NONE;
     std::vector<HostFwdRule> hostfwd_rules;
     std::vector<ShareConfig> shares;  // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares (`--share`).
+    std::string vnc_listen;           // Non-empty enables VNC server + VirtIO-GPU + VirtIO-Input.
+    uint32_t display_width = 1024U;   // Initial VirtIO-GPU scanout width (`--display`).
+    uint32_t display_height = 768U;   // Initial VirtIO-GPU scanout height (`--display`).
     bool enable_virtio_rng = true;
     bool no_reboot = false;  // Treat `SifiveTest` reset (`0x7777`) as clean poweroff (`exit 0`).
   } platform;
@@ -159,6 +163,9 @@ class Machine {
   // Returns bound host ports for configured `hostfwd` rules (empty when `--net none`).
   std::vector<uint16_t> BoundHostFwdPorts() const;
 
+  // Returns the bound TCP port of the active VNC server, or `0` if `--vnc` is disabled.
+  uint16_t VncBoundPort() const noexcept;
+
   uint32_t HartCount() const noexcept { return static_cast<uint32_t>(harts_.size()); }
   Uart16550& Uart() noexcept;
   const CpuState& Cpu(uint32_t hart_id = 0U) const noexcept;
@@ -186,18 +193,20 @@ class Machine {
 
   // Destruction order (exact reverse of declaration, after `~Machine()` runs
   // `board_->ShutdownAsyncIo()`, clears RTC alarm hooks, detaches
-  // `gdb_`/`console_`/`user_net_`, and stops `io_loop_`):
+  // `gdb_`/`console_`/`user_net_`/`vnc_server_`, and stops `io_loop_`):
   //   1. `gdb_` (`~GdbSessionController` unwatches fd on `io_loop_` then closes stub)
   //   2. `smp_` (stops any worker coordination referencing `harts_`/`board_`)
   //   3. `harts_` (engines, MMUs, SoftTLBs referencing `shared_tb_store_`/`board_`)
   //   4. `shared_tb_store_` (code-page invalidation hooks into `board_->Bus()`)
-  //   5. `board_` (VirtIO-net holds `user_net_.get()`; UART/console hold `console_.get()`)
-  //   6. `user_net_` (`~UserNetBackend` detaches cleanly from live `io_loop_`)
-  //   7. `console_` (`~HostConsole` detaches cleanly from live `io_loop_`)
-  //   8. `io_loop_` (destroyed LAST after every watcher/console/net/gdb has detached)
+  //   5. `board_` (VirtIO-GPU holds `vnc_server_.get()`; VirtIO-net holds `user_net_.get()`)
+  //   6. `vnc_server_` (`~VncServer` detaches cleanly from live `io_loop_`)
+  //   7. `user_net_` (`~UserNetBackend` detaches cleanly from live `io_loop_`)
+  //   8. `console_` (`~HostConsole` detaches cleanly from live `io_loop_`)
+  //   9. `io_loop_` (destroyed LAST after every watcher/console/net/vnc/gdb has detached)
   std::unique_ptr<IoEventLoop> io_loop_;
   std::unique_ptr<HostConsole> console_;
   std::unique_ptr<UserNetBackend> user_net_;
+  std::unique_ptr<VncServer> vnc_server_;
   std::unique_ptr<VirtBoard> board_;
   std::unique_ptr<SharedTbStore> shared_tb_store_;
   std::vector<std::unique_ptr<HartContext>> harts_;

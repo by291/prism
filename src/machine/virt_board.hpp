@@ -53,11 +53,14 @@ namespace prism {
 // are stored inline by value, while PCI and VirtIO devices live behind pointers.
 class AsyncIoPool;
 class CsrBank;
+class DisplaySink;
 class NetBackend;
 class PciHostBridge;
 class VirtioBlkBackend;
 class VirtioConsoleBackend;
 class VirtioDeviceBackend;
+class VirtioGpuBackend;
+class VirtioInputBackend;
 class VirtioMmioDevice;
 class VirtioNetBackend;
 class VirtioTransport;
@@ -77,8 +80,9 @@ struct VirtBoardConfig {
   std::string disk_path;
   bool enable_virtio_rng = false;
   bool enable_virtio_console = false;
-  NetBackend* net_backend = nullptr;  // Non-null mounts `VirtioNetBackend`.
-  std::vector<ShareConfig> shares;    // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares.
+  NetBackend* net_backend = nullptr;    // Non-null mounts `VirtioNetBackend`.
+  DisplaySink* display_sink = nullptr;  // Non-null mounts GPU + Keyboard + Tablet.
+  std::vector<ShareConfig> shares;      // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares.
 
   std::function<void(uint8_t)> uart_tx_callback;
   std::function<void(int)> on_poweroff;
@@ -191,6 +195,21 @@ class VirtBoard {
   VirtioNetBackend* VirtioNet() noexcept { return virtio_net_backend_; }
   const VirtioNetBackend* VirtioNet() const noexcept { return virtio_net_backend_; }
 
+  VirtioTransport* VirtioGpuDev() noexcept { return virtio_gpu_transport_; }
+  const VirtioTransport* VirtioGpuDev() const noexcept { return virtio_gpu_transport_; }
+  VirtioGpuBackend* VirtioGpu() noexcept { return virtio_gpu_backend_; }
+  const VirtioGpuBackend* VirtioGpu() const noexcept { return virtio_gpu_backend_; }
+
+  VirtioTransport* VirtioKeyboardDev() noexcept { return virtio_kbd_transport_; }
+  const VirtioTransport* VirtioKeyboardDev() const noexcept { return virtio_kbd_transport_; }
+  VirtioInputBackend* VirtioKeyboard() noexcept { return virtio_kbd_backend_; }
+  const VirtioInputBackend* VirtioKeyboard() const noexcept { return virtio_kbd_backend_; }
+
+  VirtioTransport* VirtioTabletDev() noexcept { return virtio_tablet_transport_; }
+  const VirtioTransport* VirtioTabletDev() const noexcept { return virtio_tablet_transport_; }
+  VirtioInputBackend* VirtioTablet() noexcept { return virtio_tablet_backend_; }
+  const VirtioInputBackend* VirtioTablet() const noexcept { return virtio_tablet_backend_; }
+
   const std::vector<VirtioTransport*>& VirtioTransports() const noexcept {
     return virtio_transports_;
   }
@@ -228,6 +247,12 @@ class VirtBoard {
   VirtioConsoleBackend* virtio_console_backend_ = nullptr;
   VirtioTransport* virtio_net_transport_ = nullptr;
   VirtioNetBackend* virtio_net_backend_ = nullptr;
+  VirtioTransport* virtio_gpu_transport_ = nullptr;
+  VirtioGpuBackend* virtio_gpu_backend_ = nullptr;
+  VirtioTransport* virtio_kbd_transport_ = nullptr;
+  VirtioInputBackend* virtio_kbd_backend_ = nullptr;
+  VirtioTransport* virtio_tablet_transport_ = nullptr;
+  VirtioInputBackend* virtio_tablet_backend_ = nullptr;
 
   // Immutable boot-image configuration retained so `ReloadBootImages()` can
   // reconstruct a clean DRAM image + fresh DTB on warm reboot (`0x7777`).

@@ -10,6 +10,7 @@
 #include <fmt/format.h>
 #include <CLI/CLI.hpp>
 
+#include "display/vnc_config.hpp"
 #include "fs/share_config.hpp"
 #include "machine/machine.hpp"
 #include "net/net_config.hpp"
@@ -22,6 +23,7 @@ int main(int argc, char** argv) {
   std::string virtio_transport = "pci";
   std::string console_mode = "auto";
   std::string net_spec = "none";
+  std::string display_spec = "1024x768";
   std::vector<std::string> hostfwd_specs;
   std::vector<std::string> share_specs;
 
@@ -71,6 +73,12 @@ int main(int argc, char** argv) {
   app.add_option("--share", share_specs,
                  "Host directory to share via VirtIO-fs (repeatable, max 16 PCI / 4 MMIO): "
                  "<host_dir>[:<tag>][:ro|:rw]");
+  app.add_option("--vnc", cfg.platform.vnc_listen,
+                 "Enable VNC (RFB 3.8) display server with VirtIO-GPU & VirtIO-Input on "
+                 "<port> or <host>:<port> (0 = ephemeral port)");
+  app.add_option("--display", display_spec,
+                 "Initial VirtIO-GPU framebuffer resolution <W>x<H> (default: 1024x768)")
+      ->default_val("1024x768");
   app.add_flag("--no-reboot", cfg.platform.no_reboot,
                "Exit cleanly on guest reboot (SiFive Test reset) instead of warm rebooting");
   app.add_flag("--htif", cfg.runtime.enable_htif,
@@ -158,6 +166,20 @@ int main(int argc, char** argv) {
     if (const prism::Status share_st = prism::ValidateShareConfigs(cfg.platform.shares, max_shares);
         !share_st.IsOk()) {
       fmt::print(stderr, "Error: {}\n", share_st.Message());
+      return 1;
+    }
+  }
+
+  if (const prism::Status disp_st = prism::ParseDisplayResolution(
+          display_spec, cfg.platform.display_width, cfg.platform.display_height);
+      !disp_st.IsOk()) {
+    fmt::print(stderr, "Error: {}\n", disp_st.Message());
+    return 1;
+  }
+
+  if (!cfg.platform.vnc_listen.empty()) {
+    if (const auto vnc_res = prism::ParseVncOption(cfg.platform.vnc_listen); !vnc_res.IsOk()) {
+      fmt::print(stderr, "Error: {}\n", vnc_res.GetStatus().Message());
       return 1;
     }
   }

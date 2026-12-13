@@ -32,9 +32,12 @@
 #include "core/runtime_helpers.hpp"
 #include "core/virt_map.hpp"
 #include "devices/async_io_pool.hpp"
+#include "devices/display_backend.hpp"
 #include "devices/net_backend.hpp"
 #include "devices/virtio_blk.hpp"
 #include "devices/virtio_fs.hpp"
+#include "devices/virtio_gpu.hpp"
+#include "devices/virtio_input.hpp"
 #include "devices/virtio_mmio.hpp"
 #include "devices/virtio_net.hpp"
 #include "devices/virtio_pci.hpp"
@@ -1896,6 +1899,91 @@ TEST(VirtBoardAsyncIoTest, CrossDeviceBackpressureDoesNotStallSiblingDevice) {
   blk_raw->AttachAsyncIo(nullptr, nullptr);
   fs_raw->AttachAsyncIo(nullptr, nullptr);
   tiny_pool.Shutdown();
+}
+
+TEST(VirtBoardTest, MountsVirtioGpuAndInputOnlyWhenDisplaySinkProvided) {
+  class StubDisplaySink final : public prism::DisplaySink {
+   public:
+    uint32_t PreferredWidth() const noexcept override { return 800U; }
+    uint32_t PreferredHeight() const noexcept override { return 600U; }
+    void PresentFrame(uint32_t, uint32_t, uint32_t, std::span<const uint8_t>,
+                      const prism::DisplayRect&) override {}
+    void BlankDisplay() override { ++blank_calls; }
+    void SetKeyboardCallback(InputEventCallback) override {}
+    void SetPointerCallback(InputEventCallback) override {}
+    void Reset() override {}
+
+    int blank_calls = 0;
+  };
+
+  // 1. Default board with no display sink must mount zero GPU/input devices.
+  prism::VirtBoardConfig headless_cfg{};
+  headless_cfg.ram_mb = 16;
+  headless_cfg.num_harts = 1U;
+  auto headless_res = prism::VirtBoard::Create(headless_cfg);
+  ASSERT_TRUE(headless_res.IsOk()) << headless_res.GetStatus().Message();
+  EXPECT_EQ(headless_res.Value()->VirtioGpuDev(), nullptr);
+  EXPECT_EQ(headless_res.Value()->VirtioKeyboardDev(), nullptr);
+  EXPECT_EQ(headless_res.Value()->VirtioTabletDev(), nullptr);
+
+  // 2. PCI board with a `DisplaySink` mounts VirtIO-GPU (`0x1050`) + Keyboard + Tablet (`0x1052`).
+  StubDisplaySink sink;
+  prism::VirtBoardConfig pci_cfg{};
+  pci_cfg.ram_mb = 16;
+  pci_cfg.num_harts = 1U;
+  pci_cfg.virtio_transport = prism::virt_map::VirtioTransportMode::PCI;
+  pci_cfg.display_sink = &sink;
+  auto pci_res = prism::VirtBoard::Create(pci_cfg);
+  ASSERT_TRUE(pci_res.IsOk()) << pci_res.GetStatus().Message();
+  prism::VirtBoard& pci_board = *pci_res.Value();
+
+  ASSERT_NE(pci_board.VirtioGpuDev(), nullptr);
+  ASSERT_NE(pci_board.VirtioKeyboardDev(), nullptr);
+  ASSERT_NE(pci_board.VirtioTabletDev(), nullptr);
+  EXPECT_EQ(pci_board.VirtioGpuDev()->DeviceId(), prism::VirtioGpuBackend::kDeviceIdGpu);
+  EXPECT_EQ(pci_board.VirtioKeyboardDev()->DeviceId(), prism::VirtioInputBackend::kDeviceIdInput);
+  EXPECT_EQ(pci_board.VirtioTabletDev()->DeviceId(), prism::VirtioInputBackend::kDeviceIdInput);
+  EXPECT_EQ(pci_board.VirtioKeyboard()->Kind(), prism::VirtioInputKind::KEYBOARD);
+  EXPECT_EQ(pci_board.VirtioTablet()->Kind(), prism::VirtioInputKind::TABLET);
+
+  // Verify PCIe ECAM exposes Vendor `0x1AF4` with Device IDs `0x1050` (GPU) and 2x `0x1052`
+  // (Input).
+  int gpu_pci_count = 0;
+  int input_pci_count = 0;
+  for (uint32_t dev = 1U; dev < 32U; ++dev) {
+    const uint64_t ecam_addr = prism::virt_map::kPcieEcamBase + (static_cast<uint64_t>(dev) << 15U);
+    uint64_t vid_did = 0ULL;
+    ASSERT_TRUE(pci_board.Bus().ReadPhys(ecam_addr, 4U, vid_did));
+    if (static_cast<uint32_t>(vid_did) == 0xFFFFFFFFU) {
+      continue;
+    }
+    const uint16_t vendor = static_cast<uint16_t>(vid_did & 0xFFFFU);
+    const uint16_t device = static_cast<uint16_t>((vid_did >> 16U) & 0xFFFFU);
+    if (vendor == 0x1AF4U && device == 0x1050U) {
+      ++gpu_pci_count;
+    } else if (vendor == 0x1AF4U && device == 0x1052U) {
+      ++input_pci_count;
+    }
+  }
+  EXPECT_EQ(gpu_pci_count, 1);
+  EXPECT_EQ(input_pci_count, 2);
+
+  // `ResetDevices()` must reset VirtIO-GPU and blank the attached `DisplaySink`.
+  pci_board.ResetDevices();
+  EXPECT_GE(sink.blank_calls, 1);
+
+  // 3. MMIO board with a `DisplaySink` also mounts GPU + Keyboard + Tablet uniformly.
+  prism::VirtBoardConfig mmio_cfg{};
+  mmio_cfg.ram_mb = 16;
+  mmio_cfg.num_harts = 1U;
+  mmio_cfg.virtio_transport = prism::virt_map::VirtioTransportMode::MMIO;
+  mmio_cfg.display_sink = &sink;
+  auto mmio_res = prism::VirtBoard::Create(mmio_cfg);
+  ASSERT_TRUE(mmio_res.IsOk()) << mmio_res.GetStatus().Message();
+  EXPECT_NE(mmio_res.Value()->VirtioGpuDev(), nullptr);
+  EXPECT_NE(mmio_res.Value()->VirtioKeyboardDev(), nullptr);
+  EXPECT_NE(mmio_res.Value()->VirtioTabletDev(), nullptr);
+  EXPECT_EQ(mmio_res.Value()->ActiveVirtioSlots().size(), 3U);
 }
 
 }  // namespace

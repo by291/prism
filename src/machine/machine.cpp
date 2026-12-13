@@ -24,8 +24,11 @@
 #include "core/trap.hpp"
 #include "debug/gdb_target.hpp"
 #include "devices/virtio_console.hpp"
+#include "devices/virtio_input.hpp"
 #include "devices/virtio_net.hpp"
 #include "devices/virtio_transport.hpp"
+#include "display/vnc_config.hpp"
+#include "display/vnc_server.hpp"
 #include "io/io_event_loop.hpp"
 #include "jit/shared_tb_store.hpp"
 #include "machine/execution_engine.hpp"
@@ -64,9 +67,9 @@ Machine::~Machine() {
     board_->Rtc().SetAlarmScheduler({}, {});
   }
 
-  // 2. Detach all active watchers (`gdb_`, `console_`, `user_net_`) from
-  //    `io_loop_` before stopping the host I/O thread so abnormal exits or
-  //    never-run machines still unwind cleanly.
+  // 2. Detach all active watchers (`gdb_`, `console_`, `user_net_`,
+  //    `vnc_server_`) from `io_loop_` before stopping the host I/O thread so
+  //    abnormal exits or never-run machines still unwind cleanly.
   if (gdb_ != nullptr) {
     gdb_->SyncWatch(false);
   }
@@ -75,6 +78,9 @@ Machine::~Machine() {
   }
   if (user_net_ != nullptr) {
     user_net_->DetachFromEventLoop();
+  }
+  if (vnc_server_ != nullptr) {
+    vnc_server_->DetachFromEventLoop();
   }
 
   // 3. Join the host I/O loop thread before reverse member destruction tears
@@ -138,7 +144,27 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     machine->user_net_ = std::move(net_res).Value();
   }
 
-  // 3. Assemble the QEMU `virt` board (DRAM, MMIO devices, disk, NIC, and boot images).
+  // 2b. Optionally initialize the RFB 3.8 VNC display server (`--vnc`).
+  if (!cfg.platform.vnc_listen.empty()) {
+    auto vnc_cfg_res = ParseVncOption(cfg.platform.vnc_listen);
+    if (!vnc_cfg_res.IsOk()) {
+      return vnc_cfg_res.GetStatus();
+    }
+
+    VncConfig vnc_cfg = vnc_cfg_res.Value();
+    vnc_cfg.width = cfg.platform.display_width;
+    vnc_cfg.height = cfg.platform.display_height;
+
+    auto vnc_res = VncServer::Create(vnc_cfg);
+    if (!vnc_res.IsOk()) {
+      return vnc_res.GetStatus();
+    }
+    machine->vnc_server_ = std::move(vnc_res).Value();
+    machine->logger_->info("[vnc] listening on {}:{} ({}x{})", machine->vnc_server_->BoundHost(),
+                           machine->vnc_server_->BoundPort(), vnc_cfg.width, vnc_cfg.height);
+  }
+
+  // 3. Assemble the QEMU `virt` board (DRAM, MMIO devices, disk, NIC, display, and boot images).
   VirtBoardConfig board_cfg{};
   board_cfg.ram_mb = cfg.platform.ram_mb;
   board_cfg.num_harts = cfg.platform.num_harts;
@@ -153,6 +179,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   board_cfg.enable_virtio_rng = cfg.platform.enable_virtio_rng;
   board_cfg.enable_virtio_console = (cfg.platform.console_mode != MachineConfig::ConsoleMode::UART);
   board_cfg.net_backend = machine->user_net_.get();
+  board_cfg.display_sink = machine->vnc_server_.get();
   board_cfg.shares = cfg.platform.shares;
   board_cfg.uart_tx_callback = cfg.runtime.uart_tx_callback;
   board_cfg.on_poweroff = [raw = machine.get()](int exit_code) {
@@ -201,6 +228,30 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       vnic_dev->WithLockedAccess(
           [&](VirtioTransportAccess& access) { vnic->PushRxFrame(frame, access); });
     });
+  }
+
+  if (machine->vnc_server_ != nullptr) {
+    machine->vnc_server_->SetKeyboardCallback(
+        [raw = machine.get()](std::span<const InputEvent> events) {
+          VirtioTransport* kbd_dev = raw->board_->VirtioKeyboardDev();
+          VirtioInputBackend* kbd = raw->board_->VirtioKeyboard();
+          if (kbd_dev == nullptr || kbd == nullptr) {
+            return;
+          }
+          kbd_dev->WithLockedAccess(
+              [&](VirtioTransportAccess& access) { kbd->PushEvents(events, access); });
+        });
+
+    machine->vnc_server_->SetPointerCallback(
+        [raw = machine.get()](std::span<const InputEvent> events) {
+          VirtioTransport* tab_dev = raw->board_->VirtioTabletDev();
+          VirtioInputBackend* tab = raw->board_->VirtioTablet();
+          if (tab_dev == nullptr || tab == nullptr) {
+            return;
+          }
+          tab_dev->WithLockedAccess(
+              [&](VirtioTransportAccess& access) { tab->PushEvents(events, access); });
+        });
   }
 
   // 3. Create the SMP coordinator and portable host async I/O event loop.
@@ -354,6 +405,10 @@ uint16_t Machine::GdbBoundPort() const noexcept {
 
 std::vector<uint16_t> Machine::BoundHostFwdPorts() const {
   return user_net_ ? user_net_->BoundHostFwdPorts() : std::vector<uint16_t>{};
+}
+
+uint16_t Machine::VncBoundPort() const noexcept {
+  return vnc_server_ ? vnc_server_->BoundPort() : 0U;
 }
 
 Uart16550& Machine::Uart() noexcept {
@@ -532,6 +587,9 @@ Status Machine::PerformWarmReboot() {
   board_->ResetDevices();
   if (user_net_ != nullptr) {
     user_net_->Reset();
+  }
+  if (vnc_server_ != nullptr) {
+    vnc_server_->Reset();
   }
 
   if (const Status reload_st = board_->ReloadBootImages(); !reload_st.IsOk()) {
@@ -748,9 +806,15 @@ Result<int> Machine::Run() {
     if (user_net_ != nullptr) {
       user_net_->AttachToEventLoop(*io_loop_);
     }
+    if (vnc_server_ != nullptr) {
+      vnc_server_->AttachToEventLoop(*io_loop_);
+    }
 
     const Status io_st = io_loop_->Start();
     if (!io_st.IsOk()) {
+      if (vnc_server_ != nullptr) {
+        vnc_server_->DetachFromEventLoop();
+      }
       if (user_net_ != nullptr) {
         user_net_->DetachFromEventLoop();
       }
@@ -761,11 +825,14 @@ Result<int> Machine::Run() {
   };
 
   auto detach_io_and_stop = [&]() {
-    // Tear down all host I/O watches, networking watches, RTC timers, join
+    // Tear down all host I/O watches, networking & VNC watches, RTC timers, join
     // the I/O thread, and drain any in-flight async VirtIO requests strictly
     // BEFORE `PerformWarmReboot()`, `console_session` teardown, or returning.
     if (gdb_ != nullptr) {
       gdb_->SyncWatch(false);
+    }
+    if (vnc_server_ != nullptr) {
+      vnc_server_->DetachFromEventLoop();
     }
     if (user_net_ != nullptr) {
       user_net_->DetachFromEventLoop();
