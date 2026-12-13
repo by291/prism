@@ -45,15 +45,6 @@ IrBlock BuildFetchFaultBlock(const A64HelperTable& helpers, Addr start_pc, bool 
 
 }  // namespace
 
-// Step 6 placeholder until Step 7 lands full `trans_a64_fp_simd.cpp`:
-// enforces the architectural `CPACR_EL1.FPEN` trap gate (`EC = FP_ASIMD_ACCESS`).
-A64TransStatus TranslateA64FpSimd(A64TransCtx& ctx, const DecodedA64Insn& /*insn*/) {
-  if (!ctx.spec.fp_en) {
-    return ctx.EmitTrap(PackA64Esr(A64Ec::FP_ASIMD_ACCESS, 0x01E0'0000U), 0ULL);
-  }
-  return ctx.EmitIllegal();
-}
-
 A64Translator::A64Translator(const A64HelperTable& helpers, uint32_t max_tb_insns)
     : helpers_(helpers), max_tb_insns_(max_tb_insns == 0U ? 64U : max_tb_insns) {}
 

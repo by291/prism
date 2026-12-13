@@ -158,6 +158,7 @@ add_library(prism_jit STATIC
   frontend/aarch64/trans_a64_branch.cpp
   frontend/aarch64/trans_a64_dp_imm.cpp
   frontend/aarch64/trans_a64_dp_reg.cpp
+  frontend/aarch64/trans_a64_fp_simd.cpp
   frontend/aarch64/trans_a64_ldst.cpp
   frontend/aarch64/trans_a64_sys.cpp
 
