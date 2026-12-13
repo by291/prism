@@ -1400,7 +1400,7 @@ TEST(IrTest, OpTableSemanticFlagCountsAndExtensionPredicates) {
   using prism::IrOp;
 
   constexpr size_t kOpCount = static_cast<size_t>(IrOp::COUNT);
-  EXPECT_EQ(kOpCount, 72U);
+  EXPECT_EQ(kOpCount, 84U);
 
   size_t shift_count = 0;
   size_t zext32_count = 0;
@@ -1424,7 +1424,7 @@ TEST(IrTest, OpTableSemanticFlagCountsAndExtensionPredicates) {
   }
 
   EXPECT_EQ(shift_count, 10U);
-  EXPECT_EQ(zext32_count, 9U);
+  EXPECT_EQ(zext32_count, 14U);
   EXPECT_EQ(mem_slow_count, 3U);
   EXPECT_EQ(gpr_barrier_count, 8U);
 
@@ -1533,6 +1533,81 @@ TEST(IrTest, OptimizerEliminatesRedundantZext32ViaFlagsAndKeepsPreservesGprCache
     EXPECT_EQ(cpu.gpr[8], 0x1234ULL);
     EXPECT_EQ(cpu.gpr[9], 0xCAFE'BABEULL);
   }
+}
+
+TEST(IrTest, WritableGpr0VregHiNzcvAndBitReverseSemanticsAndCaching) {
+  using prism::IrOp;
+
+  auto count_op = [](const prism::IrBlock& blk, IrOp op) -> size_t {
+    size_t count = 0;
+    for (const prism::IrInst& inst : blk.insts) {
+      if (inst.op == op) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  // 1. With `gpr0_is_zero == false` (AArch64 `X0`), `READ_GPR(0)` and
+  //    `WRITE_GPR(0)` operate on `cpu.gpr[0]` as a normal writable register,
+  //    while `READ_VREG_HI`/`WRITE_VREG_HI` and `READ_NZCV`/`WRITE_NZCV`
+  //    participate in intra-TB register forwarding and dead-store elimination.
+  prism::IrBuilder b(0x4000'0000ULL);
+  b.SetGpr0IsZero(false);
+
+  const prism::IrTemp x0 = b.EmitReadGpr(0);
+  const prism::IrTemp x1 = b.EmitReadGpr(1);
+  const prism::IrTemp x0_plus_x1 = b.EmitAlu(IrOp::ADD, x0, x1);
+  b.EmitWriteGpr(0, x0_plus_x1);
+
+  // Dead first `WRITE_NZCV` must be eliminated by the optimizer while the
+  // second `WRITE_NZCV` forwards directly into `READ_NZCV` without loading.
+  const prism::IrTemp dead_flags = b.EmitAlu(IrOp::NZCV_ADD, x0, x1);
+  b.EmitWriteNzcv(dead_flags);
+  const prism::IrTemp live_flags = b.EmitAlu(IrOp::NZCV_SUB, x0, x1);
+  b.EmitWriteNzcv(live_flags);
+  const prism::IrTemp read_back_flags = b.EmitReadNzcv();
+  b.EmitWriteGpr(2, read_back_flags);
+
+  // `VREG_HI` read/write and `REV16`/`REV32`/`RBIT`/`RBIT_W` semantics.
+  const prism::IrTemp v0_hi = b.EmitReadVregHi(0);
+  b.EmitWriteVregHi(1, b.EmitAlu(IrOp::REV16, v0_hi));
+  b.EmitWriteVregHi(2, b.EmitAlu(IrOp::REV32, v0_hi));
+  b.EmitWriteGpr(3, b.EmitAlu(IrOp::RBIT, v0_hi));
+  b.EmitWriteGpr(4, b.EmitAlu(IrOp::RBIT_W, v0_hi));
+  b.EmitWriteGpr(5, b.EmitAlu(IrOp::NZCV_ADD_W, x0, x1));
+  b.EmitWriteGpr(6, b.EmitAlu(IrOp::NZCV_SUB_W, x0, x1));
+  b.EmitExitDirect(0, 0x4000'0004ULL, 1);
+
+  prism::IrBlock blk = b.TakeBlock();
+  prism::OptimizeIr(blk);
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
+  EXPECT_FALSE(prism::PrintIr(blk).empty());
+
+  // Optimizer must forward `live_flags` (0 `READ_NZCV`) and drop `dead_flags`
+  // (only 1 `WRITE_NZCV` flushed at the exit barrier).
+  EXPECT_EQ(count_op(blk, IrOp::READ_NZCV), 0U);
+  EXPECT_EQ(count_op(blk, IrOp::WRITE_NZCV), 1U);
+  EXPECT_EQ(count_op(blk, IrOp::NZCV_ADD), 0U);
+
+  prism::CpuState cpu{};
+  cpu.gpr[0] = 0x8000'0000'7FFF'FFFFULL;
+  cpu.gpr[1] = 0x0000'0000'0000'0001ULL;
+  cpu.vreg_hi[0] = 0x0102'0304'0506'0708ULL;
+  prism::RunIrBlock(blk, cpu, prism::IrRuntimeHooks{});
+
+  EXPECT_EQ(cpu.gpr[0], 0x8000'0000'8000'0000ULL);
+  EXPECT_EQ(cpu.nzcv, prism::NzcvSub64(0x8000'0000'7FFF'FFFFULL, 1ULL));
+  EXPECT_EQ(cpu.gpr[2], cpu.nzcv);
+  EXPECT_EQ(cpu.vreg_hi[1], 0x0201'0403'0605'0807ULL);
+  EXPECT_EQ(cpu.vreg_hi[2], 0x0403'0201'0807'0605ULL);
+  EXPECT_EQ(cpu.gpr[3], prism::BitReverse64(0x0102'0304'0506'0708ULL));
+  EXPECT_EQ(cpu.gpr[4], prism::BitReverse32(0x0506'0708U));
+  // 32-bit `0x7FFF'FFFF + 1 = 0x8000'0000`: N=1, Z=0, C=0, V=1 -> `0x9000'0000`.
+  EXPECT_EQ(cpu.gpr[5], 0x9000'0000ULL);
+  // 32-bit `0x7FFF'FFFF - 1 = 0x7FFF'FFFE`: N=0, Z=0, C=1 (!borrow), V=0 -> `0x2000'0000`.
+  EXPECT_EQ(cpu.gpr[6], 0x2000'0000ULL);
 }
 
 }  // namespace

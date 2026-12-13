@@ -324,6 +324,10 @@ constexpr bool IrOpPreservesArm64Nzcv(IrOp op) noexcept {
     case IrOp::WRITE_GPR:
     case IrOp::READ_FPR:
     case IrOp::WRITE_FPR:
+    case IrOp::READ_VREG_HI:
+    case IrOp::WRITE_VREG_HI:
+    case IrOp::READ_NZCV:
+    case IrOp::WRITE_NZCV:
     case IrOp::READ_PC_PAGE_BASE:
     case IrOp::ADD:
     case IrOp::SUB:
@@ -362,6 +366,10 @@ constexpr bool IrOpPreservesArm64Nzcv(IrOp op) noexcept {
     case IrOp::CPOP:
     case IrOp::CPOP_W:
     case IrOp::REV8:
+    case IrOp::REV16:
+    case IrOp::REV32:
+    case IrOp::RBIT:
+    case IrOp::RBIT_W:
     case IrOp::ORC_B:
     case IrOp::FENCE:
       return true;
@@ -482,7 +490,7 @@ void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
 
     case IrOp::READ_GPR: {
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
-      if (inst.subop == 0) {
+      if (ctx.block.gpr0_is_zero && inst.subop == 0U) {
         ctx.Check(a.movz(d, 0), "movz read_x0");
       } else {
         ctx.Check(
@@ -494,7 +502,7 @@ void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
     }
 
     case IrOp::WRITE_GPR: {
-      if (inst.subop == 0) {
+      if (ctx.block.gpr0_is_zero && inst.subop == 0U) {
         return;
       }
       const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
@@ -513,12 +521,42 @@ void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
     }
 
     case IrOp::WRITE_FPR: {
-      // Unlike `WRITE_GPR`, `f0` is a normal read-write FP register; `str`
+      // Unlike RV64 `WRITE_GPR`, `f0` is a normal read-write FP register; `str`
       // also preserves live ARM64 NZCV flags just like `WRITE_GPR`.
       const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
       ctx.Check(a.str(s, asmjit::a64::ptr(asmjit::a64::x19,
                                           kFprOffset + static_cast<int32_t>(inst.subop) * 8)),
                 "str fpr");
+      return;
+    }
+
+    case IrOp::READ_VREG_HI: {
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.ldr(d, asmjit::a64::ptr(asmjit::a64::x19,
+                                          kVregHiOffset + static_cast<int32_t>(inst.subop) * 8)),
+                "ldr vreg_hi");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::WRITE_VREG_HI: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      ctx.Check(a.str(s, asmjit::a64::ptr(asmjit::a64::x19,
+                                          kVregHiOffset + static_cast<int32_t>(inst.subop) * 8)),
+                "str vreg_hi");
+      return;
+    }
+
+    case IrOp::READ_NZCV: {
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.ldr(d, asmjit::a64::ptr(asmjit::a64::x19, kNzcvOffset)), "ldr nzcv");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::WRITE_NZCV: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      ctx.Check(a.str(s, asmjit::a64::ptr(asmjit::a64::x19, kNzcvOffset)), "str nzcv");
       return;
     }
 
@@ -948,6 +986,68 @@ void EmitBitmanipAndExtInst(EmitCtx& ctx, const IrInst& inst) {
       return;
     }
 
+    case IrOp::REV16: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.rev16(d, s), "rev16");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::REV32: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.rev32(d, s), "rev32");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::RBIT: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.rbit(d, s), "rbit");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::RBIT_W: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.rbit(d.w(), s.w()), "rbitw");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::NZCV_ADD:
+    case IrOp::NZCV_SUB:
+    case IrOp::NZCV_ADD_W:
+    case IrOp::NZCV_SUB_W: {
+      // Native 2-instruction ARM64 lowering: set host NZCV with `adds`/`subs`
+      // discarding the result into `xzr`/`wzr`, then read NZCV `[31:28]`.
+      const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      switch (inst.op) {
+        case IrOp::NZCV_ADD:
+          ctx.Check(a.adds(asmjit::a64::xzr, a1, a2), "adds nzcv");
+          break;
+        case IrOp::NZCV_SUB:
+          ctx.Check(a.subs(asmjit::a64::xzr, a1, a2), "subs nzcv");
+          break;
+        case IrOp::NZCV_ADD_W:
+          ctx.Check(a.adds(asmjit::a64::wzr, a1.w(), a2.w()), "addsw nzcv");
+          break;
+        case IrOp::NZCV_SUB_W:
+          ctx.Check(a.subs(asmjit::a64::wzr, a1.w(), a2.w()), "subsw nzcv");
+          break;
+        default:
+          break;
+      }
+      ctx.Check(a.mrs(d, asmjit::a64::Predicate::SysReg::kNZCV), "mrs nzcv");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
     case IrOp::ORC_B: {
       // Baseline ARMv8-A NEON `cmtst v0.8b, v0.8b, v0.8b` tests `(b & b) != 0`
       // per byte, producing exact `0xFF` / `0x00` lanes in 3 instructions.
@@ -1259,6 +1359,10 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::WRITE_GPR:
     case IrOp::READ_FPR:
     case IrOp::WRITE_FPR:
+    case IrOp::READ_VREG_HI:
+    case IrOp::WRITE_VREG_HI:
+    case IrOp::READ_NZCV:
+    case IrOp::WRITE_NZCV:
     case IrOp::READ_PC_PAGE_BASE:
       EmitStateAndMoveInst(ctx, inst);
       return;
@@ -1315,10 +1419,18 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::CPOP:
     case IrOp::CPOP_W:
     case IrOp::REV8:
+    case IrOp::REV16:
+    case IrOp::REV32:
+    case IrOp::RBIT:
+    case IrOp::RBIT_W:
     case IrOp::ORC_B:
     case IrOp::CLMUL:
     case IrOp::CLMUL_H:
     case IrOp::CLMUL_R:
+    case IrOp::NZCV_ADD:
+    case IrOp::NZCV_SUB:
+    case IrOp::NZCV_ADD_W:
+    case IrOp::NZCV_SUB_W:
     case IrOp::CZERO_EQZ:
     case IrOp::CZERO_NEZ:
       EmitBitmanipAndExtInst(ctx, inst);

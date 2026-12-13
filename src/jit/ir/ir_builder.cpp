@@ -85,6 +85,36 @@ void IrBuilder::EmitWriteFpr(RegIdx reg, IrTemp val) {
   block_.insts.push_back(inst);
 }
 
+IrTemp IrBuilder::EmitReadVregHi(RegIdx reg) {
+  IrInst inst = MakeBaseInst(IrOp::READ_VREG_HI);
+  inst.dst = AllocTemp();
+  inst.subop = reg;
+  block_.insts.push_back(inst);
+  return inst.dst;
+}
+
+void IrBuilder::EmitWriteVregHi(RegIdx reg, IrTemp val) {
+  IrInst inst = MakeBaseInst(IrOp::WRITE_VREG_HI);
+  inst.src1 = val;
+  inst.subop = reg;
+  block_.insts.push_back(inst);
+}
+
+IrTemp IrBuilder::EmitReadNzcv() {
+  IrInst inst = MakeBaseInst(IrOp::READ_NZCV);
+  inst.dst = AllocTemp();
+  inst.subop = 0U;
+  block_.insts.push_back(inst);
+  return inst.dst;
+}
+
+void IrBuilder::EmitWriteNzcv(IrTemp val) {
+  IrInst inst = MakeBaseInst(IrOp::WRITE_NZCV);
+  inst.src1 = val;
+  inst.subop = 0U;
+  block_.insts.push_back(inst);
+}
+
 IrTemp IrBuilder::EmitReadPcPageBase() {
   IrInst inst = MakeBaseInst(IrOp::READ_PC_PAGE_BASE);
   inst.dst = AllocTemp();

@@ -53,6 +53,11 @@ inline constexpr int32_t kTlbHitsOffset = static_cast<int32_t>(offsetof(CpuState
 inline constexpr int32_t kIndirectCacheHitsOffset =
     static_cast<int32_t>(offsetof(CpuState, indirect_cache_hits));
 inline constexpr int32_t kFprOffset = static_cast<int32_t>(offsetof(CpuState, fpr));
+inline constexpr int32_t kVregHiOffset = static_cast<int32_t>(offsetof(CpuState, vreg_hi));
+inline constexpr int32_t kPstateOffset = static_cast<int32_t>(offsetof(CpuState, pstate));
+inline constexpr int32_t kNzcvOffset = static_cast<int32_t>(offsetof(CpuState, nzcv));
+inline constexpr int32_t kFpcrOffset = static_cast<int32_t>(offsetof(CpuState, fpcr));
+inline constexpr int32_t kFpsrOffset = static_cast<int32_t>(offsetof(CpuState, fpsr));
 
 // Verified byte offsets into 32-byte `SoftTlbEntry`.
 inline constexpr int32_t kReadTagOffset = static_cast<int32_t>(offsetof(SoftTlbEntry, read_tag));
@@ -100,6 +105,15 @@ static_assert(
 static_assert(kFprOffset % 8 == 0 && kFprOffset + 8 <= 4096 &&
                   kFprOffset + static_cast<int32_t>(kNumFprs) * 8 <= 4096,
               "CpuState::fpr must be 8-byte aligned and fit single-insn [x19, #off]");
+static_assert(kVregHiOffset % 8 == 0 && kVregHiOffset + static_cast<int32_t>(kNumFprs) * 8 <= 4096,
+              "CpuState::vreg_hi must be 8-byte aligned and fit single-insn [x19, #off]");
+static_assert(kPstateOffset % 8 == 0 && kPstateOffset + 8 <= 4096,
+              "CpuState::pstate must be 8-byte aligned and fit single-insn [x19, #off]");
+static_assert(kNzcvOffset % 8 == 0 && kNzcvOffset + 8 <= 4096,
+              "CpuState::nzcv must be 8-byte aligned and fit single-insn [x19, #off]");
+static_assert(kFpcrOffset % 4 == 0 && kFpcrOffset + 4 <= 4096 && kFpsrOffset % 4 == 0 &&
+                  kFpsrOffset + 4 <= 4096,
+              "CpuState::fpcr/fpsr must be 4-byte aligned and fit single-insn [x19, #off]");
 
 // All 3 1-byte `bool` flags must fit ARM64's unsigned 12-bit byte-offset `ldrb`/`strb`.
 static_assert(kReservationValidOffset <= 4095,

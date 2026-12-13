@@ -55,11 +55,11 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         break;
 
       case IrOp::READ_GPR:
-        temps[inst.dst] = (inst.subop == 0) ? 0ULL : cpu.gpr[inst.subop];
+        temps[inst.dst] = (block.gpr0_is_zero && inst.subop == 0U) ? 0ULL : cpu.gpr[inst.subop];
         break;
 
       case IrOp::WRITE_GPR:
-        if (inst.subop != 0) {
+        if (!block.gpr0_is_zero || inst.subop != 0U) {
           cpu.gpr[inst.subop] = temps[inst.src1];
         }
         break;
@@ -70,6 +70,22 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
 
       case IrOp::WRITE_FPR:
         cpu.fpr[inst.subop] = temps[inst.src1];
+        break;
+
+      case IrOp::READ_VREG_HI:
+        temps[inst.dst] = cpu.vreg_hi[inst.subop];
+        break;
+
+      case IrOp::WRITE_VREG_HI:
+        cpu.vreg_hi[inst.subop] = temps[inst.src1];
+        break;
+
+      case IrOp::READ_NZCV:
+        temps[inst.dst] = cpu.nzcv;
+        break;
+
+      case IrOp::WRITE_NZCV:
+        cpu.nzcv = temps[inst.src1];
         break;
 
       case IrOp::READ_PC_PAGE_BASE:

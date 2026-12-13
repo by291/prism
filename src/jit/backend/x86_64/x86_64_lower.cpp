@@ -89,6 +89,10 @@ constexpr bool IrOpPreservesX86_64Flags(IrOp op) noexcept {
     case IrOp::WRITE_GPR:
     case IrOp::READ_FPR:
     case IrOp::WRITE_FPR:
+    case IrOp::READ_VREG_HI:
+    case IrOp::WRITE_VREG_HI:
+    case IrOp::READ_NZCV:
+    case IrOp::WRITE_NZCV:
     case IrOp::READ_PC_PAGE_BASE:
     case IrOp::SEXT8:
     case IrOp::SEXT16:
@@ -519,7 +523,7 @@ void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
 
     case IrOp::READ_GPR: {
       const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
-      if (inst.subop == 0U) {
+      if (ctx.block.gpr0_is_zero && inst.subop == 0U) {
         // Use `mov r32, 0` instead of `xor` so `READ_GPR` remains 100% EFLAGS-preserving.
         ctx.Check(a.mov(d.r32(), 0), "mov read_x0");
       } else {
@@ -531,7 +535,7 @@ void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
     }
 
     case IrOp::WRITE_GPR: {
-      if (inst.subop == 0U) {
+      if (ctx.block.gpr0_is_zero && inst.subop == 0U) {
         return;
       }
       const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
@@ -550,12 +554,42 @@ void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
     }
 
     case IrOp::WRITE_FPR: {
-      // Unlike `WRITE_GPR`, `f0` is a normal read-write FP register; `mov`
+      // Unlike RV64 `WRITE_GPR`, `f0` is a normal read-write FP register; `mov`
       // preserves live x86_64 EFLAGS just like `WRITE_GPR`.
       const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
       ctx.Check(
           a.mov(x86::qword_ptr(x86::r12, kFprOffset + static_cast<int32_t>(inst.subop) * 8), s),
           "mov write_fpr");
+      return;
+    }
+
+    case IrOp::READ_VREG_HI: {
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      ctx.Check(
+          a.mov(d, x86::qword_ptr(x86::r12, kVregHiOffset + static_cast<int32_t>(inst.subop) * 8)),
+          "mov read_vreg_hi");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::WRITE_VREG_HI: {
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      ctx.Check(
+          a.mov(x86::qword_ptr(x86::r12, kVregHiOffset + static_cast<int32_t>(inst.subop) * 8), s),
+          "mov write_vreg_hi");
+      return;
+    }
+
+    case IrOp::READ_NZCV: {
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      ctx.Check(a.mov(d, x86::qword_ptr(x86::r12, kNzcvOffset)), "mov read_nzcv");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::WRITE_NZCV: {
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      ctx.Check(a.mov(x86::qword_ptr(x86::r12, kNzcvOffset), s), "mov write_nzcv");
       return;
     }
 
@@ -1080,6 +1114,179 @@ void EmitBitmanipAndExtInst(EmitCtx& ctx, const IrInst& inst) {
       return;
     }
 
+    case IrOp::REV32: {
+      // Reversing bytes within each 32-bit half of a 64-bit value equals a
+      // full 64-bit `bswap` followed by a 32-bit rotate.
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      if (d.id() != s.id()) {
+        ctx.Check(a.mov(d, s), "mov rev32");
+      }
+      ctx.Check(a.bswap(d), "bswap rev32");
+      ctx.Check(a.rol(d, 32), "rol rev32");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::REV16: {
+      // Swap adjacent bytes in every 16-bit halfword; stash `rax` into `xmm0`
+      // iff `dst` is spilled so `r10`/`r11` remain free as scratches.
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      const bool spill_rax = (d.id() == x86::r10.id());
+      const x86::Gpq work = spill_rax ? x86::rax : d;
+      if (spill_rax) {
+        ctx.Check(a.movq(x86::xmm0, x86::rax), "movq save rax rev16");
+      }
+      if (work.id() != s.id()) {
+        ctx.Check(a.mov(work, s), "mov rev16 work");
+      }
+      ctx.Check(a.mov(x86::r11, 0x00FF'00FF'00FF'00FFULL), "mov rev16 mask");
+      ctx.Check(a.mov(x86::r10, work), "mov rev16 copy");
+      ctx.Check(a.and_(x86::r10, x86::r11), "and rev16 lo");
+      ctx.Check(a.shl(x86::r10, 8), "shl rev16 lo");
+      ctx.Check(a.shr(work, 8), "shr rev16 hi");
+      ctx.Check(a.and_(work, x86::r11), "and rev16 hi");
+      ctx.Check(a.or_(work, x86::r10), "or rev16");
+      if (spill_rax) {
+        ctx.Check(a.mov(x86::r10, x86::rax), "mov rev16 out");
+        ctx.Check(a.movq(x86::rax, x86::xmm0), "movq restore rax rev16");
+        ctx.CommitDst(inst.dst, x86::r10);
+      } else {
+        ctx.CommitDst(inst.dst, work);
+      }
+      return;
+    }
+
+    case IrOp::RBIT:
+    case IrOp::RBIT_W: {
+      // 3-stage SWAR bit-reversal within bytes followed by `bswap` (32-bit
+      // `bswap` automatically zero-extends `[63:32]` for `RBIT_W`).
+      const bool is_w = (inst.op == IrOp::RBIT_W);
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      const bool spill_rax = (d.id() == x86::r10.id());
+      const x86::Gpq work = spill_rax ? x86::rax : d;
+      if (spill_rax) {
+        ctx.Check(a.movq(x86::xmm0, x86::rax), "movq save rax rbit");
+      }
+      if (is_w) {
+        ctx.Check(a.mov(work.r32(), s.r32()), "mov rbitw work");
+      } else if (work.id() != s.id()) {
+        ctx.Check(a.mov(work, s), "mov rbit work");
+      }
+
+      auto emit_swap_stage = [&](uint64_t mask, uint8_t shift) {
+        if (is_w) {
+          ctx.Check(a.mov(x86::r11d, static_cast<uint32_t>(mask)), "rbitw mask");
+          ctx.Check(a.mov(x86::r10d, work.r32()), "rbitw copy");
+          ctx.Check(a.and_(x86::r10d, x86::r11d), "rbitw and lo");
+          ctx.Check(a.shl(x86::r10d, shift), "rbitw shl lo");
+          ctx.Check(a.shr(work.r32(), shift), "rbitw shr hi");
+          ctx.Check(a.and_(work.r32(), x86::r11d), "rbitw and hi");
+          ctx.Check(a.or_(work.r32(), x86::r10d), "rbitw or");
+        } else {
+          ctx.Check(a.mov(x86::r11, mask), "rbit mask");
+          ctx.Check(a.mov(x86::r10, work), "rbit copy");
+          ctx.Check(a.and_(x86::r10, x86::r11), "rbit and lo");
+          ctx.Check(a.shl(x86::r10, shift), "rbit shl lo");
+          ctx.Check(a.shr(work, shift), "rbit shr hi");
+          ctx.Check(a.and_(work, x86::r11), "rbit and hi");
+          ctx.Check(a.or_(work, x86::r10), "rbit or");
+        }
+      };
+
+      emit_swap_stage(0x5555'5555'5555'5555ULL, 1U);
+      emit_swap_stage(0x3333'3333'3333'3333ULL, 2U);
+      emit_swap_stage(0x0F0F'0F0F'0F0F'0F0FULL, 4U);
+      if (is_w) {
+        ctx.Check(a.bswap(work.r32()), "bswap rbitw");
+      } else {
+        ctx.Check(a.bswap(work), "bswap rbit");
+      }
+
+      if (spill_rax) {
+        ctx.Check(a.mov(x86::r10, x86::rax), "mov rbit out");
+        ctx.Check(a.movq(x86::rax, x86::xmm0), "movq restore rax rbit");
+        ctx.CommitDst(inst.dst, x86::r10);
+      } else {
+        ctx.CommitDst(inst.dst, work);
+      }
+      return;
+    }
+
+    case IrOp::NZCV_ADD:
+    case IrOp::NZCV_SUB:
+    case IrOp::NZCV_ADD_W:
+    case IrOp::NZCV_SUB_W: {
+      // Compute host x86_64 RFLAGS via `add`/`cmp`, capture into `r10` with
+      // `pushfq; pop r10`, and pack `(N=SF<<31)|(Z=ZF<<30)|(C<<29)|(V=OF<<28)`.
+      // Subtraction inverts x86_64 `CF` (`C = !CF`) to match ARMv8 `!borrow`.
+      const bool is_sub = (inst.op == IrOp::NZCV_SUB || inst.op == IrOp::NZCV_SUB_W);
+      const bool is_w = (inst.op == IrOp::NZCV_ADD_W || inst.op == IrOp::NZCV_SUB_W);
+      const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq a2 = ctx.ReadTemp(inst.src2, x86::r11);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+
+      if (is_sub) {
+        if (is_w) {
+          ctx.Check(a.cmp(a1.r32(), a2.r32()), "cmp nzcv_subw");
+        } else {
+          ctx.Check(a.cmp(a1, a2), "cmp nzcv_sub");
+        }
+      } else {
+        if (is_w) {
+          if (a1.id() != x86::r10.id()) {
+            ctx.Check(a.mov(x86::r10d, a1.r32()), "mov nzcv_addw lhs");
+          }
+          ctx.Check(a.add(x86::r10d, a2.r32()), "add nzcv_addw");
+        } else {
+          if (a1.id() != x86::r10.id()) {
+            ctx.Check(a.mov(x86::r10, a1), "mov nzcv_add lhs");
+          }
+          ctx.Check(a.add(x86::r10, a2), "add nzcv_add");
+        }
+      }
+
+      ctx.Check(a.pushfq(), "pushfq nzcv");
+      ctx.Check(a.pop(x86::r10), "pop rflags nzcv");
+
+      const bool spill_rax = (d.id() == x86::r10.id());
+      const x86::Gpq work = spill_rax ? x86::rax : d;
+      if (spill_rax) {
+        ctx.Check(a.movq(x86::xmm0, x86::rax), "movq save rax nzcv");
+      }
+
+      // RFLAGS bits [7:6] = {SF, ZF} map directly to NZCV bits [31:30] via `<< 24`.
+      ctx.Check(a.mov(work.r32(), x86::r10d), "mov nzcv sf_zf");
+      ctx.Check(a.and_(work.r32(), 0xC0U), "and nzcv sf_zf");
+      ctx.Check(a.shl(work.r32(), 24), "shl nzcv sf_zf");
+
+      // RFLAGS bit 0 = CF maps to NZCV bit 29 (`!CF` for subtraction).
+      ctx.Check(a.mov(x86::r11d, x86::r10d), "mov nzcv cf");
+      if (is_sub) {
+        ctx.Check(a.xor_(x86::r11d, 1U), "xor nzcv invert cf");
+      }
+      ctx.Check(a.and_(x86::r11d, 1U), "and nzcv cf");
+      ctx.Check(a.shl(x86::r11d, 29), "shl nzcv cf");
+      ctx.Check(a.or_(work.r32(), x86::r11d), "or nzcv cf");
+
+      // RFLAGS bit 11 = OF maps to NZCV bit 28 via `<< 17`.
+      ctx.Check(a.mov(x86::r11d, x86::r10d), "mov nzcv of");
+      ctx.Check(a.and_(x86::r11d, 0x800U), "and nzcv of");
+      ctx.Check(a.shl(x86::r11d, 17), "shl nzcv of");
+      ctx.Check(a.or_(work.r32(), x86::r11d), "or nzcv of");
+
+      if (spill_rax) {
+        ctx.Check(a.mov(x86::r10, x86::rax), "mov nzcv out");
+        ctx.Check(a.movq(x86::rax, x86::xmm0), "movq restore rax nzcv");
+        ctx.CommitDst(inst.dst, x86::r10);
+      } else {
+        ctx.CommitDst(inst.dst, work);
+      }
+      return;
+    }
+
     case IrOp::ORC_B: {
       // Baseline SSE2 (mandatory on all x86_64): `pcmpeqb(x, 0)` maps zero bytes
       // to `0xFF` and non-zero bytes to `0x00`; inverting via `pxor` with all-1s
@@ -1395,6 +1602,10 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::WRITE_GPR:
     case IrOp::READ_FPR:
     case IrOp::WRITE_FPR:
+    case IrOp::READ_VREG_HI:
+    case IrOp::WRITE_VREG_HI:
+    case IrOp::READ_NZCV:
+    case IrOp::WRITE_NZCV:
     case IrOp::READ_PC_PAGE_BASE:
       EmitStateAndMoveInst(ctx, inst);
       return;
@@ -1451,10 +1662,18 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::CPOP:
     case IrOp::CPOP_W:
     case IrOp::REV8:
+    case IrOp::REV16:
+    case IrOp::REV32:
+    case IrOp::RBIT:
+    case IrOp::RBIT_W:
     case IrOp::ORC_B:
     case IrOp::CLMUL:
     case IrOp::CLMUL_H:
     case IrOp::CLMUL_R:
+    case IrOp::NZCV_ADD:
+    case IrOp::NZCV_SUB:
+    case IrOp::NZCV_ADD_W:
+    case IrOp::NZCV_SUB_W:
     case IrOp::CZERO_EQZ:
     case IrOp::CZERO_NEZ:
       EmitBitmanipAndExtInst(ctx, inst);

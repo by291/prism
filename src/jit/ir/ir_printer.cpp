@@ -66,6 +66,22 @@ std::string PrintIr(const IrBlock& block) {
         out += fmt::format("write_fpr f{}, {}\n", inst.subop, FormatTemp(inst.src1));
         break;
 
+      case IrOp::READ_VREG_HI:
+        out += fmt::format("{} = read_vreg_hi v{}\n", FormatTemp(inst.dst), inst.subop);
+        break;
+
+      case IrOp::WRITE_VREG_HI:
+        out += fmt::format("write_vreg_hi v{}, {}\n", inst.subop, FormatTemp(inst.src1));
+        break;
+
+      case IrOp::READ_NZCV:
+        out += fmt::format("{} = read_nzcv\n", FormatTemp(inst.dst));
+        break;
+
+      case IrOp::WRITE_NZCV:
+        out += fmt::format("write_nzcv {}\n", FormatTemp(inst.src1));
+        break;
+
       case IrOp::READ_PC_PAGE_BASE:
         out += fmt::format("{} = read_pc_page_base\n", FormatTemp(inst.dst));
         break;

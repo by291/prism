@@ -119,10 +119,12 @@ struct CpuState {
 
   // AArch64 hot architectural state appended after existing RV64 fields so no
   // existing JIT `offsetof` shifts while keeping `sizeof(CpuState) <= 4096`.
-  uint64_t vreg_hi[kNumFprs]{};  // High 64 bits of AArch64 128-bit `V0..V31`
-  uint64_t pstate = 0;           // AArch64 NZCV flags + DAIF + current EL + SPSEL
-  uint32_t fpcr = 0;             // AArch64 floating-point control register
-  uint32_t fpsr = 0;             // AArch64 floating-point status register
+  uint64_t vreg_hi[kNumFprs]{};       // High 64 bits of AArch64 128-bit `V0..V31`
+  uint64_t pstate = 0;                // Cold PSTATE bits: DAIF[9:6], EL[3:2], SPSEL[0], PAN[22]
+  uint64_t nzcv = 0;                  // Hot AArch64 NZCV flags in bits [31:28] (other bits 0)
+  uint32_t fpcr = 0;                  // AArch64 floating-point control register
+  uint32_t fpsr = 0;                  // AArch64 floating-point status register
+  uint64_t reservation_value_hi = 0;  // High 64 bits for 128-bit AArch64 `LDXP`/`STXP` exclusives
 };
 
 static_assert(std::is_standard_layout_v<CpuState>,
@@ -134,7 +136,9 @@ static_assert(offsetof(CpuState, gpr) == 0,
 static_assert(offsetof(CpuState, fpr) % 8 == 0 && offsetof(CpuState, fcsr) % 4 == 0,
               "CpuState::fpr and fcsr must remain naturally aligned for JIT addressing");
 static_assert(offsetof(CpuState, vreg_hi) % 8 == 0 && offsetof(CpuState, pstate) % 8 == 0 &&
-                  offsetof(CpuState, fpcr) % 4 == 0 && offsetof(CpuState, fpsr) % 4 == 0,
+                  offsetof(CpuState, nzcv) % 8 == 0 && offsetof(CpuState, fpcr) % 4 == 0 &&
+                  offsetof(CpuState, fpsr) % 4 == 0 &&
+                  offsetof(CpuState, reservation_value_hi) % 8 == 0,
               "AArch64 CpuState fields must remain naturally aligned for JIT addressing");
 static_assert(sizeof(CpuState) <= 4096,
               "CpuState must fit within 4 KiB for single-instruction ARM64 [x19, #off]");

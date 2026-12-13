@@ -120,7 +120,7 @@ consteval bool ValidateIrOpTable() noexcept {
   if (kIrOpTable.size() != static_cast<size_t>(IrOp::COUNT)) {
     return false;
   }
-  if (static_cast<size_t>(IrOp::COUNT) != 72U) {
+  if (static_cast<size_t>(IrOp::COUNT) != 84U) {
     return false;
   }
 
@@ -265,12 +265,86 @@ constexpr uint64_t Mulhu64(uint64_t a, uint64_t b) noexcept {
   return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
 }
 
-// Portable 64-bit byte reversal (RV64 `Zbb` `rev8`).
+// Portable 64-bit byte reversal (RV64 `Zbb` `rev8` / AArch64 `rev`).
 constexpr uint64_t ByteSwap64(uint64_t x) noexcept {
   return ((x & 0x00000000000000FFULL) << 56) | ((x & 0x000000000000FF00ULL) << 40) |
          ((x & 0x0000000000FF0000ULL) << 24) | ((x & 0x00000000FF000000ULL) << 8) |
          ((x & 0x000000FF00000000ULL) >> 8) | ((x & 0x0000FF0000000000ULL) >> 24) |
          ((x & 0x00FF000000000000ULL) >> 40) | ((x & 0xFF00000000000000ULL) >> 56);
+}
+
+// Reverses bytes within each 16-bit halfword lane across a 64-bit value (A64 `rev16`).
+constexpr uint64_t ByteSwap16Lanes64(uint64_t x) noexcept {
+  return ((x & 0x00FF00FF00FF00FFULL) << 8) | ((x & 0xFF00FF00FF00FF00ULL) >> 8);
+}
+
+// Reverses bytes within each 32-bit word lane across a 64-bit value (A64 `rev32`).
+constexpr uint64_t ByteSwap32Lanes64(uint64_t x) noexcept {
+  const uint64_t swapped16 = ByteSwap16Lanes64(x);
+  return ((swapped16 & 0x0000FFFF0000FFFFULL) << 16) | ((swapped16 & 0xFFFF0000FFFF0000ULL) >> 16);
+}
+
+// Reverses all 64 bits (A64 `rbit X`).
+constexpr uint64_t BitReverse64(uint64_t x) noexcept {
+  x = ((x & 0x5555555555555555ULL) << 1) | ((x >> 1) & 0x5555555555555555ULL);
+  x = ((x & 0x3333333333333333ULL) << 2) | ((x >> 2) & 0x3333333333333333ULL);
+  x = ((x & 0x0F0F0F0F0F0F0F0FULL) << 4) | ((x >> 4) & 0x0F0F0F0F0F0F0F0FULL);
+  return ByteSwap64(x);
+}
+
+// Reverses low 32 bits and zero-extends to 64 bits (A64 `rbit W`).
+constexpr uint64_t BitReverse32(uint32_t x) noexcept {
+  x = ((x & 0x55555555U) << 1) | ((x >> 1) & 0x55555555U);
+  x = ((x & 0x33333333U) << 2) | ((x >> 2) & 0x33333333U);
+  x = ((x & 0x0F0F0F0FU) << 4) | ((x >> 4) & 0x0F0F0F0FU);
+  x = ((x & 0x00FF00FFU) << 8) | ((x >> 8) & 0x00FF00FFU);
+  return static_cast<uint64_t>((x << 16) | (x >> 16));
+}
+
+// Packs 1-bit `N`, `Z`, `C`, `V` flags into ARMv8 NZCV positions `[31:28]`.
+constexpr uint64_t PackNzcvBits(bool n, bool z, bool c, bool v) noexcept {
+  return (n ? (uint64_t{1} << 31) : 0ULL) | (z ? (uint64_t{1} << 30) : 0ULL) |
+         (c ? (uint64_t{1} << 29) : 0ULL) | (v ? (uint64_t{1} << 28) : 0ULL);
+}
+
+// Computes exact 64-bit addition NZCV flags (`a + b`).
+constexpr uint64_t NzcvAdd64(uint64_t a, uint64_t b) noexcept {
+  const uint64_t sum = a + b;
+  const bool n = (sum >> 63) != 0ULL;
+  const bool z = (sum == 0ULL);
+  const bool c = (sum < a);
+  const bool v = (((~(a ^ b)) & (a ^ sum)) >> 63) != 0ULL;
+  return PackNzcvBits(n, z, c, v);
+}
+
+// Computes exact 64-bit subtraction NZCV flags (`a - b`, ARMv8 `C = !borrow`).
+constexpr uint64_t NzcvSub64(uint64_t a, uint64_t b) noexcept {
+  const uint64_t diff = a - b;
+  const bool n = (diff >> 63) != 0ULL;
+  const bool z = (diff == 0ULL);
+  const bool c = (a >= b);
+  const bool v = (((a ^ b) & (a ^ diff)) >> 63) != 0ULL;
+  return PackNzcvBits(n, z, c, v);
+}
+
+// Computes exact 32-bit addition NZCV flags (`uint32(a) + uint32(b)`).
+constexpr uint64_t NzcvAdd32(uint32_t a, uint32_t b) noexcept {
+  const uint32_t sum = a + b;
+  const bool n = (sum >> 31) != 0U;
+  const bool z = (sum == 0U);
+  const bool c = (sum < a);
+  const bool v = (((~(a ^ b)) & (a ^ sum)) >> 31) != 0U;
+  return PackNzcvBits(n, z, c, v);
+}
+
+// Computes exact 32-bit subtraction NZCV flags (`uint32(a) - uint32(b)`, `C = !borrow`).
+constexpr uint64_t NzcvSub32(uint32_t a, uint32_t b) noexcept {
+  const uint32_t diff = a - b;
+  const bool n = (diff >> 31) != 0U;
+  const bool z = (diff == 0U);
+  const bool c = (a >= b);
+  const bool v = (((a ^ b) & (a ^ diff)) >> 31) != 0U;
+  return PackNzcvBits(n, z, c, v);
 }
 
 // Per-byte bitwise OR-combine (RV64 `Zbb` `orc.b`): each non-zero byte becomes
@@ -502,6 +576,14 @@ constexpr uint64_t EvalIrAlu(IrOp op, uint64_t lhs, uint64_t rhs) noexcept {
       return static_cast<uint64_t>(std::popcount(static_cast<uint32_t>(lhs)));
     case IrOp::REV8:
       return ByteSwap64(lhs);
+    case IrOp::REV16:
+      return ByteSwap16Lanes64(lhs);
+    case IrOp::REV32:
+      return ByteSwap32Lanes64(lhs);
+    case IrOp::RBIT:
+      return BitReverse64(lhs);
+    case IrOp::RBIT_W:
+      return BitReverse32(static_cast<uint32_t>(lhs));
     case IrOp::ORC_B:
       return OrcB64(lhs);
     case IrOp::CLMUL:
@@ -510,6 +592,14 @@ constexpr uint64_t EvalIrAlu(IrOp op, uint64_t lhs, uint64_t rhs) noexcept {
       return Clmulh64(lhs, rhs);
     case IrOp::CLMUL_R:
       return Clmulr64(lhs, rhs);
+    case IrOp::NZCV_ADD:
+      return NzcvAdd64(lhs, rhs);
+    case IrOp::NZCV_SUB:
+      return NzcvSub64(lhs, rhs);
+    case IrOp::NZCV_ADD_W:
+      return NzcvAdd32(static_cast<uint32_t>(lhs), static_cast<uint32_t>(rhs));
+    case IrOp::NZCV_SUB_W:
+      return NzcvSub32(static_cast<uint32_t>(lhs), static_cast<uint32_t>(rhs));
     case IrOp::CZERO_EQZ:
       return (rhs == 0ULL) ? 0ULL : lhs;
     case IrOp::CZERO_NEZ:

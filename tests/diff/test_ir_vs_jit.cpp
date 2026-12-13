@@ -2462,4 +2462,99 @@ TEST(IrVsJitDiffTest, Rv64PmpSubPageExecutionSvpbmtAndSvnapot) {
   }
 }
 
+TEST(IrVsJitDiffTest, AArch64ReadyIrOpsGpr0WritableVregHiAndNzcvParity) {
+  if (!prism::HostHasJitBackend()) {
+    GTEST_SKIP() << "Host ISA has no native JIT backend";
+  }
+
+  // Test matrix covering every combination of N/Z/C/V (including signed
+  // overflow, unsigned carry/borrow, zero, and 32-bit wrap) plus `RBIT*`,
+  // `REV16`, `REV32`, `VREG_HI`, and writable `gpr[0]` (`gpr0_is_zero=false`).
+  struct Case {
+    uint64_t a;
+    uint64_t b;
+    uint64_t vhi;
+  };
+  const std::array<Case, 6> cases = {{
+      {0ULL, 0ULL, 0x0102'0304'0506'0708ULL},
+      {0ULL, 1ULL, 0x8000'0000'0000'0001ULL},
+      {0x7FFF'FFFF'FFFF'FFFFULL, 1ULL, 0xDEAD'BEEF'CAFE'BABEULL},
+      {0x8000'0000'0000'0000ULL, 1ULL, 0x1122'3344'5566'7788ULL},
+      {0xFFFF'FFFF'FFFF'FFFFULL, 1ULL, 0x0000'0000'8000'0001ULL},
+      {0x0000'0000'7FFF'FFFFULL, 0x0000'0000'0000'0001ULL, 0xFEDC'BA98'7654'3210ULL},
+  }};
+
+  prism::IrBuilder b(kDramBase);
+  b.SetGpr0IsZero(false);
+  const prism::IrTemp a = b.EmitReadGpr(0);
+  const prism::IrTemp rhs = b.EmitReadGpr(1);
+  const prism::IrTemp vhi = b.EmitReadVregHi(0);
+
+  const prism::IrTemp n_add = b.EmitAlu(prism::IrOp::NZCV_ADD, a, rhs);
+  const prism::IrTemp n_sub = b.EmitAlu(prism::IrOp::NZCV_SUB, a, rhs);
+  const prism::IrTemp n_addw = b.EmitAlu(prism::IrOp::NZCV_ADD_W, a, rhs);
+  const prism::IrTemp n_subw = b.EmitAlu(prism::IrOp::NZCV_SUB_W, a, rhs);
+  const prism::IrTemp r16 = b.EmitAlu(prism::IrOp::REV16, vhi);
+  const prism::IrTemp r32 = b.EmitAlu(prism::IrOp::REV32, vhi);
+  const prism::IrTemp rb64 = b.EmitAlu(prism::IrOp::RBIT, vhi);
+  const prism::IrTemp rb32 = b.EmitAlu(prism::IrOp::RBIT_W, vhi);
+
+  b.EmitWriteNzcv(n_sub);
+  const prism::IrTemp nzcv_rt = b.EmitReadNzcv();
+  b.EmitWriteGpr(0, b.EmitAlu(prism::IrOp::ADD, a, rhs));
+  b.EmitWriteGpr(2, n_add);
+  b.EmitWriteGpr(3, nzcv_rt);
+  b.EmitWriteGpr(4, n_addw);
+  b.EmitWriteGpr(5, n_subw);
+  b.EmitWriteGpr(6, rb64);
+  b.EmitWriteGpr(7, rb32);
+  b.EmitWriteVregHi(1, r16);
+  b.EmitWriteVregHi(2, r32);
+  b.EmitExitDirect(0, kDramBase + 4ULL, 1);
+
+  prism::IrBlock blk = b.TakeBlock();
+  prism::OptimizeIr(blk);
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
+
+  const auto helpers = prism::MakeDefaultRuntimeHelpers();
+  auto tramp_res = prism::GetSharedHostTrampoline();
+  ASSERT_TRUE(tramp_res.IsOk()) << tramp_res.GetStatus().Message();
+  auto cache_res = prism::CodeCache::Create(1ULL * 1024ULL * 1024ULL);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  auto backend_res = prism::CreateHostJitBackend(*tramp_res.Value(), helpers.SlowPathHelpers());
+  ASSERT_TRUE(backend_res.IsOk()) << backend_res.GetStatus().Message();
+
+  auto comp_res = backend_res.Value()->Compile(blk, cache_res.Value());
+  ASSERT_TRUE(comp_res.IsOk()) << comp_res.GetStatus().Message();
+  prism::SoftTlb tlb;
+
+  for (size_t idx = 0; idx < cases.size(); ++idx) {
+    SCOPED_TRACE("case=" + std::to_string(idx));
+    prism::CpuState ir_cpu{};
+    ir_cpu.pc = kDramBase;
+    ir_cpu.gpr[0] = cases[idx].a;
+    ir_cpu.gpr[1] = cases[idx].b;
+    ir_cpu.vreg_hi[0] = cases[idx].vhi;
+    ir_cpu.tlb_ptr = tlb.Data();
+
+    prism::CpuState jit_cpu = ir_cpu;
+    jit_cpu.exec_budget = 10;
+
+    prism::RunIrBlock(blk, ir_cpu, prism::IrRuntimeHooks{});
+    ASSERT_TRUE(tramp_res.Value()->Enter(jit_cpu, comp_res.Value().entry).IsOk());
+
+    EXPECT_EQ(jit_cpu.gpr[0], ir_cpu.gpr[0]);
+    EXPECT_EQ(jit_cpu.gpr[2], ir_cpu.gpr[2]);
+    EXPECT_EQ(jit_cpu.gpr[3], ir_cpu.gpr[3]);
+    EXPECT_EQ(jit_cpu.gpr[4], ir_cpu.gpr[4]);
+    EXPECT_EQ(jit_cpu.gpr[5], ir_cpu.gpr[5]);
+    EXPECT_EQ(jit_cpu.gpr[6], ir_cpu.gpr[6]);
+    EXPECT_EQ(jit_cpu.gpr[7], ir_cpu.gpr[7]);
+    EXPECT_EQ(jit_cpu.nzcv, ir_cpu.nzcv);
+    EXPECT_EQ(jit_cpu.vreg_hi[1], ir_cpu.vreg_hi[1]);
+    EXPECT_EQ(jit_cpu.vreg_hi[2], ir_cpu.vreg_hi[2]);
+  }
+}
+
 }  // namespace

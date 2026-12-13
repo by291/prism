@@ -34,6 +34,10 @@ PRISM_IR_OP(READ_GPR, "read_gpr", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone)
 PRISM_IR_OP(WRITE_GPR, "write_gpr", 1, IrOpDstKind::NONE, ir_op_flag::kSideEffect)
 PRISM_IR_OP(READ_FPR, "read_fpr", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone)
 PRISM_IR_OP(WRITE_FPR, "write_fpr", 1, IrOpDstKind::NONE, ir_op_flag::kSideEffect)
+PRISM_IR_OP(READ_VREG_HI, "read_vreg_hi", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone)
+PRISM_IR_OP(WRITE_VREG_HI, "write_vreg_hi", 1, IrOpDstKind::NONE, ir_op_flag::kSideEffect)
+PRISM_IR_OP(READ_NZCV, "read_nzcv", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone)
+PRISM_IR_OP(WRITE_NZCV, "write_nzcv", 1, IrOpDstKind::NONE, ir_op_flag::kSideEffect)
 PRISM_IR_OP(READ_PC_PAGE_BASE, "read_pc_page_base", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone)
 
 // -----------------------------------------------------------------------------
@@ -121,10 +125,28 @@ PRISM_IR_OP(CPOP, "cpop", 1, IrOpDstKind::REQUIRED,
 PRISM_IR_OP(CPOP_W, "cpopw", 1, IrOpDstKind::REQUIRED,
             ir_op_flag::kUnaryAlu | ir_op_flag::kSext32 | ir_op_flag::kZext32)
 PRISM_IR_OP(REV8, "rev8", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu)
+PRISM_IR_OP(REV16, "rev16", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu)
+PRISM_IR_OP(REV32, "rev32", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu)
+PRISM_IR_OP(RBIT, "rbit", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu)
+PRISM_IR_OP(RBIT_W, "rbitw", 1, IrOpDstKind::REQUIRED,
+            ir_op_flag::kUnaryAlu | ir_op_flag::kZext32)
 PRISM_IR_OP(ORC_B, "orc_b", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu)
 PRISM_IR_OP(CLMUL, "clmul", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
 PRISM_IR_OP(CLMUL_H, "clmulh", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
 PRISM_IR_OP(CLMUL_R, "clmulr", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+
+// -----------------------------------------------------------------------------
+// Condition-flag computation (NZCV packed in bits [31:28], zero-extended to 64)
+// -----------------------------------------------------------------------------
+
+PRISM_IR_OP(NZCV_ADD, "nzcv.add", 2, IrOpDstKind::REQUIRED,
+            ir_op_flag::kBinaryAlu | ir_op_flag::kZext32)
+PRISM_IR_OP(NZCV_SUB, "nzcv.sub", 2, IrOpDstKind::REQUIRED,
+            ir_op_flag::kBinaryAlu | ir_op_flag::kZext32)
+PRISM_IR_OP(NZCV_ADD_W, "nzcv.addw", 2, IrOpDstKind::REQUIRED,
+            ir_op_flag::kBinaryAlu | ir_op_flag::kZext32)
+PRISM_IR_OP(NZCV_SUB_W, "nzcv.subw", 2, IrOpDstKind::REQUIRED,
+            ir_op_flag::kBinaryAlu | ir_op_flag::kZext32)
 
 // -----------------------------------------------------------------------------
 // RV64 Zicond conditional-zero pure ALU ops

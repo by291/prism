@@ -15,6 +15,10 @@
 // - `WRITE_GPR`:    `src1 = value`, `subop = RegIdx (0..31)`
 // - `READ_FPR`:     `dst`, `subop = RegIdx (0..31)` (`f0` is normal R/W)
 // - `WRITE_FPR`:    `src1 = value`, `subop = RegIdx (0..31)`
+// - `READ_VREG_HI`: `dst`, `subop = RegIdx (0..31)` (AArch64 `V0..V31` hi64)
+// - `WRITE_VREG_HI`:`src1 = value`, `subop = RegIdx (0..31)`
+// - `READ_NZCV`:    `dst`, `subop = 0` (loads `cpu.nzcv` bits `[31:28]`)
+// - `WRITE_NZCV`:   `src1 = value`, `subop = 0` (stores `cpu.nzcv`)
 // - `READ_PC_PAGE_BASE`: `dst` (loads `cpu.pc_page_base`, invariant within a TB)
 // - Binary ALU:     `dst`, `src1`, `src2`
 // - Unary ALU (`SEXT*`/`ZEXT*`/`CLZ*`/`CTZ*`/`CPOP*`/`REV8`/`ORC_B`): `dst`, `src1`
@@ -72,6 +76,9 @@ struct IrBlock {
   uint16_t temp_count = 0;        // Number of allocated `IrTemp` IDs (`0..temp_count-1`).
   bool temp_overflow = false;     // Set when `IrBuilder` exhausted `kInvalidTemp`.
   bool pcrel = false;  // True when TB is VA-page-independent (anchored on `cpu.pc_page_base`).
+  // True for architectures where `gpr[0]` is hardwired zero (RV64 `x0`); false
+  // when `gpr[0]` is a normal writable register (AArch64 `X0`).
+  bool gpr0_is_zero = true;
   std::vector<IrInst> insts;  // Linear instruction stream ending in an `EXIT_*` op.
 };
 
