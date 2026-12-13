@@ -28,10 +28,15 @@ void SetIrqBit(std::array<uint32_t, Plic::kNumWords>& words, uint32_t irq, bool 
 
 }  // namespace
 
-Plic::Plic(uint32_t num_harts, std::function<void()> on_irq_wake, uint32_t num_sources)
+Plic::Plic(uint32_t num_harts, std::function<void()> on_irq_wake, uint32_t num_sources,
+           uint64_t base_addr, uint64_t size, PlicContextLayout layout)
     : num_harts_(std::clamp<uint32_t>(num_harts, 1U, kMaxHarts)),
-      num_contexts_(num_harts_ * 2U),
+      num_contexts_((layout == PlicContextLayout::HART0_M_ONLY) ? (num_harts_ * 2U - 1U)
+                                                                : (num_harts_ * 2U)),
       num_sources_(std::clamp<uint32_t>(num_sources, 1U, kMaxIrqs - 1U)),
+      base_addr_(base_addr),
+      size_(size > 0ULL ? size : kSize),
+      layout_(layout),
       active_words_((num_sources_ + 32U) / 32U),
       on_irq_wake_(std::move(on_irq_wake)) {
   // Mask off bits above `num_sources_` in the final 32-bit enable word so
@@ -155,7 +160,7 @@ uint64_t Plic::Peek(uint64_t offset, uint8_t size) {
 }
 
 uint64_t Plic::ReadImpl(uint64_t offset, uint8_t size, bool side_effects) {
-  if (size != 4U || (offset & 3ULL) != 0ULL || offset >= kSize) {
+  if (size != 4U || (offset & 3ULL) != 0ULL || offset >= size_) {
     return 0ULL;
   }
 
@@ -206,7 +211,7 @@ uint64_t Plic::ReadImpl(uint64_t offset, uint8_t size, bool side_effects) {
 }
 
 void Plic::Write(uint64_t offset, uint8_t size, uint64_t value) {
-  if (size != 4U || (offset & 3ULL) != 0ULL || offset >= kSize) {
+  if (size != 4U || (offset & 3ULL) != 0ULL || offset >= size_) {
     return;
   }
 

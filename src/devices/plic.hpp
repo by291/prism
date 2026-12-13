@@ -4,11 +4,14 @@
 // devices/plic.hpp — Multi-Hart RISC-V Platform-Level Interrupt Controller
 // =============================================================================
 //
-// Models the QEMU `virt` PLIC mapped at `0x0C00_0000` (size `0x0060_0000`,
-// 6 MiB) supporting up to `kMaxIrqs - 1` (`1023`, default `virt_map::kPlicNumSources = 95`)
-// interrupt sources across `2 * num_harts` target contexts (`2 * h` = M-mode,
-// `2 * h + 1` = S-mode, matching `xv6-riscv` `kernel/plic.c` for up to
-// `kMaxHarts = 8` harts):
+// Models a multi-hart RISC-V PLIC (default `0x0C00_0000`, `6 MiB`) supporting
+// up to `kMaxIrqs - 1` (`1023`, default `95`) interrupt sources across two
+// context layouts:
+//   - `SYMMETRIC_MS` (QEMU `virt`): `2 * num_harts` contexts (`2 * h` = M-mode,
+//     `2 * h + 1` = S-mode).
+//   - `HART0_M_ONLY` (SiFive FU540 / `sifive_u`): `2 * num_harts - 1` contexts
+//     (Hart 0 E51 monitor has context `0` = M-mode only; Hart `h >= 1` U54 has
+//     `2 * h - 1` = M-mode and `2 * h` = S-mode).
 //   - `0x000000 + irq * 4`: Source priority (`irq = 0` hardwired 0).
 //   - `0x001000 + (irq / 32) * 4`: Read-only interrupt pending bitmap.
 //   - `0x002000 + ctx * 0x80 + (irq / 32) * 4`: Per-context enable bitmap.
@@ -40,6 +43,12 @@
 
 namespace prism {
 
+// Mapping between `(hart_id, privilege)` and flat PLIC context indices.
+enum class PlicContextLayout : uint8_t {
+  SYMMETRIC_MS = 0,  // Every hart has 2 contexts: `M = 2*h`, `S = 2*h + 1`.
+  HART0_M_ONLY = 1,  // Hart 0 has M-only (`0`); Hart `h>=1` has `M = 2*h-1`, `S = 2*h`.
+};
+
 // Multi-hart PLIC driving `MEIP`/`SEIP` for up to `kMaxHarts` harts.
 class Plic final : public Device, public PlatformIrqController {
  public:
@@ -51,6 +60,7 @@ class Plic final : public Device, public PlatformIrqController {
   static constexpr uint32_t kNumWords = kMaxIrqs / 32U;
   static constexpr uint32_t kMaxHarts = prism::kMaxHarts;
   static constexpr uint32_t kMaxContexts = kMaxHarts * 2U;
+  static constexpr uint32_t kNoContext = ~uint32_t{0};
 
   static constexpr uint32_t kContextMMode = 0U;
   static constexpr uint32_t kContextSMode = 1U;
@@ -63,10 +73,11 @@ class Plic final : public Device, public PlatformIrqController {
   static constexpr uint64_t kContextStride = 0x1000ULL;
 
   explicit Plic(uint32_t num_harts = 1U, std::function<void()> on_irq_wake = {},
-                uint32_t num_sources = kDefaultNumSources);
+                uint32_t num_sources = kDefaultNumSources, uint64_t base_addr = kBaseAddr,
+                uint64_t size = kSize, PlicContextLayout layout = PlicContextLayout::SYMMETRIC_MS);
 
   Status RegisterMmio(AddressSpace& bus) override {
-    return bus.RegisterMmio(kBaseAddr, kSize, this);
+    return bus.RegisterMmio(base_addr_, size_, this);
   }
 
   // Installs or replaces the callback invoked when any context becomes pending.
@@ -78,19 +89,39 @@ class Plic final : public Device, public PlatformIrqController {
   uint32_t NumHarts() const noexcept { return num_harts_; }
   uint32_t NumContexts() const noexcept { return num_contexts_; }
   uint32_t NumSources() const noexcept { return num_sources_; }
+  uint64_t BaseAddr() const noexcept { return base_addr_; }
+  uint64_t Size() const noexcept { return size_; }
+  PlicContextLayout ContextLayout() const noexcept { return layout_; }
+
+  // Returns the flat PLIC context index for `(hart_id, is_supervisor)`, or
+  // `kNoContext` when that privilege mode has no PLIC context on `hart_id`.
+  uint32_t ContextFor(uint32_t hart_id, bool is_supervisor) const noexcept {
+    if (hart_id >= num_harts_) {
+      return kNoContext;
+    }
+    if (layout_ == PlicContextLayout::HART0_M_ONLY) {
+      if (hart_id == 0U) {
+        return is_supervisor ? kNoContext : 0U;
+      }
+      return is_supervisor ? (hart_id * 2U) : (hart_id * 2U - 1U);
+    }
+    return hart_id * 2U + (is_supervisor ? 1U : 0U);
+  }
 
   bool MeipPending(uint32_t hart_id = 0U) const noexcept override {
-    if (hart_id >= num_harts_) {
+    const uint32_t ctx = ContextFor(hart_id, /*is_supervisor=*/false);
+    if (ctx == kNoContext) {
       return false;
     }
-    return context_pending_[hart_id * 2U].load(std::memory_order_acquire);
+    return context_pending_[ctx].load(std::memory_order_acquire);
   }
 
   bool SeipPending(uint32_t hart_id = 0U) const noexcept override {
-    if (hart_id >= num_harts_) {
+    const uint32_t ctx = ContextFor(hart_id, /*is_supervisor=*/true);
+    if (ctx == kNoContext) {
       return false;
     }
-    return context_pending_[hart_id * 2U + 1U].load(std::memory_order_acquire);
+    return context_pending_[ctx].load(std::memory_order_acquire);
   }
 
   Plic* AsPlic() noexcept override { return this; }
@@ -111,6 +142,9 @@ class Plic final : public Device, public PlatformIrqController {
   uint32_t num_harts_ = 1U;
   uint32_t num_contexts_ = 2U;
   uint32_t num_sources_ = kDefaultNumSources;
+  uint64_t base_addr_ = kBaseAddr;
+  uint64_t size_ = kSize;
+  PlicContextLayout layout_ = PlicContextLayout::SYMMETRIC_MS;
   uint32_t active_words_ = (kDefaultNumSources + 32U) / 32U;
   uint32_t last_word_mask_ = ~uint32_t{0};
 

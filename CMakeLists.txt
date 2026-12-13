@@ -172,7 +172,12 @@ add_library(prism_devices STATIC
   src/devices/goldfish_rtc.cpp
   src/devices/imsic.cpp
   src/devices/plic.cpp
+  src/devices/sifive_ccache.cpp
+  src/devices/sifive_gpio.cpp
+  src/devices/sifive_otp.cpp
+  src/devices/sifive_prci.cpp
   src/devices/sifive_test.cpp
+  src/devices/sifive_uart.cpp
   src/devices/uart16550.cpp
   src/devices/virtio_async_dispatcher.cpp
   src/devices/virtio_blk.cpp
@@ -578,6 +583,7 @@ prism_add_unit_test_target(prism_devices_fs_net_tests
     tests/unit/test_devices.cpp
     tests/unit/test_display.cpp
     tests/unit/test_pci.cpp
+    tests/unit/test_sifive_u.cpp
     tests/unit/test_virtio_fs.cpp
     tests/unit/test_net.cpp
   LIBS
