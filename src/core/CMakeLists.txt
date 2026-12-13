@@ -25,6 +25,10 @@ add_library(prism_core STATIC
   arch/riscv/runtime_helpers.cpp
   arch/riscv/trap.cpp
   arch/riscv/trigger_unit.cpp
+
+  # AArch64 architectural CPU state, system registers, and EL1/EL0 trap model.
+  arch/aarch64/a64_sysregs.cpp
+  arch/aarch64/a64_trap.cpp
 )
 
 target_include_directories(prism_core PUBLIC

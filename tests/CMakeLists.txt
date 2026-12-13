@@ -39,6 +39,7 @@ endfunction()
 prism_add_unit_test_target(prism_core_tests
   NO_STRICT_ALIASING
   SOURCES
+    unit/test_a64_core.cpp
     unit/test_core.cpp
     unit/test_csr_trap.cpp
     unit/test_fp_helpers.cpp
