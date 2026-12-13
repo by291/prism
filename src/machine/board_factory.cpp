@@ -7,11 +7,11 @@
 #include <memory>
 #include <utility>
 
-#include "core/platform_config.hpp"
-#include "core/sifive_u_map.hpp"
+#include "machine/boards/sifive_u/sifive_u_board.hpp"
+#include "machine/boards/sifive_u/sifive_u_map.hpp"
+#include "machine/boards/virt/virt_board.hpp"
 #include "machine/machine.hpp"
-#include "machine/sifive_u_board.hpp"
-#include "machine/virt_board.hpp"
+#include "machine/platform_config.hpp"
 
 namespace prism {
 

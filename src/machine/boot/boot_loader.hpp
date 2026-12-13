@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// loader/boot_loader.hpp — OpenSBI + Linux Kernel / Initrd / DTB Boot Loader
+// machine/boot/boot_loader.hpp — OpenSBI + Linux Kernel / Initrd / DTB Boot Loader
 // =============================================================================
 //
 // Coordinates board-agnostic OpenSBI + Linux firmware boot loading in guest DRAM:

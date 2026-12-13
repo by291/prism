@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/sifive_u_map.hpp — Single Source of Truth for SiFive FU540 (`sifive_u`)
+// machine/boards/sifive_u/sifive_u_map.hpp — Single Source of Truth for SiFive FU540 (`sifive_u`)
 // =============================================================================
 //
 // Centralizes every SiFive HiFive Unleashed (FU540-C000, QEMU `-M sifive_u`)

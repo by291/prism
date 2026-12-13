@@ -21,7 +21,6 @@
 
 #include "common/wait_helpers.hpp"
 #include "core/mmu/address_space.hpp"
-#include "core/virt_map.hpp"
 #include "host/audio/audio_backend.hpp"
 #include "host/audio/audio_config.hpp"
 #include "host/audio/host_audio_backend.hpp"
@@ -30,6 +29,7 @@
 #include "hw/virtio/virtio_mmio.hpp"
 #include "hw/virtio/virtio_pci.hpp"
 #include "hw/virtio/virtio_snd.hpp"
+#include "machine/boards/virt/virt_map.hpp"
 
 namespace {
 

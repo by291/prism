@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// loader/sifive_u_fdt.hpp — SiFive HiFive Unleashed (FU540) DTB Generator
+// machine/boards/sifive_u/sifive_u_fdt.hpp — SiFive HiFive Unleashed (FU540) DTB Generator
 // =============================================================================
 //
 // Synthesizes a QEMU `sifive_u`-compatible Devicetree Blob (DTB v17) for the
@@ -30,8 +30,8 @@
 #include <vector>
 
 #include "core/cpu/isa_config.hpp"
-#include "core/sifive_u_map.hpp"
 #include "core/status.hpp"
+#include "machine/boards/sifive_u/sifive_u_map.hpp"
 
 namespace prism {
 

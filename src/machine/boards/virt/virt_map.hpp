@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/virt_map.hpp — Single Source of Truth for the QEMU `virt` Board Map
+// machine/boards/virt/virt_map.hpp — Single Source of Truth for the QEMU `virt` Board Map
 // =============================================================================
 //
 // Centralizes every QEMU `virt`-compatible physical address, MMIO window size,
@@ -19,7 +19,7 @@
 
 #include <cstdint>
 
-#include "core/platform_config.hpp"
+#include "machine/platform_config.hpp"
 
 namespace prism::virt_map {
 

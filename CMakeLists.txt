@@ -362,25 +362,10 @@ target_link_libraries(prism_debug
     spdlog::spdlog
 )
 
-# RV64 ELF64 / raw firmware binary loader and `libfdt`-backed FDT v17 builders.
-add_library(prism_loader STATIC
-  src/loader/boot_loader.cpp
-  src/loader/elf_loader.cpp
-  src/loader/fdt_builder.cpp
-  src/loader/sifive_u_fdt.cpp
-  src/loader/virt_fdt.cpp
-)
-target_link_libraries(prism_loader
-  PUBLIC
-    prism_core
-  PRIVATE
-    elfio::elfio
-    prism_libfdt
-    prism_warnings
-)
-
-# Full-system RISC-V machine orchestration, boards, JIT/IR engines, and SMP runtime.
+# Full-system RISC-V machine orchestration, boot/ELF/FDT loaders, self-contained
+# hardware boards (`virt`, `sifive_u`), execution engines, and SMP runtime.
 add_library(prism_machine STATIC
+  # Core orchestration, SMP, interactive console, and GDB session control.
   src/machine/board_factory.cpp
   src/machine/execution_engine.cpp
   src/machine/gdb_adapter.cpp
@@ -388,19 +373,31 @@ add_library(prism_machine STATIC
   src/machine/hart_context.cpp
   src/machine/host_console.cpp
   src/machine/machine.cpp
-  src/machine/sifive_u_board.cpp
   src/machine/smp_coordinator.cpp
-  src/machine/virt_board.cpp
+
+  # ELF64 / firmware boot loaders and generic `libfdt` v17 builder.
+  src/machine/boot/boot_loader.cpp
+  src/machine/boot/elf_loader.cpp
+  src/machine/boot/fdt_builder.cpp
+
+  # QEMU `virt` platform board & Devicetree builder.
+  src/machine/boards/virt/virt_board.cpp
+  src/machine/boards/virt/virt_fdt.cpp
+
+  # SiFive HiFive Unleashed (`sifive_u` / FU540) board & Devicetree builder.
+  src/machine/boards/sifive_u/sifive_u_board.cpp
+  src/machine/boards/sifive_u/sifive_u_fdt.cpp
 )
 target_link_libraries(prism_machine
   PUBLIC
     prism_core
     prism_host
   PRIVATE
+    elfio::elfio
     prism_debug
     prism_hw
     prism_jit
-    prism_loader
+    prism_libfdt
     prism_warnings
     spdlog::spdlog
 )
@@ -516,7 +513,6 @@ prism_add_unit_test_target(prism_machine_tests
     prism_hw
     prism_isa_codegen
     prism_jit
-    prism_loader
     elfio::elfio
 )
 

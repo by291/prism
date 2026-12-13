@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// loader/elf_loader.hpp — RV64 ELF64 Executable Loader (`elfio`)
+// machine/boot/elf_loader.hpp — RV64 ELF64 Executable Loader (`elfio`)
 // =============================================================================
 //
 // Loads RISC-V RV64 little-endian ELF64 binaries (`PT_LOAD` segments and `.bss`

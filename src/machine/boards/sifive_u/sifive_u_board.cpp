@@ -1,8 +1,8 @@
 // =============================================================================
-// machine/sifive_u_board.cpp — SiFive HiFive Unleashed (FU540-C000) Platform
+// machine/boards/sifive_u/sifive_u_board.cpp — SiFive HiFive Unleashed (FU540-C000) Platform
 // =============================================================================
 
-#include "machine/sifive_u_board.hpp"
+#include "machine/boards/sifive_u/sifive_u_board.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,9 +13,9 @@
 
 #include "core/cpu/csr.hpp"
 #include "host/net/net_backend.hpp"
-#include "loader/boot_loader.hpp"
-#include "loader/elf_loader.hpp"
-#include "loader/sifive_u_fdt.hpp"
+#include "machine/boards/sifive_u/sifive_u_fdt.hpp"
+#include "machine/boot/boot_loader.hpp"
+#include "machine/boot/elf_loader.hpp"
 #include "machine/host_console.hpp"
 
 namespace prism {

@@ -10,10 +10,10 @@
 #include <vector>
 
 #include "core/mmu/address_space.hpp"
-#include "core/virt_map.hpp"
 #include "hw/intc/aia_controller.hpp"
 #include "hw/intc/aplic.hpp"
 #include "hw/intc/imsic.hpp"
+#include "machine/boards/virt/virt_map.hpp"
 
 namespace {
 

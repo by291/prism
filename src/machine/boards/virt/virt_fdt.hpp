@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// loader/virt_fdt.hpp — QEMU `virt` RISC-V Flattened Device Tree Generator
+// machine/boards/virt/virt_fdt.hpp — QEMU `virt` RISC-V Flattened Device Tree Generator
 // =============================================================================
 //
 // Synthesizes a complete QEMU `virt`-compatible DTB v17 binary image consumed
@@ -24,9 +24,9 @@
 #include <vector>
 
 #include "core/cpu/isa_config.hpp"
-#include "core/platform_config.hpp"
 #include "core/status.hpp"
-#include "core/virt_map.hpp"
+#include "machine/boards/virt/virt_map.hpp"
+#include "machine/platform_config.hpp"
 
 namespace prism {
 

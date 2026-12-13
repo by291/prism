@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// loader/fdt_builder.hpp — `libfdt`-Backed Flattened Device Tree (DTB v17)
+// machine/boot/fdt_builder.hpp — `libfdt`-Backed Flattened Device Tree (DTB v17)
 // =============================================================================
 //
 // Board-agnostic streaming big-endian Devicetree Blob (FDT v17) writer backed

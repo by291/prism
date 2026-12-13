@@ -1,8 +1,8 @@
 // =============================================================================
-// loader/elf_loader.cpp — RV64 ELF64 Executable Loader Implementation
+// machine/boot/elf_loader.cpp — RV64 ELF64 Executable Loader Implementation
 // =============================================================================
 
-#include "loader/elf_loader.hpp"
+#include "machine/boot/elf_loader.hpp"
 
 #include <cstdint>
 #include <cstring>

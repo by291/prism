@@ -1,8 +1,8 @@
 // =============================================================================
-// machine/virt_board.cpp — QEMU `virt` Board Assembly & Boot Image Loading
+// machine/boards/virt/virt_board.cpp — QEMU `virt` Board Assembly & Boot Image Loading
 // =============================================================================
 
-#include "machine/virt_board.hpp"
+#include "machine/boards/virt/virt_board.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,9 +35,9 @@
 #include "hw/virtio/virtio_rng.hpp"
 #include "hw/virtio/virtio_snd.hpp"
 #include "hw/virtio/virtio_transport.hpp"
-#include "loader/boot_loader.hpp"
-#include "loader/elf_loader.hpp"
-#include "loader/virt_fdt.hpp"
+#include "machine/boards/virt/virt_fdt.hpp"
+#include "machine/boot/boot_loader.hpp"
+#include "machine/boot/elf_loader.hpp"
 #include "machine/host_console.hpp"
 
 namespace prism {

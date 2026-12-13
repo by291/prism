@@ -22,7 +22,6 @@
 #include "common/wait_helpers.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/types.hpp"
-#include "core/virt_map.hpp"
 #include "hw/intc/clint.hpp"
 #include "hw/intc/plic.hpp"
 #include "hw/misc/goldfish_rtc.hpp"
@@ -35,6 +34,7 @@
 #include "hw/virtio/virtio_mmio.hpp"
 #include "hw/virtio/virtio_net.hpp"
 #include "hw/virtio/virtio_rng.hpp"
+#include "machine/boards/virt/virt_map.hpp"
 
 namespace {
 

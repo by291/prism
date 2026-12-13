@@ -29,7 +29,7 @@
 #include "core/types.hpp"
 #include "hw/misc/uart16550.hpp"
 #include "jit/backend/jit_target.hpp"
-#include "loader/elf_loader.hpp"
+#include "machine/boot/elf_loader.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/machine.hpp"
 

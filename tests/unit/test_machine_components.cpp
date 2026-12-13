@@ -32,7 +32,6 @@
 #include "core/mmu/mmu.hpp"
 #include "core/mmu/soft_tlb.hpp"
 #include "core/runtime/runtime_helpers.hpp"
-#include "core/virt_map.hpp"
 #include "host/audio/audio_backend.hpp"
 #include "host/display/display_backend.hpp"
 #include "host/fs/fuse_protocol.hpp"
@@ -56,14 +55,15 @@
 #include "jit/backend/jit_target.hpp"
 #include "jit/ir/ir_op.hpp"
 #include "machine/board_factory.hpp"
+#include "machine/boards/sifive_u/sifive_u_board.hpp"
+#include "machine/boards/virt/virt_board.hpp"
+#include "machine/boards/virt/virt_map.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/gdb_adapter.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"
 #include "machine/machine.hpp"
-#include "machine/sifive_u_board.hpp"
 #include "machine/smp_coordinator.hpp"
-#include "machine/virt_board.hpp"
 
 namespace {
 

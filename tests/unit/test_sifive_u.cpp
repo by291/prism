@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "core/mmu/address_space.hpp"
-#include "core/sifive_u_map.hpp"
 #include "host/net/net_backend.hpp"
 #include "hw/intc/plic.hpp"
 #include "hw/sifive/cadence_gem.hpp"
@@ -24,6 +23,7 @@
 #include "hw/sifive/sifive_qspi.hpp"
 #include "hw/sifive/sifive_uart.hpp"
 #include "hw/sifive/spi_nor_flash.hpp"
+#include "machine/boards/sifive_u/sifive_u_map.hpp"
 
 namespace {
 

@@ -14,11 +14,11 @@
 #include <utility>
 
 #include "core/cpu/watchpoint.hpp"
-#include "core/platform_config.hpp"
 #include "debug/gdb_stub.hpp"
 #include "host/io/io_event_loop.hpp"
 #include "machine/gdb_adapter.hpp"
 #include "machine/hart_context.hpp"
+#include "machine/platform_config.hpp"
 #include "machine/smp_coordinator.hpp"
 
 namespace prism {

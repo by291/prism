@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// machine/virt_board.hpp — QEMU `virt` Hardware Platform & Boot Image Assembly
+// machine/boards/virt/virt_board.hpp — QEMU `virt` Hardware Platform & Boot Image Assembly
 // =============================================================================
 //
 // Owns the physical address space (`AddressSpace`), shared `AsyncIoPool`,
@@ -42,13 +42,13 @@
 #include "core/mmu/address_space.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
-#include "core/virt_map.hpp"
 #include "host/fs/share_config.hpp"
 #include "hw/intc/clint.hpp"
 #include "hw/intc/irq_controller.hpp"
 #include "hw/misc/goldfish_rtc.hpp"
 #include "hw/misc/uart16550.hpp"
 #include "hw/sifive/sifive_test.hpp"
+#include "machine/boards/virt/virt_map.hpp"
 #include "machine/platform_board.hpp"
 
 namespace prism {

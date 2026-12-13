@@ -1,8 +1,8 @@
 // =============================================================================
-// loader/fdt_builder.cpp — `libfdt`-Backed Flattened Device Tree (DTB v17)
+// machine/boot/fdt_builder.cpp — `libfdt`-Backed Flattened Device Tree (DTB v17)
 // =============================================================================
 
-#include "loader/fdt_builder.hpp"
+#include "machine/boot/fdt_builder.hpp"
 
 #include <libfdt.h>
 

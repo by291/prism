@@ -1,8 +1,8 @@
 // =============================================================================
-// loader/sifive_u_fdt.cpp — SiFive HiFive Unleashed (FU540) DTB Generator
+// machine/boards/sifive_u/sifive_u_fdt.cpp — SiFive HiFive Unleashed (FU540) DTB Generator
 // =============================================================================
 
-#include "loader/sifive_u_fdt.hpp"
+#include "machine/boards/sifive_u/sifive_u_fdt.hpp"
 
 #include <array>
 #include <cstdint>
@@ -13,8 +13,8 @@
 #include <fmt/format.h>
 
 #include "core/host_entropy.hpp"
-#include "core/sifive_u_map.hpp"
-#include "loader/fdt_builder.hpp"
+#include "machine/boards/sifive_u/sifive_u_map.hpp"
+#include "machine/boot/fdt_builder.hpp"
 
 namespace prism {
 namespace {

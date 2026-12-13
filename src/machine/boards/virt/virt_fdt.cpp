@@ -1,8 +1,8 @@
 // =============================================================================
-// loader/virt_fdt.cpp — QEMU `virt` RISC-V Flattened Device Tree Generator
+// machine/boards/virt/virt_fdt.cpp — QEMU `virt` RISC-V Flattened Device Tree Generator
 // =============================================================================
 
-#include "loader/virt_fdt.hpp"
+#include "machine/boards/virt/virt_fdt.hpp"
 
 #include <array>
 #include <cstddef>
@@ -14,8 +14,8 @@
 #include <fmt/format.h>
 
 #include "core/host_entropy.hpp"
-#include "core/virt_map.hpp"
-#include "loader/fdt_builder.hpp"
+#include "machine/boards/virt/virt_map.hpp"
+#include "machine/boot/fdt_builder.hpp"
 
 namespace prism {
 namespace {

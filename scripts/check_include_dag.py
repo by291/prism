@@ -1,12 +1,23 @@
 #!/usr/bin/env python3
-"""Verify the 6-layer src/ include DAG and third-party header hygiene.
+"""Verify prism-rv's 6-module / 4-layer src/ include DAG and hygiene rules.
 
-Enforces three architectural invariants across every `.hpp` and `.cpp` under
-`src/` (after comment stripping that preserves exact line numbers):
-  1. Strict 6-layer module DAG & explicit registration of every top-level dir.
-  2. Kahn's topological sort acyclicity on both the policy and observed graphs.
-  3. Third-party header containment: C/logging headers stay out of `.hpp` files,
-     and `asmjit/` stays inside `src/jit/` `.cpp` files plus 4 internal headers.
+Enforces four architectural invariants across every `.hpp` and `.cpp` under
+`src/` (after comment and raw-string stripping that preserves exact line numbers):
+  1. Top-level 4-layer library DAG + CLI entrypoint (`ALLOWED_EDGES`) with
+     explicit registration of every top-level directory under `src/`.
+  2. Intra-module layering gates preventing internal rot inside consolidated
+     libraries:
+       - `core/`:    base root -> `cpu/` -> `mmu/` -> `runtime/`
+       - `jit/`:     `ir/` <- `frontend/` and `ir/` <- `backend/` (disjoint)
+       - `hw/`:      may include `host/fs/*` and pure abstract host contracts
+                     only (never concrete `host/io/`, `UserNetBackend`, `Vnc*`,
+                     or `HostAudioBackend`)
+       - `machine/`: `boot/` never includes `boards/`; `boards/virt/` and
+                     `boards/sifive_u/` never include each other
+  3. Kahn's topological sort acyclicity on both the policy and observed graphs.
+  4. Third-party header containment: C/OS/logging headers stay out of `.hpp`
+     files, and `asmjit/` stays inside `src/jit/backend/` `.cpp` files plus
+     4 internal emitter/trampoline headers.
 """
 
 from __future__ import annotations
@@ -16,23 +27,56 @@ import re
 import sys
 from pathlib import Path
 
-# Strict 6-layer module allowlist. Every top-level directory under `src/` (plus
-# `"."` for `src/main.cpp`) must be registered here; values list allowed deps.
+# Strict top-level module allowlist (6 static library modules + CLI `.`).
+# Every top-level directory under `src/` must be registered here.
 ALLOWED_EDGES: dict[str, set[str]] = {
-    # Layer 0: Core types, RV64 CPU state, MMU, and C-ABI runtime helpers.
+    # Layer 0: Core types/contracts, RV64 CPU state, MMU, and C-ABI runtime helpers.
     "core": set(),
     # Layer 1: Independent foundational subsystems depending only on `core`.
     "debug": {"core"},
     "host": {"core"},
     "jit": {"core"},
-    "loader": {"core"},
-    # Layer 2: Emulated hardware peripherals & buses.
+    # Layer 2: Emulated hardware peripherals & buses (`hw -> core, host`).
     "hw": {"core", "host"},
-    # Layer 3: Full virtual machine composition and hart orchestration.
-    "machine": {"core", "debug", "host", "hw", "jit", "loader"},
-    # Layer 4: CLI entrypoint (`src/main.cpp`).
+    # Layer 3: Full-system machine orchestration, boot/FDT, and boards.
+    "machine": {"core", "debug", "host", "hw", "jit"},
+    # Layer 4: Thin CLI11 entrypoint (`src/main.cpp`).
     ".": {"core", "host", "machine"},
 }
+
+# Allowed intra-module dependencies inside `src/core/`:
+#   root (`""`) -> {}
+#   `cpu`       -> {""}
+#   `mmu`       -> {"", "cpu"}
+#   `runtime`   -> {"", "cpu", "mmu"}
+CORE_SUB_ALLOWED: dict[str, set[str]] = {
+    "": set(),
+    "cpu": {""},
+    "mmu": {"", "cpu"},
+    "runtime": {"", "cpu", "mmu"},
+}
+
+# Allowed intra-module dependencies inside `src/jit/`:
+#   `ir`       -> {}
+#   `frontend` -> {"ir"}
+#   `backend`  -> {"ir"}
+JIT_SUB_ALLOWED: dict[str, set[str]] = {
+    "ir": set(),
+    "frontend": {"ir"},
+    "backend": {"ir"},
+}
+
+# Exact `host/` headers that `src/hw/` is allowed to include (in addition to
+# `host/fs/*`, which backs `VirtioFsBackend` directly). All concrete host I/O
+# implementations (`host/io/*`, `user_net_backend.hpp`, `vnc_*.hpp`,
+# `host_audio_backend.hpp`) are strictly forbidden from `src/hw/`.
+HW_ALLOWED_HOST_HEADERS = frozenset(
+    {
+        "host/audio/audio_backend.hpp",
+        "host/display/display_backend.hpp",
+        "host/net/net_backend.hpp",
+    }
+)
 
 # External C/logging headers forbidden in any `.hpp` under `src/`.
 FORBIDDEN_PUBLIC_HEADERS = frozenset(
@@ -40,8 +84,9 @@ FORBIDDEN_PUBLIC_HEADERS = frozenset(
 )
 FORBIDDEN_PUBLIC_PREFIXES = ("spdlog/", "AudioToolbox/")
 
-# Only these internal JIT headers (plus `.cpp` files in `src/jit/`) may pull in
-# `asmjit/`; all public JIT headers and non-JIT modules stay asmjit-free.
+# Only these internal JIT backend headers (plus `.cpp` files under
+# `src/jit/backend/`) may pull in `asmjit/`; all public JIT headers and
+# non-backend modules stay asmjit-free.
 ALLOWED_ASMJIT_HEADERS = frozenset(
     {
         "jit/backend/jit_abi_offsets.hpp",
@@ -129,20 +174,98 @@ def kahn_topological_sort(
     return layers, []
 
 
-def resolve_quoted_target_module(
+def resolve_quoted_target(
     file_path: Path, src_root: Path, target: str, known_modules: set[str]
-) -> str | None:
-    """Resolve the destination module for a quoted `#include`, or `None`."""
+) -> tuple[str | None, str | None]:
+    """Resolve `(to_module, normalized_src_rel_path)` for a quoted `#include`."""
     # Resolve relative paths (`./`, `../`) so they cannot sidestep DAG checks.
     if target.startswith(("./", "../")) or target == "..":
         try:
-            parts = (file_path.parent / target).resolve().relative_to(src_root).parts
+            rel = (file_path.parent / target).resolve().relative_to(src_root)
         except ValueError:
-            return None
-        return parts[0] if len(parts) >= 2 else "."
+            return None, None
+        parts = rel.parts
+        return (parts[0] if len(parts) >= 2 else "."), rel.as_posix()
 
     parts = target.split("/")
-    return parts[0] if len(parts) >= 2 and parts[0] in known_modules else None
+    if len(parts) >= 2 and parts[0] in known_modules:
+        return parts[0], target
+    return None, None
+
+
+def _sub_bucket(rel_posix: str, module: str) -> str:
+    """Return first subdirectory under `module/`, or `""` for root files."""
+    rest = rel_posix[len(module) + 1 :]
+    return rest.split("/", 1)[0] if "/" in rest else ""
+
+
+def check_intra_module_hygiene(
+    display_path: str,
+    rel_posix: str,
+    from_dir: str,
+    to_dir: str,
+    target_rel: str,
+    line_no: int,
+    raw_syntax: str,
+) -> list[str]:
+    """Enforce intra-module layering and contract boundaries."""
+    violations: list[str] = []
+
+    # 1. `core/` internal hierarchy: root -> cpu -> mmu -> runtime.
+    if from_dir == "core" and to_dir == "core":
+        from_sub = _sub_bucket(rel_posix, "core")
+        to_sub = _sub_bucket(target_rel, "core")
+        if from_sub != to_sub and from_sub in CORE_SUB_ALLOWED:
+            if to_sub not in CORE_SUB_ALLOWED[from_sub]:
+                allowed = ", ".join(sorted(CORE_SUB_ALLOWED[from_sub])) or "(none)"
+                violations.append(
+                    f"{display_path}:{line_no}: forbidden core/ sub-layer include "
+                    f"{raw_syntax} (core/{from_sub or '<root>'} -> core/{to_sub or '<root>'}); "
+                    f"allowed sub-layers: {allowed}"
+                )
+
+    # 2. `jit/` internal pipeline: `ir` <- `frontend` and `ir` <- `backend`.
+    if from_dir == "jit" and to_dir == "jit":
+        from_sub = _sub_bucket(rel_posix, "jit")
+        to_sub = _sub_bucket(target_rel, "jit")
+        if from_sub != to_sub and from_sub in JIT_SUB_ALLOWED:
+            if to_sub not in JIT_SUB_ALLOWED[from_sub]:
+                allowed = ", ".join(sorted(JIT_SUB_ALLOWED[from_sub])) or "(none)"
+                violations.append(
+                    f"{display_path}:{line_no}: forbidden jit/ pipeline include "
+                    f"{raw_syntax} (jit/{from_sub} -> jit/{to_sub}); "
+                    f"allowed sub-layers: {allowed}"
+                )
+
+    # 3. `hw/` -> `host/` contract boundary: only `host/fs/*` and pure abstract
+    #    backend interfaces are permitted; concrete host implementations are not.
+    if from_dir == "hw" and to_dir == "host":
+        if not target_rel.startswith("host/fs/") and target_rel not in HW_ALLOWED_HOST_HEADERS:
+            allowed = ", ".join(sorted(HW_ALLOWED_HOST_HEADERS))
+            violations.append(
+                f"{display_path}:{line_no}: forbidden concrete host include "
+                f"{raw_syntax} from hw/; hw/ may only include host/fs/* or "
+                f"abstract contracts ({allowed})"
+            )
+
+    # 4. `machine/` board isolation: `boot/` never depends on `boards/`, and
+    #    concrete boards (`boards/virt/`, `boards/sifive_u/`) stay isolated.
+    if from_dir == "machine" and to_dir == "machine":
+        if rel_posix.startswith("machine/boot/") and target_rel.startswith("machine/boards/"):
+            violations.append(
+                f"{display_path}:{line_no}: forbidden board include {raw_syntax} "
+                f"from generic machine/boot/ loader"
+            )
+        if rel_posix.startswith("machine/boards/") and target_rel.startswith("machine/boards/"):
+            from_board = rel_posix.split("/")[2]
+            to_board = target_rel.split("/")[2]
+            if from_board != to_board:
+                violations.append(
+                    f"{display_path}:{line_no}: forbidden cross-board include "
+                    f"{raw_syntax} (boards/{from_board} -> boards/{to_board})"
+                )
+
+    return violations
 
 
 def check_third_party_hygiene(
@@ -167,10 +290,10 @@ def check_third_party_hygiene(
         )
 
     if target.startswith("asmjit/") or target == "asmjit.h":
-        if from_dir != "jit":
+        if from_dir != "jit" or not rel_posix.startswith("jit/backend/"):
             violations.append(
                 f"{display_path}:{line_no}: forbidden asmjit include "
-                f"{raw_syntax} outside src/jit/"
+                f"{raw_syntax} outside src/jit/backend/"
             )
         elif suffix != ".cpp" and rel_posix not in ALLOWED_ASMJIT_HEADERS:
             allowed = ", ".join(sorted(ALLOWED_ASMJIT_HEADERS))
@@ -245,10 +368,25 @@ def run_checks(
             if not is_quoted:
                 continue
 
-            to_dir = resolve_quoted_target_module(
+            to_dir, target_rel = resolve_quoted_target(
                 file_path, root, target, known_modules
             )
-            if to_dir is None or to_dir == from_dir:
+            if to_dir is None or target_rel is None:
+                continue
+
+            violations.extend(
+                check_intra_module_hygiene(
+                    display_path,
+                    rel_posix,
+                    from_dir,
+                    to_dir,
+                    target_rel,
+                    line_no,
+                    raw_syntax,
+                )
+            )
+
+            if to_dir == from_dir:
                 continue
 
             observed_edges.setdefault(from_dir, set()).add(to_dir)
@@ -269,7 +407,7 @@ def run_checks(
 
     if verbose and not violations:
         print(f"Include DAG & header hygiene OK ({root})\n")
-        print("Verified 6-layer topological order (Kahn's algorithm):")
+        print("Verified 6-module topological order (Kahn's algorithm):")
         for idx, layer in enumerate(policy_layers):
             print(f"  Layer {idx}: {', '.join(layer)}")
 
@@ -291,7 +429,7 @@ def run_checks(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify prism-rv's 6-layer src/ include DAG and header hygiene."
+        description="Verify prism-rv's 6-module src/ include DAG and header hygiene."
     )
     parser.add_argument(
         "--src-root",

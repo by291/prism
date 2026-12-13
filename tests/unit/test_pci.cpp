@@ -18,7 +18,6 @@
 #include <vector>
 
 #include "core/mmu/address_space.hpp"
-#include "core/virt_map.hpp"
 #include "host/fs/dax_window.hpp"
 #include "host/fs/fuse_server.hpp"
 #include "hw/intc/aia_controller.hpp"
@@ -31,6 +30,7 @@
 #include "hw/virtio/virtio_fs.hpp"
 #include "hw/virtio/virtio_pci.hpp"
 #include "hw/virtio/virtio_rng.hpp"
+#include "machine/boards/virt/virt_map.hpp"
 
 namespace {
 

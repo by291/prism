@@ -38,7 +38,7 @@
 
 #include "core/mmio_device.hpp"
 #include "core/mmu/address_space.hpp"
-#include "core/platform_config.hpp"
+#include "core/types.hpp"
 #include "hw/intc/irq_controller.hpp"
 
 namespace prism {

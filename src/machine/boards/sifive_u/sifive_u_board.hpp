@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// machine/sifive_u_board.hpp — SiFive HiFive Unleashed (FU540-C000) Platform
+// machine/boards/sifive_u/sifive_u_board.hpp — SiFive HiFive Unleashed (FU540-C000) Platform
 // =============================================================================
 //
 // Implements `PlatformBoard` for the SiFive HiFive Unleashed (`sifive_u`) SoC,
@@ -38,7 +38,6 @@
 
 #include "core/cpu/isa_config.hpp"
 #include "core/mmu/address_space.hpp"
-#include "core/sifive_u_map.hpp"
 #include "core/status.hpp"
 #include "hw/intc/clint.hpp"
 #include "hw/intc/plic.hpp"
@@ -54,6 +53,7 @@
 #include "hw/sifive/sifive_qspi.hpp"
 #include "hw/sifive/sifive_uart.hpp"
 #include "hw/sifive/spi_nor_flash.hpp"
+#include "machine/boards/sifive_u/sifive_u_map.hpp"
 #include "machine/platform_board.hpp"
 
 namespace prism {

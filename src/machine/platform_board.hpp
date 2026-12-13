@@ -32,10 +32,10 @@
 #include <vector>
 
 #include "core/cpu/isa_config.hpp"
-#include "core/platform_config.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "host/fs/share_config.hpp"
+#include "machine/platform_config.hpp"
 
 namespace prism {
 

@@ -39,7 +39,7 @@
 #include <vector>
 
 #include "core/mmio_device.hpp"
-#include "core/platform_config.hpp"
+#include "core/types.hpp"
 
 namespace prism {
 

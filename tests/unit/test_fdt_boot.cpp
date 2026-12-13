@@ -27,10 +27,10 @@
 #include "core/status.hpp"
 #include "hw/sifive/sifive_test.hpp"
 #include "jit/backend/jit_target.hpp"
-#include "loader/boot_loader.hpp"
-#include "loader/fdt_builder.hpp"
-#include "loader/sifive_u_fdt.hpp"
-#include "loader/virt_fdt.hpp"
+#include "machine/boards/sifive_u/sifive_u_fdt.hpp"
+#include "machine/boards/virt/virt_fdt.hpp"
+#include "machine/boot/boot_loader.hpp"
+#include "machine/boot/fdt_builder.hpp"
 #include "machine/machine.hpp"
 
 namespace {

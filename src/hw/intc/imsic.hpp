@@ -38,7 +38,7 @@
 
 #include "core/cpu/aia_interface.hpp"
 #include "core/mmio_device.hpp"
-#include "core/platform_config.hpp"
+#include "core/types.hpp"
 
 namespace prism {
 

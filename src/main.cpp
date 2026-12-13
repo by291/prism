@@ -10,12 +10,12 @@
 #include <fmt/format.h>
 #include <CLI/CLI.hpp>
 
-#include "core/platform_config.hpp"
 #include "host/audio/audio_config.hpp"
 #include "host/display/vnc_config.hpp"
 #include "host/fs/share_config.hpp"
 #include "host/net/net_config.hpp"
 #include "machine/machine.hpp"
+#include "machine/platform_config.hpp"
 
 int main(int argc, char** argv) {
   CLI::App app{"prism-rv — RISC-V RV64 full-system QEMU-inspired JIT emulator", "prism-rv"};

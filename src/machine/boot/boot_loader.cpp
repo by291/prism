@@ -1,8 +1,8 @@
 // =============================================================================
-// loader/boot_loader.cpp — OpenSBI + Linux Kernel / Initrd / DTB Boot Loader
+// machine/boot/boot_loader.cpp — OpenSBI + Linux Kernel / Initrd / DTB Boot Loader
 // =============================================================================
 
-#include "loader/boot_loader.hpp"
+#include "machine/boot/boot_loader.hpp"
 
 #include <array>
 #include <cstddef>
@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-#include "loader/elf_loader.hpp"
+#include "machine/boot/elf_loader.hpp"
 
 namespace prism {
 namespace {

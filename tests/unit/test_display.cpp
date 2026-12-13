@@ -20,7 +20,6 @@
 #include <vector>
 
 #include "core/mmu/address_space.hpp"
-#include "core/virt_map.hpp"
 #include "host/display/display_backend.hpp"
 #include "host/display/vnc_auth.hpp"
 #include "host/display/vnc_config.hpp"
@@ -31,6 +30,7 @@
 #include "hw/virtio/virtio_gpu.hpp"
 #include "hw/virtio/virtio_input.hpp"
 #include "hw/virtio/virtio_mmio.hpp"
+#include "machine/boards/virt/virt_map.hpp"
 
 namespace {
 

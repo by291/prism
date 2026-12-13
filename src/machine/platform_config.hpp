@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/platform_config.hpp — Board-Agnostic Platform Limits & Mode Enumerations
+// machine/platform_config.hpp — Board-Agnostic Platform Limits & Mode Enumerations
 // =============================================================================
 //
 // Centralizes emulator-wide architectural limits and CLI/machine configuration

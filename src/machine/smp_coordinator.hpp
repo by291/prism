@@ -25,9 +25,9 @@
 #include <mutex>
 #include <vector>
 
-#include "core/platform_config.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
+#include "machine/platform_config.hpp"
 
 namespace spdlog {
 class logger;
