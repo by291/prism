@@ -10,8 +10,11 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export TERM=xterm-256color
 export DISPLAY=:0
 
-# If booted without `--vnc` (no `/dev/fb0`), drop to a plain shell on `tty1`.
-if [ ! -c /dev/fb0 ] || [ ! -x /usr/bin/Xorg ] || [ ! -x /usr/bin/xinit ]; then
+# If booted without `--vnc` (no `/dev/dri/card0` or `/dev/fb0`), drop to a plain shell.
+if [ ! -c /dev/dri/card0 ] && [ ! -c /dev/fb0 ]; then
+  exec /bin/sh
+fi
+if [ ! -x /usr/bin/Xorg ] || [ ! -x /usr/bin/xinit ]; then
   exec /bin/sh
 fi
 

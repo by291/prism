@@ -65,7 +65,6 @@ VIRTIO_MODULES = (
 DESKTOP_PACKAGES = (
     "xorg-server",
     "xinit",
-    "xf86-video-fbdev",
     "xf86-input-evdev",
     "jwm",
     "xterm",
@@ -618,14 +617,15 @@ def _build_desktop_ext4(
     )
 
     with PtyRunner(cmd) as runner:
-        pos = runner.wait_for(b"\n# ", timeout=60.0)
+        pos = runner.wait_for(b"prism-rv:~# ", timeout=60.0)
         runner.send(
             f"apk update && apk add --no-cache {pkg_list} && "
+            "fc-cache -f && "
             "test -x /usr/bin/Xorg && test -x /usr/bin/jwm && "
             "sync && echo __DESKTOP''_OK__ || echo __DESKTOP''_FAIL__"
         )
         out_pos = runner.wait_for(b"__DESKTOP_", timeout=360.0, start_pos=pos)
-        runner.wait_for(b"\n# ", timeout=30.0, start_pos=out_pos)
+        runner.wait_for(b"# ", timeout=30.0, start_pos=out_pos)
         if b"__DESKTOP_OK__" not in runner.buf[pos:]:
             tail = runner.buf[max(0, len(runner.buf) - 2000) :].decode(
                 "utf-8", errors="replace"
