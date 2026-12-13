@@ -31,6 +31,7 @@ add_library(prism_machine STATIC
 
   # Self-contained ARM64 QEMU `virt` board assembly, PSCI 1.1, and Devicetree.
   boards/arm_virt/arm_psci.cpp
+  boards/arm_virt/arm_virt_board.cpp
   boards/arm_virt/arm_virt_fdt.cpp
 
   # Self-contained QEMU `virt` board assembly and Devicetree builder.

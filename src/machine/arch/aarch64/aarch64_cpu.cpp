@@ -308,10 +308,8 @@ void Aarch64Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*
   ctx.cpu.nzcv = 0ULL;
   ctx.cpu.fpcr = 0U;
   ctx.cpu.fpsr = 0U;
+  std::memset(ctx.cpu.gpr, 0, sizeof(ctx.cpu.gpr));
   ctx.cpu.gpr[0] = boot.dtb_addr;
-  ctx.cpu.gpr[1] = 0ULL;
-  ctx.cpu.gpr[2] = 0ULL;
-  ctx.cpu.gpr[3] = 0ULL;
   ctx.cpu.tlb_ptr = ctx.tlb.Data();
   ctx.cpu.machine_ptr = &env_;
 

@@ -2315,24 +2315,25 @@ TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
   }
 
   // 4. Multi-arch `(GuestArch, BoardKind)` routing for `AARCH64`:
-  //    `(AARCH64, VIRT)` returns `UNIMPLEMENTED`, while `(AARCH64, SIFIVE_U)`
-  //    returns `INVALID_ARGUMENT` in both `ValidateBoardConfig` and `CreateBoard`.
+  //    `(AARCH64, VIRT)` succeeds and builds `ArmVirtBoard`, while
+  //    `(AARCH64, SIFIVE_U)` returns `INVALID_ARGUMENT` in both helpers.
   {
     prism::MachineConfig arm_virt{};
     arm_virt.platform.arch = prism::GuestArch::AARCH64;
     arm_virt.platform.board_kind = prism::BoardKind::VIRT;
-    arm_virt.platform.num_cpus = 1U;
-    const prism::Status st_virt = prism::ValidateBoardConfig(arm_virt);
-    EXPECT_FALSE(st_virt.IsOk());
-    EXPECT_EQ(st_virt.Code(), prism::ErrorCode::UNIMPLEMENTED);
+    arm_virt.platform.num_cpus = 2U;
+    EXPECT_TRUE(prism::ValidateBoardConfig(arm_virt).IsOk());
 
     prism::PlatformBoardConfig bcfg_virt{};
     bcfg_virt.arch = prism::GuestArch::AARCH64;
     bcfg_virt.kind = prism::BoardKind::VIRT;
-    bcfg_virt.num_cpus = 1U;
+    bcfg_virt.ram_mb = 32U;
+    bcfg_virt.num_cpus = 2U;
     auto res_virt = prism::CreateBoard(bcfg_virt);
-    EXPECT_FALSE(res_virt.IsOk());
-    EXPECT_EQ(res_virt.GetStatus().Code(), prism::ErrorCode::UNIMPLEMENTED);
+    ASSERT_TRUE(res_virt.IsOk());
+    EXPECT_EQ(res_virt.Value()->Arch(), prism::GuestArch::AARCH64);
+    EXPECT_EQ(res_virt.Value()->Kind(), prism::BoardKind::VIRT);
+    EXPECT_EQ(res_virt.Value()->CpuCount(), 2U);
 
     prism::MachineConfig arm_fu540{};
     arm_fu540.platform.arch = prism::GuestArch::AARCH64;

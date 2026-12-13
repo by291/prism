@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "core/arch/riscv/isa_config.hpp"
+#include "machine/boards/arm_virt/arm_virt_board.hpp"
 #include "machine/boards/sifive_u/sifive_u_board.hpp"
 #include "machine/boards/sifive_u/sifive_u_map.hpp"
 #include "machine/boards/virt/virt_board.hpp"
@@ -31,10 +32,57 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
       case BoardKind::SIFIVE_U:
         return Status::Error(ErrorCode::INVALID_ARGUMENT,
                              "aarch64: board 'sifive_u' is only supported for --arch riscv64");
-      case BoardKind::VIRT:
-        return Status::Error(
-            ErrorCode::UNIMPLEMENTED,
-            "aarch64: ARM64 virt platform is not yet implemented (planned in Projects 2-3)");
+      case BoardKind::VIRT: {
+        if (cfg.platform.num_cpus == 0U || cfg.platform.num_cpus > kMaxCpus) {
+          return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                                "aarch64 virt: --smp must be in range 1..{} (got {})", kMaxCpus,
+                                cfg.platform.num_cpus);
+        }
+        if (!cfg.boot.bios_path.empty()) {
+          return Status::Error(
+              ErrorCode::INVALID_ARGUMENT,
+              "aarch64 virt: --bios is not supported (built-in PSCI 1.1 boots --kernel directly)");
+        }
+        if (cfg.platform.aia_mode != AiaMode::NONE) {
+          return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                               "aarch64 virt: --aia is RISC-V only (board uses ARM GICv3)");
+        }
+        if (!cfg.boot.disk_path.empty()) {
+          return Status::Error(
+              ErrorCode::INVALID_ARGUMENT,
+              "aarch64 virt: --drive (VirtIO-blk) is not yet enabled on ARM64 virt");
+        }
+        if (cfg.platform.net_mode != MachineConfig::NetMode::NONE) {
+          return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                               "aarch64 virt: --net (VirtIO-net) is not yet enabled on ARM64 virt");
+        }
+        if (!cfg.platform.vnc_listen.empty()) {
+          return Status::Error(
+              ErrorCode::INVALID_ARGUMENT,
+              "aarch64 virt: --vnc (VirtIO-GPU/Input) is not yet enabled on ARM64 virt");
+        }
+        if (!cfg.platform.audio_spec.empty() && cfg.platform.audio_spec != "none") {
+          return Status::Error(
+              ErrorCode::INVALID_ARGUMENT,
+              "aarch64 virt: --audio (VirtIO-snd) is not yet enabled on ARM64 virt");
+        }
+        if (!cfg.platform.shares.empty()) {
+          return Status::Error(
+              ErrorCode::INVALID_ARGUMENT,
+              "aarch64 virt: --share (VirtIO-fs) is not yet enabled on ARM64 virt");
+        }
+        if (cfg.platform.console_mode == MachineConfig::ConsoleMode::VIRTIO ||
+            cfg.platform.console_virtio_explicit) {
+          return Status::Error(
+              ErrorCode::INVALID_ARGUMENT,
+              "aarch64 virt: --console virtio is not yet enabled (use PL011 UART)");
+        }
+        if (cfg.platform.virtio_transport_explicit) {
+          return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                               "aarch64 virt: --virtio-transport is not yet enabled on ARM64 virt");
+        }
+        return Status::Ok();
+      }
     }
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",
                           static_cast<int>(cfg.platform.board_kind));
@@ -121,10 +169,13 @@ Result<std::unique_ptr<PlatformBoard>> CreateBoard(const PlatformBoardConfig& cf
       case BoardKind::SIFIVE_U:
         return Status::Error(ErrorCode::INVALID_ARGUMENT,
                              "aarch64: board 'sifive_u' is only supported for --arch riscv64");
-      case BoardKind::VIRT:
-        return Status::Error(
-            ErrorCode::UNIMPLEMENTED,
-            "aarch64: ARM64 virt platform is not yet implemented (planned in Projects 2-3)");
+      case BoardKind::VIRT: {
+        auto res = ArmVirtBoard::Create(cfg);
+        if (!res.IsOk()) {
+          return res.GetStatus();
+        }
+        return std::unique_ptr<PlatformBoard>(std::move(res).Value());
+      }
     }
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",
                           static_cast<int>(cfg.kind));

@@ -97,11 +97,12 @@ prism_add_unit_test_target(prism_hw_host_tests
     prism_host
 )
 
-# Layer 3 full-system tests: ELF/FDT boot, VirtBoard & SifiveUBoard, SMP, GDB stub.
+# Layer 3 full-system tests: ELF/FDT boot, VirtBoard, ArmVirtBoard & SifiveUBoard, SMP, GDB stub.
 prism_add_unit_test_target(prism_machine_tests
   NO_STRICT_ALIASING
   SOURCES
     unit/test_a64_baremetal.cpp
+    unit/test_arm_virt_machine.cpp
     unit/test_fdt_boot.cpp
     unit/test_gdb_stub.cpp
     unit/test_machine_components.cpp
@@ -113,6 +114,7 @@ prism_add_unit_test_target(prism_machine_tests
     prism_hw
     prism_isa_codegen
     prism_jit
+    prism_libfdt
     elfio::elfio
 )
 
