@@ -54,6 +54,10 @@ if [ -n "$ROOT_DEV" ]; then
   if [ -b "$ROOT_DEV" ] && mount -t ext4 -o rw "$ROOT_DEV" /newroot; then
     if [ -f /newroot/etc/inittab ] && grep -q '# prism-rv-console' /newroot/etc/inittab; then
       sed -i "s|^[^:]*::respawn:-/bin/sh # prism-rv-console|${CONSOLE_DEV}::respawn:-/bin/sh # prism-rv-console|" /newroot/etc/inittab
+      sed -i '/# prism-rv-fbcon$/d' /newroot/etc/inittab
+      if [ -c /dev/fb0 ] && [ -c /dev/tty1 ]; then
+        echo "tty1::respawn:-/bin/sh # prism-rv-fbcon" >> /newroot/etc/inittab
+      fi
     fi
     umount /proc 2>/dev/null || true
     umount /sys 2>/dev/null || true
@@ -83,5 +87,8 @@ ${CONSOLE_DEV}::respawn:-/bin/sh
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/bin/umount -a -r
 INITTAB
+if [ -c /dev/fb0 ] && [ -c /dev/tty1 ]; then
+  echo "tty1::respawn:-/bin/sh" >> /etc/inittab
+fi
 
 exec /sbin/init
