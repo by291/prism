@@ -30,9 +30,12 @@ struct VncConfig {
   uint16_t port = 5900U;
   uint32_t width = kDefaultWidth;
   uint32_t height = kDefaultHeight;
+  // Optional RFC 6143 §7.2.2 `VncAuth` password (empty = `SecurityType::None`).
+  // Standard VNC DES auth uses up to 8 bytes (truncated/zero-padded if needed).
+  std::string password;
 };
 
-// Parses `--vnc` listen spec (`<port>`, `:<port>`, or `<host>:<port>`).
+// Parses `--vnc` listen spec (`<port|host:port>[,password=<pwd>]`).
 // Bare port or `:<port>` binds `127.0.0.1`; port `0` selects an ephemeral OS port.
 Result<VncConfig> ParseVncOption(std::string_view spec);
 

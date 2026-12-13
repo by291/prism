@@ -19,7 +19,9 @@
 #include <string_view>
 #include <utility>
 
+#include "core/host_entropy.hpp"
 #include "devices/virtio_input.hpp"
+#include "display/vnc_auth.hpp"
 #include "display/vnc_keymap.hpp"
 
 namespace prism {
@@ -151,16 +153,17 @@ Result<std::unique_ptr<VncServer>> VncServer::Create(const VncConfig& cfg) {
 
   const uint16_t bound_port = ntohs(bound_addr.sin_port);
   return std::unique_ptr<VncServer>(
-      new VncServer(fd, resolved_host, bound_port, cfg.width, cfg.height));
+      new VncServer(fd, resolved_host, bound_port, cfg.width, cfg.height, cfg.password));
 }
 
 VncServer::VncServer(int listen_fd, std::string bind_host, uint16_t bound_port, uint32_t width,
-                     uint32_t height)
+                     uint32_t height, std::string password)
     : listen_fd_(listen_fd),
       bind_host_(std::move(bind_host)),
       bound_port_(bound_port),
       pref_width_(width),
       pref_height_(height),
+      password_(std::move(password)),
       fb_width_(width),
       fb_height_(height),
       fb_bgrx_(static_cast<size_t>(width) * height * 4U, 0U) {}
@@ -575,19 +578,34 @@ void VncServer::ParseClientRxOnLoop() {
         return;
       }
 
-      const uint8_t minor =
-          static_cast<uint8_t>((data[10] >= '0' && data[10] <= '9') ? (data[10] - '0') : 8U);
+      uint16_t minor = 8U;
+      if (data[8] >= '0' && data[8] <= '9' && data[9] >= '0' && data[9] <= '9' && data[10] >= '0' &&
+          data[10] <= '9') {
+        minor = static_cast<uint16_t>((data[8] - '0') * 100U + (data[9] - '0') * 10U +
+                                      (data[10] - '0'));
+      }
       client_minor_ver_ = minor;
       consumed += 12U;
 
+      const bool use_vnc_auth = !password_.empty();
       if (minor <= 3U) {
-        // RFB 3.3: server selects SecurityType::None (`u32 = 1`) directly.
-        const std::array<uint8_t, 4> sec = {0U, 0U, 0U, 1U};
-        QueueTxOnLoop(sec);
-        client_phase_ = ClientPhase::WAIT_CLIENT_INIT;
+        if (use_vnc_auth) {
+          // RFB 3.3: server selects `VncAuth (u32 = 2)` + 16-byte challenge directly.
+          FillHostEntropy(auth_challenge_);
+          std::array<uint8_t, 20> pkt{};
+          pkt[3] = 2U;
+          std::memcpy(pkt.data() + 4U, auth_challenge_.data(), auth_challenge_.size());
+          QueueTxOnLoop(pkt);
+          client_phase_ = ClientPhase::WAIT_VNC_AUTH;
+        } else {
+          // RFB 3.3: server selects SecurityType::None (`u32 = 1`) directly.
+          const std::array<uint8_t, 4> sec = {0U, 0U, 0U, 1U};
+          QueueTxOnLoop(sec);
+          client_phase_ = ClientPhase::WAIT_CLIENT_INIT;
+        }
       } else {
-        // RFB 3.7 / 3.8: advertise 1 security type (`None = 1`).
-        const std::array<uint8_t, 2> sec = {1U, 1U};
+        // RFB 3.7 / 3.8: advertise 1 security type (`None = 1` or `VncAuth = 2`).
+        const std::array<uint8_t, 2> sec = {1U, use_vnc_auth ? uint8_t{2U} : uint8_t{1U}};
         QueueTxOnLoop(sec);
         client_phase_ = ClientPhase::WAIT_SEC_TYPE;
       }
@@ -597,15 +615,54 @@ void VncServer::ParseClientRxOnLoop() {
     if (client_phase_ == ClientPhase::WAIT_SEC_TYPE) {
       const uint8_t chosen = data[0];
       consumed += 1U;
-      if (chosen != 1U) {
+      const uint8_t expected_type = password_.empty() ? 1U : 2U;
+      if (chosen != expected_type) {
         DisconnectClientOnLoop();
         return;
+      }
+
+      if (chosen == 2U) {
+        // RFC 6143 §7.2.2: send 16-byte random DES challenge and await response.
+        FillHostEntropy(auth_challenge_);
+        QueueTxOnLoop(auth_challenge_);
+        client_phase_ = ClientPhase::WAIT_VNC_AUTH;
+        continue;
       }
 
       if (client_minor_ver_ >= 8U) {
         const std::array<uint8_t, 4> ok = {0U, 0U, 0U, 0U};
         QueueTxOnLoop(ok);
       }
+      client_phase_ = ClientPhase::WAIT_CLIENT_INIT;
+      continue;
+    }
+
+    if (client_phase_ == ClientPhase::WAIT_VNC_AUTH) {
+      if (avail < 16U) {
+        break;
+      }
+
+      const std::array<uint8_t, 16> expected = VncEncryptChallenge(password_, auth_challenge_);
+      std::span<const uint8_t, 16> got(data, 16U);
+      const bool ok_auth = ConstantTimeEquals16(got, expected);
+      auth_challenge_.fill(0U);
+      consumed += 16U;
+
+      if (!ok_auth) {
+        std::vector<uint8_t> fail_pkt;
+        AppendBe32(fail_pkt, 1U);  // SecurityResult = failed
+        if (client_minor_ver_ >= 8U) {
+          constexpr std::string_view kReason = "Authentication failed";
+          AppendBe32(fail_pkt, static_cast<uint32_t>(kReason.size()));
+          fail_pkt.insert(fail_pkt.end(), kReason.begin(), kReason.end());
+        }
+        QueueTxOnLoop(fail_pkt);
+        DisconnectClientOnLoop();
+        return;
+      }
+
+      const std::array<uint8_t, 4> ok = {0U, 0U, 0U, 0U};
+      QueueTxOnLoop(ok);
       client_phase_ = ClientPhase::WAIT_CLIENT_INIT;
       continue;
     }

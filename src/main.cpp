@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
                  "<host_dir>[:<tag>][:ro|:rw]");
   app.add_option("--vnc", cfg.platform.vnc_listen,
                  "Enable VNC (RFB 3.8) display server with VirtIO-GPU & VirtIO-Input on "
-                 "<port> or <host>:<port> (0 = ephemeral port)");
+                 "<port|host:port>[,password=<pwd>] (0 = ephemeral port)");
   app.add_option("--display", display_spec,
                  "Initial VirtIO-GPU framebuffer resolution <W>x<H> (default: 1024x768)")
       ->default_val("1024x768");

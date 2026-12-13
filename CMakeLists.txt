@@ -406,6 +406,7 @@ target_link_libraries(prism_net
 
 # Zero-external-dependency RFB 3.8 (VNC) display server running on `IoEventLoop`.
 add_library(prism_display STATIC
+  src/display/vnc_auth.cpp
   src/display/vnc_config.cpp
   src/display/vnc_keymap.cpp
   src/display/vnc_server.cpp

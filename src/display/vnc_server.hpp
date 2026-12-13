@@ -28,6 +28,7 @@
 //     without holding `fb_mu_` or `cb_mu_`.
 // =============================================================================
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -85,6 +86,7 @@ class VncServer final : public DisplaySink {
   enum class ClientPhase : uint8_t {
     WAIT_VERSION,
     WAIT_SEC_TYPE,
+    WAIT_VNC_AUTH,
     WAIT_CLIENT_INIT,
     RUNNING,
   };
@@ -108,7 +110,7 @@ class VncServer final : public DisplaySink {
   };
 
   VncServer(int listen_fd, std::string bind_host, uint16_t bound_port, uint32_t width,
-            uint32_t height);
+            uint32_t height, std::string password);
 
   // Methods below run strictly on the `IoEventLoop` thread (or while stopped).
   void OnListenReadable();
@@ -129,6 +131,7 @@ class VncServer final : public DisplaySink {
   uint16_t bound_port_ = 0U;
   uint32_t pref_width_ = VncConfig::kDefaultWidth;
   uint32_t pref_height_ = VncConfig::kDefaultHeight;
+  std::string password_;  // Empty = `SecurityType::None`; non-empty = `VncAuth`.
 
   // Framebuffer + dirty rectangle state shared between CPU hart threads and I/O thread.
   mutable std::mutex fb_mu_;
@@ -157,7 +160,8 @@ class VncServer final : public DisplaySink {
   WatchId client_watch_ = kInvalidWatchId;
   PollEvents client_interest_ = PollEvents::kNone;
   ClientPhase client_phase_ = ClientPhase::WAIT_VERSION;
-  uint8_t client_minor_ver_ = 8U;
+  uint16_t client_minor_ver_ = 8U;
+  std::array<uint8_t, 16> auth_challenge_{};
   PixelFormat client_pf_{};
   bool supports_desktop_size_ = false;
   bool update_requested_ = false;

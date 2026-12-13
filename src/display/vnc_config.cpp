@@ -34,16 +34,25 @@ bool ParseUnsignedU32(std::string_view text, uint32_t& out) noexcept {
 Result<VncConfig> ParseVncOption(std::string_view spec) {
   if (spec.empty()) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "empty --vnc specification (expected <port> or <host>:<port>)");
+                         "empty --vnc specification (expected <port|host:port>[,password=<pwd>])");
   }
 
   VncConfig cfg{};
-  std::string_view port_str = spec;
 
-  const size_t colon = spec.rfind(':');
+  // Split optional comma-separated options (e.g. `5901,password=prism`).
+  const size_t first_comma = spec.find(',');
+  const std::string_view addr_part =
+      (first_comma == std::string_view::npos) ? spec : spec.substr(0U, first_comma);
+  if (addr_part.empty()) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "missing listen address in --vnc '{}'",
+                          spec);
+  }
+
+  std::string_view port_str = addr_part;
+  const size_t colon = addr_part.rfind(':');
   if (colon != std::string_view::npos) {
-    const std::string_view host_part = spec.substr(0U, colon);
-    port_str = spec.substr(colon + 1U);
+    const std::string_view host_part = addr_part.substr(0U, colon);
+    port_str = addr_part.substr(colon + 1U);
     if (!host_part.empty()) {
       cfg.bind_host = std::string(host_part);
     }
@@ -54,8 +63,33 @@ Result<VncConfig> ParseVncOption(std::string_view spec) {
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
                           "invalid --vnc port in '{}': expected 0..65535", spec);
   }
-
   cfg.port = static_cast<uint16_t>(port_u32);
+
+  if (first_comma != std::string_view::npos) {
+    size_t pos = first_comma + 1U;
+    while (pos <= spec.size()) {
+      const size_t next = spec.find(',', pos);
+      const std::string_view opt =
+          (next == std::string_view::npos) ? spec.substr(pos) : spec.substr(pos, next - pos);
+      if (opt.starts_with("password=")) {
+        const std::string_view pwd = opt.substr(9U);
+        if (pwd.empty()) {
+          return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                               "invalid --vnc option: password must not be empty");
+        }
+        cfg.password = std::string(pwd);
+      } else {
+        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                              "unknown --vnc option '{}' (supported: password=<pwd>)", opt);
+      }
+
+      if (next == std::string_view::npos) {
+        break;
+      }
+      pos = next + 1U;
+    }
+  }
+
   return cfg;
 }
 

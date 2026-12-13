@@ -25,6 +25,7 @@
 #include "devices/virtio_gpu.hpp"
 #include "devices/virtio_input.hpp"
 #include "devices/virtio_mmio.hpp"
+#include "display/vnc_auth.hpp"
 #include "display/vnc_config.hpp"
 #include "display/vnc_keymap.hpp"
 #include "display/vnc_server.hpp"
@@ -533,10 +534,25 @@ TEST(VncServerTest, ConfigAndKeymapParsing) {
   ASSERT_TRUE(c3.IsOk());
   EXPECT_EQ(c3.Value().bind_host, "0.0.0.0");
   EXPECT_EQ(c3.Value().port, 5901U);
+  EXPECT_TRUE(c3.Value().password.empty());
+
+  auto c4 = prism::ParseVncOption("5901,password=prism");
+  ASSERT_TRUE(c4.IsOk());
+  EXPECT_EQ(c4.Value().bind_host, "127.0.0.1");
+  EXPECT_EQ(c4.Value().port, 5901U);
+  EXPECT_EQ(c4.Value().password, "prism");
+
+  auto c5 = prism::ParseVncOption("0.0.0.0:5902,password=secret12");
+  ASSERT_TRUE(c5.IsOk());
+  EXPECT_EQ(c5.Value().bind_host, "0.0.0.0");
+  EXPECT_EQ(c5.Value().port, 5902U);
+  EXPECT_EQ(c5.Value().password, "secret12");
 
   EXPECT_FALSE(prism::ParseVncOption("").IsOk());
   EXPECT_FALSE(prism::ParseVncOption("99999").IsOk());
   EXPECT_FALSE(prism::ParseVncOption("127.0.0.1:abc").IsOk());
+  EXPECT_FALSE(prism::ParseVncOption("5901,password=").IsOk());
+  EXPECT_FALSE(prism::ParseVncOption("5901,unknown=1").IsOk());
 
   uint32_t w = 0U;
   uint32_t h = 0U;
@@ -771,6 +787,120 @@ TEST(VncServerTest, HandshakePixelFormatsDesktopSizeInputAndWarmReset) {
   EXPECT_EQ(init_h, 200U);
 
   client2.Close();
+  vnc->DetachFromEventLoop();
+  loop->Stop();
+}
+
+TEST(VncServerTest, DesKnownAnswerVectorsAndVncAuthHandshake) {
+  // 1. Official NIST FIPS 46-3 / SP 800-17 DES known-answer test vectors.
+  {
+    const std::array<uint8_t, 8> key = {0x13, 0x34, 0x57, 0x79, 0x9B, 0xBC, 0xDF, 0xF1};
+    const std::array<uint8_t, 8> pt = {0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF};
+    const std::array<uint8_t, 8> expected = {0x85, 0xE8, 0x13, 0x54, 0x0F, 0x0A, 0xB4, 0x05};
+    EXPECT_EQ(prism::DesEncryptBlock(key, pt), expected);
+  }
+  {
+    const std::array<uint8_t, 8> key = {0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01};
+    const std::array<uint8_t, 8> pt = {0x95, 0xF8, 0xA5, 0xE5, 0xDD, 0x31, 0xD9, 0x00};
+    const std::array<uint8_t, 8> expected = {0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    EXPECT_EQ(prism::DesEncryptBlock(key, pt), expected);
+  }
+
+  // 2. Live VncServer configured with `VncAuth` (`SecurityType = 2`).
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  auto loop = std::move(loop_res.Value());
+
+  prism::VncConfig cfg{};
+  cfg.bind_host = "127.0.0.1";
+  cfg.port = 0U;
+  cfg.width = 320U;
+  cfg.height = 200U;
+  cfg.password = "prism";
+
+  auto vnc_res = prism::VncServer::Create(cfg);
+  ASSERT_TRUE(vnc_res.IsOk()) << vnc_res.GetStatus().Message();
+  auto vnc = std::move(vnc_res.Value());
+  const uint16_t port = vnc->BoundPort();
+  ASSERT_NE(port, 0U);
+
+  vnc->AttachToEventLoop(*loop);
+  ASSERT_TRUE(loop->Start().IsOk());
+
+  // 2a. Wrong password (using macOS Screen Sharing's `RFB 003.889\n` banner) must be rejected.
+  {
+    TestTcpClient bad_client;
+    ASSERT_TRUE(bad_client.Connect(port));
+    std::array<char, 12> banner{};
+    ASSERT_TRUE(bad_client.RecvExact(banner.data(), banner.size()));
+    EXPECT_EQ(std::string_view(banner.data(), banner.size()), "RFB 003.008\n");
+    ASSERT_TRUE(bad_client.SendAll("RFB 003.889\n", 12U));
+
+    std::array<uint8_t, 2> sec{};
+    ASSERT_TRUE(bad_client.RecvExact(sec.data(), sec.size()));
+    EXPECT_EQ(sec[0], 1U);
+    EXPECT_EQ(sec[1], 2U);  // VncAuth
+
+    const uint8_t choose_vnc_auth = 2U;
+    ASSERT_TRUE(bad_client.SendAll(&choose_vnc_auth, 1U));
+
+    std::array<uint8_t, 16> challenge{};
+    ASSERT_TRUE(bad_client.RecvExact(challenge.data(), challenge.size()));
+
+    const auto wrong_resp = prism::VncEncryptChallenge("wrongpwd", challenge);
+    ASSERT_TRUE(bad_client.SendAll(wrong_resp.data(), wrong_resp.size()));
+
+    std::array<uint8_t, 4> sec_res{};
+    ASSERT_TRUE(bad_client.RecvExact(sec_res.data(), sec_res.size()));
+    EXPECT_EQ(ReadBe32(sec_res.data()), 1U);
+
+    std::array<uint8_t, 4> reason_len_bytes{};
+    ASSERT_TRUE(bad_client.RecvExact(reason_len_bytes.data(), reason_len_bytes.size()));
+    const uint32_t reason_len = ReadBe32(reason_len_bytes.data());
+    std::string reason(reason_len, '\0');
+    ASSERT_TRUE(bad_client.RecvExact(reason.data(), reason.size()));
+    EXPECT_EQ(reason, "Authentication failed");
+  }
+
+  // 2b. Correct password must succeed and deliver `ServerInit`.
+  {
+    TestTcpClient ok_client;
+    ASSERT_TRUE(ok_client.Connect(port));
+    std::array<char, 12> banner{};
+    ASSERT_TRUE(ok_client.RecvExact(banner.data(), banner.size()));
+    ASSERT_TRUE(ok_client.SendAll("RFB 003.889\n", 12U));
+
+    std::array<uint8_t, 2> sec{};
+    ASSERT_TRUE(ok_client.RecvExact(sec.data(), sec.size()));
+    EXPECT_EQ(sec[0], 1U);
+    EXPECT_EQ(sec[1], 2U);
+
+    const uint8_t choose_vnc_auth = 2U;
+    ASSERT_TRUE(ok_client.SendAll(&choose_vnc_auth, 1U));
+
+    std::array<uint8_t, 16> challenge{};
+    ASSERT_TRUE(ok_client.RecvExact(challenge.data(), challenge.size()));
+
+    const auto good_resp = prism::VncEncryptChallenge("prism", challenge);
+    ASSERT_TRUE(ok_client.SendAll(good_resp.data(), good_resp.size()));
+
+    std::array<uint8_t, 4> sec_res{};
+    ASSERT_TRUE(ok_client.RecvExact(sec_res.data(), sec_res.size()));
+    EXPECT_EQ(ReadBe32(sec_res.data()), 0U);
+
+    const uint8_t shared = 1U;
+    ASSERT_TRUE(ok_client.SendAll(&shared, 1U));
+
+    std::array<uint8_t, 24> init{};
+    ASSERT_TRUE(ok_client.RecvExact(init.data(), init.size()));
+    EXPECT_EQ(ReadBe16(init.data() + 0U), 320U);
+    EXPECT_EQ(ReadBe16(init.data() + 2U), 200U);
+    const uint32_t name_len = ReadBe32(init.data() + 20U);
+    std::string name(name_len, '\0');
+    ASSERT_TRUE(ok_client.RecvExact(name.data(), name.size()));
+    EXPECT_EQ(name, "prism-rv");
+  }
+
   vnc->DetachFromEventLoop();
   loop->Stop();
 }

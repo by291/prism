@@ -75,8 +75,8 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         nargs="?",
         const="5900",
         default=None,
-        metavar="ADDR",
-        help="Enable VNC display server with VirtIO-GPU & VirtIO-Input (default: 5900; prism-rv only).",
+        metavar="SPEC",
+        help="Enable VNC display server (<port|host:port>[,password=<pwd>], default: 5900; prism-rv only).",
     )
     p.add_argument(
         "--display",
@@ -288,8 +288,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
         if args.vnc and not args.qemu:
+            addr_part = args.vnc.split(",", 1)[0]
+            host_port = addr_part if ":" in addr_part else f"127.0.0.1:{addr_part}"
+            if host_port.startswith(":"):
+                host_port = f"127.0.0.1{host_port}"
             print(
-                f"==> Tip: connect any VNC viewer (e.g. macOS Screen Sharing) to vnc://{args.vnc if ':' in args.vnc else '127.0.0.1:' + args.vnc}.",
+                f"==> Tip: connect a VNC viewer to vnc://{host_port} "
+                "(for macOS Screen Sharing, pass --vnc 5901,password=<pwd>).",
                 file=sys.stderr,
             )
 
