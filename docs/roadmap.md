@@ -11,7 +11,7 @@ To bring `aarch64` QEMU `virt` to full feature parity with `riscv64` QEMU `virt`
 ```mermaid
 flowchart LR
     M1["Project 1 ✅<br/>Multi-Architecture<br/>Foundation"]
-    M2["Project 2 (Planned)<br/>AArch64 CPU Core, Decoder,<br/>Translator & ARMv8 MMU"]
+    M2["Project 2 ✅<br/>AArch64 CPU Core, Decoder,<br/>Translator & ARMv8 MMU"]
     M3["Project 3 (Planned)<br/>ARM64 virt Core Hardware &<br/>Linux 6.12 SMP Boot"]
     M4["Project 4 (Planned)<br/>VirtIO/MSI-X Parity,<br/>AArch64 GDB & System Tests"]
 
@@ -24,8 +24,11 @@ flowchart LR
    - Added `GuestArch` (`RISCV64`, `AARCH64`), `--arch riscv64|aarch64`, arch-neutral `CpuState`/`TrapCause`/`JitSlowPathHelpers`/`TbKey`, and generalized `Hart` → `Cpu` naming across all shared layers (`CpuContext`, `ArchCpu`, `kMaxCpus`, `num_cpus`, `DefaultCpuCountForBoard`).
    - Isolated RISC-V implementations under `src/core/arch/riscv/`, `src/jit/frontend/riscv/`, and `src/machine/arch/riscv/riscv_cpu.{hpp,cpp}` while keeping `src/jit/{ir,backend}/`, `src/debug/gdb_stub.*`, `src/machine/{machine,execution_engine,smp_coordinator,gdb_adapter,platform_board}.*` 100% arch-neutral and enforced by `scripts/check_include_dag.py`.
    - Verified: 6-module CMake build with `-Werror` clean, **420/420** CTest unit & IR-vs-JIT differential tests passing, **37/37** Python script tests passing, and `check_include_dag.py` 0 violations.
-2. **Project 2 — AArch64 CPU Core, Declarative Decoder/Translator & ARMv8 MMU *(Planned)***
-   - Implement `src/core/arch/aarch64/` (EL0/EL1 system registers, exception model, Stage-1 VMSAv8-64 MMU + 4-bank `SoftTlb`, NZCV/FP/ASIMD state & helpers) and `src/jit/frontend/aarch64/` (declarative A64 decoder + IR translator + `Aarch64Cpu`), IR-vs-JIT differential tests, and bare-metal ELF execution.
+2. **Project 2 — AArch64 CPU Core, Declarative Decoder/Translator & ARMv8 MMU *(Completed ✅)***
+   - Extended flat SSA IR (`IrBlock::gpr0_is_zero`, `CpuState::nzcv`, 12 arch-neutral IR ops for `vreg_hi`, `nzcv`, `rev16`/`rev32`/`rbit`, and `nzcv.add/sub`) across both ARM64 and SysV `x86_64` JIT backends.
+   - Implemented `src/core/arch/aarch64/` (EL1/EL0 system registers, exception & `ERET` model, VMSAv8-64 Stage-1 4K/16K/64K MMU + 4-bank `SoftTlb` + `PAN`/`TBI`/`AT`/`TLBI`, exclusive monitor & `FEAT_LSE` atomics, deterministic pure-C++20 ARMv8 soft-FP, 128-bit ASIMD/NEON, `FEAT_CRC32`, and C-ABI runtime helpers).
+   - Implemented declarative A64 decoder codegen (`scripts/gen_a64_decoder.py` + `src/jit/frontend/aarch64/a64_isa.def`, 149 validated encodings), modular A64 → Flat IR translators (`src/jit/frontend/aarch64/`), `Aarch64Cpu` (`src/machine/arch/aarch64/`), and `EM_AARCH64` ELF64 loading (`LoadElf64`).
+   - Verified: 6-module CMake build with `-Werror` clean, **441/441** CTest unit, IR-vs-JIT differential, and bare-metal `EM_AARCH64` ELF64 tests passing, **42/42** Python script tests passing, and `check_include_dag.py` 0 violations.
 3. **Project 3 — ARM64 `virt` Core Hardware & Linux 6.12 SMP Boot *(Planned)***
    - Implement `GICv3` (Distributor + Redistributor), `PL011` UART, `PL031` RTC, ARM Generic Timer (`CNTVCT`/`CNTV_CVAL`), built-in `PSCI` (`CPU_ON`/`SYSTEM_OFF`/`SYSTEM_RESET`), Linux AArch64 `Image` Boot ABI (`x0 = dtb`) + FDT, and interactive SMP shell/poweroff/reboot.
 4. **Project 4 — VirtIO/MSI-X Parity, AArch64 GDB & System Test Suite *(Planned)***

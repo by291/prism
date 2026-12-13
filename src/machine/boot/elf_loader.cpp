@@ -14,7 +14,7 @@
 
 namespace prism {
 
-Result<LoadedElf> LoadElf64(const std::string& path, AddressSpace& bus) {
+Result<LoadedElf> LoadElf64(const std::string& path, AddressSpace& bus, GuestArch expected_arch) {
   ELFIO::elfio reader;
   if (!reader.load(path)) {
     return Status::Errorf(ErrorCode::IO_ERROR, "LoadElf64: failed to load ELF file '{}'", path);
@@ -27,9 +27,13 @@ Result<LoadedElf> LoadElf64(const std::string& path, AddressSpace& bus) {
     return Status::Errorf(ErrorCode::ELF_ERROR,
                           "LoadElf64: '{}' is not little-endian (ELFDATA2LSB)", path);
   }
-  if (reader.get_machine() != ELFIO::EM_RISCV) {
-    return Status::Errorf(ErrorCode::ELF_ERROR, "LoadElf64: '{}' is not a RISC-V ELF (machine={})",
-                          path, reader.get_machine());
+
+  const uint16_t want_machine =
+      (expected_arch == GuestArch::AARCH64) ? ELFIO::EM_AARCH64 : ELFIO::EM_RISCV;
+  const char* const arch_name = (expected_arch == GuestArch::AARCH64) ? "AArch64" : "RISC-V";
+  if (reader.get_machine() != want_machine) {
+    return Status::Errorf(ErrorCode::ELF_ERROR, "LoadElf64: '{}' is not a {} ELF (machine={})",
+                          path, arch_name, reader.get_machine());
   }
 
   Addr min_paddr = std::numeric_limits<Addr>::max();

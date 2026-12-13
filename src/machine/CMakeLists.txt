@@ -21,6 +21,7 @@ add_library(prism_machine STATIC
   smp_coordinator.cpp
 
   # Guest architecture CPU plugins (`ArchCpu` implementations).
+  arch/aarch64/aarch64_cpu.cpp
   arch/riscv/riscv_cpu.cpp
 
   # Firmware/ELF64 boot image loaders and generic `libfdt` v17 builder.

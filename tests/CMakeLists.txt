@@ -100,6 +100,7 @@ prism_add_unit_test_target(prism_hw_host_tests
 prism_add_unit_test_target(prism_machine_tests
   NO_STRICT_ALIASING
   SOURCES
+    unit/test_a64_baremetal.cpp
     unit/test_fdt_boot.cpp
     unit/test_gdb_stub.cpp
     unit/test_machine_components.cpp

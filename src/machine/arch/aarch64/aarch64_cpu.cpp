@@ -1,0 +1,444 @@
+// =============================================================================
+// machine/arch/aarch64/aarch64_cpu.cpp — AArch64 (ARMv8-A) `ArchCpu` Plugin
+// =============================================================================
+
+#include "machine/arch/aarch64/aarch64_cpu.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <utility>
+
+#include <fmt/format.h>
+#include <spdlog/logger.h>
+
+#include "core/arch/aarch64/a64_trap.hpp"
+#include "core/mmu/address_space.hpp"
+#include "machine/cpu_context.hpp"
+#include "machine/execution_engine.hpp"
+
+namespace prism {
+
+namespace {
+
+void StoreLe64(uint64_t val, std::vector<uint8_t>& out) {
+  out.resize(8U);
+  for (size_t i = 0; i < 8U; ++i) {
+    out[i] = static_cast<uint8_t>((val >> (i * 8U)) & 0xFFULL);
+  }
+}
+
+void StoreLe32(uint32_t val, std::vector<uint8_t>& out) {
+  out.resize(4U);
+  for (size_t i = 0; i < 4U; ++i) {
+    out[i] = static_cast<uint8_t>((val >> (i * 8U)) & 0xFFU);
+  }
+}
+
+uint64_t LoadLe64(std::span<const uint8_t> data) noexcept {
+  uint64_t val = 0ULL;
+  for (size_t i = 0; i < 8U; ++i) {
+    val |= static_cast<uint64_t>(data[i]) << (i * 8U);
+  }
+  return val;
+}
+
+uint32_t LoadLe32(std::span<const uint8_t> data) noexcept {
+  uint32_t val = 0U;
+  for (size_t i = 0; i < 4U; ++i) {
+    val |= static_cast<uint32_t>(data[i]) << (i * 8U);
+  }
+  return val;
+}
+
+const IrRuntimeHooks& SharedA64IrHooks() {
+  static const IrRuntimeHooks kHooks = []() {
+    IrRuntimeHooks h{};
+    h.guest_load = [](CpuState& cpu, Addr vaddr, MemWidth width, Addr pc, uint16_t insns,
+                      uint64_t& out) -> bool {
+      out = HelperA64LoadSlow(&cpu, vaddr, PackMemArg(width, insns), pc, 0ULL);
+      return !cpu.HasPendingExit();
+    };
+    h.guest_store = [](CpuState& cpu, Addr vaddr, uint64_t val, MemWidth width, Addr pc,
+                       uint16_t insns) -> bool {
+      (void)HelperA64StoreSlow(&cpu, vaddr, val, PackMemArg(width, insns), pc);
+      return !cpu.HasPendingExit();
+    };
+    h.cbo_zero = [](CpuState& cpu, Addr vaddr, uint16_t insns, Addr pc) -> bool {
+      (void)HelperA64DcZva(&cpu, vaddr, insns, pc, 0ULL);
+      return !cpu.HasPendingExit();
+    };
+    return h;
+  }();
+  return kHooks;
+}
+
+}  // namespace
+
+Aarch64Cpu::Aarch64Cpu(AddressSpace& bus, SoftTlb& tlb, uint32_t cpu_id,
+                       std::function<void(uint64_t)> on_code_page_write, bool smp_mode,
+                       std::function<uint64_t()> counter_source, A64GicSysRegTarget* gic_target,
+                       std::function<bool(CpuState&, uint32_t imm16, bool is_smc)> psci_handler)
+    : helpers_(MakeDefaultA64Helpers()),
+      bus_(bus),
+      sysregs_(cpu_id),
+      translator_(helpers_),
+      mmu_(bus_, tlb, std::move(on_code_page_write), smp_mode) {
+  if (counter_source) {
+    sysregs_.SetCounterSource(std::move(counter_source));
+  }
+  if (gic_target != nullptr) {
+    sysregs_.SetGicTarget(gic_target);
+  }
+  env_.sysregs = &sysregs_;
+  env_.mmu = &mmu_;
+  env_.tlb = &tlb;
+  env_.bus = &bus_;
+  env_.psci_handler = std::move(psci_handler);
+}
+
+uint8_t Aarch64Cpu::ActivePrivBank(const CpuState& cpu) const noexcept {
+  return (a64::CurrentEl(cpu.pstate) == 0U) ? 0U : 1U;
+}
+
+std::string_view Aarch64Cpu::PrivModeLabel(const CpuState& cpu) const noexcept {
+  return (a64::CurrentEl(cpu.pstate) == 0U) ? "EL0" : "EL1";
+}
+
+const IrRuntimeHooks& Aarch64Cpu::IrHooks() const noexcept {
+  return SharedA64IrHooks();
+}
+
+void Aarch64Cpu::BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks) {
+  env_.sysregs = &sysregs_;
+  env_.mmu = &mmu_;
+  env_.tlb = &ctx.tlb;
+  env_.bus = hooks.bus != nullptr ? hooks.bus : &bus_;
+  env_.mmio_amo_mutex = hooks.mmio_amo_mutex;
+  env_.stats = &ctx.stats;
+  env_.stop_requested = hooks.stop_requested;
+  env_.on_flush_vaddr_cache = hooks.on_flush_vaddr_cache;
+  env_.on_flush_non_global_vaddr = hooks.on_flush_non_global_vaddr;
+  env_.on_flush_vaddr_page = hooks.on_flush_vaddr_page;
+  env_.on_priv_change = hooks.on_priv_change;
+  env_.on_code_page_write = hooks.on_code_page_write;
+  env_.on_drain_smc = hooks.on_drain_smc;
+  ctx.cpu.machine_ptr = &env_;
+}
+
+TbFetchResult Aarch64Cpu::PrepareTbFetch(
+    CpuContext& ctx, Addr pc, bool /*has_breakpoints*/, uint8_t isa_profile,
+    bool mark_before_lookup, const std::function<void(CpuContext&, Addr)>& mark_code_page,
+    bool trace_trap, spdlog::logger* logger) {
+  // Canonicalize tagged fetch PC when TBI applies (`TBIx == 1 && TBIDx == 0`).
+  const Addr canon_pc = a64::CanonicalizeA64Pc(pc, sysregs_.TcrEl1());
+  if ((canon_pc & 3ULL) != 0ULL) {
+    DeliverPendingTrap(ctx, MakeA64SyncTrap(A64Ec::PC_ALIGN, 0U, pc), trace_trap, logger);
+    return {};
+  }
+
+  const A64FetchTranslation tr = mmu_.TranslateFetch(ctx.cpu, sysregs_, canon_pc);
+  if (!tr.ok) {
+    DeliverPendingTrap(ctx, tr.trap, trace_trap, logger);
+    return {};
+  }
+
+  if (!bus_.IsPhysMapped(tr.paddr, 4U)) {
+    const bool from_el0 = (a64::CurrentEl(ctx.cpu.pstate) == 0U);
+    DeliverPendingTrap(ctx,
+                       MakeA64SyncTrap(from_el0 ? A64Ec::INSN_ABORT_LOWER : A64Ec::INSN_ABORT_SAME,
+                                       static_cast<uint32_t>(A64Fsc::SYNC_EXTERNAL), pc),
+                       trace_trap, logger);
+    return {};
+  }
+
+  if (mark_before_lookup && mark_code_page) {
+    mark_code_page(ctx, tr.paddr);
+  }
+
+  // Non-DRAM execute-in-place (e.g., ROM/MMIO): single-step via IR interpreter.
+  if (bus_.DramHostPtr(tr.paddr, 4U) == nullptr) {
+    TbFetchResult fallback{};
+    fallback.outcome = TbFetchResult::Outcome::NON_CACHEABLE_FALLBACK;
+    fallback.phys_pc = tr.paddr;
+    return fallback;
+  }
+
+  A64TbSpecFlags spec = sysregs_.CaptureTbSpecFlags(ctx.cpu, /*pcrel=*/false, isa_profile);
+  TbFetchResult ready{};
+  ready.outcome = TbFetchResult::Outcome::READY;
+  ready.phys_pc = tr.paddr;
+  ready.phys_page1 = kInvalidPhysPage;
+  ready.spec_flags = spec.Pack();
+  ready.is_straddle = false;
+  ready.is_global = tr.is_global;
+  ready.is_superpage = tr.is_superpage;
+  ready.allow_pcrel = false;
+  return ready;
+}
+
+IrBlock Aarch64Cpu::TranslateBlock(CpuContext& ctx, Addr pc,
+                                   const std::unordered_set<Addr>* breakpoints,
+                                   uint32_t max_insns_override, uint32_t spec_flags) {
+  // Always capture live `A64TbSpecFlags` from `(ctx.cpu, sysregs_)`, taking only
+  // `pcrel` from `spec_flags` so `RunIrInterpBlock` (which passes `0U`) matches
+  // JIT specialization identically!
+  const A64TbSpecFlags passed = A64TbSpecFlags::Unpack(spec_flags);
+  const A64TbSpecFlags live =
+      sysregs_.CaptureTbSpecFlags(ctx.cpu, passed.pcrel, passed.isa_profile);
+  return translator_.TranslateBlock(ctx.cpu, sysregs_, mmu_, pc, breakpoints, max_insns_override,
+                                    live);
+}
+
+void Aarch64Cpu::DeliverPendingTrap(CpuContext& ctx, const TrapCause& trap, bool trace_trap,
+                                    spdlog::logger* logger) {
+  const uint8_t old_el = a64::CurrentEl(ctx.cpu.pstate);
+  const Addr old_pc = ctx.cpu.pc;
+
+  const bool priv_changed = DeliverA64Exception(ctx.cpu, sysregs_, trap);
+  ctx.cpu.trap_pending = false;
+  mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
+  if (priv_changed && ctx.engine != nullptr) {
+    ctx.engine->SyncPriv(ctx, ActivePrivBank(ctx.cpu));
+  }
+
+  if (trace_trap && logger != nullptr) {
+    logger->info("[cpu{}] A64 trap pc=0x{:x} el={} esr=0x{:x} far=0x{:x} -> pc=0x{:x} el={}",
+                 ctx.cpu_id, old_pc, old_el, trap.code, trap.tval, ctx.cpu.pc,
+                 a64::CurrentEl(ctx.cpu.pstate));
+  }
+}
+
+bool Aarch64Cpu::DeliverPendingIrq(CpuContext& ctx, bool trace_irq, spdlog::logger* logger) {
+  const bool fiq =
+      pending_fiq_.load(std::memory_order_acquire) && ((ctx.cpu.pstate & a64::kPstateF) == 0ULL);
+  const bool irq =
+      pending_irq_.load(std::memory_order_acquire) && ((ctx.cpu.pstate & a64::kPstateI) == 0ULL);
+  if (!fiq && !irq) {
+    return false;
+  }
+
+  const TrapCause trap = MakeA64IrqTrap(/*is_fiq=*/fiq);
+  const Addr old_pc = ctx.cpu.pc;
+  const bool priv_changed = DeliverA64Exception(ctx.cpu, sysregs_, trap);
+  mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
+  if (priv_changed && ctx.engine != nullptr) {
+    ctx.engine->SyncPriv(ctx, ActivePrivBank(ctx.cpu));
+  }
+
+  if (trace_irq && logger != nullptr) {
+    logger->info("[cpu{}] A64 {} pc=0x{:x} -> pc=0x{:x}", ctx.cpu_id, fiq ? "FIQ" : "IRQ", old_pc,
+                 ctx.cpu.pc);
+  }
+  return true;
+}
+
+bool Aarch64Cpu::HasWfiWakeEvent() const noexcept {
+  return pending_irq_.load(std::memory_order_acquire) ||
+         pending_fiq_.load(std::memory_order_acquire) || sysregs_.TimerPendingVirtual() ||
+         sysregs_.TimerPendingPhysical();
+}
+
+uint64_t Aarch64Cpu::SnapshotWfiWakeMask(uint64_t& cpu_timer_deadline_out) const noexcept {
+  cpu_timer_deadline_out = sysregs_.NextEnabledTimerDeadline();
+  return 1ULL;  // Any pending IRQ/FIQ wakes WFI (even when PSTATE.I is masked, per ARMv8 WFI!).
+}
+
+bool Aarch64Cpu::ComputeNextTimerDeadline(uint64_t timer_now, uint64_t board_timer_cmp,
+                                          bool board_timer_cmp_valid,
+                                          uint64_t& next_deadline_out) const noexcept {
+  uint64_t earliest = sysregs_.NextEnabledTimerDeadline();
+  if (board_timer_cmp_valid && board_timer_cmp < earliest) {
+    earliest = board_timer_cmp;
+  }
+  next_deadline_out = earliest;
+  return earliest <= timer_now;
+}
+
+void Aarch64Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*is_warm_reboot*/) {
+  sysregs_.Reset();
+  mmu_.FlushAllTlb();
+  pending_irq_.store(false, std::memory_order_release);
+  pending_fiq_.store(false, std::memory_order_release);
+  env_.wfi_requested = false;
+  env_.gdb_watch_info = {};
+
+  // ARMv8-A Linux / bare-metal EL1h reset ABI:
+  //   - `PC = entry_pc`, `X0 = dtb_addr`, `X1..X3 = 0`
+  //   - `PSTATE = EL1h | DAIF masked` (`0x3C5`), `NZCV = 0`
+  ctx.cpu.pc = boot.entry_pc;
+  ctx.cpu.next_pc = boot.entry_pc;
+  ctx.cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel | a64::kPstateDaifMask;
+  ctx.cpu.nzcv = 0ULL;
+  ctx.cpu.fpcr = 0U;
+  ctx.cpu.fpsr = 0U;
+  ctx.cpu.gpr[0] = boot.dtb_addr;
+  ctx.cpu.gpr[1] = 0ULL;
+  ctx.cpu.gpr[2] = 0ULL;
+  ctx.cpu.gpr[3] = 0ULL;
+  ctx.cpu.tlb_ptr = ctx.tlb.Data();
+  ctx.cpu.machine_ptr = &env_;
+
+  mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
+  if (ctx.engine != nullptr) {
+    ctx.engine->SyncPriv(ctx, ActivePrivBank(ctx.cpu));
+  }
+}
+
+void Aarch64Cpu::FlushAllTlb(CpuContext& ctx) {
+  mmu_.FlushAllTlb();
+  mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
+}
+
+void Aarch64Cpu::SetGdbWatchpoints(const std::vector<Watchpoint>* watchpoints) {
+  mmu_.SetWatchpoints(watchpoints);
+}
+
+void Aarch64Cpu::SetSuppressWatchpointsOnce(bool suppress) noexcept {
+  mmu_.SetSuppressWatchpointsOnce(suppress);
+}
+
+std::unordered_map<std::string, std::string> Aarch64Cpu::BuildGdbTargetXmlMap() const {
+  // Baseline AArch64 GDB Target XML covering core (`X0..X30`, `SP`, `PC`, 32-bit `CPSR`)
+  // and FPU/NEON (`V0..V31`, `FPSR`, `FPCR`). Expanded with full sysregs in Project 4.
+  std::string xml =
+      "<?xml version=\"1.0\"?>\n"
+      "<!DOCTYPE target SYSTEM \"gdb-target.dtd\">\n"
+      "<target version=\"1.0\">\n"
+      "  <architecture>aarch64</architecture>\n"
+      "  <feature name=\"org.gnu.gdb.aarch64.core\">\n";
+  for (uint32_t i = 0; i <= 30U; ++i) {
+    xml += fmt::format("    <reg name=\"x{}\" bitsize=\"64\" regnum=\"{}\"/>\n", i, i);
+  }
+  xml +=
+      "    <reg name=\"sp\" bitsize=\"64\" type=\"data_ptr\" regnum=\"31\"/>\n"
+      "    <reg name=\"pc\" bitsize=\"64\" type=\"code_ptr\" regnum=\"32\"/>\n"
+      "    <reg name=\"cpsr\" bitsize=\"32\" regnum=\"33\"/>\n"
+      "  </feature>\n"
+      "  <feature name=\"org.gnu.gdb.aarch64.fpu\">\n";
+  for (uint32_t i = 0; i < 32U; ++i) {
+    xml += fmt::format("    <reg name=\"v{}\" bitsize=\"128\" regnum=\"{}\"/>\n", i, kGdbRegV0 + i);
+  }
+  xml +=
+      "    <reg name=\"fpsr\" bitsize=\"32\" regnum=\"66\"/>\n"
+      "    <reg name=\"fpcr\" bitsize=\"32\" regnum=\"67\"/>\n"
+      "  </feature>\n"
+      "</target>\n";
+  return {{"target.xml", std::move(xml)}};
+}
+
+bool Aarch64Cpu::ReadGdbReg(const CpuContext& ctx, uint32_t regnum,
+                            std::vector<uint8_t>& out) const {
+  if (regnum <= 31U) {
+    StoreLe64(ctx.cpu.gpr[regnum], out);
+    return true;
+  }
+  if (regnum == kGdbRegPc) {
+    StoreLe64(ctx.cpu.pc, out);
+    return true;
+  }
+  if (regnum == kGdbRegCpsr) {
+    const uint32_t cpsr = static_cast<uint32_t>((ctx.cpu.pstate & ~a64::kPstateNzcvMask) |
+                                                (ctx.cpu.nzcv & a64::kPstateNzcvMask));
+    StoreLe32(cpsr, out);
+    return true;
+  }
+  if (regnum >= kGdbRegV0 && regnum < kGdbRegV0 + 32U) {
+    const uint32_t v = regnum - kGdbRegV0;
+    out.resize(16U);
+    std::memcpy(out.data(), &ctx.cpu.fpr[v], 8U);
+    std::memcpy(out.data() + 8U, &ctx.cpu.vreg_hi[v], 8U);
+    return true;
+  }
+  if (regnum == kGdbRegFpsr) {
+    StoreLe32(ctx.cpu.fpsr, out);
+    return true;
+  }
+  if (regnum == kGdbRegFpcr) {
+    StoreLe32(ctx.cpu.fpcr, out);
+    return true;
+  }
+  return false;
+}
+
+bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const uint8_t> data) {
+  if (regnum <= 31U) {
+    if (data.size() != 8U) {
+      return false;
+    }
+    ctx.cpu.gpr[regnum] = LoadLe64(data);
+    return true;
+  }
+  if (regnum == kGdbRegPc) {
+    if (data.size() != 8U) {
+      return false;
+    }
+    ctx.cpu.pc = LoadLe64(data);
+    ctx.cpu.next_pc = ctx.cpu.pc;
+    return true;
+  }
+  if (regnum == kGdbRegCpsr) {
+    if (data.size() != 4U) {
+      return false;
+    }
+    const uint64_t raw = LoadLe32(data);
+    const uint64_t old_pstate = ctx.cpu.pstate;
+    const uint64_t new_el =
+        ((raw & a64::kPstateElMask) == a64::kPstateEl0) ? a64::kPstateEl0 : a64::kPstateEl1;
+    const uint64_t new_spsel = (new_el == a64::kPstateEl0) ? 0ULL : (raw & a64::kPstateSpSel);
+    const uint64_t new_pstate =
+        new_el | new_spsel | (raw & (a64::kPstateDaifMask | a64::kPstatePan));
+
+    sysregs_.SwapSpForTransition(ctx.cpu, a64::CurrentEl(old_pstate), a64::UsesSpElx(old_pstate),
+                                 a64::CurrentEl(new_pstate), a64::UsesSpElx(new_pstate));
+    ctx.cpu.pstate = new_pstate;
+    ctx.cpu.nzcv = raw & a64::kPstateNzcvMask;
+    mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
+    if (ctx.engine != nullptr) {
+      ctx.engine->SyncPriv(ctx, ActivePrivBank(ctx.cpu));
+    }
+    return true;
+  }
+  if (regnum >= kGdbRegV0 && regnum < kGdbRegV0 + 32U) {
+    if (data.size() != 16U) {
+      return false;
+    }
+    const uint32_t v = regnum - kGdbRegV0;
+    std::memcpy(&ctx.cpu.fpr[v], data.data(), 8U);
+    std::memcpy(&ctx.cpu.vreg_hi[v], data.data() + 8U, 8U);
+    return true;
+  }
+  if (regnum == kGdbRegFpsr) {
+    if (data.size() != 4U) {
+      return false;
+    }
+    ctx.cpu.fpsr = LoadLe32(data);
+    return true;
+  }
+  if (regnum == kGdbRegFpcr) {
+    if (data.size() != 4U) {
+      return false;
+    }
+    ctx.cpu.fpcr = LoadLe32(data);
+    return true;
+  }
+  return false;
+}
+
+bool Aarch64Cpu::DebugReadMemory(const CpuContext& ctx, Addr vaddr, size_t len,
+                                 std::vector<uint8_t>& out) const {
+  out.resize(len);
+  return mmu_.DebugRead(ctx.cpu, sysregs_, vaddr, out.data(), len);
+}
+
+bool Aarch64Cpu::DebugWriteMemory(const CpuContext& ctx, Addr vaddr,
+                                  std::span<const uint8_t> data) {
+  return mmu_.DebugWrite(ctx.cpu, sysregs_, vaddr, data.data(), data.size());
+}
+
+std::string Aarch64Cpu::FormatThreadExtraInfo(const CpuContext& ctx) const {
+  return fmt::format("CPU {} (EL{})", ctx.cpu_id, a64::CurrentEl(ctx.cpu.pstate));
+}
+
+}  // namespace prism

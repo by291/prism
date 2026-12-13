@@ -1,0 +1,151 @@
+#pragma once
+
+// =============================================================================
+// machine/arch/aarch64/aarch64_cpu.hpp — AArch64 (ARMv8-A) `ArchCpu` Plugin
+// =============================================================================
+//
+// Concrete `ArchCpu` implementation encapsulating all AArch64 cold-path state
+// for a single guest CPU:
+//   - `A64SysRegBank`, `A64Mmu` (VMSAv8-64 Stage-1 + 4-bank `SoftTlb` +
+//     exclusives & `FEAT_LSE`), `A64Translator`, and `A64RuntimeEnv` /
+//     `A64HelperTable`.
+//   - TBI-canonicalized, 4-byte-aligned instruction fetch translation & live
+//     `A64TbSpecFlags` specialization (`PrepareTbFetch` / `TranslateBlock`).
+//   - EL1/EL0 exception delivery, board-driven IRQ injection, Generic Timer
+//     deadline reporting, and optional PSCI / GICv3 callbacks.
+//   - AArch64 GDB remote protocol core register contract (`X0..X30`, `SP`,
+//     `PC`, 32-bit `CPSR`, `V0..V31`, `FPSR`, `FPCR`).
+// =============================================================================
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "core/arch/aarch64/a64_defs.hpp"
+#include "core/arch/aarch64/a64_gic_interface.hpp"
+#include "core/arch/aarch64/a64_mmu.hpp"
+#include "core/arch/aarch64/a64_runtime_helpers.hpp"
+#include "core/arch/aarch64/a64_sysregs.hpp"
+#include "core/types.hpp"
+#include "jit/frontend/aarch64/a64_translator.hpp"
+#include "machine/arch_cpu.hpp"
+
+namespace prism {
+
+class AddressSpace;
+class SoftTlb;
+
+// Concrete AArch64 (ARMv8.0-A + LSE + PAN + CRC32) implementation of `ArchCpu`.
+class Aarch64Cpu final : public ArchCpu {
+ public:
+  // AArch64 GDB register numbers (matching standard `org.gnu.gdb.aarch64.*`).
+  static constexpr uint32_t kGdbRegCountCore = 34U;  // X0..X30 (0..30), SP (31), PC (32), CPSR (33)
+  static constexpr uint32_t kGdbRegSp = 31U;
+  static constexpr uint32_t kGdbRegPc = 32U;
+  static constexpr uint32_t kGdbRegCpsr = 33U;
+  static constexpr uint32_t kGdbRegV0 = 34U;
+  static constexpr uint32_t kGdbRegFpsr = 66U;
+  static constexpr uint32_t kGdbRegFpcr = 67U;
+
+  Aarch64Cpu(AddressSpace& bus, SoftTlb& tlb, uint32_t cpu_id,
+             std::function<void(uint64_t)> on_code_page_write = {}, bool smp_mode = false,
+             std::function<uint64_t()> counter_source = {},
+             A64GicSysRegTarget* gic_target = nullptr,
+             std::function<bool(CpuState&, uint32_t imm16, bool is_smc)> psci_handler = {});
+
+  ~Aarch64Cpu() override = default;
+
+  // Direct AArch64 component accessors for boards and unit tests.
+  A64SysRegBank& SysRegs() noexcept { return sysregs_; }
+  const A64SysRegBank& SysRegs() const noexcept { return sysregs_; }
+  A64Mmu& MmuDev() noexcept { return mmu_; }
+  const A64Mmu& MmuDev() const noexcept { return mmu_; }
+  A64Translator& TranslatorDev() noexcept { return translator_; }
+  const A64Translator& TranslatorDev() const noexcept { return translator_; }
+  A64RuntimeEnv& Env() noexcept { return env_; }
+  const A64RuntimeEnv& Env() const noexcept { return env_; }
+
+  // Board-driven IRQ/FIQ line control (used by GICv3 in Project 3 and tests).
+  void SetPendingIrq(bool pending) noexcept {
+    pending_irq_.store(pending, std::memory_order_release);
+  }
+  void SetPendingFiq(bool pending) noexcept {
+    pending_fiq_.store(pending, std::memory_order_release);
+  }
+
+  // `ArchCpu` overrides.
+  GuestArch Arch() const noexcept override { return GuestArch::AARCH64; }
+  uint8_t ActivePrivBank(const CpuState& cpu) const noexcept override;
+  std::string_view PrivModeLabel(const CpuState& cpu) const noexcept override;
+  uint32_t MaxTbInsns() const noexcept override { return translator_.MaxTbInsns(); }
+
+  JitSlowPathHelpers SlowPathHelpers() const noexcept override {
+    return helpers_.SlowPathHelpers();
+  }
+  const IrRuntimeHooks& IrHooks() const noexcept override;
+  void BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks) override;
+
+  bool HasExecTriggerOnPage(const CpuState& /*cpu*/, Addr /*pc*/) const noexcept override {
+    return false;
+  }
+  bool CheckAndDeliverExecTrigger(CpuContext& /*ctx*/, bool /*trace_trap*/,
+                                  spdlog::logger* /*logger*/) override {
+    return false;
+  }
+  TbFetchResult PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakpoints, uint8_t isa_profile,
+                               bool mark_before_lookup,
+                               const std::function<void(CpuContext&, Addr)>& mark_code_page,
+                               bool trace_trap, spdlog::logger* logger) override;
+  IrBlock TranslateBlock(CpuContext& ctx, Addr pc, const std::unordered_set<Addr>* breakpoints,
+                         uint32_t max_insns_override, uint32_t spec_flags) override;
+  void DeliverPendingTrap(CpuContext& ctx, const TrapCause& trap, bool trace_trap,
+                          spdlog::logger* logger) override;
+  bool DeliverPendingIrq(CpuContext& ctx, bool trace_irq, spdlog::logger* logger) override;
+
+  bool IsWfiRequested() const noexcept override { return env_.wfi_requested; }
+  void ClearWfiRequested() noexcept override { env_.wfi_requested = false; }
+  bool HasWfiWakeEvent() const noexcept override;
+  uint64_t SnapshotWfiWakeMask(uint64_t& cpu_timer_deadline_out) const noexcept override;
+  bool ComputeNextTimerDeadline(uint64_t timer_now, uint64_t board_timer_cmp,
+                                bool board_timer_cmp_valid,
+                                uint64_t& next_deadline_out) const noexcept override;
+
+  void ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool is_warm_reboot) override;
+  void FlushAllTlb(CpuContext& ctx) override;
+  void SetGdbWatchpoints(const std::vector<Watchpoint>* watchpoints) override;
+  void SetSuppressWatchpointsOnce(bool suppress) noexcept override;
+  WatchpointHit LastWatchpointHit() const noexcept override { return env_.gdb_watch_info; }
+
+  std::unordered_map<std::string, std::string> BuildGdbTargetXmlMap() const override;
+  uint32_t GdbCoreRegCount() const noexcept override { return kGdbRegCountCore; }
+  size_t GdbCoreRegByteSize(uint32_t regnum) const noexcept override {
+    return (regnum == kGdbRegCpsr) ? 4U : 8U;
+  }
+  uint32_t GdbPcRegNum() const noexcept override { return kGdbRegPc; }
+  bool ReadGdbReg(const CpuContext& ctx, uint32_t regnum, std::vector<uint8_t>& out) const override;
+  bool WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const uint8_t> data) override;
+  bool DebugReadMemory(const CpuContext& ctx, Addr vaddr, size_t len,
+                       std::vector<uint8_t>& out) const override;
+  bool DebugWriteMemory(const CpuContext& ctx, Addr vaddr, std::span<const uint8_t> data) override;
+  std::string FormatThreadExtraInfo(const CpuContext& ctx) const override;
+
+ private:
+  A64HelperTable helpers_;
+  AddressSpace& bus_;
+  A64SysRegBank sysregs_;
+  A64RuntimeEnv env_{};
+  A64Translator translator_;
+  A64Mmu mmu_;
+
+  std::atomic<bool> pending_irq_{false};
+  std::atomic<bool> pending_fiq_{false};
+};
+
+}  // namespace prism
