@@ -82,14 +82,21 @@ if(PRISM_WARNINGS_AS_ERRORS)
   target_compile_options(prism_warnings INTERFACE -Werror)
 endif()
 
-# Core architectural state, ISA configuration, CSR, trap, and machine runtime.
+# Core architectural state, ISA configuration, CSR, trap, MMU/SoftTLB, and C-ABI runtime helpers.
 add_library(prism_core STATIC
-  src/core/csr.cpp
   src/core/host_entropy.cpp
-  src/core/isa_config.cpp
-  src/core/pmp_unit.cpp
-  src/core/trap.cpp
-  src/core/trigger_unit.cpp
+  src/core/cpu/csr.cpp
+  src/core/cpu/isa_config.cpp
+  src/core/cpu/pmp_unit.cpp
+  src/core/cpu/trap.cpp
+  src/core/cpu/trigger_unit.cpp
+  src/core/mmu/address_space.cpp
+  src/core/mmu/guest_memory_inspector.cpp
+  src/core/mmu/mmu.cpp
+  src/core/mmu/page_table_walker.cpp
+  src/core/mmu/soft_tlb.cpp
+  src/core/runtime/fp_helpers.cpp
+  src/core/runtime/runtime_helpers.cpp
 )
 target_include_directories(prism_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -99,8 +106,12 @@ target_link_libraries(prism_core
     fmt::fmt
     Threads::Threads
   PRIVATE
+    berkeley-softfloat-riscv::softfloat
     prism_warnings
 )
+# Paged PTE reads, atomic A/D CAS updates, and RV64A AMO/LR/SC helpers use
+# `std::atomic_ref<uint32_t/uint64_t>` over `uint8_t`-backed guest DRAM.
+target_compile_options(prism_core PRIVATE -fno-strict-aliasing)
 
 # Platform-independent flat IR, verifier, printer, optimizer, and interpreter.
 add_library(prism_ir STATIC
@@ -116,24 +127,6 @@ target_link_libraries(prism_ir
   PRIVATE
     prism_warnings
 )
-
-# Physical address space, SoftTLB, and RISC-V Sv39/Sv48/Sv57 MMU.
-add_library(prism_mmu STATIC
-  src/mmu/address_space.cpp
-  src/mmu/guest_memory_inspector.cpp
-  src/mmu/mmu.cpp
-  src/mmu/page_table_walker.cpp
-  src/mmu/soft_tlb.cpp
-)
-target_link_libraries(prism_mmu
-  PUBLIC
-    prism_core
-  PRIVATE
-    prism_warnings
-)
-# Paged PTE reads and atomic A/D CAS updates use `std::atomic_ref<uint64_t>` over
-# `uint8_t`-backed guest DRAM.
-target_compile_options(prism_mmu PRIVATE -fno-strict-aliasing)
 
 # Sandboxed cross-platform FUSE v7.31 server and VirtIO-fs share configuration.
 add_library(prism_fs STATIC
@@ -207,7 +200,6 @@ target_link_libraries(prism_devices
   PUBLIC
     prism_core
     prism_fs
-    prism_mmu
     prism_pci
   PRIVATE
     prism_warnings
@@ -274,27 +266,9 @@ target_link_libraries(prism_frontend
     prism_core
     prism_ir
     prism_isa_codegen
-    prism_mmu
   PRIVATE
     prism_warnings
 )
-
-# C-ABI runtime helpers bridging core state, MMU, SoftTLB, SoftFloat-3, and stats.
-add_library(prism_runtime STATIC
-  src/runtime/fp_helpers.cpp
-  src/runtime/runtime_helpers.cpp
-)
-target_link_libraries(prism_runtime
-  PUBLIC
-    prism_core
-  PRIVATE
-    berkeley-softfloat-riscv::softfloat
-    prism_mmu
-    prism_warnings
-)
-# RV64A AMO and LR/SC helpers use `std::atomic_ref<uint32_t/uint64_t>` over
-# `uint8_t`-backed guest DRAM.
-target_compile_options(prism_runtime PRIVATE -fno-strict-aliasing)
 
 # Select OS-specific W^X JIT memory implementation and host-architecture backend.
 set(PRISM_JIT_EXTRA_LIBS)
@@ -357,7 +331,6 @@ target_link_libraries(prism_jit
     unordered_dense::unordered_dense
   PRIVATE
     asmjit::asmjit
-    prism_mmu
     prism_warnings
     ${PRISM_JIT_EXTRA_LIBS}
 )
@@ -392,7 +365,6 @@ add_library(prism_loader STATIC
 target_link_libraries(prism_loader
   PUBLIC
     prism_core
-    prism_mmu
   PRIVATE
     elfio::elfio
     prism_libfdt
@@ -490,8 +462,6 @@ target_link_libraries(prism_machine
     prism_ir
     prism_jit
     prism_loader
-    prism_mmu
-    prism_runtime
     prism_warnings
     spdlog::spdlog
 )
@@ -535,7 +505,7 @@ function(prism_add_unit_test_target TARGET_NAME)
   gtest_discover_tests(${TARGET_NAME})
 endfunction()
 
-# Layer 0/1/2 base tests: core CPU/CSR/trap/FP semantics and disassembler checks.
+# Layer 0/1 base tests: core CPU/CSR/trap/FP semantics and disassembler checks.
 prism_add_unit_test_target(prism_core_tests
   NO_STRICT_ALIASING
   SOURCES
@@ -544,8 +514,6 @@ prism_add_unit_test_target(prism_core_tests
     tests/unit/test_fp_helpers.cpp
   LIBS
     prism_core
-    prism_runtime
-    prism_mmu
     prism_debug
 )
 
@@ -558,16 +526,15 @@ prism_add_unit_test_target(prism_frontend_ir_tests
     tests/unit/test_translator_tb.cpp
   LIBS
     prism_frontend
-    prism_runtime
 )
 
-# Layer 1/2 MMU tests: Sv39/Sv48 page-table walker, SoftTLB, and side-effect-free debug peek.
+# Layer 0/2 MMU tests: Sv39/Sv48 page-table walker, SoftTLB, and side-effect-free debug peek.
 prism_add_unit_test_target(prism_mmu_tests
   NO_STRICT_ALIASING
   SOURCES
     tests/unit/test_mmu_tlb.cpp
   LIBS
-    prism_mmu
+    prism_core
     prism_devices
 )
 
@@ -582,8 +549,6 @@ prism_add_unit_test_target(prism_jit_tests
   LIBS
     prism_jit
     prism_frontend
-    prism_runtime
-    prism_mmu
     asmjit::asmjit
 )
 
@@ -623,8 +588,6 @@ prism_add_unit_test_target(prism_machine_gdb_tests
     prism_isa_codegen
     prism_jit
     prism_loader
-    prism_mmu
-    prism_runtime
     elfio::elfio
 )
 
@@ -638,7 +601,6 @@ target_link_libraries(prism_diff_tests PRIVATE
   prism_debug
   prism_frontend
   prism_jit
-  prism_runtime
   prism_warnings
   GTest::gtest_main
 )

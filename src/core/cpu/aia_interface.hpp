@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/aia_interface.hpp — Layer 0 Abstract IMSIC CSR Target Contract
+// core/cpu/aia_interface.hpp — Layer 0 Abstract IMSIC CSR Target Contract
 // =============================================================================
 //
 // Decouples Layer 0 `CsrBank` (`Smaia` / `Ssaia` indirect CSRs `miselect`/

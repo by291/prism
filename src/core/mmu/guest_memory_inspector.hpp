@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// mmu/guest_memory_inspector.hpp — Side-Effect-Free Debugger Memory Inspector
+// core/mmu/guest_memory_inspector.hpp — Side-Effect-Free Debugger Memory Inspector
 // =============================================================================
 //
 // Isolates debugger-facing guest memory inspection (`TranslateDebug`,
@@ -25,11 +25,11 @@
 #include <functional>
 #include <optional>
 
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/mmu/page_table_walker.hpp"
 #include "core/types.hpp"
-#include "mmu/address_space.hpp"
-#include "mmu/page_table_walker.hpp"
 
 namespace prism {
 

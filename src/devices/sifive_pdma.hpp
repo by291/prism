@@ -34,8 +34,8 @@
 #include <mutex>
 
 #include "core/mmio_device.hpp"
+#include "core/mmu/address_space.hpp"
 #include "devices/irq_controller.hpp"
-#include "mmu/address_space.hpp"
 
 namespace prism {
 

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/trap.hpp — RISC-V Trap Causes & Privilege Transition Declarations
+// core/cpu/trap.hpp — RISC-V Trap Causes & Privilege Transition Declarations
 // =============================================================================
 //
 // Defines RISC-V exception/interrupt cause encodings (`TrapCause`, embedded as

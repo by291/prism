@@ -15,7 +15,7 @@
 #include <span>
 #include <utility>
 
-#include "core/csr.hpp"
+#include "core/cpu/csr.hpp"
 #include "devices/aia_controller.hpp"
 #include "devices/async_io_pool.hpp"
 #include "devices/display_backend.hpp"

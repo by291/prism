@@ -17,8 +17,8 @@
 
 #include <cstdint>
 
-#include "core/runtime_helpers.hpp"
-#include "core/trap.hpp"
+#include "core/cpu/trap.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "frontend/trans_context.hpp"
 #include "ir/ir_op.hpp"
 

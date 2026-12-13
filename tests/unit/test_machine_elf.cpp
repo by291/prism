@@ -19,10 +19,12 @@
 #include <elfio/elfio.hpp>
 
 #include "common/rv64_asm.hpp"
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
-#include "core/isa_config.hpp"
-#include "core/runtime_helpers.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/mmu/soft_tlb.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "devices/uart16550.hpp"
@@ -30,8 +32,6 @@
 #include "loader/elf_loader.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/machine.hpp"
-#include "mmu/address_space.hpp"
-#include "mmu/soft_tlb.hpp"
 
 namespace {
 

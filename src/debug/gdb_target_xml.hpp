@@ -26,7 +26,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "core/isa_config.hpp"
+#include "core/cpu/isa_config.hpp"
 #include "debug/gdb_target.hpp"
 
 namespace prism {

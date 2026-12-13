@@ -1,5 +1,5 @@
 // =============================================================================
-// runtime/runtime_helpers.cpp — Unified 4-Arg C-ABI Runtime Helper Implementations
+// core/runtime/runtime_helpers.cpp — Unified 4-Arg C-ABI Runtime Helper Implementations
 // =============================================================================
 //
 // Implements the core integer, CSR, atomic, and privileged `extern "C"` runtime
@@ -19,7 +19,7 @@
 //     `cpu->exec_budget` on privilege/context/synchronization exits.
 // =============================================================================
 
-#include "core/runtime_helpers.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -27,14 +27,14 @@
 #include <cstdint>
 #include <mutex>
 
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/trap.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/mmu/mmu.hpp"
+#include "core/mmu/soft_tlb.hpp"
 #include "core/stats.hpp"
-#include "core/trap.hpp"
 #include "core/types.hpp"
-#include "mmu/address_space.hpp"
-#include "mmu/mmu.hpp"
-#include "mmu/soft_tlb.hpp"
 
 namespace prism {
 namespace {

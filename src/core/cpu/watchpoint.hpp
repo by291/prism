@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/watchpoint.hpp — Shared Host GDB Hardware Watchpoint POD & Matching
+// core/cpu/watchpoint.hpp — Shared Host GDB Hardware Watchpoint POD & Matching
 // =============================================================================
 //
 // Defines the lightweight, dependency-free `Watchpoint` and `WatchpointHit`

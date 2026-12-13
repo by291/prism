@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <functional>
 
-#include "core/aia_interface.hpp"
+#include "core/cpu/aia_interface.hpp"
 #include "core/status.hpp"
 
 namespace prism {

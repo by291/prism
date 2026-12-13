@@ -9,12 +9,12 @@
 #include <vector>
 
 #include "common/wait_helpers.hpp"
-#include "core/cpu_state.hpp"
-#include "core/isa_config.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/cpu/tb_spec_flags.hpp"
+#include "core/cpu/trap.hpp"
 #include "core/stats.hpp"
 #include "core/status.hpp"
-#include "core/tb_spec_flags.hpp"
-#include "core/trap.hpp"
 #include "core/types.hpp"
 #include "debug/disassembler.hpp"
 

@@ -36,7 +36,8 @@
 #include <string>
 #include <string_view>
 
-#include "core/isa_config.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/mmu/address_space.hpp"
 #include "core/sifive_u_map.hpp"
 #include "core/status.hpp"
 #include "devices/cadence_gem.hpp"
@@ -54,7 +55,6 @@
 #include "devices/sifive_uart.hpp"
 #include "devices/spi_nor_flash.hpp"
 #include "machine/platform_board.hpp"
-#include "mmu/address_space.hpp"
 
 namespace prism {
 

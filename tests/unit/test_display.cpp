@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "core/mmu/address_space.hpp"
 #include "core/virt_map.hpp"
 #include "devices/display_backend.hpp"
 #include "devices/plic.hpp"
@@ -30,7 +31,6 @@
 #include "display/vnc_keymap.hpp"
 #include "display/vnc_server.hpp"
 #include "io/io_event_loop.hpp"
-#include "mmu/address_space.hpp"
 
 namespace {
 

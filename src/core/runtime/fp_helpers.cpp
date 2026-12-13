@@ -1,5 +1,5 @@
 // =============================================================================
-// runtime/fp_helpers.cpp — Berkeley SoftFloat-3 RV64F/D C-ABI Runtime Helpers
+// core/runtime/fp_helpers.cpp — Berkeley SoftFloat-3 RV64F/D C-ABI Runtime Helpers
 // =============================================================================
 //
 // Implements all 5 RV64F/D floating-point C-ABI runtime helpers shared
@@ -30,7 +30,7 @@
 //    tail-calls so hot hardfloat paths remain zero-frame leaf functions on ARM64.
 // =============================================================================
 
-#include "core/runtime_helpers.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 
 #include <bit>
 #include <cmath>
@@ -40,8 +40,8 @@ extern "C" {
 #include <berkeley-softfloat-riscv/softfloat.h>
 }
 
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
 #include "core/types.hpp"
 
 namespace prism {

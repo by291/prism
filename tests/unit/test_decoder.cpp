@@ -4,7 +4,7 @@
 #include <cstdint>
 
 #include "common/rv64_asm.hpp"
-#include "core/isa_config.hpp"
+#include "core/cpu/isa_config.hpp"
 #include "frontend/decode_table.hpp"
 #include "frontend/decoded_inst.hpp"
 #include "frontend/rvc_decoder.hpp"

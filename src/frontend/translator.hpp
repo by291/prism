@@ -21,15 +21,15 @@
 #include <cstdint>
 #include <unordered_set>
 
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
-#include "core/isa_config.hpp"
-#include "core/runtime_helpers.hpp"
-#include "core/tb_spec_flags.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/cpu/tb_spec_flags.hpp"
+#include "core/mmu/mmu.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "core/types.hpp"
 #include "ir/ir_block.hpp"
 #include "ir/ir_optimizer.hpp"
-#include "mmu/mmu.hpp"
 
 namespace prism {
 

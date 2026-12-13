@@ -12,21 +12,21 @@
 #include <vector>
 
 #include "common/rv64_asm.hpp"
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
-#include "core/isa_config.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/cpu/trap.hpp"
 #include "core/mmio_device.hpp"
-#include "core/runtime_helpers.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/mmu/mmu.hpp"
+#include "core/mmu/soft_tlb.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "core/stats.hpp"
-#include "core/trap.hpp"
 #include "core/types.hpp"
 #include "frontend/translator.hpp"
 #include "ir/ir_block.hpp"
 #include "ir/ir_interpreter.hpp"
 #include "ir/ir_op.hpp"
-#include "mmu/address_space.hpp"
-#include "mmu/mmu.hpp"
-#include "mmu/soft_tlb.hpp"
 
 namespace {
 

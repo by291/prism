@@ -1,8 +1,8 @@
 // =============================================================================
-// core/pmp_unit.cpp — 16-Region RV64 Physical Memory Protection Implementation
+// core/cpu/pmp_unit.cpp — 16-Region RV64 Physical Memory Protection Implementation
 // =============================================================================
 
-#include "core/pmp_unit.hpp"
+#include "core/cpu/pmp_unit.hpp"
 
 #include <bit>
 #include <cassert>

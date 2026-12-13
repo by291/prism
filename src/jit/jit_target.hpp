@@ -19,7 +19,7 @@
 
 #include <memory>
 
-#include "core/runtime_helpers.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "jit/jit_backend.hpp"

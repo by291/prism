@@ -13,9 +13,9 @@
 #include <optional>
 #include <string>
 
+#include "core/mmu/address_space.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
-#include "mmu/address_space.hpp"
 
 namespace prism {
 

@@ -21,8 +21,9 @@
 
 #include <elfio/elfio.hpp>
 
-#include "core/cpu_state.hpp"
-#include "core/isa_config.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/mmu/address_space.hpp"
 #include "core/status.hpp"
 #include "devices/sifive_test.hpp"
 #include "jit/jit_target.hpp"
@@ -31,7 +32,6 @@
 #include "loader/sifive_u_fdt.hpp"
 #include "loader/virt_fdt.hpp"
 #include "machine/machine.hpp"
-#include "mmu/address_space.hpp"
 
 namespace {
 

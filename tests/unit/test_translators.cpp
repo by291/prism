@@ -11,11 +11,11 @@
 #include <vector>
 
 #include "common/rv64_asm.hpp"
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
-#include "core/isa_config.hpp"
-#include "core/runtime_helpers.hpp"
-#include "core/trap.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/cpu/trap.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "core/types.hpp"
 #include "frontend/decode_table.hpp"
 #include "frontend/decoded_inst.hpp"

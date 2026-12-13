@@ -21,10 +21,10 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "core/cpu_state.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/mmu/soft_tlb.hpp"
 #include "core/status.hpp"
 #include "jit/tb_types.hpp"
-#include "mmu/soft_tlb.hpp"
 
 namespace prism::jit_abi {
 

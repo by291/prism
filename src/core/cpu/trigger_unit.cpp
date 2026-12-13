@@ -1,12 +1,12 @@
 // =============================================================================
-// core/trigger_unit.cpp — Architectural `Sdtrig` Debug Trigger Implementation
+// core/cpu/trigger_unit.cpp — Architectural `Sdtrig` Debug Trigger Implementation
 // =============================================================================
 
-#include "core/trigger_unit.hpp"
+#include "core/cpu/trigger_unit.hpp"
 
 #include <algorithm>
 
-#include "core/watchpoint.hpp"
+#include "core/cpu/watchpoint.hpp"
 
 namespace prism {
 namespace {

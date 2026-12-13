@@ -23,9 +23,9 @@
 #include <string>
 #include <vector>
 
-#include "core/isa_config.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/cpu/watchpoint.hpp"
 #include "core/types.hpp"
-#include "core/watchpoint.hpp"
 
 namespace prism {
 

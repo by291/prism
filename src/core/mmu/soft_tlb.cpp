@@ -1,8 +1,8 @@
 // =============================================================================
-// mmu/soft_tlb.cpp — 4-Bank Direct-Mapped Software TLB Implementation
+// core/mmu/soft_tlb.cpp — 4-Bank Direct-Mapped Software TLB Implementation
 // =============================================================================
 
-#include "mmu/soft_tlb.hpp"
+#include "core/mmu/soft_tlb.hpp"
 
 #include <atomic>
 #include <bit>

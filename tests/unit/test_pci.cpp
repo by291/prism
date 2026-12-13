@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/mmu/address_space.hpp"
 #include "core/virt_map.hpp"
 #include "devices/aia_controller.hpp"
 #include "devices/async_io_pool.hpp"
@@ -28,7 +29,6 @@
 #include "devices/virtio_rng.hpp"
 #include "fs/dax_window.hpp"
 #include "fs/fuse_server.hpp"
-#include "mmu/address_space.hpp"
 #include "pci/pci_device.hpp"
 #include "pci/pci_host.hpp"
 

@@ -1,8 +1,8 @@
 // =============================================================================
-// mmu/address_space.cpp — Physical Memory Map, DRAM Backing, and Code-Page Set
+// core/mmu/address_space.cpp — Physical Memory Map, DRAM Backing, and Code-Page Set
 // =============================================================================
 
-#include "mmu/address_space.hpp"
+#include "core/mmu/address_space.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -10,8 +10,8 @@
 #include <iterator>
 #include <limits>
 
+#include "core/mmu/dram_atomic.hpp"
 #include "core/types.hpp"
-#include "mmu/dram_atomic.hpp"
 
 namespace prism {
 namespace {

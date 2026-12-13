@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/wait_helpers.hpp"
+#include "core/mmu/address_space.hpp"
 #include "core/types.hpp"
 #include "core/virt_map.hpp"
 #include "devices/async_io_pool.hpp"
@@ -34,7 +35,6 @@
 #include "devices/virtio_mmio.hpp"
 #include "devices/virtio_net.hpp"
 #include "devices/virtio_rng.hpp"
-#include "mmu/address_space.hpp"
 
 namespace {
 

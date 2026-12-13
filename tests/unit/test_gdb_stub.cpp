@@ -30,11 +30,12 @@
 
 #include "common/rv64_asm.hpp"
 #include "common/wait_helpers.hpp"
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
-#include "core/isa_config.hpp"
-#include "core/runtime_helpers.hpp"
-#include "core/trap.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/cpu/trap.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "debug/gdb_rsp.hpp"
 #include "debug/gdb_stub.hpp"
 #include "debug/gdb_target.hpp"
@@ -46,7 +47,6 @@
 #include "machine/gdb_adapter.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/machine.hpp"
-#include "mmu/address_space.hpp"
 
 namespace {
 

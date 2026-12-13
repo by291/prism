@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// mmu/address_space.hpp — Physical Memory Map, DRAM Backing, and Code-Page Set
+// core/mmu/address_space.hpp — Physical Memory Map, DRAM Backing, and Code-Page Set
 // =============================================================================
 //
 // Models the guest physical address space (`AddressSpace`) shared by the

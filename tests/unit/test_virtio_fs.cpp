@@ -37,6 +37,7 @@
 #include <gtest/gtest.h>
 
 #include "common/wait_helpers.hpp"
+#include "core/mmu/address_space.hpp"
 #include "devices/async_io_pool.hpp"
 #include "devices/plic.hpp"
 #include "devices/virtio_fs.hpp"
@@ -47,7 +48,6 @@
 #include "fs/fuse_server.hpp"
 #include "fs/sandbox_inode_table.hpp"
 #include "fs/share_config.hpp"
-#include "mmu/address_space.hpp"
 
 namespace prism {
 

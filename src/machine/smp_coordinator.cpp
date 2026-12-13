@@ -16,8 +16,9 @@
 
 #include <spdlog/logger.h>
 
-#include "core/csr.hpp"
-#include "core/isa_config.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/mmu/address_space.hpp"
 #include "devices/clint.hpp"
 #include "devices/irq_controller.hpp"
 #include "jit/shared_tb_store.hpp"
@@ -25,7 +26,6 @@
 #include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"
 #include "machine/platform_board.hpp"
-#include "mmu/address_space.hpp"
 
 namespace prism {
 namespace {

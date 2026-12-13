@@ -9,11 +9,11 @@
 #include <thread>
 #include <vector>
 
+#include "core/mmu/address_space.hpp"
 #include "core/virt_map.hpp"
 #include "devices/aia_controller.hpp"
 #include "devices/aplic.hpp"
 #include "devices/imsic.hpp"
-#include "mmu/address_space.hpp"
 
 namespace {
 

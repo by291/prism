@@ -13,8 +13,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "core/cpu/watchpoint.hpp"
 #include "core/platform_config.hpp"
-#include "core/watchpoint.hpp"
 #include "debug/gdb_stub.hpp"
 #include "io/io_event_loop.hpp"
 #include "machine/gdb_adapter.hpp"

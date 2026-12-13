@@ -1,8 +1,8 @@
 // =============================================================================
-// mmu/page_table_walker.cpp — RISC-V Sv39/Sv48/Sv57 Page-Table Walker
+// core/mmu/page_table_walker.cpp — RISC-V Sv39/Sv48/Sv57 Page-Table Walker
 // =============================================================================
 
-#include "mmu/page_table_walker.hpp"
+#include "core/mmu/page_table_walker.hpp"
 
 #include <atomic>
 #include <cstdint>

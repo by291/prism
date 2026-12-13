@@ -10,7 +10,7 @@
 
 #include <fmt/format.h>
 
-#include "core/csr.hpp"
+#include "core/cpu/csr.hpp"
 
 namespace prism {
 

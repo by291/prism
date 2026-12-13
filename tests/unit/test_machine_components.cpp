@@ -26,10 +26,12 @@
 #include <vector>
 
 #include "common/wait_helpers.hpp"
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
-#include "core/isa_config.hpp"
-#include "core/runtime_helpers.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/mmu/mmu.hpp"
+#include "core/mmu/soft_tlb.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "core/virt_map.hpp"
 #include "devices/aplic.hpp"
 #include "devices/async_io_pool.hpp"
@@ -60,8 +62,6 @@
 #include "machine/sifive_u_board.hpp"
 #include "machine/smp_coordinator.hpp"
 #include "machine/virt_board.hpp"
-#include "mmu/mmu.hpp"
-#include "mmu/soft_tlb.hpp"
 #include "pci/pci_device.hpp"
 #include "pci/pci_host.hpp"
 

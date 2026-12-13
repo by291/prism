@@ -19,21 +19,19 @@ from pathlib import Path
 # Strict 6-layer module allowlist. Every top-level directory under `src/` (plus
 # `"."` for `src/main.cpp`) must be registered here; values list allowed deps.
 ALLOWED_EDGES: dict[str, set[str]] = {
-    # Layer 0: Pure shared contracts and fundamental types.
+    # Layer 0: Core types, RV64 CPU state, MMU, and C-ABI runtime helpers.
     "core": set(),
     # Layer 1: Independent foundational subsystems depending only on `core`.
     "io": {"core"},
     "fs": {"core"},
     "debug": {"core"},
     "ir": {"core"},
-    "mmu": {"core"},
     "pci": {"core"},
     # Layer 2: Execution, translation, loading, and device models.
-    "runtime": {"core", "mmu"},
-    "loader": {"core", "mmu"},
-    "frontend": {"core", "ir", "mmu"},
-    "jit": {"core", "ir", "mmu"},
-    "devices": {"core", "fs", "mmu", "pci"},
+    "loader": {"core"},
+    "frontend": {"core", "ir"},
+    "jit": {"core", "ir"},
+    "devices": {"core", "fs", "pci"},
     # Layer 3: Host networking, display, and audio backends bridging `devices` and `io`.
     "audio": {"core", "devices", "io"},
     "net": {"core", "devices", "io"},
@@ -51,7 +49,6 @@ ALLOWED_EDGES: dict[str, set[str]] = {
         "ir",
         "jit",
         "loader",
-        "mmu",
         "net",
         "pci",
     },

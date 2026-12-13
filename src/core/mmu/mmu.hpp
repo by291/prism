@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// mmu/mmu.hpp — RISC-V Sv39/Sv48/Sv57 Virtual Memory MMU & Cross-Page Engine
+// core/mmu/mmu.hpp — RISC-V Sv39/Sv48/Sv57 Virtual Memory MMU & Cross-Page Engine
 // =============================================================================
 //
 // Coordinates SoftTLB-accelerated `Load`/`Store`/`Fetch`/`CboZero`, precise
@@ -36,15 +36,15 @@
 #include <optional>
 #include <vector>
 
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
-#include "core/trap.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/trap.hpp"
+#include "core/cpu/watchpoint.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/mmu/guest_memory_inspector.hpp"
+#include "core/mmu/page_table_walker.hpp"
+#include "core/mmu/soft_tlb.hpp"
 #include "core/types.hpp"
-#include "core/watchpoint.hpp"
-#include "mmu/address_space.hpp"
-#include "mmu/guest_memory_inspector.hpp"
-#include "mmu/page_table_walker.hpp"
-#include "mmu/soft_tlb.hpp"
 
 namespace prism {
 

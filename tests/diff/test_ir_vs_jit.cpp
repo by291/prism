@@ -27,13 +27,13 @@
 #include <vector>
 
 #include "common/rv64_asm.hpp"
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
-#include "core/isa_config.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/cpu/trap.hpp"
 #include "core/mmio_device.hpp"
-#include "core/runtime_helpers.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "core/stats.hpp"
-#include "core/trap.hpp"
 #include "core/types.hpp"
 #include "debug/disassembler.hpp"
 #include "frontend/translator.hpp"
@@ -49,15 +49,15 @@
 #elif defined(PRISM_HOST_X86_64)
 #include "jit/x86_64/x86_64_backend.hpp"
 #endif
+#include "core/mmu/address_space.hpp"
+#include "core/mmu/mmu.hpp"
+#include "core/mmu/soft_tlb.hpp"
 #include "jit/jit_backend.hpp"
 #include "jit/jit_target.hpp"
 #include "jit/jit_trampoline.hpp"
 #include "jit/reg_alloc.hpp"
 #include "jit/target_reg_info.hpp"
 #include "jit/tb_cache.hpp"
-#include "mmu/address_space.hpp"
-#include "mmu/mmu.hpp"
-#include "mmu/soft_tlb.hpp"
 
 namespace {
 

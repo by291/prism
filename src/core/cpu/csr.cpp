@@ -1,8 +1,8 @@
 // =============================================================================
-// core/csr.cpp — Static RISC-V CSR Table & Architectural CSR Bank Implementation
+// core/cpu/csr.cpp — Static RISC-V CSR Table & Architectural CSR Bank Implementation
 // =============================================================================
 
-#include "core/csr.hpp"
+#include "core/cpu/csr.hpp"
 
 #include <array>
 #include <cassert>

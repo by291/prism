@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/cpu_state.hpp — Standard-Layout Guest Hart & JIT Runtime State
+// core/cpu/cpu_state.hpp — Standard-Layout Guest Hart & JIT Runtime State
 // =============================================================================
 //
 // Defines `CpuState`, the single shared state block accessed by both C++
@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "core/trap.hpp"
+#include "core/cpu/trap.hpp"
 #include "core/types.hpp"
 
 namespace prism {

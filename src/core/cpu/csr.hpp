@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/csr.hpp — Static RISC-V CSR Table & Architectural CSR Bank
+// core/cpu/csr.hpp — Static RISC-V CSR Table & Architectural CSR Bank
 // =============================================================================
 //
 // Defines the table-driven Control and Status Register (`CsrBank`) layer
@@ -38,12 +38,12 @@
 #include <span>
 #include <vector>
 
-#include "core/aia_interface.hpp"
-#include "core/cpu_state.hpp"
-#include "core/isa_config.hpp"
-#include "core/pmp_unit.hpp"
+#include "core/cpu/aia_interface.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/cpu/pmp_unit.hpp"
+#include "core/cpu/trigger_unit.hpp"
 #include "core/status.hpp"
-#include "core/trigger_unit.hpp"
 #include "core/types.hpp"
 
 namespace prism {

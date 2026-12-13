@@ -17,8 +17,8 @@
 #include <asmjit/x86.h>
 #endif
 
-#include "core/cpu_state.hpp"
-#include "core/runtime_helpers.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "ir/ir_block.hpp"
@@ -31,6 +31,7 @@
 #include "jit/x86_64/trampoline.hpp"
 #include "jit/x86_64/x86_64_backend.hpp"
 #endif
+#include "core/mmu/soft_tlb.hpp"
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
 #include "jit/jit_memory.hpp"
@@ -39,7 +40,6 @@
 #include "jit/reg_alloc.hpp"
 #include "jit/target_reg_info.hpp"
 #include "jit/tb_cache.hpp"
-#include "mmu/soft_tlb.hpp"
 
 namespace {
 

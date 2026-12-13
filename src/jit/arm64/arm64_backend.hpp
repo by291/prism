@@ -22,7 +22,7 @@
 
 #include <memory>
 
-#include "core/runtime_helpers.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "core/status.hpp"
 #include "ir/ir_block.hpp"
 #include "jit/code_cache.hpp"

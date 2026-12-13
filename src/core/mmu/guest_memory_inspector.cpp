@@ -1,8 +1,8 @@
 // =============================================================================
-// mmu/guest_memory_inspector.cpp — Side-Effect-Free Debugger Memory Inspector
+// core/mmu/guest_memory_inspector.cpp — Side-Effect-Free Debugger Memory Inspector
 // =============================================================================
 
-#include "mmu/guest_memory_inspector.hpp"
+#include "core/mmu/guest_memory_inspector.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -11,7 +11,7 @@
 #include <limits>
 #include <vector>
 
-#include "mmu/dram_atomic.hpp"
+#include "core/mmu/dram_atomic.hpp"
 
 namespace prism {
 

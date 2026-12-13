@@ -27,8 +27,8 @@
 #include <optional>
 #include <utility>
 
+#include "core/mmu/address_space.hpp"
 #include "devices/virtio_transport.hpp"
-#include "mmu/address_space.hpp"
 #include "pci/pci_device.hpp"
 
 namespace prism {

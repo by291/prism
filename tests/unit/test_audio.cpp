@@ -22,6 +22,7 @@
 #include "audio/audio_config.hpp"
 #include "audio/host_audio_backend.hpp"
 #include "common/wait_helpers.hpp"
+#include "core/mmu/address_space.hpp"
 #include "core/virt_map.hpp"
 #include "devices/audio_backend.hpp"
 #include "devices/plic.hpp"
@@ -29,7 +30,6 @@
 #include "devices/virtio_pci.hpp"
 #include "devices/virtio_snd.hpp"
 #include "io/io_event_loop.hpp"
-#include "mmu/address_space.hpp"
 
 namespace {
 

@@ -16,7 +16,7 @@
 
 #include <cstdint>
 
-#include "core/trap.hpp"
+#include "core/cpu/trap.hpp"
 #include "frontend/trans_context.hpp"
 
 namespace prism {

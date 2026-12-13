@@ -11,7 +11,7 @@
 #include <optional>
 #include <utility>
 
-#include "core/csr.hpp"
+#include "core/cpu/csr.hpp"
 #include "devices/net_backend.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/elf_loader.hpp"

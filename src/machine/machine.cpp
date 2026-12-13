@@ -22,8 +22,9 @@
 
 #include "audio/audio_config.hpp"
 #include "audio/host_audio_backend.hpp"
-#include "core/csr.hpp"
-#include "core/trap.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/trap.hpp"
+#include "core/mmu/address_space.hpp"
 #include "debug/gdb_target.hpp"
 #include "devices/clint.hpp"
 #include "devices/console_device.hpp"
@@ -41,7 +42,6 @@
 #include "machine/host_console.hpp"
 #include "machine/platform_board.hpp"
 #include "machine/smp_coordinator.hpp"
-#include "mmu/address_space.hpp"
 #include "net/user_net_backend.hpp"
 
 namespace prism {

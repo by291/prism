@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// mmu/dram_atomic.hpp — Relaxed-Atomic Scalar & Block Helpers for Guest DRAM
+// core/mmu/dram_atomic.hpp — Relaxed-Atomic Scalar & Block Helpers for Guest DRAM
 // =============================================================================
 //
 // Guest DRAM (`AddressSpace::dram_`) can be accessed concurrently across harts

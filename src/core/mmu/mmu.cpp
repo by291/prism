@@ -1,14 +1,14 @@
 // =============================================================================
-// mmu/mmu.cpp — RISC-V Sv39/Sv48/Sv57 MMU, SoftTLB, & Cross-Page Access Engine
+// core/mmu/mmu.cpp — RISC-V Sv39/Sv48/Sv57 MMU, SoftTLB, & Cross-Page Access Engine
 // =============================================================================
 
-#include "mmu/mmu.hpp"
+#include "core/mmu/mmu.hpp"
 
 #include <atomic>
 #include <cstring>
 #include <utility>
 
-#include "mmu/dram_atomic.hpp"
+#include "core/mmu/dram_atomic.hpp"
 
 namespace prism {
 namespace {

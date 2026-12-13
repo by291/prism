@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// mmu/soft_tlb.hpp — Direct-Mapped Software TLB for ARM64 JIT & Sv39 MMU
+// core/mmu/soft_tlb.hpp — Direct-Mapped Software TLB for ARM64 JIT & Sv39 MMU
 // =============================================================================
 //
 // Defines the fixed 1024-entry direct-mapped `SoftTlb` and its 32-byte

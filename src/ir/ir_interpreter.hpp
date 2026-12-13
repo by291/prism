@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <functional>
 
-#include "core/cpu_state.hpp"
+#include "core/cpu/cpu_state.hpp"
 #include "core/types.hpp"
 #include "ir/ir_block.hpp"
 #include "ir/ir_op.hpp"

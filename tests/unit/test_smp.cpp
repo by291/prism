@@ -17,8 +17,9 @@
 #include <elfio/elfio.hpp>
 
 #include "common/rv64_asm.hpp"
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/mmu/address_space.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "devices/clint.hpp"
@@ -27,7 +28,6 @@
 #include "devices/uart16550.hpp"
 #include "jit/jit_target.hpp"
 #include "machine/machine.hpp"
-#include "mmu/address_space.hpp"
 
 namespace {
 

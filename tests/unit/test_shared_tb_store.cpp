@@ -8,8 +8,9 @@
 #include <memory>
 #include <utility>
 
-#include "core/runtime_helpers.hpp"
-#include "core/tb_spec_flags.hpp"
+#include "core/cpu/tb_spec_flags.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "ir/ir_builder.hpp"
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
@@ -17,7 +18,6 @@
 #include "jit/jit_trampoline.hpp"
 #include "jit/local_vaddr_cache.hpp"
 #include "jit/shared_tb_store.hpp"
-#include "mmu/address_space.hpp"
 
 namespace {
 

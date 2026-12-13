@@ -12,19 +12,19 @@
 #include <type_traits>
 #include <vector>
 
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
-#include "core/isa_config.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/cpu/trap.hpp"
 #include "core/mmio_device.hpp"
-#include "core/trap.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/mmu/guest_memory_inspector.hpp"
+#include "core/mmu/mmu.hpp"
+#include "core/mmu/page_table_walker.hpp"
+#include "core/mmu/soft_tlb.hpp"
 #include "core/types.hpp"
 #include "devices/plic.hpp"
 #include "devices/uart16550.hpp"
-#include "mmu/address_space.hpp"
-#include "mmu/guest_memory_inspector.hpp"
-#include "mmu/mmu.hpp"
-#include "mmu/page_table_walker.hpp"
-#include "mmu/soft_tlb.hpp"
 
 namespace {
 

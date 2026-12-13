@@ -34,8 +34,9 @@
 #include <cstdint>
 #include <vector>
 
-#include "core/cpu_state.hpp"
-#include "core/runtime_helpers.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/mmu/soft_tlb.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "ir/ir_block.hpp"
@@ -45,7 +46,6 @@
 #include "jit/jit_abi_offsets.hpp"
 #include "jit/jit_backend.hpp"
 #include "jit/reg_alloc.hpp"
-#include "mmu/soft_tlb.hpp"
 
 namespace prism::arm64_detail {
 

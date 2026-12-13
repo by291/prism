@@ -16,11 +16,12 @@
 
 #include <spdlog/logger.h>
 
-#include "core/csr.hpp"
-#include "core/isa_config.hpp"
-#include "core/runtime_helpers.hpp"
-#include "core/tb_spec_flags.hpp"
-#include "core/trap.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/cpu/tb_spec_flags.hpp"
+#include "core/cpu/trap.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "debug/disassembler.hpp"
 #include "ir/ir_interpreter.hpp"
 #include "ir/ir_printer.hpp"
@@ -33,7 +34,6 @@
 #include "jit/tb_cache.hpp"
 #include "jit/tb_types.hpp"
 #include "machine/hart_context.hpp"
-#include "mmu/address_space.hpp"
 
 namespace prism {
 namespace {

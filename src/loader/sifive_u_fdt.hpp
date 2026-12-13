@@ -29,7 +29,7 @@
 #include <utility>
 #include <vector>
 
-#include "core/isa_config.hpp"
+#include "core/cpu/isa_config.hpp"
 #include "core/sifive_u_map.hpp"
 #include "core/status.hpp"
 

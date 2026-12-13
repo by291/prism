@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/tb_spec_flags.hpp — Shared Translation Block Specialization Contract
+// core/cpu/tb_spec_flags.hpp — Shared Translation Block Specialization Contract
 // =============================================================================
 //
 // Defines `TbSpecFlags`, the single source of truth for architectural state
@@ -24,8 +24,8 @@
 
 #include <cstdint>
 
-#include "core/cpu_state.hpp"
-#include "core/csr.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/cpu/csr.hpp"
 #include "core/types.hpp"
 
 namespace prism {

@@ -11,9 +11,9 @@
 
 #include <fmt/format.h>
 
-#include "core/csr.hpp"
-#include "core/isa_config.hpp"
-#include "core/runtime_helpers.hpp"
+#include "core/cpu/csr.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/runtime/runtime_helpers.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/hart_context.hpp"
 

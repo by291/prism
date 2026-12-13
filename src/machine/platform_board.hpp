@@ -31,7 +31,7 @@
 #include <string_view>
 #include <vector>
 
-#include "core/isa_config.hpp"
+#include "core/cpu/isa_config.hpp"
 #include "core/platform_config.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"

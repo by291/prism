@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-#include "core/cpu_state.hpp"
+#include "core/cpu/cpu_state.hpp"
 
 namespace prism {
 

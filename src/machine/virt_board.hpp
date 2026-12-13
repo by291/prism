@@ -38,7 +38,8 @@
 #include <string_view>
 #include <vector>
 
-#include "core/isa_config.hpp"
+#include "core/cpu/isa_config.hpp"
+#include "core/mmu/address_space.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "core/virt_map.hpp"
@@ -49,7 +50,6 @@
 #include "devices/uart16550.hpp"
 #include "fs/share_config.hpp"
 #include "machine/platform_board.hpp"
-#include "mmu/address_space.hpp"
 
 namespace prism {
 

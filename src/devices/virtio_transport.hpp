@@ -47,7 +47,7 @@
 #include <span>
 #include <vector>
 
-#include "mmu/address_space.hpp"
+#include "core/mmu/address_space.hpp"
 
 namespace prism {
 

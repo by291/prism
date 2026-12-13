@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/runtime_helpers.hpp — Unified 4-Arg C-ABI Runtime Helpers & Packing
+// core/runtime/runtime_helpers.hpp — Unified 4-Arg C-ABI Runtime Helpers & Packing
 // =============================================================================
 //
 // Defines the shared C-ABI runtime helper table (`RuntimeHelperTable`) and the
@@ -29,8 +29,8 @@
 #include <mutex>
 #include <vector>
 
+#include "core/cpu/watchpoint.hpp"
 #include "core/types.hpp"
-#include "core/watchpoint.hpp"
 
 namespace prism {
 

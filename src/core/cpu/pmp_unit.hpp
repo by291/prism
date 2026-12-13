@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// core/pmp_unit.hpp — 16-Region RV64 Physical Memory Protection (PMP) Unit
+// core/cpu/pmp_unit.hpp — 16-Region RV64 Physical Memory Protection (PMP) Unit
 // =============================================================================
 //
 // Self-contained implementation of the RV64 16-entry Physical Memory Protection
