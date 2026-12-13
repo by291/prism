@@ -28,6 +28,11 @@ insmod /lib/modules/virtio_dma_buf.ko 2>/dev/null || true
 insmod /lib/modules/virtio-gpu.ko 2>/dev/null || true
 insmod /lib/modules/evdev.ko 2>/dev/null || true
 insmod /lib/modules/virtio_input.ko 2>/dev/null || true
+insmod /lib/modules/soundcore.ko 2>/dev/null || true
+insmod /lib/modules/snd.ko 2>/dev/null || true
+insmod /lib/modules/snd-timer.ko 2>/dev/null || true
+insmod /lib/modules/snd-pcm.ko 2>/dev/null || true
+insmod /lib/modules/virtio_snd.ko 2>/dev/null || true
 mdev -s
 
 CONSOLE_DEV="ttyS0"

@@ -81,6 +81,7 @@ def build_prism_cmd(
     console: str | None = None,
     vnc: str | None = None,
     display: str | None = None,
+    audio: str | None = None,
     stats: bool = False,
     no_reboot: bool = False,
     gdb: str | None = None,
@@ -121,6 +122,8 @@ def build_prism_cmd(
         cmd.extend(["--vnc", vnc])
     if display:
         cmd.extend(["--display", display])
+    if audio:
+        cmd.extend(["--audio", audio])
     if no_reboot:
         cmd.append("--no-reboot")
     if gdb:

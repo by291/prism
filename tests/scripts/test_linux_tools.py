@@ -131,6 +131,7 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
             console="uart",
             vnc="127.0.0.1:5900",
             display="800x600",
+            audio="wav:/tmp/test.wav",
             stats=True,
             no_reboot=True,
             gdb="1234",
@@ -148,6 +149,7 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--vnc") + 1], "127.0.0.1:5900")
         self.assertIn("--display", cmd)
         self.assertEqual(cmd[cmd.index("--display") + 1], "800x600")
+        self.assertEqual(cmd[cmd.index("--audio") + 1], "wav:/tmp/test.wav")
         self.assertIn("--stats", cmd)
         self.assertIn("--no-reboot", cmd)
         self.assertIn("--gdb", cmd)
@@ -213,9 +215,12 @@ class TestCliParsing(unittest.TestCase):
         self.assertEqual(args2.vnc, "5900")
         self.assertEqual(args2.display, "640x480")
 
-        args3 = parser.parse_args(["run", "--desktop", "--vnc", "5900,password=prism"])
+        args3 = parser.parse_args(
+            ["run", "--desktop", "--vnc", "5900,password=prism", "--audio", "null"]
+        )
         self.assertEqual(args3.desktop, "")
         self.assertEqual(args3.vnc, "5900,password=prism")
+        self.assertEqual(args3.audio, "null")
 
     def test_fetch_and_bench_subcommands(self) -> None:
         parser = linux.build_parser()

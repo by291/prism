@@ -934,3 +934,124 @@ def test_linux_virtio_gpu_input_vnc_framebuffer_and_events(
     assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
+
+
+def test_linux_virtio_snd_alsa_probe_playback_wav_and_warm_reboot(
+    prism_rv_bin: Path,
+    linux_artifacts: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    """Boot Linux 6.12 with `--audio wav:...`, verify ALSA probe, PCM sine playback, and warm reboot."""
+    wav_path = tmp_path / "virtio_snd_capture.wav"
+    desktop_src = linux_artifacts["kernel"].parent / "desktop.ext4"
+    use_desktop = desktop_src.is_file()
+
+    cmd = [
+        str(prism_rv_bin),
+        "--bios",
+        str(linux_artifacts["bios"]),
+        "--kernel",
+        str(linux_artifacts["kernel"]),
+        "--initrd",
+        str(linux_artifacts["initrd"]),
+        "--audio",
+        f"wav:{wav_path}",
+        "--ram-mb",
+        "256",
+        "--smp",
+        "1",
+    ]
+    if use_desktop:
+        ephemeral_disk = tmp_path / "desktop_copy.ext4"
+        shutil.copyfile(desktop_src, ephemeral_disk)
+        cmd.extend(["--drive", str(ephemeral_disk)])
+        cmd.extend(["--cmdline", "console=ttyS0 earlycon=sbi root=/dev/vda"])
+    else:
+        cmd.extend(["--cmdline", "console=ttyS0 earlycon=sbi"])
+
+    prompt = "prism-rv:~# " if use_desktop else "\n# "
+    with PtyConsole(cmd) as console:
+        sbi_pos = console.wait_for("OpenSBI", timeout=15.0)
+        linux_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi_pos)
+        pos = console.wait_for(prompt, timeout=30.0, start_pos=linux_pos)
+
+        # 1. Verify Linux 6.12 probed `virtio_snd` and registered ALSA card 0 playback PCM.
+        probe_start = pos
+        console.send_line(
+            'cat /proc/asound/cards; '
+            'ls -l /dev/snd/pcmC0D0p; '
+            'cat /proc/asound/card0/pcm0p/info; '
+            'echo SND_PROBE""_OK'
+        )
+        pos = console.wait_for("\nSND_PROBE_OK\n", timeout=15.0, start_pos=probe_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        probe_out = console.output[probe_start:pos]
+        assert "VirtIO SoundCard" in probe_out or "virtio_snd" in probe_out, probe_out
+        assert "/dev/snd/pcmC0D0p" in probe_out, probe_out
+        assert "stream: PLAYBACK" in probe_out, probe_out
+
+        # 2. When `alsa-utils` (`speaker-test`) is present in `desktop.ext4`, play a real
+        #    440 Hz stereo S16_LE sine tone through ALSA -> VirtIO-snd -> HostAudioBackend WAV.
+        played_sine = False
+        if use_desktop:
+            play_start = pos
+            console.send_line(
+                "if command -v speaker-test >/dev/null 2>&1; then "
+                "speaker-test -D hw:0,0 -t sine -f 440 -c 2 -r 48000 -l 1 && "
+                "echo SND_PLAY''_OK; "
+                "else echo SND_PLAY''_SKIP; fi"
+            )
+            pos = console.wait_for("\nSND_PLAY_", timeout=30.0, start_pos=play_start)
+            pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+            play_out = console.output[play_start:pos]
+            if "SND_PLAY_OK" in play_out:
+                played_sine = True
+
+        # 3. Warm reboot must reset VirtIO-snd + HostAudioBackend cleanly and re-probe ALSA.
+        rb_start = pos
+        console.send_line("reboot -f")
+        sbi2_pos = console.wait_for("OpenSBI", timeout=20.0, start_pos=rb_start)
+        linux2_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi2_pos)
+        pos = console.wait_for(prompt, timeout=30.0, start_pos=linux2_pos)
+
+        probe2_start = pos
+        console.send_line('cat /proc/asound/cards; echo SND_REBOOT""_OK')
+        pos = console.wait_for("\nSND_REBOOT_OK\n", timeout=15.0, start_pos=probe2_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        probe2_out = console.output[probe2_start:pos]
+        assert "VirtIO SoundCard" in probe2_out or "virtio_snd" in probe2_out, probe2_out
+
+        console.send_line("poweroff -f")
+        exit_code = console.wait_exit(timeout=15.0)
+        full_output = console.output
+
+    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert "Kernel panic" not in full_output
+    assert "Oops" not in full_output
+
+    # 4. Validate the captured host RIFF/WAVE file header and real non-zero sine waveform.
+    raw = wav_path.read_bytes()
+    assert len(raw) >= 44, f"WAV file too small: {len(raw)} bytes"
+    assert raw[0:4] == b"RIFF" and raw[8:12] == b"WAVE" and raw[12:16] == b"fmt "
+    assert raw[36:40] == b"data"
+    riff_size = struct.unpack_from("<I", raw, 4)[0]
+    audio_fmt, channels, sample_rate, byte_rate, block_align, bits = struct.unpack_from(
+        "<HHIIHH", raw, 20
+    )
+    data_bytes = struct.unpack_from("<I", raw, 40)[0]
+    assert riff_size == 36 + data_bytes
+    assert len(raw) == 44 + data_bytes
+
+    if played_sine:
+        assert audio_fmt == 1  # WAVE_FORMAT_PCM
+        assert channels == 2
+        assert sample_rate == 48000
+        assert bits == 16
+        assert block_align == 4
+        assert byte_rate == 48000 * 4
+        assert data_bytes >= 48000 * 2, f"Expected >=0.5s of 440 Hz sine PCM, got {data_bytes} bytes"
+        sample_count = min(data_bytes // 2, 48000)
+        samples = struct.unpack_from(f"<{sample_count}h", raw, 44)
+        assert max(samples) > 1000 and min(samples) < -1000, (
+            f"Expected oscillating 440 Hz sine wave, peak range [{min(samples)}, {max(samples)}]"
+        )

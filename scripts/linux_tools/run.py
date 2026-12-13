@@ -91,6 +91,15 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Initial VirtIO-GPU resolution <W>x<H> (default: 1024x768; prism-rv only).",
     )
     p.add_argument(
+        "--audio",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "Enable VirtIO-snd audio backend (none, auto, coreaudio, null, wav:<path>; "
+            "default: auto with --desktop; prism-rv only)."
+        ),
+    )
+    p.add_argument(
         "--rootfs",
         nargs="?",
         const="",
@@ -171,6 +180,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     smp = args.smp if args.smp is not None else (2 if use_desktop else 1)
     ram_mb = args.ram_mb if args.ram_mb is not None else (512 if use_desktop else 256)
     vnc_spec = args.vnc if args.vnc is not None else ("5900" if use_desktop else None)
+    audio_spec = args.audio if args.audio is not None else ("auto" if use_desktop else None)
 
     kernel = args.kernel or (linux_dir / "Image")
     initrd = args.initrd or (linux_dir / "initramfs.cpio.gz")
@@ -301,6 +311,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 console=args.console,
                 vnc=vnc_spec,
                 display=args.display,
+                audio=audio_spec,
                 stats=args.stats,
                 no_reboot=args.no_reboot,
                 gdb=args.gdb,
@@ -340,6 +351,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(
                 f"==> Tip: connect a VNC viewer to vnc://{host_port} "
                 "(for macOS Screen Sharing, pass --vnc 5900,password=<pwd>).",
+                file=sys.stderr,
+            )
+        if audio_spec and audio_spec != "none" and not args.qemu:
+            print(
+                f"==> Audio enabled (--audio {audio_spec}); test inside Linux with "
+                "'speaker-test -t sine -f 440 -l 1'.",
                 file=sys.stderr,
             )
 

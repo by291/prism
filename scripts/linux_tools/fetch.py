@@ -58,6 +58,11 @@ VIRTIO_MODULES = (
     "virtio-gpu",
     "evdev",
     "virtio_input",
+    "soundcore",
+    "snd",
+    "snd-timer",
+    "snd-pcm",
+    "virtio_snd",
 )
 
 # Lightweight X11 + JWM desktop stack installed natively into `desktop.ext4`
@@ -74,6 +79,7 @@ DESKTOP_PACKAGES = (
     "xclock",
     "xcalc",
     "pcmanfm",
+    "alsa-utils",
 )
 
 _HOST_MKE2FS_CANDIDATES = (
