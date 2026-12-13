@@ -429,14 +429,20 @@ inline constexpr uint16_t kCntvTvalEl0 = EncodeA64SysRegKey(3, 3, 14, 3, 0);
 inline constexpr uint16_t kCntvCtlEl0 = EncodeA64SysRegKey(3, 3, 14, 3, 1);
 inline constexpr uint16_t kCntvCvalEl0 = EncodeA64SysRegKey(3, 3, 14, 3, 2);
 
-// Returns `true` for GICv3 CPU-interface system registers (`ICC_*_EL1`:
-// `op0 == 3, op1 == 0, CRn == 12, CRm in {8, 11, 12}`).
+// Returns `true` for GICv3 CPU-interface system registers (`ICC_*_EL1`):
+//   - `ICC_PMR_EL1` (`op0 == 3, op1 == 0, CRn == 4, CRm == 6, op2 == 0`)
+//   - `ICC_*_EL1`   (`op0 == 3, op1 == 0, CRn == 12, CRm in 8..12`)
 constexpr bool IsGicIccSysReg(uint16_t key) noexcept {
-  if (SysRegKeyOp0(key) != 3U || SysRegKeyOp1(key) != 0U || SysRegKeyCrn(key) != 12U) {
+  if (SysRegKeyOp0(key) != 3U || SysRegKeyOp1(key) != 0U) {
     return false;
   }
+  const uint8_t crn = SysRegKeyCrn(key);
   const uint8_t crm = SysRegKeyCrm(key);
-  return crm == 8U || crm == 11U || crm == 12U;
+  const uint8_t op2 = SysRegKeyOp2(key);
+  if (crn == 4U && crm == 6U && op2 == 0U) {
+    return true;  // `ICC_PMR_EL1`
+  }
+  return crn == 12U && crm >= 8U && crm <= 12U;
 }
 
 }  // namespace a64_sysreg
@@ -453,6 +459,7 @@ inline constexpr uint32_t kTlbFlushNonGlobal = 1U << 1;  // Flush non-global Sof
 inline constexpr uint32_t kTlbBankSwitch = 1U << 2;      // Re-sync active SoftTLB bank & `tlb_ptr`.
 inline constexpr uint32_t kSpecFlagsChanged = 1U << 3;   // Flush `LocalVaddrCache` & exit slice.
 inline constexpr uint32_t kTimerChanged = 1U << 4;       // Re-evaluate timer interrupt state.
+inline constexpr uint32_t kIrqStateChanged = 1U << 5;    // Exit slice promptly to evaluate IRQs.
 
 }  // namespace a64_sysreg_change
 

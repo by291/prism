@@ -43,6 +43,9 @@ struct CpuBootParams {
   Addr entry_pc = 0;
   Addr dtb_addr = 0;
   Addr fw_dynamic_info_addr = 0;
+  // When true (ARM64 PSCI direct boot), secondary CPUs (`cpu_id > 0`) start in
+  // powered-off state waiting for `PSCI CPU_ON` rather than executing at `entry_pc`.
+  bool secondary_start_off = false;
 };
 
 // Per-CPU isolated execution context owned by `Machine`.

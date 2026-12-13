@@ -63,6 +63,10 @@ struct CpuRuntimeHooks {
   std::function<void(uint8_t priv_bank)> on_priv_change;
   std::function<void(uint64_t paddr)> on_code_page_write;
   std::function<void()> on_drain_smc;
+  // Cross-CPU inner-shareable broadcast hooks (used by AArch64 SMP `TLBI *IS`
+  // and `IC IALLUIS` via `SmpCoordinator::RunAtSafepoint()`).
+  std::function<void(uint8_t scope, uint64_t vaddr, bool asid_scoped)> on_broadcast_tlb_flush;
+  std::function<void()> on_broadcast_icache_flush;
 };
 
 // Result of arch-specific instruction-fetch translation and TB specialization
@@ -142,9 +146,19 @@ class ArchCpu {
                                         bool board_timer_cmp_valid,
                                         uint64_t& next_deadline_out) const noexcept = 0;
 
-  // Cold boot, warm reboot, and TLB/watchpoint lifecycle.
+  // Cold boot, warm reboot, secondary CPU power state (PSCI), and TLB/watchpoint lifecycle.
   virtual void ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool is_warm_reboot) = 0;
+  virtual bool IsPoweredOff() const noexcept { return false; }
+  virtual bool HasPendingPowerOn() const noexcept { return false; }
+  virtual bool ConsumePendingPowerOn(CpuContext& /*ctx*/) { return false; }
   virtual void FlushAllTlb(CpuContext& ctx) = 0;
+  // Scoped local TLB + virtual-address cache invalidation invoked safely at a
+  // global safepoint during cross-CPU `TLBI *IS` broadcasts (`scope`: 0=all
+  // paged, 1=non-global/ASID, 2=single VA).
+  virtual void FlushTlbLocal(CpuContext& ctx, uint8_t /*scope*/, Addr /*vaddr*/,
+                             bool /*asid_scoped*/) {
+    FlushAllTlb(ctx);
+  }
   virtual void SetGdbWatchpoints(const std::vector<Watchpoint>* watchpoints) = 0;
   virtual void SetSuppressWatchpointsOnce(bool suppress) noexcept = 0;
   virtual WatchpointHit LastWatchpointHit() const noexcept = 0;

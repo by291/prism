@@ -124,6 +124,8 @@ void Aarch64Cpu::BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks)
   env_.on_priv_change = hooks.on_priv_change;
   env_.on_code_page_write = hooks.on_code_page_write;
   env_.on_drain_smc = hooks.on_drain_smc;
+  env_.on_broadcast_tlb_flush = hooks.on_broadcast_tlb_flush;
+  env_.on_broadcast_icache_flush = hooks.on_broadcast_icache_flush;
   ctx.cpu.machine_ptr = &env_;
 }
 
@@ -256,16 +258,49 @@ bool Aarch64Cpu::ComputeNextTimerDeadline(uint64_t timer_now, uint64_t board_tim
   return earliest <= timer_now;
 }
 
+bool Aarch64Cpu::RequestPowerOn(Addr entry_pc, uint64_t context_id) noexcept {
+  if (!powered_off_.load(std::memory_order_acquire) ||
+      pending_power_on_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  pending_start_pc_ = entry_pc;
+  pending_context_id_ = context_id;
+  pending_power_on_.store(true, std::memory_order_release);
+  return true;
+}
+
+void Aarch64Cpu::RequestPowerOff() noexcept {
+  pending_power_on_.store(false, std::memory_order_release);
+  powered_off_.store(true, std::memory_order_release);
+  env_.wfi_requested = false;
+}
+
+bool Aarch64Cpu::ConsumePendingPowerOn(CpuContext& ctx) {
+  if (!pending_power_on_.exchange(false, std::memory_order_acq_rel)) {
+    return false;
+  }
+
+  CpuBootParams start{};
+  start.entry_pc = pending_start_pc_;
+  start.dtb_addr = pending_context_id_;
+  start.secondary_start_off = false;
+  ResetToBoot(ctx, start, /*is_warm_reboot=*/true);
+  powered_off_.store(false, std::memory_order_release);
+  return true;
+}
+
 void Aarch64Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*is_warm_reboot*/) {
   sysregs_.Reset();
   mmu_.FlushAllTlb();
   pending_irq_.store(false, std::memory_order_release);
   pending_fiq_.store(false, std::memory_order_release);
+  pending_power_on_.store(false, std::memory_order_release);
+  powered_off_.store(boot.secondary_start_off && (ctx.cpu_id > 0U), std::memory_order_release);
   env_.wfi_requested = false;
   env_.gdb_watch_info = {};
 
   // ARMv8-A Linux / bare-metal EL1h reset ABI:
-  //   - `PC = entry_pc`, `X0 = dtb_addr`, `X1..X3 = 0`
+  //   - `PC = entry_pc`, `X0 = dtb_addr` (or `context_id`), `X1..X3 = 0`
   //   - `PSTATE = EL1h | DAIF masked` (`0x3C5`), `NZCV = 0`
   ctx.cpu.pc = boot.entry_pc;
   ctx.cpu.next_pc = boot.entry_pc;
@@ -288,6 +323,26 @@ void Aarch64Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*
 
 void Aarch64Cpu::FlushAllTlb(CpuContext& ctx) {
   mmu_.FlushAllTlb();
+  mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
+}
+
+void Aarch64Cpu::FlushTlbLocal(CpuContext& ctx, uint8_t scope, Addr vaddr, bool asid_scoped) {
+  if (scope == 1U) {
+    mmu_.FlushNonGlobalTlb();
+    if (ctx.engine != nullptr) {
+      ctx.engine->FlushNonGlobalVaddr(ctx);
+    }
+  } else if (scope == 2U) {
+    const bool wide_or_full = mmu_.FlushVaddrTlb(vaddr, sysregs_);
+    if (ctx.engine != nullptr) {
+      ctx.engine->FlushVaddrPage(ctx, vaddr, wide_or_full, asid_scoped);
+    }
+  } else {
+    mmu_.FlushPagedTlb();
+    if (ctx.engine != nullptr) {
+      ctx.engine->FlushVaddr(ctx);
+    }
+  }
   mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
 }
 

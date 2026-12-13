@@ -50,6 +50,10 @@ struct A64RuntimeEnv {
   std::function<void(uint8_t priv_bank)> on_priv_change;
   std::function<void(uint64_t paddr)> on_code_page_write;
   std::function<void()> on_drain_smc;
+  // Cross-CPU inner-shareable broadcast hooks for SMP `TLBI *IS` (`scope`:
+  // 0 = all paged, 1 = non-global/ASID, 2 = single VA) and `IC IALLUIS`.
+  std::function<void(uint8_t scope, uint64_t vaddr, bool asid_scoped)> on_broadcast_tlb_flush;
+  std::function<void()> on_broadcast_icache_flush;
 };
 
 // Table of C-ABI helper function pointers consumed by `A64Translator` and

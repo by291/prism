@@ -162,13 +162,28 @@ TEST(A64CoreTest, SysRegBankIdsPrivilegesDczidTimerAndGicDelegation) {
   ASSERT_TRUE(sysregs.Read(sys::kCntvCtlEl0, cpu, val));
   EXPECT_NE(val & a64::kTimerCtlIstatus, 0ULL);
 
-  // GICv3 `ICC_IAR1_EL1` delegation (`op0=3, op1=0, CRn=12, CRm=12, op2=0`).
+  // GICv3 `ICC_IAR1_EL1`, `ICC_PMR_EL1`, and `ICC_AP1R0_EL1` delegation.
   constexpr uint16_t kIccIar1El1 = prism::EncodeA64SysRegKey(3, 0, 12, 12, 0);
+  constexpr uint16_t kIccPmrEl1 = prism::EncodeA64SysRegKey(3, 0, 4, 6, 0);
+  constexpr uint16_t kIccAp1r0El1 = prism::EncodeA64SysRegKey(3, 0, 12, 9, 0);
   ASSERT_TRUE(sysregs.Read(kIccIar1El1, cpu, val));
   EXPECT_EQ(val, 0x55ULL);
   EXPECT_EQ(gic.last_read_key, kIccIar1El1);
-  ASSERT_TRUE(sysregs.Write(kIccIar1El1, cpu, 0x77ULL).ok);
-  EXPECT_EQ(gic.reg_val, 0x77ULL);
+  auto icc_wr = sysregs.Write(kIccPmrEl1, cpu, 0xF0ULL);
+  ASSERT_TRUE(icc_wr.ok);
+  EXPECT_NE(icc_wr.change_flags & chg::kIrqStateChanged, 0U);
+  EXPECT_EQ(gic.last_write_key, kIccPmrEl1);
+  ASSERT_TRUE(sysregs.Read(kIccAp1r0El1, cpu, val));
+  EXPECT_EQ(val, 0xF0ULL);
+
+  // Unimplemented ARMv8 ID-space registers (`op0=3, op1=0, CRn=0, CRm=1..7`)
+  // must read as zero (RAZ) at EL1 and trap at EL0.
+  constexpr uint16_t kIdAa64Mmfr3El1 = prism::EncodeA64SysRegKey(3, 0, 0, 7, 3);
+  val = 0xDEADULL;
+  ASSERT_TRUE(sysregs.Read(kIdAa64Mmfr3El1, cpu, val));
+  EXPECT_EQ(val, 0ULL);
+  cpu.pstate = a64::kPstateEl0;
+  EXPECT_FALSE(sysregs.Read(kIdAa64Mmfr3El1, cpu, val));
 }
 
 TEST(A64CoreTest, ExceptionDeliveryEretSpBankingSpanAndAsyncIrqEsrPreservation) {
@@ -478,6 +493,15 @@ TEST(A64CoreTest, RuntimeHelpersMrsMsrSysDcZvaPsciAndLse) {
   uint64_t updated = 0ULL;
   std::memcpy(&updated, ram + 0x200U, sizeof(updated));
   EXPECT_EQ(updated, 123ULL);
+
+  // `TLBI VMALLE1IS` (`op1=0, CRn=8, CRm=3, op2=0`) fires `on_broadcast_tlb_flush`.
+  bool tlb_bcast_called = false;
+  env.on_broadcast_tlb_flush = [&](uint8_t scope, uint64_t /*va*/, bool /*asid*/) {
+    tlb_bcast_called = (scope == 0U);
+  };
+  const uint16_t tlbi_vmalle1is = prism::EncodeA64SysRegKey(1, 0, 8, 3, 0);
+  prism::HelperA64Sys(&cpu, tlbi_vmalle1is, 0ULL, 1U, 0x1018U);
+  EXPECT_TRUE(tlb_bcast_called);
 }
 
 }  // namespace

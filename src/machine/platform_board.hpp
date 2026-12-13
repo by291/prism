@@ -54,6 +54,7 @@ struct PlatformBootInfo {
   Addr dtb_addr = 0;
   Addr fw_dynamic_info_addr = 0;
   std::optional<Addr> tohost_addr;
+  bool secondary_start_off = false;
 };
 
 // Board-neutral assembly parameters passed from `Machine` into `CreateBoard()`.

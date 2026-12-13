@@ -55,6 +55,11 @@ void ApplySysRegChanges(CpuState* cpu, A64RuntimeEnv* env, uint32_t change_flags
     }
     cpu->exec_budget = 0;
   }
+
+  if ((change_flags & (a64_sysreg_change::kTimerChanged | a64_sysreg_change::kIrqStateChanged)) !=
+      0U) {
+    cpu->exec_budget = 0;
+  }
 }
 
 }  // namespace
@@ -593,13 +598,16 @@ uint64_t HelperA64Sys(CpuState* cpu, uint64_t sys_key, uint64_t val, uint64_t in
     return 0ULL;
   }
 
-  // `IC IALLU` / `IC IALLUIS` (`op1=0, CRn=7, CRm={1,5}, op2=0`).
+  // `IC IALLU` (`CRm=5`) / `IC IALLUIS` (`CRm=1`, inner-shareable SMP broadcast).
   if (op1 == 0U && crn == 7U && (crm == 1U || crm == 5U) && op2 == 0U) {
     if (env->on_drain_smc) {
       env->on_drain_smc();
     }
     if (env->on_flush_vaddr_cache) {
       env->on_flush_vaddr_cache();
+    }
+    if (crm == 1U && env->on_broadcast_icache_flush) {
+      env->on_broadcast_icache_flush();
     }
     cpu->exec_budget = 0;
     return 0ULL;
@@ -618,20 +626,27 @@ uint64_t HelperA64Sys(CpuState* cpu, uint64_t sys_key, uint64_t val, uint64_t in
     return 0ULL;
   }
 
-  // `TLBI` (`op1=0, CRn=8, CRm={3,7}`).
+  // `TLBI` (`op1=0, CRn=8, CRm={3=IS broadcast, 7=local}`).
   if (op1 == 0U && crn == 8U && (crm == 3U || crm == 7U)) {
+    const bool is_inner_shareable = (crm == 3U);
+    uint8_t bcast_scope = 0U;
+    Addr bcast_va = 0ULL;
+    bool bcast_asid = false;
+
     switch (op2) {
       case 0U:  // VMALLE1 / VMALLE1IS
         env->mmu->FlushPagedTlb();
         if (env->on_flush_vaddr_cache) {
           env->on_flush_vaddr_cache();
         }
+        bcast_scope = 0U;
         break;
       case 2U:  // ASIDE1 / ASIDE1IS
         env->mmu->FlushNonGlobalTlb();
         if (env->on_flush_non_global_vaddr) {
           env->on_flush_non_global_vaddr();
         }
+        bcast_scope = 1U;
         break;
       case 1U:  // VAE1 / VAE1IS
       case 3U:  // VAAE1 / VAAE1IS
@@ -645,6 +660,9 @@ uint64_t HelperA64Sys(CpuState* cpu, uint64_t sys_key, uint64_t val, uint64_t in
         if (env->on_flush_vaddr_page) {
           env->on_flush_vaddr_page(va, wide_or_full, asid_scoped);
         }
+        bcast_scope = 2U;
+        bcast_va = va;
+        bcast_asid = asid_scoped;
         break;
       }
       default:
@@ -652,7 +670,12 @@ uint64_t HelperA64Sys(CpuState* cpu, uint64_t sys_key, uint64_t val, uint64_t in
         if (env->on_flush_vaddr_cache) {
           env->on_flush_vaddr_cache();
         }
+        bcast_scope = 0U;
         break;
+    }
+
+    if (is_inner_shareable && env->on_broadcast_tlb_flush) {
+      env->on_broadcast_tlb_flush(bcast_scope, bcast_va, bcast_asid);
     }
     cpu->exec_budget = 0;
     return 0ULL;

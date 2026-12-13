@@ -514,8 +514,17 @@ bool A64SysRegBank::Read(uint16_t key, const CpuState& cpu, uint64_t& val_out) c
       return true;
     }
 
-    default:
+    default: {
+      // ARMv8-A ARM §D13.1.4: unimplemented ID-space registers
+      // (`op0=3, op1=0, CRn=0, CRm=1..7`) are RAZ at EL1 (required by Linux
+      // `cpufeature.c` probing `ID_AA64MMFR3/4_EL1`, `ID_AA64PFR2_EL1`, etc.).
+      if (el > 0U && SysRegKeyOp0(key) == 3U && SysRegKeyOp1(key) == 0U &&
+          SysRegKeyCrn(key) == 0U && SysRegKeyCrm(key) >= 1U && SysRegKeyCrm(key) <= 7U) {
+        val_out = 0ULL;
+        return true;
+      }
       return false;
+    }
   }
 }
 
@@ -527,10 +536,12 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
     return A64SysRegWriteResult{false, a64_sysreg_change::kNone};
   }
 
-  // Delegate GICv3 `ICC_*_EL1` writes when attached.
+  // Delegate GICv3 `ICC_*_EL1` writes when attached; exit slice promptly so
+  // priority-mask (`ICC_PMR_EL1`), group-enable, or `EOIR1` changes deliver
+  // newly unmasked IRQs immediately.
   if (a64_sysreg::IsGicIccSysReg(key)) {
     if (gic_target_ != nullptr && gic_target_->WriteIccSysReg(key, val)) {
-      return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
+      return A64SysRegWriteResult{true, a64_sysreg_change::kIrqStateChanged};
     }
     return A64SysRegWriteResult{false, a64_sysreg_change::kNone};
   }
@@ -710,7 +721,7 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
         return A64SysRegWriteResult{false, a64_sysreg_change::kNone};
       }
       cpu.pstate = (cpu.pstate & ~a64::kPstateDaifMask) | (val & a64::kPstateDaifMask);
-      return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
+      return A64SysRegWriteResult{true, a64_sysreg_change::kIrqStateChanged};
 
     case a64_sysreg::kFpcr:
       cpu.fpcr = static_cast<uint32_t>(val & 0x07C0'0000ULL);

@@ -263,6 +263,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       .entry_pc = boot.entry_pc,
       .dtb_addr = boot.dtb_addr,
       .fw_dynamic_info_addr = boot.fw_dynamic_info_addr,
+      .secondary_start_off = boot.secondary_start_off,
   };
 
   machine->cpus_.reserve(cfg.platform.num_cpus);
@@ -359,6 +360,13 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     };
     hooks.on_code_page_write = code_page_cb;
     hooks.on_drain_smc = [raw = machine.get(), c]() { raw->smp_->DrainPendingSmc(*raw->cpus_[c]); };
+    hooks.on_broadcast_tlb_flush = [raw = machine.get(), c](uint8_t scope, uint64_t vaddr,
+                                                            bool asid_scoped) {
+      raw->smp_->BroadcastTlbFlush(c, scope, vaddr, asid_scoped);
+    };
+    hooks.on_broadcast_icache_flush = [raw = machine.get(), c]() {
+      raw->smp_->BroadcastIcacheFlush(c);
+    };
 
     ctx.arch->BindRuntimeHooks(ctx, hooks);
     ctx.ResetToBoot(cpu_boot, /*is_warm_reboot=*/false);
@@ -605,6 +613,7 @@ Status Machine::PerformWarmReboot() {
       .entry_pc = boot.entry_pc,
       .dtb_addr = boot.dtb_addr,
       .fw_dynamic_info_addr = boot.fw_dynamic_info_addr,
+      .secondary_start_off = boot.secondary_start_off,
   };
   for (auto& ctx : cpus_) {
     smp_->FlushAllCpuJit(*ctx);
@@ -663,6 +672,19 @@ Status Machine::RunCpuLoop(CpuContext& ctx, bool is_primary) {
 
     smp_->CheckSafepoint();
     smp_->DrainPendingSmc(ctx);
+
+    // Secondary CPUs started in powered-off state (e.g., ARM64 PSCI) park
+    // safepoint-safely until `PSCI CPU_ON` posts a start request.
+    if (ctx.arch->IsPoweredOff()) {
+      if (ctx.arch->ConsumePendingPowerOn(ctx)) {
+        smp_->FlushAllCpuJit(ctx);
+      } else {
+        if (!smp_->WaitWhilePoweredOff(ctx)) {
+          break;
+        }
+        continue;
+      }
+    }
 
     // Primary-CPU GDB socket event servicing (`Ctrl-C`, late attach, disconnect).
     if (is_primary && gdb_ != nullptr && gdb_->PollPrimarySocket(ctx)) {

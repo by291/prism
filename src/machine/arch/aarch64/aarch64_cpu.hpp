@@ -80,6 +80,12 @@ class Aarch64Cpu final : public ArchCpu {
     pending_fiq_.store(pending, std::memory_order_release);
   }
 
+  // Thread-safe PSCI power-state transitions (`CPU_ON` / `CPU_OFF`):
+  // `RequestPowerOn` may be called from a sibling CPU thread and atomically
+  // hands off `{entry_pc, context_id}` for the target CPU to apply on its own thread.
+  bool RequestPowerOn(Addr entry_pc, uint64_t context_id) noexcept;
+  void RequestPowerOff() noexcept;
+
   // `ArchCpu` overrides.
   GuestArch Arch() const noexcept override { return GuestArch::AARCH64; }
   uint8_t ActivePrivBank(const CpuState& cpu) const noexcept override;
@@ -118,7 +124,15 @@ class Aarch64Cpu final : public ArchCpu {
                                 uint64_t& next_deadline_out) const noexcept override;
 
   void ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool is_warm_reboot) override;
+  bool IsPoweredOff() const noexcept override {
+    return powered_off_.load(std::memory_order_acquire);
+  }
+  bool HasPendingPowerOn() const noexcept override {
+    return pending_power_on_.load(std::memory_order_acquire);
+  }
+  bool ConsumePendingPowerOn(CpuContext& ctx) override;
   void FlushAllTlb(CpuContext& ctx) override;
+  void FlushTlbLocal(CpuContext& ctx, uint8_t scope, Addr vaddr, bool asid_scoped) override;
   void SetGdbWatchpoints(const std::vector<Watchpoint>* watchpoints) override;
   void SetSuppressWatchpointsOnce(bool suppress) noexcept override;
   WatchpointHit LastWatchpointHit() const noexcept override { return env_.gdb_watch_info; }
@@ -146,6 +160,12 @@ class Aarch64Cpu final : public ArchCpu {
 
   std::atomic<bool> pending_irq_{false};
   std::atomic<bool> pending_fiq_{false};
+
+  // PSCI secondary-CPU power state & lock-free handoff slot.
+  std::atomic<bool> powered_off_{false};
+  std::atomic<bool> pending_power_on_{false};
+  Addr pending_start_pc_ = 0ULL;
+  uint64_t pending_context_id_ = 0ULL;
 };
 
 }  // namespace prism

@@ -123,6 +123,16 @@ class SmpCoordinator {
   bool RunAtSafepoint(const std::function<void()>& action, bool wake_wfi_after = false);
   void RequestSharedFlush();
 
+  // Synchronous safepoint-based cross-CPU broadcasts for architectures with
+  // hardware-broadcast TLB/I-cache invalidation (AArch64 `TLBI *IS`, `IC IALLUIS`).
+  void BroadcastTlbFlush(uint32_t origin_cpu_id, uint8_t scope, uint64_t vaddr, bool asid_scoped);
+  void BroadcastIcacheFlush(uint32_t origin_cpu_id);
+
+  // Parks a powered-off secondary CPU (`ArchCpu::IsPoweredOff() == true`)
+  // safepoint-safely on `wake_cv_` until stop, safepoint, or `PSCI CPU_ON`.
+  // Returns `false` if global machine stop was requested.
+  bool WaitWhilePoweredOff(CpuContext& ctx);
+
   // Unified single-CPU and multi-CPU `WFI` idle handler backed by `wake_cv_`.
   // `has_external_wake_sources` reports whether host I/O sources (such as open
   // stdin, GDB, or async VirtIO sockets) can still wake an idle guest with no

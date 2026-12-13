@@ -15,12 +15,12 @@
 #include <cstdint>
 #include <functional>
 
-#include "core/arch/riscv/aia_interface.hpp"
 #include "core/status.hpp"
 
 namespace prism {
 
 class AddressSpace;
+class ImsicCsrTarget;
 class Plic;
 
 // Abstract board-level platform interrupt controller hosted by `VirtBoard`.

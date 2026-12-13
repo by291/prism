@@ -329,6 +329,79 @@ void SmpCoordinator::RequestSharedFlush() {
   });
 }
 
+void SmpCoordinator::BroadcastTlbFlush(uint32_t origin_cpu_id, uint8_t scope, uint64_t vaddr,
+                                       bool asid_scoped) {
+  if (cpus_.size() <= 1U) {
+    return;
+  }
+
+  // Park all sibling CPUs at a deadlock-free safepoint before touching their
+  // owner-private `SoftTlb` and `LocalVaddrCache` structures.
+  (void)RunAtSafepoint([this, origin_cpu_id, scope, vaddr, asid_scoped]() {
+    for (const auto& ctx : cpus_) {
+      if (ctx->cpu_id == origin_cpu_id) {
+        continue;
+      }
+      ctx->arch->FlushTlbLocal(*ctx, scope, vaddr, asid_scoped);
+    }
+  });
+}
+
+void SmpCoordinator::BroadcastIcacheFlush(uint32_t origin_cpu_id) {
+  if (cpus_.size() <= 1U) {
+    return;
+  }
+
+  (void)RunAtSafepoint([this, origin_cpu_id]() {
+    if (shared_store_ != nullptr) {
+      shared_store_->FlushAll();
+    }
+    for (const auto& ctx : cpus_) {
+      board_.Bus().ClearAllCodePages(ctx->cpu_id);
+      if (ctx->cpu_id == origin_cpu_id) {
+        continue;
+      }
+      if (ctx->engine != nullptr) {
+        ctx->engine->FlushAll(*ctx);
+      }
+    }
+  });
+}
+
+bool SmpCoordinator::WaitWhilePoweredOff(CpuContext& ctx) {
+  if (ShouldStop()) {
+    return false;
+  }
+  if (ctx.arch->HasPendingPowerOn()) {
+    return true;
+  }
+
+  // Park inside `EnterWfiSafepoint()` BEFORE acquiring `wake_mu_` so global
+  // safepoints (GDB all-stop, shared CodeCache flush, `TLBI *IS`) never stall
+  // waiting for a powered-off secondary CPU.
+  struct PoweredOffSafepointGuard {
+    SmpCoordinator& self;
+    explicit PoweredOffSafepointGuard(SmpCoordinator& s) : self(s) { self.EnterWfiSafepoint(); }
+    ~PoweredOffSafepointGuard() { self.LeaveWfiSafepoint(); }
+  };
+
+  {
+    PoweredOffSafepointGuard guard(*this);
+    std::unique_lock<std::mutex> lock(wake_mu_);
+    cpu_next_timer_[ctx.cpu_id] = std::numeric_limits<uint64_t>::max();
+    ++sleeping_cpus_;
+
+    wake_cv_.wait(lock, [&]() {
+      return ShouldStop() || SafepointRequested() || ctx.arch->HasPendingPowerOn() ||
+             !ctx.arch->IsPoweredOff();
+    });
+
+    --sleeping_cpus_;
+  }
+
+  return !ShouldStop();
+}
+
 bool SmpCoordinator::ComputeNextTimerDeadline(CpuContext& ctx,
                                               uint64_t& next_timer_out) const noexcept {
   uint64_t board_cmp = std::numeric_limits<uint64_t>::max();
