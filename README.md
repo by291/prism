@@ -70,9 +70,14 @@ find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 c
 # Boot 3-hart SMP Linux with user-mode networking, host directory share, and exit stats
 ./scripts/linux.py run --smp 3 --share ./src:src:ro --hostfwd tcp::8080-:80 --stats
 
-# Optional: build and boot a persistent Alpine ext4 rootfs
+# Optional: build and boot a persistent CLI Alpine ext4 rootfs
 ./scripts/linux.py fetch --rootfs
 ./scripts/linux.py run --rootfs --smp 3
+
+# Optional: build and boot a standalone graphical Alpine X11/JWM desktop rootfs over VNC
+./scripts/linux.py fetch --desktop
+./scripts/linux.py run --desktop --vnc 5900,password=prism --display 1024x768
+# Connect on macOS Screen Sharing: open vnc://:prism@127.0.0.1:5900
 ```
 
 Inside interactive TTY mode: `Ctrl-A x` exits immediately, `Ctrl-A a` sends literal `0x01`, `Ctrl-A h` prints help, and `poweroff -f` / `reboot -f` trigger clean shutdown / warm reboot via OpenSBI SRST.
