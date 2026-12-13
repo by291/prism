@@ -5,15 +5,26 @@ Enforces four architectural invariants across every `.hpp` and `.cpp` under
 `src/` (after comment and raw-string stripping that preserves exact line numbers):
   1. Top-level 4-layer library DAG + CLI entrypoint (`ALLOWED_EDGES`) with
      explicit registration of every top-level directory under `src/`.
-  2. Intra-module layering gates preventing internal rot inside consolidated
-     libraries:
-       - `core/`:    base root -> `cpu/` -> `mmu/` -> `runtime/`
-       - `jit/`:     `ir/` <- `frontend/` and `ir/` <- `backend/` (disjoint)
+  2. Intra-module layering & multi-arch isolation gates preventing internal rot
+     inside consolidated libraries:
+       - `core/`:    root -> `cpu/` -> `mmu/` -> `arch/<arch>/`; generic `core/`
+                     never includes `core/arch/*`, and sibling `core/arch/<arch>/`
+                     trees never include each other
+       - `jit/`:     `ir/` <- `frontend/<arch>/` and `ir/` <- `backend/`
+                     (disjoint); `jit/ir/` and `jit/backend/` never include
+                     `core/arch/*`; sibling `jit/frontend/<arch>/` trees stay
+                     isolated
+       - `debug/`:   arch-neutral `debug/` (`disassembler`, `gdb_rsp`,
+                     `gdb_stub`, `gdb_target`) never includes `core/arch/*`
+                     (only `gdb_target_xml.*` may)
        - `hw/`:      may include `host/fs/*` and pure abstract host contracts
                      only (never concrete `host/io/`, `UserNetBackend`, `Vnc*`,
                      or `HostAudioBackend`)
-       - `machine/`: `boot/` never includes `boards/`; `boards/virt/` and
-                     `boards/sifive_u/` never include each other
+       - `machine/`: generic `machine/*.{hpp,cpp}` (except `board_factory.cpp`)
+                     and `machine/boot/*` never include `core/arch/*`,
+                     `jit/frontend/*`, `hw/intc/*`, `machine/arch/*`, or
+                     `machine/boards/*`; sibling `machine/arch/<arch>/` and
+                     `machine/boards/<board>/` trees never include each other
   3. Kahn's topological sort acyclicity on both the policy and observed graphs.
   4. Third-party header containment: C/OS/logging headers stay out of `.hpp`
      files, and `asmjit/` stays inside `src/jit/backend/` `.cpp` files plus
@@ -76,6 +87,29 @@ HW_ALLOWED_HOST_HEADERS = frozenset(
         "host/display/display_backend.hpp",
         "host/net/net_backend.hpp",
     }
+)
+
+# Only these `debug/` files may include `core/arch/*` (for arch-specific GDB
+# Target XML generation). All core RSP/stub/disassembler files stay arch-neutral.
+DEBUG_ARCH_ALLOWED_FILES = frozenset(
+    {
+        "debug/gdb_target_xml.hpp",
+        "debug/gdb_target_xml.cpp",
+    }
+)
+
+# `machine/board_factory.cpp` is the sole composition root in top-level
+# `src/machine/` allowed to dispatch to concrete boards and arch ISA validators.
+MACHINE_GENERIC_ARCH_EXEMPT_FILES = frozenset({"machine/board_factory.cpp"})
+
+# Forbidden include prefixes from arch-neutral `machine/*.{hpp,cpp}` (excluding
+# `MACHINE_GENERIC_ARCH_EXEMPT_FILES`) and `machine/boot/*`.
+MACHINE_GENERIC_FORBIDDEN_PREFIXES = (
+    "core/arch/",
+    "jit/frontend/",
+    "hw/intc/",
+    "machine/arch/",
+    "machine/boards/",
 )
 
 # External C/logging headers forbidden in any `.hpp` under `src/`.
@@ -199,6 +233,14 @@ def _sub_bucket(rel_posix: str, module: str) -> str:
     return rest.split("/", 1)[0] if "/" in rest else ""
 
 
+def _nested_bucket(rel_posix: str, prefix: str) -> str | None:
+    """Return the path segment immediately after `prefix` if nested beneath it."""
+    if not rel_posix.startswith(prefix):
+        return None
+    rest = rel_posix[len(prefix) :]
+    return rest.split("/", 1)[0] if "/" in rest else None
+
+
 def check_intra_module_hygiene(
     display_path: str,
     rel_posix: str,
@@ -208,10 +250,11 @@ def check_intra_module_hygiene(
     line_no: int,
     raw_syntax: str,
 ) -> list[str]:
-    """Enforce intra-module layering and contract boundaries."""
+    """Enforce intra-module layering, multi-arch isolation, and contract boundaries."""
     violations: list[str] = []
 
-    # 1. `core/` internal hierarchy: root -> cpu -> mmu -> runtime.
+    # 1. `core/` internal hierarchy: root -> cpu -> mmu -> arch/<arch>/, plus
+    #    sibling architecture isolation inside `core/arch/<arch>/`.
     if from_dir == "core" and to_dir == "core":
         from_sub = _sub_bucket(rel_posix, "core")
         to_sub = _sub_bucket(target_rel, "core")
@@ -223,21 +266,51 @@ def check_intra_module_hygiene(
                     f"{raw_syntax} (core/{from_sub or '<root>'} -> core/{to_sub or '<root>'}); "
                     f"allowed sub-layers: {allowed}"
                 )
+        from_arch = _nested_bucket(rel_posix, "core/arch/")
+        to_arch = _nested_bucket(target_rel, "core/arch/")
+        if from_arch is not None and to_arch is not None and from_arch != to_arch:
+            violations.append(
+                f"{display_path}:{line_no}: forbidden cross-arch include "
+                f"{raw_syntax} (core/arch/{from_arch} -> core/arch/{to_arch})"
+            )
 
-    # 2. `jit/` internal pipeline: `ir` <- `frontend` and `ir` <- `backend`.
-    if from_dir == "jit" and to_dir == "jit":
+    # 2. `jit/` internal pipeline (`ir` <- `frontend` and `ir` <- `backend`),
+    #    sibling frontend arch isolation, and `jit/{ir,backend}/` arch neutrality.
+    if from_dir == "jit":
         from_sub = _sub_bucket(rel_posix, "jit")
-        to_sub = _sub_bucket(target_rel, "jit")
-        if from_sub != to_sub and from_sub in JIT_SUB_ALLOWED:
-            if to_sub not in JIT_SUB_ALLOWED[from_sub]:
-                allowed = ", ".join(sorted(JIT_SUB_ALLOWED[from_sub])) or "(none)"
+        if to_dir == "jit":
+            to_sub = _sub_bucket(target_rel, "jit")
+            if from_sub != to_sub and from_sub in JIT_SUB_ALLOWED:
+                if to_sub not in JIT_SUB_ALLOWED[from_sub]:
+                    allowed = ", ".join(sorted(JIT_SUB_ALLOWED[from_sub])) or "(none)"
+                    violations.append(
+                        f"{display_path}:{line_no}: forbidden jit/ pipeline include "
+                        f"{raw_syntax} (jit/{from_sub} -> jit/{to_sub}); "
+                        f"allowed sub-layers: {allowed}"
+                    )
+            from_arch = _nested_bucket(rel_posix, "jit/frontend/")
+            to_arch = _nested_bucket(target_rel, "jit/frontend/")
+            if from_arch is not None and to_arch is not None and from_arch != to_arch:
                 violations.append(
-                    f"{display_path}:{line_no}: forbidden jit/ pipeline include "
-                    f"{raw_syntax} (jit/{from_sub} -> jit/{to_sub}); "
-                    f"allowed sub-layers: {allowed}"
+                    f"{display_path}:{line_no}: forbidden cross-arch JIT frontend include "
+                    f"{raw_syntax} (jit/frontend/{from_arch} -> jit/frontend/{to_arch})"
                 )
+        if from_sub in {"ir", "backend"} and target_rel.startswith("core/arch/"):
+            violations.append(
+                f"{display_path}:{line_no}: forbidden arch-specific include "
+                f"{raw_syntax} from arch-neutral jit/{from_sub}/"
+            )
 
-    # 3. `hw/` -> `host/` contract boundary: only `host/fs/*` and pure abstract
+    # 3. `debug/` arch neutrality: RSP, stub, disassembler, and `gdb_target.hpp`
+    #    must not include `core/arch/*`; only `gdb_target_xml.*` may.
+    if from_dir == "debug" and target_rel.startswith("core/arch/"):
+        if rel_posix not in DEBUG_ARCH_ALLOWED_FILES:
+            violations.append(
+                f"{display_path}:{line_no}: forbidden arch-specific include "
+                f"{raw_syntax} from arch-neutral debug/ file"
+            )
+
+    # 4. `hw/` -> `host/` contract boundary: only `host/fs/*` and pure abstract
     #    backend interfaces are permitted; concrete host implementations are not.
     if from_dir == "hw" and to_dir == "host":
         if not target_rel.startswith("host/fs/") and target_rel not in HW_ALLOWED_HOST_HEADERS:
@@ -248,18 +321,35 @@ def check_intra_module_hygiene(
                 f"abstract contracts ({allowed})"
             )
 
-    # 4. `machine/` board isolation: `boot/` never depends on `boards/`, and
-    #    concrete boards (`boards/virt/`, `boards/sifive_u/`) stay isolated.
-    if from_dir == "machine" and to_dir == "machine":
-        if rel_posix.startswith("machine/boot/") and target_rel.startswith("machine/boards/"):
+    # 5. `machine/` multi-arch & board isolation:
+    #    - Generic `machine/*.{hpp,cpp}` (except `board_factory.cpp`) and
+    #      `machine/boot/*` stay arch- and board-neutral.
+    #    - Sibling `machine/arch/<arch>/` and `machine/boards/<board>/` trees
+    #      never include each other.
+    if from_dir == "machine":
+        from_sub = _sub_bucket(rel_posix, "machine")
+        is_generic_machine = (
+            from_sub in {"", "boot"}
+            and rel_posix not in MACHINE_GENERIC_ARCH_EXEMPT_FILES
+        )
+        if is_generic_machine and target_rel.startswith(MACHINE_GENERIC_FORBIDDEN_PREFIXES):
             violations.append(
-                f"{display_path}:{line_no}: forbidden board include {raw_syntax} "
-                f"from generic machine/boot/ loader"
+                f"{display_path}:{line_no}: forbidden arch/board-specific include "
+                f"{raw_syntax} from arch-neutral {rel_posix}"
             )
-        if rel_posix.startswith("machine/boards/") and target_rel.startswith("machine/boards/"):
-            from_board = rel_posix.split("/")[2]
-            to_board = target_rel.split("/")[2]
-            if from_board != to_board:
+
+        if to_dir == "machine":
+            from_arch = _nested_bucket(rel_posix, "machine/arch/")
+            to_arch = _nested_bucket(target_rel, "machine/arch/")
+            if from_arch is not None and to_arch is not None and from_arch != to_arch:
+                violations.append(
+                    f"{display_path}:{line_no}: forbidden cross-arch machine include "
+                    f"{raw_syntax} (machine/arch/{from_arch} -> machine/arch/{to_arch})"
+                )
+
+            from_board = _nested_bucket(rel_posix, "machine/boards/")
+            to_board = _nested_bucket(target_rel, "machine/boards/")
+            if from_board is not None and to_board is not None and from_board != to_board:
                 violations.append(
                     f"{display_path}:{line_no}: forbidden cross-board include "
                     f"{raw_syntax} (boards/{from_board} -> boards/{to_board})"

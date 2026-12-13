@@ -4,7 +4,9 @@
 
 ## Supported Architecture & Platform
 
-- **ISA (`--isa`):** `RV64GC` (`I`, `M`, `A`, `F`, `D`, `C`), `Zicsr`, `Zifencei`, `Zicntr`, `Zba`, `Zbb`, `Zbc`, `Zbs`, `Zicond`, `Zicboz`, `Zicbom`, `Smaia`, `Ssaia`, `Sstc`, `Sv39`/`Sv48`/`Sv57`, `Svnapot`, `Svpbmt`, 16-region hardware `PMP`, and `Sdtrig` (`mcontrol6` triggers).
+- **Guest Architectures (`--arch`):**
+  - `riscv64` (default): `RV64GC` (`I`, `M`, `A`, `F`, `D`, `C`), `Zicsr`, `Zifencei`, `Zicntr`, `Zba`, `Zbb`, `Zbc`, `Zbs`, `Zicond`, `Zicboz`, `Zicbom`, `Smaia`, `Ssaia`, `Sstc`, `Sv39`/`Sv48`/`Sv57`, `Svnapot`, `Svpbmt`, 16-region hardware `PMP`, and `Sdtrig` (`mcontrol6` triggers).
+  - `aarch64` (roadmap Projects 2–4; multi-arch runtime foundation complete).
 - **Execution Engines (`--exec`):**
   - `jit` (default): Flat SSA IR -> optimizer -> linear-scan register allocator -> native **ARM64** / **SysV `x86_64`** JIT (`AsmJit`) with 4-bank inline `SoftTLB`, direct/indirect block chaining, page-granular SMC invalidation, and shared SMP `CodeCache` (`--smp 1..8`).
   - `ir-interp`: Direct flat-IR interpreter used for differential verification (`prism_diff_tests`) and debugging.
@@ -21,12 +23,12 @@ Source code under `src/` is organized into **6 cohesive domain modules** (6 CMak
 
 | Layer | Module / Library | Responsibility |
 |---|---|---|
-| **0** | `core` (`prism_core`) | Fundamental types/contracts (`Status`, `MmioDevice`, `kMaxHarts`), `cpu/` (`CpuState`, `CsrBank`, `PmpUnit`, `TriggerUnit`, `IsaConfig`, `AiaMode`, `TbSpecFlags`), `mmu/` (`AddressSpace`, `SoftTLB`, `PageTableWalker`), and `runtime/` (C-ABI helpers & SoftFloat-3) |
-| **1** | `jit` (`prism_jit`) | Full translation & execution compiler pipeline: `ir/` (flat SSA IR + optimizer/interpreter), `frontend/` (declarative RV64/RVC decoder from `rv64_isa.def` + extension translators), and `backend/` (linear-scan RegAlloc, W^X `CodeCache`, `SharedTbStore`, ARM64/`x86_64` lowering) |
+| **0** | `core` (`prism_core`) | Arch-neutral contracts (`GuestArch`, `Status`, `MmioDevice`, `kMaxCpus`), `cpu/` (`CpuState`, `TrapCause`, `Watchpoint`, `JitSlowPathHelpers`), `mmu/` (`AddressSpace`, `SoftTlb`), and isolated `arch/riscv/` (`IsaConfig`, `CsrBank`, `PmpUnit`, `TriggerUnit`, `Mmu`, C-ABI & SoftFloat-3 helpers) |
+| **1** | `jit` (`prism_jit`) | Full translation & execution compiler pipeline: `ir/` (arch-neutral flat SSA IR + optimizer/interpreter), `frontend/riscv/` (declarative RV64/RVC decoder from `rv64_isa.def` + extension translators), and `backend/` (arch-neutral linear-scan RegAlloc, W^X `CodeCache`, `SharedTbStore`, ARM64/`x86_64` lowering) |
 | **1** | `host` (`prism_host`) | Unified host I/O & platform backends + abstract contracts: `io/` (`libuv` `IoEventLoop`), `fs/` (sandboxed FUSE v7.31 + DAX mmap), `net/` (`NetBackend` + `libslirp` `UserNetBackend`), `display/` (`DisplaySink` + `evdev` + RFB 3.8 `VncServer`), and `audio/` (`AudioSink` + CoreAudio/null/WAV `HostAudioBackend`) |
-| **1** | `debug` (`prism_debug`) | Capstone RV64 & host disassembler, GDB RSP stub, and static-CSR Target XML |
+| **1** | `debug` (`prism_debug`) | Capstone guest & host disassembler, arch-neutral GDB RSP stub (`GdbTarget` / `GdbStub`), and Target XML helpers |
 | **2** | `hw` (`prism_hw`) | Emulated hardware peripherals & buses grouped by domain: `intc/` (CLINT, PLIC, APLIC, IMSIC, AIA), `pci/` (PCIe ECAM host bridge & MSI-X), `virtio/` (unified PCI/MMIO transport, async I/O pool, 8 VirtIO backends), `sifive/` (FU540 SoC peripherals, SPI NOR/SD, Cadence GEM), and `misc/` (`ConsoleDevice`, NS16550A UART, Goldfish RTC) |
-| **3** | `machine` (`prism_machine`) | `Machine`, `PlatformBoard`, `BoardFactory`, `HartContext`, `ExecutionEngine`, `SmpCoordinator`, `HostConsole`, `GdbSessionController`, `boot/` (ELF64/OpenSBI loader & generic `libfdt` builder), and self-contained `boards/virt/` & `boards/sifive_u/` (`*_map`, `*_fdt`, `*_board`) |
+| **3** | `machine` (`prism_machine`) | Arch-neutral `Machine`, `PlatformBoard`, `BoardFactory`, `ArchCpu`, `CpuContext`, `ExecutionEngine`, `SmpCoordinator`, `HostConsole`, `GdbSessionController`, `boot/` (ELF64/OpenSBI loader & generic `libfdt` builder), `arch/riscv/` (`RiscvCpu`), and self-contained `boards/virt/` & `boards/sifive_u/` (`*_map`, `*_fdt`, `*_board`) |
 | **4** | `main.cpp` (`prism`) | Thin CLI11 entrypoint |
 
 ## Building & Testing
@@ -42,7 +44,7 @@ Source code under `src/` is organized into **6 cohesive domain modules** (6 CMak
 cmake --preset default
 cmake --build --preset default --parallel
 
-# Run all 6 layered CTest binaries (417 unit & IR-vs-JIT differential tests)
+# Run all 6 layered CTest binaries (420 unit & IR-vs-JIT differential tests)
 ctest --preset default --output-on-failure -j 8
 ```
 
@@ -56,7 +58,7 @@ Local static checks (run from repo root):
 
 ```bash
 python3 scripts/check_include_dag.py --verbose
-python3 scripts/gen_decoder.py --input src/jit/frontend/rv64_isa.def --validate-only
+python3 scripts/gen_decoder.py --input src/jit/frontend/riscv/rv64_isa.def --validate-only
 python3 -m unittest discover -s tests/scripts -p 'test_*.py' -v
 find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 clang-format --dry-run --Werror
 ```
@@ -113,7 +115,7 @@ Detailed architectural and subsystem design references live under `docs/`:
 
 | Document | Scope |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | 6-module / 4-layer include DAG & intra-module hygiene, `Machine`/`PlatformBoard`/`HartContext` lifecycle, warm reboot & teardown order, `libuv` `IoEventLoop` & `HostConsole`, `libfdt` & OpenSBI boot ABI, modular CMake & presets |
+| [docs/architecture.md](docs/architecture.md) | 6-module / 4-layer include DAG & multi-arch hygiene, `Machine`/`PlatformBoard`/`ArchCpu`/`CpuContext` lifecycle, warm reboot & teardown order, `libuv` `IoEventLoop` & `HostConsole`, `libfdt` & OpenSBI boot ABI, modular CMake & presets |
 | [docs/isa-and-mmu.md](docs/isa-and-mmu.md) | RV64 extension matrix, `rv64_isa.def` declarative decoder codegen, static `CsrBank`/`PmpUnit`/`TriggerUnit`, `Sv39`/`Sv48`/`Sv57` + `Svnapot` + `Svpbmt` + CMO, 4-bank `SoftTLB` & `AddressSpace` |
 | [docs/jit-compiler.md](docs/jit-compiler.md) | `ir_ops.def` flat SSA IR, 4-pass optimizer & verifier, shared folding / linear-scan `RegAlloc` / trampoline ABI, native ARM64 & SysV `x86_64` lowering, W^X `CodeCache` |
 | [docs/smp-and-concurrency.md](docs/smp-and-concurrency.md) | Unified `TbKey` & `JitExecutionEngine<StorePolicy>`, `SharedTbStore`, wait-free Dekker SMC shootdown, `SmpCoordinator` safepoint barrier, unified WFI scheduling, and global lock-ordering table |

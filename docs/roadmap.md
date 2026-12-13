@@ -1,8 +1,39 @@
 # `prism` Engineering Roadmap
 
-> **Current Architecture Baseline ✅:** `prism` ships an `RV64GC + Zicsr + Zifencei + Zicntr + Zba/Zbb/Zbc/Zbs + Zicond + Zicboz + Zicbom + Sstc + Svnapot + Svpbmt` multi-hart SMP emulator (`--smp 1..8`) with native ARM64 and SysV `x86_64` JIT backends (macOS & Linux CI), `Sv39`/`Sv48`/`Sv57` MMU + 16-region `PMP` + `Sdtrig` hardware triggers + 4-bank `SoftTLB` + page-granular SMC invalidation, all-stop multi-hart GDB stub with hardware watchpoints, and upstream `OpenSBI + Linux 6.12 LTS + BusyBox / Alpine ext4` boot. The codebase enforces a strict 6-layer include DAG (`scripts/check_include_dag.py`), table-driven ISA/IR/CSR codegen (`src/frontend/rv64_isa.def`, `src/ir/ir_ops.def`), industrial-grade host libraries (`libuv`, `libslirp`, `libfdt`, `unordered-dense`), and 7 layered unit/differential test binaries across `default`, `debug`, `asan-ubsan`, and `tsan`.
+> **Current Architecture Baseline ✅:** `prism` is a multi-architecture C++20 full-system JIT emulator (`--arch riscv64|aarch64`, 6 cohesive static libraries across 4 layers enforced by `scripts/check_include_dag.py`). Its RISC-V 64-bit guest implements `RV64GC + Zicsr + Zifencei + Zicntr + Zba/Zbb/Zbc/Zbs + Zicond + Zicboz + Zicbom + Smaia/Ssaia + Sstc + Svnapot + Svpbmt` across `--machine virt` and `--machine sifive_u`, with native ARM64 and SysV `x86_64` JIT backends, `Sv39`/`Sv48`/`Sv57` MMU + 16-region `PMP` + `Sdtrig` hardware triggers + 4-bank `SoftTLB`, VirtIO 1.2 PCI/MMIO (blk, rng, console, net/`libslirp`, fs/FUSE+DAX, GPU/VNC, input, snd/CoreAudio), all-stop multi-CPU GDB stub, and upstream `OpenSBI + Linux 6.12 LTS + Alpine / Debian` + `xv6-riscv` boot.
 
-This roadmap covers the next evolution of `prism`: upgrading the device and host I/O architecture in-place (zero parallel legacy paths) and turning the booted Linux guest into a practical, connected, headless RISC-V virtual machine.
+---
+
+## Multi-Architecture & ARM64 (`aarch64` QEMU `virt`) Roadmap
+
+To bring `aarch64` QEMU `virt` to full feature parity with `riscv64` QEMU `virt` (booting upstream Alpine Linux 6.12 LTS `aarch64` with SMP, PCIe MSI-X, VirtIO-net/fs/blk/console/GPU/VNC/snd, and GDB), the multi-architecture expansion is organized into 4 sequential projects:
+
+```mermaid
+flowchart LR
+    M1["Project 1 ✅<br/>Multi-Architecture<br/>Foundation"]
+    M2["Project 2 (Planned)<br/>AArch64 CPU Core, Decoder,<br/>Translator & ARMv8 MMU"]
+    M3["Project 3 (Planned)<br/>ARM64 virt Core Hardware &<br/>Linux 6.12 SMP Boot"]
+    M4["Project 4 (Planned)<br/>VirtIO/MSI-X Parity,<br/>AArch64 GDB & System Tests"]
+
+    M1 --> M2
+    M2 --> M3
+    M3 --> M4
+```
+
+1. **Project 1 — Multi-Architecture Foundation *(Completed ✅)***
+   - Added `GuestArch` (`RISCV64`, `AARCH64`), `--arch riscv64|aarch64`, arch-neutral `CpuState`/`TrapCause`/`JitSlowPathHelpers`/`TbKey`, and generalized `Hart` → `Cpu` naming across all shared layers (`CpuContext`, `ArchCpu`, `kMaxCpus`, `num_cpus`, `DefaultCpuCountForBoard`).
+   - Isolated RISC-V implementations under `src/core/arch/riscv/`, `src/jit/frontend/riscv/`, and `src/machine/arch/riscv/riscv_cpu.{hpp,cpp}` while keeping `src/jit/{ir,backend}/`, `src/debug/gdb_stub.*`, `src/machine/{machine,execution_engine,smp_coordinator,gdb_adapter,platform_board}.*` 100% arch-neutral and enforced by `scripts/check_include_dag.py`.
+   - Verified: 6-module CMake build with `-Werror` clean, **420/420** CTest unit & IR-vs-JIT differential tests passing, **37/37** Python script tests passing, and `check_include_dag.py` 0 violations.
+2. **Project 2 — AArch64 CPU Core, Declarative Decoder/Translator & ARMv8 MMU *(Planned)***
+   - Implement `src/core/arch/aarch64/` (EL0/EL1 system registers, exception model, Stage-1 VMSAv8-64 MMU + 4-bank `SoftTlb`, NZCV/FP/ASIMD state & helpers) and `src/jit/frontend/aarch64/` (declarative A64 decoder + IR translator + `Aarch64Cpu`), IR-vs-JIT differential tests, and bare-metal ELF execution.
+3. **Project 3 — ARM64 `virt` Core Hardware & Linux 6.12 SMP Boot *(Planned)***
+   - Implement `GICv3` (Distributor + Redistributor), `PL011` UART, `PL031` RTC, ARM Generic Timer (`CNTVCT`/`CNTV_CVAL`), built-in `PSCI` (`CPU_ON`/`SYSTEM_OFF`/`SYSTEM_RESET`), Linux AArch64 `Image` Boot ABI (`x0 = dtb`) + FDT, and interactive SMP shell/poweroff/reboot.
+4. **Project 4 — VirtIO/MSI-X Parity, AArch64 GDB & System Test Suite *(Planned)***
+   - Implement `GICv3` ITS + PCIe MSI-X, full VirtIO device parity (blk/rng/console/net/fs+DAX/GPU+VNC/snd), `aarch64` GDB Target XML & watchpoints, and `scripts/linux.py` & `tests/system/` `--arch aarch64` coverage.
+
+---
+
+## Historical RISC-V Platform Milestones (Phases 7–10)
 
 ```mermaid
 flowchart LR
