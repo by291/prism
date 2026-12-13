@@ -1,11 +1,14 @@
-"""Download & assemble upstream Alpine RISC-V Linux + BusyBox + ext4 images."""
+"""Download & assemble Debian 6.12 multi-board Linux + BusyBox + ext4 images."""
 
 from __future__ import annotations
 
 import argparse
 import gzip
+import lzma
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,49 +24,52 @@ from .env import (
     resolve_bios,
 )
 
+DEFAULT_DEBIAN_MIRROR = os.environ.get(
+    "DEBIAN_MIRROR", "https://deb.debian.org/debian"
+)
+DEFAULT_DEBIAN_SUITE = os.environ.get("DEBIAN_SUITE", "trixie")
+
 DEFAULT_MIRROR = os.environ.get(
     "ALPINE_MIRROR", "https://dl-cdn.alpinelinux.org/alpine"
 )
 DEFAULT_BRANCH = os.environ.get("ALPINE_BRANCH", "v3.21")
 
-ALPINE_PACKAGES = (
-    "linux-lts",
+# Curated Debian Trixie (`riscv64`) packages backing the lightweight initramfs:
+# `linux-image-6.12.*-riscv64` (multi-board kernel: `ARCH_VIRT` + `ARCH_SIFIVE`),
+# `busybox-static`, and `e2fsprogs` with its exact `Pre-Depends` runtime libraries.
+DEBIAN_INITRAMFS_PACKAGES = (
     "busybox-static",
-    "musl",
     "e2fsprogs",
-    "e2fsprogs-libs",
-    "libblkid",
-    "libuuid",
-    "libcom_err",
-    "libeconf",
+    "libc6",
+    "libext2fs2t64",
+    "libblkid1",
+    "libuuid1",
+    "libcom-err2",
+    "libss2",
 )
 
-VIRTIO_MODULES = (
-    "virtio_ring",
-    "virtio",
+# Root feature modules resolved automatically via `modules.dep`, `modules.softdep`,
+# `modules.alias`, and `modules.builtin` (built-in drivers are skipped cleanly).
+ROOT_KERNEL_MODULES = (
+    "ext4",
+    "crc32c",
+    "af_packet",
     "virtio_mmio",
-    "virtio_pci_modern_dev",
-    "virtio_pci_legacy_dev",
     "virtio_pci",
     "virtio_blk",
-    "virtio-rng",
+    "virtio_rng",
     "virtio_console",
-    "af_packet",
-    "failover",
-    "net_failover",
     "virtio_net",
-    "fuse",
     "virtiofs",
-    "virtio_dma_buf",
-    "virtio-gpu",
+    "virtio_gpu",
     "evdev",
     "virtio_input",
-    "soundcore",
-    "snd",
-    "snd-timer",
-    "snd-pcm",
     "virtio_snd",
+    "sifive",
+    "gpio_sifive",
 )
+
+_KERNEL_PKG_RE = re.compile(r"^linux-image-6\.12\.[0-9]+(?:\+deb[0-9]+)?-riscv64$")
 
 # Lightweight X11 + JWM desktop stack installed natively into `desktop.ext4`
 # via Alpine `main` + `community` (`riscv64`) repositories.
@@ -204,70 +210,405 @@ def _pack_initramfs(root_dir: Path, out_gz: Path) -> None:
         gz.write(cpio.stdout)
 
 
-def _resolve_apks(
-    apks_dir: Path,
+def parse_debian_packages(
+    index_text: str,
+    wanted: tuple[str, ...] = DEBIAN_INITRAMFS_PACKAGES,
+) -> dict[str, str]:
+    """Resolve `logical_pkg -> pool/.../*.deb` from a Debian `Packages` index.
+
+    Returns `"linux-image"` mapped to the active Debian 6.12 `riscv64` kernel
+    `.deb` path (preferring the version pinned by meta-package
+    `linux-image-riscv64`, falling back to the highest matching
+    `linux-image-6.12.*-riscv64` stanza), plus every package in `wanted`.
+    """
+    entries: dict[str, dict[str, str]] = {}
+    cur: dict[str, str] = {}
+
+    for raw in index_text.splitlines():
+        if not raw.strip():
+            pkg = cur.get("Package")
+            if pkg and "Filename" in cur:
+                entries[pkg] = cur
+            cur = {}
+            continue
+        if raw[0].isspace():
+            continue
+        if ": " in raw:
+            key, val = raw.split(": ", 1)
+            cur[key] = val.strip()
+    if cur.get("Package") and "Filename" in cur:
+        entries[cur["Package"]] = cur
+
+    kernel_pkg: str | None = None
+    meta = entries.get("linux-image-riscv64")
+    if meta and "Depends" in meta:
+        for dep in meta["Depends"].split(","):
+            cand = dep.strip().split()[0]
+            if _KERNEL_PKG_RE.match(cand) and cand in entries:
+                kernel_pkg = cand
+                break
+
+    if kernel_pkg is None:
+        kernel_candidates = [pkg for pkg in entries if _KERNEL_PKG_RE.match(pkg)]
+        if not kernel_candidates:
+            raise RuntimeError(
+                "no linux-image-6.12.*-riscv64 package found in Debian Packages index"
+            )
+        kernel_candidates.sort(
+            key=lambda p: tuple(int(tok) for tok in re.findall(r"\d+", p))
+        )
+        kernel_pkg = kernel_candidates[-1]
+
+    missing = [pkg for pkg in wanted if pkg not in entries]
+    if missing:
+        raise RuntimeError(f"packages missing from Debian Packages index: {missing}")
+
+    resolved: dict[str, str] = {"linux-image": entries[kernel_pkg]["Filename"]}
+    for pkg in wanted:
+        resolved[pkg] = entries[pkg]["Filename"]
+    return resolved
+
+
+def normalize_mod_name(name: str) -> str:
+    """Canonicalize Linux kernel module names (`-` and `_` are equivalent)."""
+    return name.strip().replace("-", "_")
+
+
+def _module_stem(rel_path: str) -> str:
+    """Strip `.ko`, `.ko.xz`, `.ko.gz`, or `.ko.zst` suffix and return stem."""
+    base = Path(rel_path).name
+    for suffix in (".ko.xz", ".ko.gz", ".ko.zst", ".ko"):
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
+    return Path(base).stem
+
+
+def _read_elf64_modinfo(ko_bytes: bytes) -> list[str]:
+    """Extract null-separated key=value strings from an ELF64 `.modinfo` section."""
+    if len(ko_bytes) < 64 or ko_bytes[:4] != b"\x7fELF" or ko_bytes[4] != 2:
+        return []
+    endian = "<" if ko_bytes[5] == 1 else ">"
+    e_shoff = struct.unpack_from(f"{endian}Q", ko_bytes, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(f"{endian}HHH", ko_bytes, 58)
+    if e_shoff == 0 or e_shnum == 0 or e_shstrndx >= e_shnum:
+        return []
+    shstr_hdr = e_shoff + e_shstrndx * e_shentsize
+    if shstr_hdr + 40 > len(ko_bytes):
+        return []
+    shstr_off, shstr_sz = struct.unpack_from(f"{endian}QQ", ko_bytes, shstr_hdr + 24)
+    shstr = ko_bytes[shstr_off : shstr_off + shstr_sz]
+    for i in range(e_shnum):
+        hdr = e_shoff + i * e_shentsize
+        if hdr + 40 > len(ko_bytes):
+            break
+        sh_name = struct.unpack_from(f"{endian}I", ko_bytes, hdr)[0]
+        if sh_name >= len(shstr):
+            continue
+        nul = shstr.find(b"\x00", sh_name)
+        sec_name = shstr[sh_name : nul if nul != -1 else len(shstr)]
+        if sec_name == b".modinfo":
+            sh_off, sh_sz = struct.unpack_from(f"{endian}QQ", ko_bytes, hdr + 24)
+            raw = ko_bytes[sh_off : sh_off + sh_sz]
+            return [s.decode("utf-8", "replace") for s in raw.split(b"\x00") if s]
+    return []
+
+
+def _read_module_bytes(path: Path) -> bytes:
+    """Return decompressed `.ko` ELF bytes for a `.ko`, `.ko.xz`, or `.ko.gz` path."""
+    name = path.name
+    if name.endswith(".xz"):
+        with lzma.open(path, "rb") as f:
+            return f.read()
+    if name.endswith(".gz"):
+        with gzip.open(path, "rb") as f:
+            return f.read()
+    return path.read_bytes()
+
+
+def _parse_softdep_pre(spec: str) -> list[str]:
+    """Parse `pre:` module names from a `modules.softdep` or `.modinfo` softdep string."""
+    pre_list: list[str] = []
+    in_pre = False
+    for tok in spec.split():
+        if tok == "pre:":
+            in_pre = True
+        elif tok.endswith(":"):
+            in_pre = False
+        elif in_pre:
+            pre_list.append(normalize_mod_name(tok))
+    return pre_list
+
+
+def resolve_kernel_modules(
+    modules_dir: Path,
+    root_modules: tuple[str, ...] = ROOT_KERNEL_MODULES,
+) -> list[Path]:
+    """Resolve `root_modules` into exact topological load order.
+
+    Reads `modules.builtin` plus either:
+      1. `modules.dep`, `modules.softdep`, and `modules.alias` when present, or
+      2. ELF64 `.modinfo` sections directly from `.ko`/`.ko.xz`/`.ko.gz` files
+         (used by Debian `linux-image-*.deb` packages, which run `depmod` only
+         during `postinst`).
+
+    Built-in drivers (`modules.builtin`) are skipped automatically; `softdep`
+    `pre:` prerequisites (e.g., `ext4` -> `crypto-crc32c` -> `crc32c_generic`)
+    and hard dependencies are emitted in strict DFS post-order.
+    """
+    builtin_set: set[str] = set()
+    builtin_file = modules_dir / "modules.builtin"
+    if builtin_file.is_file():
+        for line in builtin_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if line:
+                builtin_set.add(normalize_mod_name(_module_stem(line)))
+
+    dep_file = modules_dir / "modules.dep"
+    use_dep_files = dep_file.is_file()
+
+    dep_by_name: dict[str, tuple[str, list[str]]] = {}
+    softdep_pre: dict[str, list[str]] = {}
+    alias_map: dict[str, list[str]] = {}
+    file_by_name: dict[str, Path] = {}
+    modinfo_cache: dict[str, tuple[list[str], list[str]]] = {}
+    alias_index_loaded = False
+
+    if use_dep_files:
+        for line in dep_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line or ":" not in line:
+                continue
+            lhs, rhs = line.split(":", 1)
+            rel = lhs.strip()
+            deps = [tok.strip() for tok in rhs.split() if tok.strip()]
+            dep_by_name[normalize_mod_name(_module_stem(rel))] = (rel, deps)
+
+        softdep_file = modules_dir / "modules.softdep"
+        if softdep_file.is_file():
+            for line in softdep_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split(None, 2)
+                if len(parts) == 3 and parts[0] == "softdep":
+                    mod_norm = normalize_mod_name(parts[1])
+                    pre_list = _parse_softdep_pre(parts[2])
+                    if pre_list:
+                        softdep_pre.setdefault(mod_norm, []).extend(pre_list)
+
+        alias_file = modules_dir / "modules.alias"
+        if alias_file.is_file():
+            for line in alias_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) == 3 and parts[0] == "alias":
+                    alias_key, target = parts[1], parts[2]
+                    if not any(ch in alias_key for ch in "*?["):
+                        alias_map.setdefault(normalize_mod_name(alias_key), []).append(
+                            normalize_mod_name(target)
+                        )
+    else:
+        for p in sorted(modules_dir.rglob("*.ko*")):
+            if p.is_file() and (
+                p.name.endswith(".ko")
+                or p.name.endswith(".ko.xz")
+                or p.name.endswith(".ko.gz")
+            ):
+                file_by_name[normalize_mod_name(_module_stem(p.name))] = p
+
+    def _ensure_modinfo_aliases() -> None:
+        nonlocal alias_index_loaded
+        if alias_index_loaded or use_dep_files:
+            return
+        alias_index_loaded = True
+        # Scan lightweight `kernel/crypto` and `kernel/lib` modules for exact
+        # `alias=` entries (e.g., `crypto-crc32c` -> `crc32c_generic`).
+        for sub in ("kernel/crypto", "kernel/lib"):
+            sub_dir = modules_dir / sub
+            if not sub_dir.is_dir():
+                continue
+            for p in sorted(sub_dir.rglob("*.ko*")):
+                if not p.is_file():
+                    continue
+                target_norm = normalize_mod_name(_module_stem(p.name))
+                for entry in _read_elf64_modinfo(_read_module_bytes(p)):
+                    if entry.startswith("alias="):
+                        alias_key = entry[6:]
+                        if not any(ch in alias_key for ch in "*?["):
+                            alias_map.setdefault(normalize_mod_name(alias_key), []).append(
+                                target_norm
+                            )
+
+    def _get_modinfo_deps(norm: str) -> tuple[list[str], list[str]]:
+        if norm not in modinfo_cache:
+            hard_deps: list[str] = []
+            pre_deps: list[str] = []
+            for entry in _read_elf64_modinfo(_read_module_bytes(file_by_name[norm])):
+                if entry.startswith("depends="):
+                    for dep in entry[8:].split(","):
+                        if dep.strip():
+                            hard_deps.append(normalize_mod_name(dep))
+                elif entry.startswith("softdep="):
+                    pre_deps.extend(_parse_softdep_pre(entry[8:]))
+            modinfo_cache[norm] = (hard_deps, pre_deps)
+        return modinfo_cache[norm]
+
+    ordered: list[Path] = []
+    visited: set[str] = set()
+    visiting: set[str] = set()
+
+    def _has_module(norm: str) -> bool:
+        return (norm in dep_by_name) if use_dep_files else (norm in file_by_name)
+
+    def _visit_name(name: str, *, required: bool) -> None:
+        norm = normalize_mod_name(name)
+        if norm in builtin_set or norm in visited or norm in visiting:
+            return
+
+        if not _has_module(norm):
+            _ensure_modinfo_aliases()
+            targets = alias_map.get(norm, [])
+            if targets:
+                if any(t in builtin_set for t in targets):
+                    return
+                for t in targets:
+                    if _has_module(t):
+                        _visit_name(t, required=required)
+                        return
+            if required:
+                raise RuntimeError(
+                    f"kernel module '{name}' not found under {modules_dir}"
+                )
+            return
+
+        visiting.add(norm)
+        if use_dep_files:
+            rel_path, dep_rels = dep_by_name[norm]
+            pre_deps = softdep_pre.get(norm, [])
+            hard_deps = [_module_stem(d) for d in dep_rels]
+            mod_path = modules_dir / rel_path
+        else:
+            hard_deps, pre_deps = _get_modinfo_deps(norm)
+            mod_path = file_by_name[norm]
+
+        # Resolve `softdep` `pre:` hooks first (best-effort for optional backends).
+        for pre_mod in pre_deps:
+            _visit_name(pre_mod, required=False)
+
+        # Resolve hard dependencies in order before emitting this module.
+        for dep_name in hard_deps:
+            _visit_name(dep_name, required=True)
+
+        visiting.remove(norm)
+        visited.add(norm)
+        ordered.append(mod_path)
+
+    for mod in root_modules:
+        _visit_name(mod, required=False)
+
+    return ordered
+
+
+def _extract_deb(deb: Path, dest_dir: Path, scratch_dir: Path) -> None:
+    """Extract a Debian `.deb` archive via POSIX `ar x` and `tar -xf`."""
+    ar_stage = scratch_dir / f"deb_{deb.stem}"
+    ar_stage.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["ar", "x", str(deb)], cwd=ar_stage, check=True)
+    data_tars = sorted(ar_stage.glob("data.tar*"))
+    if not data_tars:
+        raise RuntimeError(f"data.tar.* not found inside Debian package '{deb}'")
+    subprocess.run(["tar", "-xf", str(data_tars[0]), "-C", str(dest_dir)], check=True)
+
+
+def _decompress_module(src: Path, dst: Path) -> None:
+    """Decompress `.ko.xz` / `.ko.gz` or copy raw `.ko` to `dst`."""
+    name = src.name
+    if name.endswith(".xz"):
+        with lzma.open(src, "rb") as src_f, dst.open("wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f)
+    elif name.endswith(".gz"):
+        with gzip.open(src, "rb") as src_f, dst.open("wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f)
+    else:
+        shutil.copyfile(src, dst)
+
+
+def _copy_entry_preserving_symlink(src: Path, dst: Path) -> None:
+    """Copy a file or symlink from `src` to `dst`, replacing any existing target."""
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    if src.is_symlink():
+        os.symlink(os.readlink(src), dst)
+    else:
+        shutil.copy2(src, dst)
+
+
+def _resolve_debs(
+    debs_dir: Path,
     work_dir: Path,
-    repo_url: str,
+    debian_mirror: str,
+    debian_suite: str,
     *,
     rebuild_initramfs: bool,
     force: bool,
 ) -> dict[str, Path]:
-    """Download or locate cached Alpine APKs for every required package."""
+    """Download or locate cached Debian Trixie (`riscv64`) `.deb` packages."""
     resolved: dict[str, Path] = {}
 
     if rebuild_initramfs and not force:
-        print(f"==> Rebuilding initramfs offline from cached APKs in {apks_dir}")
-        for pkg in ALPINE_PACKAGES:
+        print(f"==> Rebuilding initramfs offline from cached .debs in {debs_dir}")
+        patterns: dict[str, str] = {"linux-image": "linux-image-6.12.*-riscv64_*.deb"}
+        for pkg in DEBIAN_INITRAMFS_PACKAGES:
+            patterns[pkg] = f"{pkg}_*.deb"
+        for logical_name, pat in patterns.items():
             matches = sorted(
-                apks_dir.glob(f"{pkg}-[0-9]*.apk"),
+                debs_dir.glob(pat),
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
             )
             if not matches:
                 raise RuntimeError(
-                    f"cached APK for '{pkg}' not found in {apks_dir} "
+                    f"cached Debian package for '{logical_name}' ({pat}) not found in {debs_dir} "
                     "(run without --rebuild-initramfs to download)"
                 )
             print(f"  -> Using cached {matches[0].name}")
-            resolved[pkg] = matches[0]
+            resolved[logical_name] = matches[0]
         return resolved
 
-    print(f"==> Fetching Alpine APKINDEX from {repo_url}")
-    index_tar = work_dir / "APKINDEX.tar.gz"
-    _download(f"{repo_url}/APKINDEX.tar.gz", index_tar)
-    subprocess.run(
-        ["tar", "-xzf", str(index_tar), "-C", str(work_dir), "APKINDEX"], check=True
-    )
-    filenames = parse_apkindex(
-        (work_dir / "APKINDEX").read_text(encoding="utf-8", errors="replace"),
-        ALPINE_PACKAGES,
-    )
+    base_url = debian_mirror.rstrip("/")
+    index_url = f"{base_url}/dists/{debian_suite}/main/binary-riscv64/Packages.gz"
+    print(f"==> Fetching Debian {debian_suite} (riscv64) Packages index from {index_url}")
+    packages_gz = work_dir / "Packages.gz"
+    _download(index_url, packages_gz)
+    with gzip.open(packages_gz, "rt", encoding="utf-8", errors="replace") as f:
+        index_text = f.read()
 
-    for pkg, filename in filenames.items():
-        dest = apks_dir / filename
+    pool_paths = parse_debian_packages(index_text, DEBIAN_INITRAMFS_PACKAGES)
+    for logical_name, rel_pool_path in pool_paths.items():
+        filename = Path(rel_pool_path).name
+        dest = debs_dir / filename
         if force or not dest.is_file():
             print(f"  -> Downloading {filename}")
-            _download(f"{repo_url}/{filename}", dest)
+            _download(f"{base_url}/{rel_pool_path}", dest)
         else:
             print(f"  -> Using cached {filename}")
-        resolved[pkg] = dest
+        resolved[logical_name] = dest
     return resolved
 
 
 def _assemble_kernel_and_initramfs(
-    apks: dict[str, Path], work_dir: Path, out_dir: Path
+    debs: dict[str, Path], work_dir: Path, out_dir: Path
 ) -> Path:
-    """Extract `Image`, VirtIO modules, BusyBox, and `scripts/linux_assets/initramfs`."""
-    print("==> Extracting Linux kernel Image and VirtIO modules")
+    """Extract unified Debian 6.12 `Image`, resolved modules + `load.list`, and BusyBox."""
+    print("==> Extracting Debian 6.12 multi-board kernel Image and resolving modules")
     kernel_stage = work_dir / "kernel"
     initramfs_root = work_dir / "initramfs_root"
+    deb_scratch = work_dir / "deb_scratch"
     kernel_stage.mkdir()
+    deb_scratch.mkdir()
 
     for sub in (
         "bin",
         "dev",
         "etc",
         "lib/modules",
+        "lib/riscv64-linux-gnu",
         "mnt",
         "mnt/host",
         "newroot",
@@ -275,52 +616,126 @@ def _assemble_kernel_and_initramfs(
         "sbin",
         "sys",
         "tmp",
+        "usr/lib/riscv64-linux-gnu",
     ):
         (initramfs_root / sub).mkdir(parents=True, exist_ok=True)
     (initramfs_root / "tmp").chmod(0o1777)
 
-    _extract_apk(apks["linux-lts"], kernel_stage)
-    vmlinuz = kernel_stage / "boot" / "vmlinuz-lts"
-    if not vmlinuz.is_file():
+    _extract_deb(debs["linux-image"], kernel_stage, deb_scratch)
+    boot_dir = kernel_stage / "boot"
+    kernel_candidates = sorted(boot_dir.glob("vmlinuz-6.12.*")) + sorted(
+        boot_dir.glob("vmlinux-6.12.*")
+    )
+    if not kernel_candidates:
         raise RuntimeError(
-            f"failed to extract boot/vmlinuz-lts from {apks['linux-lts']}"
+            f"failed to locate boot/vmlinuz-6.12.* inside {debs['linux-image']}"
         )
-    # Alpine ships `vmlinuz-lts` as gzipped `Image.gz`; OpenSBI expects raw `Image`.
-    _decompress_or_copy(vmlinuz, out_dir / "Image")
+    # Debian ships `vmlinuz-6.12.*` as gzipped `Image.gz` or uncompressed `Image`.
+    _decompress_or_copy(kernel_candidates[0], out_dir / "Image")
 
-    modules_root = kernel_stage / "lib" / "modules"
-    for mod in VIRTIO_MODULES:
-        candidates = list(modules_root.rglob(f"{mod}.ko.gz")) + list(
-            modules_root.rglob(f"{mod}.ko")
+    # Locate `{usr/,}lib/modules/<kver>/` (handles Debian Trixie `usrmerge`,
+    # with or without pre-generated `modules.dep`).
+    mod_version_dirs = sorted(
+        p
+        for base in (kernel_stage / "usr" / "lib" / "modules", kernel_stage / "lib" / "modules")
+        if base.is_dir()
+        for p in base.iterdir()
+        if p.is_dir()
+        and (
+            (p / "modules.dep").is_file()
+            or (p / "modules.builtin").is_file()
+            or (p / "modules.order").is_file()
         )
-        if not candidates:
-            raise RuntimeError(
-                f"kernel module '{mod}' not found in {apks['linux-lts']}"
-            )
-        _decompress_or_copy(
-            candidates[0], initramfs_root / "lib" / "modules" / f"{mod}.ko"
+    )
+    if not mod_version_dirs:
+        raise RuntimeError(
+            f"failed to locate kernel modules directory under {debs['linux-image']}"
         )
+    modules_dir = mod_version_dirs[0]
+
+    ordered_modules = resolve_kernel_modules(modules_dir, ROOT_KERNEL_MODULES)
+    load_list: list[str] = []
+    for mod_src in ordered_modules:
+        ko_name = f"{_module_stem(mod_src.name)}.ko"
+        _decompress_module(mod_src, initramfs_root / "lib" / "modules" / ko_name)
+        load_list.append(ko_name)
+    (initramfs_root / "lib" / "modules" / "load.list").write_text(
+        "\n".join(load_list) + ("\n" if load_list else ""),
+        encoding="utf-8",
+    )
+    print(f"  -> Resolved {len(load_list)} loadable kernel modules via modules.dep/softdep")
 
     print("==> Assembling initramfs.cpio.gz")
     bb_stage = work_dir / "busybox"
     bb_stage.mkdir()
-    _extract_apk(apks["busybox-static"], bb_stage)
-    bb_src = bb_stage / "bin" / "busybox.static"
-    if not bb_src.is_file():
-        bb_src = bb_stage / "bin" / "busybox"
-    if not bb_src.is_file():
-        raise RuntimeError(f"busybox binary not found in {apks['busybox-static']}")
+    _extract_deb(debs["busybox-static"], bb_stage, deb_scratch)
+    bb_src: Path | None = None
+    for candidate in (
+        bb_stage / "usr" / "bin" / "busybox",
+        bb_stage / "bin" / "busybox",
+        bb_stage / "bin" / "busybox.static",
+    ):
+        if candidate.is_file():
+            bb_src = candidate
+            break
+    if bb_src is None:
+        raise RuntimeError(f"busybox binary not found in {debs['busybox-static']}")
     bb_dst = initramfs_root / "bin" / "busybox"
     shutil.copyfile(bb_src, bb_dst)
     bb_dst.chmod(0o755)
 
-    for pkg, apk_path in apks.items():
-        if pkg not in ("linux-lts", "busybox-static"):
-            _extract_apk(apk_path, initramfs_root)
+    # Extract `e2fsprogs` and its runtime shared libraries into a staging root,
+    # then copy multiarch libraries and tools cleanly into `initramfs_root`
+    # without turning `initramfs_root/lib` into a `usrmerge` symlink.
+    tools_stage = work_dir / "e2fs_stage"
+    tools_stage.mkdir()
+    for pkg, deb_path in debs.items():
+        if pkg not in ("linux-image", "busybox-static"):
+            _extract_deb(deb_path, tools_stage, deb_scratch)
 
-    for pattern in _ALPINE_METADATA_PATTERNS:
-        for meta in initramfs_root.glob(pattern):
-            meta.unlink(missing_ok=True)
+    for sbin_dir in (tools_stage / "usr" / "sbin", tools_stage / "sbin"):
+        if not sbin_dir.is_dir():
+            continue
+        for entry in sorted(sbin_dir.iterdir()):
+            if entry.name in (
+                "e2fsck",
+                "fsck.ext2",
+                "fsck.ext3",
+                "fsck.ext4",
+                "mke2fs",
+                "mkfs.ext2",
+                "mkfs.ext3",
+                "mkfs.ext4",
+            ):
+                dst = initramfs_root / "sbin" / entry.name
+                _copy_entry_preserving_symlink(entry, dst)
+                if not dst.is_symlink():
+                    dst.chmod(0o755)
+
+    # Copy glibc dynamic linker (`/lib/ld-linux-riscv64-lp64d.so.1`) and all
+    # `riscv64-linux-gnu` shared libraries into standard search directories.
+    for ld_dir in (tools_stage / "usr" / "lib", tools_stage / "lib"):
+        if not ld_dir.is_dir():
+            continue
+        for entry in sorted(ld_dir.glob("ld-linux-riscv64*.so*")):
+            _copy_entry_preserving_symlink(entry, initramfs_root / "lib" / entry.name)
+
+    for lib_dir in (
+        tools_stage / "usr" / "lib" / "riscv64-linux-gnu",
+        tools_stage / "lib" / "riscv64-linux-gnu",
+    ):
+        if not lib_dir.is_dir():
+            continue
+        for entry in sorted(lib_dir.iterdir()):
+            if entry.is_dir():
+                continue
+            _copy_entry_preserving_symlink(
+                entry, initramfs_root / "lib" / "riscv64-linux-gnu" / entry.name
+            )
+            _copy_entry_preserving_symlink(
+                entry, initramfs_root / "usr" / "lib" / "riscv64-linux-gnu" / entry.name
+            )
+            _copy_entry_preserving_symlink(entry, initramfs_root / "lib" / entry.name)
 
     # Copy guest init + udhcpc script from `scripts/linux_assets/initramfs/`.
     init_assets = ASSETS_DIR / "initramfs"
@@ -650,6 +1065,8 @@ def _build_desktop_ext4(
 def run_fetch(
     *,
     out_dir: Path,
+    debian_mirror: str = DEFAULT_DEBIAN_MIRROR,
+    debian_suite: str = DEFAULT_DEBIAN_SUITE,
     mirror: str = DEFAULT_MIRROR,
     branch: str = DEFAULT_BRANCH,
     disk_mb: int = 8,
@@ -662,7 +1079,9 @@ def run_fetch(
     force: bool = False,
 ) -> int:
     """Execute the full Linux artifact download & image assembly pipeline."""
-    required_tools = ["tar", "cpio"] if rebuild_initramfs else ["curl", "tar", "cpio"]
+    required_tools = (
+        ["ar", "tar", "cpio"] if rebuild_initramfs else ["curl", "ar", "tar", "cpio"]
+    )
     for tool in required_tools:
         if not shutil.which(tool):
             print(f"error: required tool '{tool}' not found in PATH.", file=sys.stderr)
@@ -683,21 +1102,23 @@ def run_fetch(
         )
         return 0
 
+    debs_dir = out_dir / "debs"
     apks_dir = out_dir / "apks"
     out_dir.mkdir(parents=True, exist_ok=True)
+    debs_dir.mkdir(parents=True, exist_ok=True)
     apks_dir.mkdir(parents=True, exist_ok=True)
-    repo_url = f"{mirror.rstrip('/')}/{branch}/main/riscv64"
 
     with tempfile.TemporaryDirectory(prefix="prism-rv-fetch-linux.") as td:
         work_dir = Path(td)
-        apks = _resolve_apks(
-            apks_dir,
+        debs = _resolve_debs(
+            debs_dir,
             work_dir,
-            repo_url,
+            debian_mirror,
+            debian_suite,
             rebuild_initramfs=rebuild_initramfs,
             force=force,
         )
-        initramfs_root = _assemble_kernel_and_initramfs(apks, work_dir, out_dir)
+        initramfs_root = _assemble_kernel_and_initramfs(debs, work_dir, out_dir)
 
         if (
             rebuild_initramfs
@@ -752,14 +1173,18 @@ def run_fetch(
         print(
             "==> Launch persistent Alpine rootfs with: ./scripts/linux.py run --rootfs"
         )
-    print("==> Launch interactive Linux with: ./scripts/linux.py run")
+    print("==> Launch interactive Linux (virt) with: ./scripts/linux.py run")
+    print(
+        "==> Launch interactive Linux (sifive_u) with: "
+        "./scripts/linux.py run --machine sifive_u --smp 3"
+    )
     return 0
 
 
 def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
     p = subparsers.add_parser(
         "fetch",
-        help="Download & assemble upstream Alpine RISC-V Linux + BusyBox + ext4 images.",
+        help="Download & assemble Debian 6.12 multi-board Linux + BusyBox + ext4 images.",
     )
     p.add_argument(
         "--out-dir",
@@ -767,9 +1192,23 @@ def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
         default=default_linux_dir(prefer_existing=False),
         help="Output directory (default: tmp/linux).",
     )
-    p.add_argument("--mirror", default=DEFAULT_MIRROR, help="Alpine mirror base URL.")
     p.add_argument(
-        "--branch", default=DEFAULT_BRANCH, help="Alpine branch (default: v3.21)."
+        "--debian-mirror",
+        default=DEFAULT_DEBIAN_MIRROR,
+        help="Debian mirror base URL (default: https://deb.debian.org/debian).",
+    )
+    p.add_argument(
+        "--debian-suite",
+        default=DEFAULT_DEBIAN_SUITE,
+        help="Debian suite for kernel + BusyBox + e2fsprogs (default: trixie).",
+    )
+    p.add_argument(
+        "--mirror", default=DEFAULT_MIRROR, help="Alpine mirror base URL (for --rootfs/--desktop)."
+    )
+    p.add_argument(
+        "--branch",
+        default=DEFAULT_BRANCH,
+        help="Alpine branch for --rootfs/--desktop (default: v3.21).",
     )
     p.add_argument(
         "--disk-mb", type=int, default=8, help="Size of disk.ext4 in MiB (default: 8)."
@@ -802,12 +1241,12 @@ def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--rebuild-initramfs",
         action="store_true",
-        help="Rebuild initramfs offline from cached APKs.",
+        help="Rebuild initramfs offline from cached Debian .debs.",
     )
     p.add_argument(
         "--force",
         action="store_true",
-        help="Re-download APKs and rebuild all artifacts.",
+        help="Re-download packages and rebuild all artifacts.",
     )
     p.set_defaults(handler=cmd_fetch)
 
@@ -816,6 +1255,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     try:
         return run_fetch(
             out_dir=args.out_dir,
+            debian_mirror=args.debian_mirror,
+            debian_suite=args.debian_suite,
             mirror=args.mirror,
             branch=args.branch,
             disk_mb=args.disk_mb,

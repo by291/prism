@@ -94,6 +94,75 @@ class TestFetchParsers(unittest.TestCase):
                 "- flavor: alpine-standard\n  file: foo.iso\n"
             )
 
+    def test_parse_debian_packages_resolves_kernel_and_tools(self) -> None:
+        sample = (
+            "Package: linux-image-riscv64\n"
+            "Version: 6.12.117-1\n"
+            "Depends: linux-image-6.12.117+deb13-riscv64 (= 6.12.117-1)\n"
+            "Filename: pool/main/l/linux/linux-image-riscv64_6.12.117-1_riscv64.deb\n"
+            "\n"
+            "Package: linux-image-6.12.117+deb13-riscv64\n"
+            "Version: 6.12.117-1\n"
+            "Filename: pool/main/l/linux/linux-image-6.12.117+deb13-riscv64_6.12.117-1_riscv64.deb\n"
+            "\n"
+            "Package: busybox-static\n"
+            "Version: 1:1.37.0-6+b9\n"
+            "Filename: pool/main/b/busybox/busybox-static_1.37.0-6+b9_riscv64.deb\n"
+            "\n"
+            "Package: e2fsprogs\n"
+            "Version: 1.47.2-3+b12\n"
+            "Filename: pool/main/e/e2fsprogs/e2fsprogs_1.47.2-3+b12_riscv64.deb\n"
+        )
+        resolved = fetch.parse_debian_packages(sample, ("busybox-static", "e2fsprogs"))
+        self.assertEqual(
+            resolved,
+            {
+                "linux-image": "pool/main/l/linux/linux-image-6.12.117+deb13-riscv64_6.12.117-1_riscv64.deb",
+                "busybox-static": "pool/main/b/busybox/busybox-static_1.37.0-6+b9_riscv64.deb",
+                "e2fsprogs": "pool/main/e/e2fsprogs/e2fsprogs_1.47.2-3+b12_riscv64.deb",
+            },
+        )
+
+    def test_resolve_kernel_modules_handles_dep_softdep_alias_and_builtin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mod_dir = Path(td)
+            (mod_dir / "modules.builtin").write_text(
+                "kernel/drivers/tty/serial/sifive.ko\n"
+                "kernel/drivers/virtio/virtio_pci.ko\n",
+                encoding="utf-8",
+            )
+            (mod_dir / "modules.dep").write_text(
+                "kernel/crypto/crc32c_generic.ko.xz:\n"
+                "kernel/fs/mbcache.ko.xz:\n"
+                "kernel/fs/jbd2/jbd2.ko.xz:\n"
+                "kernel/fs/ext4/ext4.ko.xz: kernel/fs/jbd2/jbd2.ko.xz kernel/fs/mbcache.ko.xz\n"
+                "kernel/drivers/block/virtio_blk.ko.xz:\n",
+                encoding="utf-8",
+            )
+            (mod_dir / "modules.softdep").write_text(
+                "softdep ext4 pre: crc32c\n",
+                encoding="utf-8",
+            )
+            (mod_dir / "modules.alias").write_text(
+                "alias crc32c crc32c_generic\n",
+                encoding="utf-8",
+            )
+
+            ordered = fetch.resolve_kernel_modules(
+                mod_dir, ("ext4", "virtio_pci", "virtio-blk", "sifive")
+            )
+            names = [p.name for p in ordered]
+            self.assertEqual(
+                names,
+                [
+                    "crc32c_generic.ko.xz",
+                    "jbd2.ko.xz",
+                    "mbcache.ko.xz",
+                    "ext4.ko.xz",
+                    "virtio_blk.ko.xz",
+                ],
+            )
+
 
 class TestEnvAndCommandBuilders(unittest.TestCase):
     """Verify OpenSBI resolution and prism-rv / QEMU command assembly."""
@@ -175,6 +244,33 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
         self.assertIn("file=/disk.ext4,format=raw,id=hd0,if=none", cmd)
         self.assertIn("user,id=net0,hostfwd=tcp::8080-:80,hostfwd=tcp::2222-:22", cmd)
 
+    def test_build_prism_and_qemu_cmd_for_sifive_u(self) -> None:
+        prism_cmd = env.build_prism_cmd(
+            prism_bin=Path("/bin/prism-rv"),
+            bios=Path("/fw.bin"),
+            kernel=Path("/Image"),
+            initrd=Path("/initrd.gz"),
+            machine="sifive_u",
+            cmdline=env.DEFAULT_SIFIVE_U_CMDLINE,
+            smp=3,
+            net_mode=None,
+        )
+        self.assertEqual(prism_cmd[prism_cmd.index("--machine") + 1], "sifive_u")
+        self.assertEqual(prism_cmd[prism_cmd.index("--smp") + 1], "3")
+        self.assertNotIn("--net", prism_cmd)
+
+        qemu_cmd = env.build_qemu_cmd(
+            bios=Path("/fw.bin"),
+            kernel=Path("/Image"),
+            initrd=Path("/initrd.gz"),
+            machine="sifive_u",
+            cmdline=env.DEFAULT_SIFIVE_U_CMDLINE,
+            smp=3,
+            enable_net=False,
+        )
+        self.assertEqual(qemu_cmd[qemu_cmd.index("-machine") + 1], "sifive_u")
+        self.assertNotIn("-cpu", qemu_cmd)
+
 
 class TestCliParsing(unittest.TestCase):
     """Verify subcommand CLI parsing across fetch, run, and bench."""
@@ -236,6 +332,10 @@ class TestCliParsing(unittest.TestCase):
         self.assertEqual(args3.aia, "aplic-imsic")
         self.assertEqual(args3.vnc, "5900,password=prism")
         self.assertEqual(args3.audio, "null")
+
+        args4 = parser.parse_args(["run", "--machine", "sifive_u", "--smp", "3"])
+        self.assertEqual(args4.machine, "sifive_u")
+        self.assertEqual(args4.smp, 3)
 
     def test_fetch_and_bench_subcommands(self) -> None:
         parser = linux.build_parser()

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "linux_assets"
 DEFAULT_CMDLINE = "console=ttyS0 earlycon=sbi"
+DEFAULT_SIFIVE_U_CMDLINE = "console=ttySIF0 earlycon=sbi"
 
 _SYSTEM_BIOS_CANDIDATES = (
     Path("/opt/homebrew/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin"),
@@ -71,6 +72,7 @@ def build_prism_cmd(
     bios: Path,
     kernel: Path,
     initrd: Path,
+    machine: str | None = None,
     cmdline: str = DEFAULT_CMDLINE,
     ram_mb: int = 256,
     smp: int = 1,
@@ -89,21 +91,25 @@ def build_prism_cmd(
     extra_args: list[str] | None = None,
 ) -> list[str]:
     """Assemble a `prism-rv` CLI invocation from structured launch options."""
-    cmd = [
-        str(prism_bin),
-        "--bios",
-        str(bios),
-        "--kernel",
-        str(kernel),
-        "--initrd",
-        str(initrd),
-        "--cmdline",
-        cmdline,
-        "--ram-mb",
-        str(ram_mb),
-        "--smp",
-        str(smp),
-    ]
+    cmd = [str(prism_bin)]
+    if machine and machine != "virt":
+        cmd.extend(["--machine", machine])
+    cmd.extend(
+        [
+            "--bios",
+            str(bios),
+            "--kernel",
+            str(kernel),
+            "--initrd",
+            str(initrd),
+            "--cmdline",
+            cmdline,
+            "--ram-mb",
+            str(ram_mb),
+            "--smp",
+            str(smp),
+        ]
+    )
 
     if disk is not None:
         cmd.extend(["--drive", str(disk)])
@@ -141,6 +147,7 @@ def build_qemu_cmd(
     bios: Path,
     kernel: Path,
     initrd: Path,
+    machine: str | None = None,
     cmdline: str = DEFAULT_CMDLINE,
     ram_mb: int = 256,
     smp: int = 1,
@@ -150,29 +157,34 @@ def build_qemu_cmd(
     hostfwd: list[str] | None = None,
     extra_args: list[str] | None = None,
 ) -> list[str]:
-    """Assemble an equivalent `qemu-system-riscv64` virt-machine invocation."""
-    machine = f"virt,aia={aia}" if aia and aia != "none" else "virt"
+    """Assemble an equivalent `qemu-system-riscv64` machine invocation."""
+    board = machine or "virt"
+    qemu_machine = f"{board},aia={aia}" if board == "virt" and aia and aia != "none" else board
     cmd = [
         "qemu-system-riscv64",
         "-machine",
-        machine,
-        "-cpu",
-        "rv64",
-        "-m",
-        f"{ram_mb}M",
-        "-smp",
-        str(smp),
-        "-bios",
-        str(bios),
-        "-kernel",
-        str(kernel),
-        "-initrd",
-        str(initrd),
-        "-append",
-        cmdline,
-        "-nographic",
-        "-no-reboot",
+        qemu_machine,
     ]
+    if board == "virt":
+        cmd.extend(["-cpu", "rv64"])
+    cmd.extend(
+        [
+            "-m",
+            f"{ram_mb}M",
+            "-smp",
+            str(smp),
+            "-bios",
+            str(bios),
+            "-kernel",
+            str(kernel),
+            "-initrd",
+            str(initrd),
+            "-append",
+            cmdline,
+            "-nographic",
+            "-no-reboot",
+        ]
+    )
 
     if disk is not None:
         cmd.extend(

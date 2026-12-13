@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .env import (
     DEFAULT_CMDLINE,
+    DEFAULT_SIFIVE_U_CMDLINE,
     build_prism_cmd,
     build_qemu_cmd,
     default_linux_dir,
@@ -31,10 +32,17 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         ),
     )
     p.add_argument(
+        "-M",
+        "--machine",
+        choices=("virt", "sifive_u"),
+        default="virt",
+        help="Target hardware board: virt (default) or sifive_u (SiFive FU540).",
+    )
+    p.add_argument(
         "--smp",
         type=int,
         default=None,
-        help="Number of RISC-V harts (1..8, default: 2 with --desktop, else 1).",
+        help="Number of RISC-V harts (default: 2 for sifive_u or --desktop, else 1).",
     )
     p.add_argument(
         "--ram-mb",
@@ -160,8 +168,11 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     p.add_argument(
         "--cmdline",
-        default=DEFAULT_CMDLINE,
-        help=f'Kernel command line (default: "{DEFAULT_CMDLINE}").',
+        default=None,
+        help=(
+            f'Kernel command line (default: "{DEFAULT_CMDLINE}" on virt, '
+            f'"{DEFAULT_SIFIVE_U_CMDLINE}" on sifive_u).'
+        ),
     )
     p.add_argument(
         "extra_args",
@@ -177,16 +188,21 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.linux_dir is not None
         else default_linux_dir(prefer_existing=True)
     )
+    machine = args.machine
+    is_sifive_u = machine == "sifive_u"
     use_rootfs = args.rootfs is not None
     use_desktop = args.desktop is not None
     if use_rootfs and use_desktop:
         print("error: --rootfs and --desktop are mutually exclusive.", file=sys.stderr)
         return 1
 
-    smp = args.smp if args.smp is not None else (2 if use_desktop else 1)
+    smp = args.smp if args.smp is not None else (2 if (use_desktop or is_sifive_u) else 1)
     ram_mb = args.ram_mb if args.ram_mb is not None else (512 if use_desktop else 256)
     vnc_spec = args.vnc if args.vnc is not None else ("5900" if use_desktop else None)
     audio_spec = args.audio if args.audio is not None else ("auto" if use_desktop else None)
+    default_cmdline = DEFAULT_SIFIVE_U_CMDLINE if is_sifive_u else DEFAULT_CMDLINE
+    no_disk = args.no_disk or (is_sifive_u and args.disk is None and not use_rootfs and not use_desktop)
+    no_net = args.no_net or is_sifive_u
 
     kernel = args.kernel or (linux_dir / "Image")
     initrd = args.initrd or (linux_dir / "initramfs.cpio.gz")
@@ -203,7 +219,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 return rc
 
     bios = resolve_bios(args.bios, linux_dir)
-    cmdline = args.cmdline
+    cmdline = args.cmdline if args.cmdline is not None else default_cmdline
     persist = args.persist
 
     if use_desktop:
@@ -270,7 +286,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     try:
         active_disk: Path | None = None
         disk_mode = "none"
-        if not args.no_disk and disk_path.is_file():
+        if not no_disk and disk_path.is_file():
             if persist:
                 active_disk = disk_path
                 disk_mode = f"persistent ({active_disk})"
@@ -292,11 +308,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                 bios=bios,
                 kernel=kernel,
                 initrd=initrd,
+                machine=machine,
                 cmdline=cmdline,
                 ram_mb=ram_mb,
                 smp=smp,
                 disk=active_disk,
-                enable_net=not args.no_net,
+                enable_net=not no_net,
                 aia=args.aia,
                 hostfwd=args.hostfwd,
                 extra_args=extra,
@@ -308,11 +325,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                 bios=bios,
                 kernel=kernel,
                 initrd=initrd,
+                machine=machine,
                 cmdline=cmdline,
                 ram_mb=ram_mb,
                 smp=smp,
                 disk=active_disk,
-                net_mode=None if args.no_net else "user",
+                net_mode=None if no_net else "user",
                 hostfwd=args.hostfwd,
                 shares=args.share,
                 console=args.console,
@@ -328,7 +346,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             engine = "prism-rv"
 
         print(
-            f"==> Booting Linux with {engine} (smp={smp}, ram={ram_mb} MiB, disk={disk_mode})",
+            f"==> Booting Linux with {engine} (machine={machine}, smp={smp}, ram={ram_mb} MiB, disk={disk_mode})",
             file=sys.stderr,
         )
         if use_desktop:

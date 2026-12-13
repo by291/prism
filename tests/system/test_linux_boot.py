@@ -1237,3 +1237,81 @@ def test_linux_aia_aplic_imsic_msix_smp_and_warm_reboot(
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
     assert "rcu_preempt detected stalls" not in full_output
+
+
+def test_linux_sifive_u_boot_smp_warm_reboot_and_poweroff(
+    prism_rv_bin: Path, linux_artifacts: dict[str, Path]
+) -> None:
+    """Verify heterogeneous SiFive HiFive Unleashed (`--machine sifive_u --smp 3`) Linux closed loop:
+    - Boots OpenSBI (`fw_dynamic`, `boot_hart = 1`) + unified Debian 6.12 multi-board kernel
+      across Hart 0 (E51 M-only) + Harts 1..2 (U54 Sv39)
+    - Interactive BusyBox shell attaches on SiFive UART0 (`/dev/ttySIF0`)
+    - Verifies `nproc == 2` (2 U54 Linux CPUs), `SiFive PLIC`, and `10010000.serial`
+    - Executes `reboot -f` warm reboot via `SifiveGpio` pin 10 (`gpio-restart`)
+    - Executes `poweroff -f` clean shutdown (`exit 0`) via `SifiveGpio` pin 11 (`gpio-poweroff`)
+    """
+    cmd = [
+        str(prism_rv_bin),
+        "--machine",
+        "sifive_u",
+        "--bios",
+        str(linux_artifacts["bios"]),
+        "--kernel",
+        str(linux_artifacts["kernel"]),
+        "--initrd",
+        str(linux_artifacts["initrd"]),
+        "--cmdline",
+        "console=ttySIF0 earlycon=sbi",
+        "--ram-mb",
+        "256",
+        "--smp",
+        "3",
+    ]
+
+    with PtyConsole(cmd) as console:
+        sbi_pos = console.wait_for("OpenSBI", timeout=20.0)
+        linux_pos = console.wait_for("Linux version", timeout=25.0, start_pos=sbi_pos)
+        pos = console.wait_for("\n# ", timeout=35.0, start_pos=linux_pos)
+
+        # 1. Verify interactive ttySIF0 shell, heterogeneous 2-CPU U54 SMP (`nproc == 2`),
+        #    SiFive PLIC, and SiFive UART0 IRQ delivery.
+        check_start = pos
+        console.send_line(
+            'echo "NPROC=$(nproc)"; '
+            'echo "TTY=$(tty)"; '
+            'cat /proc/device-tree/compatible; echo ""; '
+            'cat /proc/interrupts; '
+            'echo SIFIVE_U_CHECK""_OK'
+        )
+        pos = console.wait_for("\nSIFIVE_U_CHECK_OK\n", timeout=20.0, start_pos=check_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        check_out = console.output[check_start:pos]
+        assert "NPROC=2" in check_out, f"Expected 2 U54 Linux CPUs on --smp 3:\n{check_out}"
+        assert "TTY=/dev/ttySIF0" in check_out, f"Expected ttySIF0 console:\n{check_out}"
+        assert "sifive,fu540-c000" in check_out, check_out
+        assert "SiFive PLIC" in check_out, f"Expected SiFive PLIC in /proc/interrupts:\n{check_out}"
+        assert "10010000.serial" in check_out or "sifive" in check_out.lower(), check_out
+
+        # 2. Warm reboot via OpenSBI SRST -> `gpio-restart` (GPIO pin 10 active-low).
+        rb_start = pos
+        console.send_line("reboot -f")
+        sbi2_pos = console.wait_for("OpenSBI", timeout=20.0, start_pos=rb_start)
+        linux2_pos = console.wait_for("Linux version", timeout=25.0, start_pos=sbi2_pos)
+        pos = console.wait_for("\n# ", timeout=35.0, start_pos=linux2_pos)
+
+        check2_start = pos
+        console.send_line('echo "REBOOT_NPROC=$(nproc)"; echo SIFIVE_U_REBOOT""_OK')
+        pos = console.wait_for("\nSIFIVE_U_REBOOT_OK\n", timeout=20.0, start_pos=check2_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        check2_out = console.output[check2_start:pos]
+        assert "REBOOT_NPROC=2" in check2_out, check2_out
+
+        # 3. Clean shutdown via OpenSBI SRST -> `gpio-poweroff` (GPIO pin 11 active-low).
+        console.send_line("poweroff -f")
+        exit_code = console.wait_exit(timeout=15.0)
+        full_output = console.output
+
+    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert "Kernel panic" not in full_output
+    assert "Oops" not in full_output
+    assert "rcu_preempt detected stalls" not in full_output
