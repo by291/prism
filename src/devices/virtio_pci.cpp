@@ -24,6 +24,10 @@ uint32_t ClassCodeForVirtioDevice(uint32_t virtio_dev_id) noexcept {
       return 0x078000U;
     case 4U:   // VirtIO-rng
       return 0x00FF00U;
+    case 16U:  // VirtIO-gpu
+      return 0x038000U;
+    case 18U:  // VirtIO-input
+      return 0x098000U;
     case 26U:  // VirtIO-fs
       return 0x018000U;
     default:

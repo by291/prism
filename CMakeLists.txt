@@ -175,6 +175,8 @@ add_library(prism_devices STATIC
   src/devices/virtio_blk.cpp
   src/devices/virtio_console.cpp
   src/devices/virtio_fs.cpp
+  src/devices/virtio_gpu.cpp
+  src/devices/virtio_input.cpp
   src/devices/virtio_mmio.cpp
   src/devices/virtio_net.cpp
   src/devices/virtio_pci.cpp
@@ -529,6 +531,7 @@ prism_add_unit_test_target(prism_devices_fs_net_tests
   NO_STRICT_ALIASING
   SOURCES
     tests/unit/test_devices.cpp
+    tests/unit/test_display.cpp
     tests/unit/test_pci.cpp
     tests/unit/test_virtio_fs.cpp
     tests/unit/test_net.cpp
