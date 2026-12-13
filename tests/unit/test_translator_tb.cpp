@@ -23,10 +23,10 @@
 #include "core/runtime/runtime_helpers.hpp"
 #include "core/stats.hpp"
 #include "core/types.hpp"
-#include "frontend/translator.hpp"
-#include "ir/ir_block.hpp"
-#include "ir/ir_interpreter.hpp"
-#include "ir/ir_op.hpp"
+#include "jit/frontend/translator.hpp"
+#include "jit/ir/ir_block.hpp"
+#include "jit/ir/ir_interpreter.hpp"
+#include "jit/ir/ir_op.hpp"
 
 namespace {
 

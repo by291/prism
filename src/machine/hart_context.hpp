@@ -34,7 +34,7 @@
 #include "core/runtime/runtime_helpers.hpp"
 #include "core/stats.hpp"
 #include "core/types.hpp"
-#include "frontend/translator.hpp"
+#include "jit/frontend/translator.hpp"
 
 namespace prism {
 

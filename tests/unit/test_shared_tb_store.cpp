@@ -11,13 +11,13 @@
 #include "core/cpu/tb_spec_flags.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/runtime/runtime_helpers.hpp"
-#include "ir/ir_builder.hpp"
-#include "jit/code_cache.hpp"
-#include "jit/jit_backend.hpp"
-#include "jit/jit_target.hpp"
-#include "jit/jit_trampoline.hpp"
-#include "jit/local_vaddr_cache.hpp"
-#include "jit/shared_tb_store.hpp"
+#include "jit/backend/code_cache.hpp"
+#include "jit/backend/jit_backend.hpp"
+#include "jit/backend/jit_target.hpp"
+#include "jit/backend/jit_trampoline.hpp"
+#include "jit/backend/local_vaddr_cache.hpp"
+#include "jit/backend/shared_tb_store.hpp"
+#include "jit/ir/ir_builder.hpp"
 
 namespace {
 

@@ -57,7 +57,7 @@ jobs:
         run: python3 scripts/check_include_dag.py --verbose
 
       - name: Validate declarative RV64 ISA table
-        run: python3 scripts/gen_decoder.py --input src/frontend/rv64_isa.def --validate-only
+        run: python3 scripts/gen_decoder.py --input src/jit/frontend/rv64_isa.def --validate-only
 
       - name: Run Python script unit tests
         run: python3 -m unittest discover -s tests/scripts -p 'test_*.py' -v

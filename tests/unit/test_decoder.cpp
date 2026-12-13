@@ -5,9 +5,9 @@
 
 #include "common/rv64_asm.hpp"
 #include "core/cpu/isa_config.hpp"
-#include "frontend/decode_table.hpp"
-#include "frontend/decoded_inst.hpp"
-#include "frontend/rvc_decoder.hpp"
+#include "jit/frontend/decode_table.hpp"
+#include "jit/frontend/decoded_inst.hpp"
+#include "jit/frontend/rvc_decoder.hpp"
 
 namespace {
 

@@ -28,7 +28,7 @@
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "devices/uart16550.hpp"
-#include "jit/jit_target.hpp"
+#include "jit/backend/jit_target.hpp"
 #include "loader/elf_loader.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/machine.hpp"

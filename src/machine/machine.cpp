@@ -34,7 +34,7 @@
 #include "display/vnc_config.hpp"
 #include "display/vnc_server.hpp"
 #include "io/io_event_loop.hpp"
-#include "jit/shared_tb_store.hpp"
+#include "jit/backend/shared_tb_store.hpp"
 #include "machine/board_factory.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/gdb_session_controller.hpp"

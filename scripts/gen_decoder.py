@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate RV64 opcode, decode table, and typed test assembler headers.
 
-Reads `src/frontend/rv64_isa.def`, validates architectural bit-field and
+Reads `src/jit/frontend/rv64_isa.def`, validates architectural bit-field and
 O(N^2) pairwise disjointness invariants, and atomically writes (only on diff):
   1. `frontend/rv64_opcodes_gen.hpp`      — `RvOpcode`, `kRvOpcodeNames`, `RvOpcodeName`
   2. `frontend/rv64_decode_table_gen.hpp` — `kAllDecodeEntries`
@@ -469,7 +469,7 @@ def _banner(title: str, note: str) -> list[str]:
         f"// {title}",
         "// =============================================================================",
         "// AUTO-GENERATED FILE — DO NOT EDIT.",
-        "// Source:    src/frontend/rv64_isa.def",
+        "// Source:    src/jit/frontend/rv64_isa.def",
         "// Generator: scripts/gen_decoder.py",
         "//",
         f"// {note}",
@@ -478,10 +478,10 @@ def _banner(title: str, note: str) -> list[str]:
 
 
 def render_opcodes_header(entries: list[IsaEntry]) -> str:
-    """Render `generated/frontend/rv64_opcodes_gen.hpp`."""
+    """Render `generated/jit/frontend/rv64_opcodes_gen.hpp`."""
     lines = _banner(
-        "frontend/rv64_opcodes_gen.hpp — Generated RV64 Opcode Enum & Name Table",
-        "Included at global scope by `src/frontend/decoded_inst.hpp`.",
+        "jit/frontend/rv64_opcodes_gen.hpp — Generated RV64 Opcode Enum & Name Table",
+        "Included at global scope by `src/jit/frontend/decoded_inst.hpp`.",
     )
     lines.extend(
         [
@@ -518,10 +518,10 @@ def render_opcodes_header(entries: list[IsaEntry]) -> str:
 
 
 def render_decode_table_header(entries: list[IsaEntry]) -> str:
-    """Render `generated/frontend/rv64_decode_table_gen.hpp`."""
+    """Render `generated/jit/frontend/rv64_decode_table_gen.hpp`."""
     lines = _banner(
-        "frontend/rv64_decode_table_gen.hpp — Generated 32-Bit RV64 Decode Table",
-        "Included by `src/frontend/decode_table.hpp` after `DecodeEntry` is declared.",
+        "jit/frontend/rv64_decode_table_gen.hpp — Generated 32-Bit RV64 Decode Table",
+        "Included by `src/jit/frontend/decode_table.hpp` after `DecodeEntry` is declared.",
     )
     lines.extend(
         [

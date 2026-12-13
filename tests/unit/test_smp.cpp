@@ -26,7 +26,7 @@
 #include "devices/plic.hpp"
 #include "devices/sifive_test.hpp"
 #include "devices/uart16550.hpp"
-#include "jit/jit_target.hpp"
+#include "jit/backend/jit_target.hpp"
 #include "machine/machine.hpp"
 
 namespace {

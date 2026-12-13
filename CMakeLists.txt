@@ -113,21 +113,6 @@ target_link_libraries(prism_core
 # `std::atomic_ref<uint32_t/uint64_t>` over `uint8_t`-backed guest DRAM.
 target_compile_options(prism_core PRIVATE -fno-strict-aliasing)
 
-# Platform-independent flat IR, verifier, printer, optimizer, and interpreter.
-add_library(prism_ir STATIC
-  src/ir/ir_builder.cpp
-  src/ir/ir_interpreter.cpp
-  src/ir/ir_optimizer.cpp
-  src/ir/ir_printer.cpp
-  src/ir/ir_verifier.cpp
-)
-target_link_libraries(prism_ir
-  PUBLIC
-    prism_core
-  PRIVATE
-    prism_warnings
-)
-
 # Sandboxed cross-platform FUSE v7.31 server and VirtIO-fs share configuration.
 add_library(prism_fs STATIC
   src/fs/dax_window.cpp
@@ -207,12 +192,12 @@ target_link_libraries(prism_devices
 # VirtIO ring indices use `std::atomic_ref<uint16_t>` over `uint8_t`-backed DRAM.
 target_compile_options(prism_devices PRIVATE -fno-strict-aliasing)
 
-# Build-time RV64 ISA code generation from `src/frontend/rv64_isa.def`.
-set(PRISM_ISA_DEF ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/rv64_isa.def)
+# Build-time RV64 ISA code generation from `src/jit/frontend/rv64_isa.def`.
+set(PRISM_ISA_DEF ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/frontend/rv64_isa.def)
 set(PRISM_GEN_DECODER ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_decoder.py)
 set(PRISM_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
-set(PRISM_GEN_OPCODES_HPP ${PRISM_GENERATED_DIR}/frontend/rv64_opcodes_gen.hpp)
-set(PRISM_GEN_DECODE_TABLE_HPP ${PRISM_GENERATED_DIR}/frontend/rv64_decode_table_gen.hpp)
+set(PRISM_GEN_OPCODES_HPP ${PRISM_GENERATED_DIR}/jit/frontend/rv64_opcodes_gen.hpp)
+set(PRISM_GEN_DECODE_TABLE_HPP ${PRISM_GENERATED_DIR}/jit/frontend/rv64_decode_table_gen.hpp)
 set(PRISM_GEN_ASM_HPP ${PRISM_GENERATED_DIR}/tests/rv64_asm_gen.hpp)
 
 add_custom_command(
@@ -240,42 +225,17 @@ add_custom_target(prism_generate_isa
 )
 
 # Header-only INTERFACE target propagating both the generated include root and
-# build-order dependency to `prism_frontend` and test binaries without linking
-# `prism_frontend` into unrelated test layers (e.g., `prism_machine_gdb_tests`).
+# build-order dependency to `prism_jit` and test binaries.
 add_library(prism_isa_codegen INTERFACE)
 add_dependencies(prism_isa_codegen prism_generate_isa)
 target_include_directories(prism_isa_codegen INTERFACE ${PRISM_GENERATED_DIR})
 
-# Modular RISC-V frontend (RVC expander, declarative 32-bit decode tables,
-# per-extension IR translators, and TB translation driver).
-add_library(prism_frontend STATIC
-  src/frontend/decode_table.cpp
-  src/frontend/rvc_decoder.cpp
-  src/frontend/trans_priv.cpp
-  src/frontend/trans_rva.cpp
-  src/frontend/trans_rvb.cpp
-  src/frontend/trans_rvd.cpp
-  src/frontend/trans_rvf.cpp
-  src/frontend/trans_rvi.cpp
-  src/frontend/trans_rvm.cpp
-  src/frontend/trans_zicsr.cpp
-  src/frontend/translator.cpp
-)
-target_link_libraries(prism_frontend
-  PUBLIC
-    prism_core
-    prism_ir
-    prism_isa_codegen
-  PRIVATE
-    prism_warnings
-)
-
 # Select OS-specific W^X JIT memory implementation and host-architecture backend.
 set(PRISM_JIT_EXTRA_LIBS)
 if(APPLE)
-  set(PRISM_JIT_MEMORY_SRC src/jit/jit_memory_macos.cpp)
+  set(PRISM_JIT_MEMORY_SRC src/jit/backend/jit_memory_macos.cpp)
 elseif(UNIX)
-  set(PRISM_JIT_MEMORY_SRC src/jit/jit_memory_linux.cpp)
+  set(PRISM_JIT_MEMORY_SRC src/jit/backend/jit_memory_linux.cpp)
   include(CheckSymbolExists)
   check_symbol_exists(shm_open "sys/mman.h" PRISM_SHM_OPEN_IN_LIBC)
   if(NOT PRISM_SHM_OPEN_IN_LIBC)
@@ -289,45 +249,68 @@ string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _prism_host_arch)
 if(_prism_host_arch MATCHES "^(arm64|aarch64)$")
   set(PRISM_HOST_ARCH_DEFINE PRISM_HOST_ARM64=1)
   set(PRISM_JIT_BACKEND_SRCS
-    src/jit/arm64/arm64_backend.cpp
-    src/jit/arm64/arm64_folding.cpp
-    src/jit/arm64/arm64_lower.cpp
-    src/jit/arm64/arm64_stubs.cpp
-    src/jit/arm64/trampoline.cpp
+    src/jit/backend/arm64/arm64_backend.cpp
+    src/jit/backend/arm64/arm64_folding.cpp
+    src/jit/backend/arm64/arm64_lower.cpp
+    src/jit/backend/arm64/arm64_stubs.cpp
+    src/jit/backend/arm64/trampoline.cpp
   )
 elseif(_prism_host_arch MATCHES "^(x86_64|amd64)$")
   set(PRISM_HOST_ARCH_DEFINE PRISM_HOST_X86_64=1)
   set(PRISM_JIT_BACKEND_SRCS
-    src/jit/x86_64/trampoline.cpp
-    src/jit/x86_64/x86_64_backend.cpp
-    src/jit/x86_64/x86_64_folding.cpp
-    src/jit/x86_64/x86_64_lower.cpp
-    src/jit/x86_64/x86_64_stubs.cpp
+    src/jit/backend/x86_64/trampoline.cpp
+    src/jit/backend/x86_64/x86_64_backend.cpp
+    src/jit/backend/x86_64/x86_64_folding.cpp
+    src/jit/backend/x86_64/x86_64_lower.cpp
+    src/jit/backend/x86_64/x86_64_stubs.cpp
   )
 else()
   message(FATAL_ERROR "Unsupported host architecture '${CMAKE_SYSTEM_PROCESSOR}' for prism_jit.")
 endif()
 
-# Target-agnostic linear-scan register allocator and JIT compilation backend.
+# Unified RV64 translation & execution engine: flat SSA IR, declarative decoder
+# & per-extension translators, linear-scan register allocator, and ARM64/x86_64
+# JIT compilation backends.
 add_library(prism_jit STATIC
-  src/jit/code_cache.cpp
-  src/jit/folding.cpp
-  src/jit/jit_backend.cpp
-  src/jit/jit_target.cpp
-  src/jit/jit_trampoline.cpp
+  # Flat SSA IR, verifier, optimizer, printer, and reference interpreter.
+  src/jit/ir/ir_builder.cpp
+  src/jit/ir/ir_interpreter.cpp
+  src/jit/ir/ir_optimizer.cpp
+  src/jit/ir/ir_printer.cpp
+  src/jit/ir/ir_verifier.cpp
+
+  # RV64 frontend: RVC expander, 32-bit decode table, and extension translators.
+  src/jit/frontend/decode_table.cpp
+  src/jit/frontend/rvc_decoder.cpp
+  src/jit/frontend/trans_priv.cpp
+  src/jit/frontend/trans_rva.cpp
+  src/jit/frontend/trans_rvb.cpp
+  src/jit/frontend/trans_rvd.cpp
+  src/jit/frontend/trans_rvf.cpp
+  src/jit/frontend/trans_rvi.cpp
+  src/jit/frontend/trans_rvm.cpp
+  src/jit/frontend/trans_zicsr.cpp
+  src/jit/frontend/translator.cpp
+
+  # Host-independent JIT code cache, register allocator, TB store, and backend.
+  src/jit/backend/code_cache.cpp
+  src/jit/backend/folding.cpp
+  src/jit/backend/jit_backend.cpp
+  src/jit/backend/jit_target.cpp
+  src/jit/backend/jit_trampoline.cpp
   ${PRISM_JIT_MEMORY_SRC}
-  src/jit/phys_tb_index.cpp
-  src/jit/reg_alloc.cpp
-  src/jit/shared_tb_store.cpp
-  src/jit/tb_cache.cpp
-  src/jit/trampoline_common.cpp
+  src/jit/backend/phys_tb_index.cpp
+  src/jit/backend/reg_alloc.cpp
+  src/jit/backend/shared_tb_store.cpp
+  src/jit/backend/tb_cache.cpp
+  src/jit/backend/trampoline_common.cpp
   ${PRISM_JIT_BACKEND_SRCS}
 )
 target_compile_definitions(prism_jit PUBLIC ${PRISM_HOST_ARCH_DEFINE})
 target_link_libraries(prism_jit
   PUBLIC
     prism_core
-    prism_ir
+    prism_isa_codegen
     unordered_dense::unordered_dense
   PRIVATE
     asmjit::asmjit
@@ -458,8 +441,6 @@ target_link_libraries(prism_machine
   PRIVATE
     prism_debug
     prism_devices
-    prism_frontend
-    prism_ir
     prism_jit
     prism_loader
     prism_warnings
@@ -517,15 +498,22 @@ prism_add_unit_test_target(prism_core_tests
     prism_debug
 )
 
-# Layer 1/2 IR and frontend tests: SSA IR verifier/interpreter, decoder, and TB translators.
-prism_add_unit_test_target(prism_frontend_ir_tests
+# Layer 1 JIT tests: SSA IR, decoder/translators, register allocator, host code
+# cache/trampoline/backend, TB chaining, and SMP shared TB store. Only this test
+# target links `asmjit::asmjit` directly.
+prism_add_unit_test_target(prism_jit_tests
   SOURCES
     tests/unit/test_ir.cpp
     tests/unit/test_decoder.cpp
     tests/unit/test_translators.cpp
     tests/unit/test_translator_tb.cpp
+    tests/unit/test_reg_alloc.cpp
+    tests/unit/test_jit_runtime.cpp
+    tests/unit/test_chaining.cpp
+    tests/unit/test_shared_tb_store.cpp
   LIBS
-    prism_frontend
+    prism_jit
+    asmjit::asmjit
 )
 
 # Layer 0/2 MMU tests: Sv39/Sv48 page-table walker, SoftTLB, and side-effect-free debug peek.
@@ -536,20 +524,6 @@ prism_add_unit_test_target(prism_mmu_tests
   LIBS
     prism_core
     prism_devices
-)
-
-# Layer 2 JIT tests: register allocator, host code cache/trampoline/backend, TB chaining,
-# and SMP shared TB store. Only this test target links `asmjit::asmjit` directly.
-prism_add_unit_test_target(prism_jit_tests
-  SOURCES
-    tests/unit/test_reg_alloc.cpp
-    tests/unit/test_jit_runtime.cpp
-    tests/unit/test_chaining.cpp
-    tests/unit/test_shared_tb_store.cpp
-  LIBS
-    prism_jit
-    prism_frontend
-    asmjit::asmjit
 )
 
 # Layer 2/3 peripheral, audio, display/VNC, VirtIO-FS, and networking tests (`prism_audio`,
@@ -599,7 +573,6 @@ target_include_directories(prism_diff_tests PRIVATE
 )
 target_link_libraries(prism_diff_tests PRIVATE
   prism_debug
-  prism_frontend
   prism_jit
   prism_warnings
   GTest::gtest_main

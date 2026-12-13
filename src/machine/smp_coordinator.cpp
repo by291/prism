@@ -21,7 +21,7 @@
 #include "core/mmu/address_space.hpp"
 #include "devices/clint.hpp"
 #include "devices/irq_controller.hpp"
-#include "jit/shared_tb_store.hpp"
+#include "jit/backend/shared_tb_store.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"

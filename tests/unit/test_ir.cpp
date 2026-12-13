@@ -9,13 +9,13 @@
 #include "core/cpu/cpu_state.hpp"
 #include "core/cpu/trap.hpp"
 #include "core/types.hpp"
-#include "ir/ir_block.hpp"
-#include "ir/ir_builder.hpp"
-#include "ir/ir_interpreter.hpp"
-#include "ir/ir_op.hpp"
-#include "ir/ir_optimizer.hpp"
-#include "ir/ir_printer.hpp"
-#include "ir/ir_verifier.hpp"
+#include "jit/ir/ir_block.hpp"
+#include "jit/ir/ir_builder.hpp"
+#include "jit/ir/ir_interpreter.hpp"
+#include "jit/ir/ir_op.hpp"
+#include "jit/ir/ir_optimizer.hpp"
+#include "jit/ir/ir_printer.hpp"
+#include "jit/ir/ir_verifier.hpp"
 
 namespace {
 

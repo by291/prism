@@ -26,7 +26,7 @@
 #include "core/mmu/address_space.hpp"
 #include "core/status.hpp"
 #include "devices/sifive_test.hpp"
-#include "jit/jit_target.hpp"
+#include "jit/backend/jit_target.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/fdt_builder.hpp"
 #include "loader/sifive_u_fdt.hpp"

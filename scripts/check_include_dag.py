@@ -25,12 +25,10 @@ ALLOWED_EDGES: dict[str, set[str]] = {
     "io": {"core"},
     "fs": {"core"},
     "debug": {"core"},
-    "ir": {"core"},
-    "pci": {"core"},
-    # Layer 2: Execution, translation, loading, and device models.
+    "jit": {"core"},
     "loader": {"core"},
-    "frontend": {"core", "ir"},
-    "jit": {"core", "ir"},
+    "pci": {"core"},
+    # Layer 2: Emulated device models.
     "devices": {"core", "fs", "pci"},
     # Layer 3: Host networking, display, and audio backends bridging `devices` and `io`.
     "audio": {"core", "devices", "io"},
@@ -43,10 +41,8 @@ ALLOWED_EDGES: dict[str, set[str]] = {
         "debug",
         "devices",
         "display",
-        "frontend",
         "fs",
         "io",
-        "ir",
         "jit",
         "loader",
         "net",
@@ -66,10 +62,10 @@ FORBIDDEN_PUBLIC_PREFIXES = ("spdlog/", "AudioToolbox/")
 # `asmjit/`; all public JIT headers and non-JIT modules stay asmjit-free.
 ALLOWED_ASMJIT_HEADERS = frozenset(
     {
-        "jit/jit_abi_offsets.hpp",
-        "jit/trampoline_common.hpp",
-        "jit/arm64/arm64_emitter.hpp",
-        "jit/x86_64/x86_64_emitter.hpp",
+        "jit/backend/jit_abi_offsets.hpp",
+        "jit/backend/trampoline_common.hpp",
+        "jit/backend/arm64/arm64_emitter.hpp",
+        "jit/backend/x86_64/x86_64_emitter.hpp",
     }
 )
 

@@ -13,12 +13,12 @@
 #include <vector>
 
 #include "core/types.hpp"
-#include "ir/ir_block.hpp"
-#include "ir/ir_builder.hpp"
-#include "ir/ir_op.hpp"
-#include "ir/ir_verifier.hpp"
-#include "jit/reg_alloc.hpp"
-#include "jit/target_reg_info.hpp"
+#include "jit/backend/reg_alloc.hpp"
+#include "jit/backend/target_reg_info.hpp"
+#include "jit/ir/ir_block.hpp"
+#include "jit/ir/ir_builder.hpp"
+#include "jit/ir/ir_op.hpp"
+#include "jit/ir/ir_verifier.hpp"
 
 namespace {
 
