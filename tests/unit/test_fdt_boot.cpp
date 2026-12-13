@@ -805,4 +805,49 @@ TEST(FdtBootTest, BuildVirtFdtOrdersZbbBeforeSstcInCanonicalIsaString) {
   }
 }
 
+TEST(FdtBootTest, VirtFdtEmitsQemuCompatiblePcieHostNode) {
+  namespace vm = prism::virt_map;
+
+  VirtFdtConfig cfg{};
+  cfg.dram_base = vm::kDramBase;
+  cfg.dram_size = 256ULL * 1024ULL * 1024ULL;
+  cfg.num_harts = 2U;
+  cfg.isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.pcie_host = vm::PcieHostFdtDesc{};
+  cfg.virtio_mmio_slots = {vm::MakeVirtioSlotDesc(0U)};
+
+  auto dtb_res = BuildVirtFdt(cfg);
+  ASSERT_TRUE(dtb_res.IsOk()) << dtb_res.GetStatus().Message();
+
+  std::string dts;
+  ASSERT_TRUE(DecompileDtbWithDtc(dtb_res.Value(), "pcie_host", dts));
+  EXPECT_NE(dts.find("pci@30000000"), std::string::npos);
+  EXPECT_NE(dts.find("compatible = \"pci-host-ecam-generic\""), std::string::npos);
+  EXPECT_NE(dts.find("device_type = \"pci\""), std::string::npos);
+  EXPECT_NE(dts.find("bus-range = <0x00 0xff>"), std::string::npos);
+  EXPECT_NE(dts.find("dma-coherent;"), std::string::npos);
+  EXPECT_NE(dts.find("reg = <0x00 0x30000000 0x00 0x10000000>"), std::string::npos);
+  EXPECT_NE(dts.find("interrupt-map-mask = <0x1800 0x00 0x00 0x07>"), std::string::npos);
+  EXPECT_NE(dts.find("0x2000000 0x00 0x40000000 0x00 0x40000000 0x00 0x40000000"),
+            std::string::npos);
+  EXPECT_NE(dts.find("0x3000000 0x04 0x00 0x04 0x00 0x04 0x00"), std::string::npos);
+  // Verify slot 0 pin 1 -> PLIC 32 (0x20) and slot 1 pin 1 -> PLIC 33 (0x21).
+  EXPECT_NE(dts.find("0x00 0x00 0x00 0x01 0x64 0x20"), std::string::npos);
+  EXPECT_NE(dts.find("0x800 0x00 0x00 0x01 0x64 0x21"), std::string::npos);
+  // Coexistence with active VirtIO-MMIO slot 0.
+  EXPECT_NE(dts.find("virtio_mmio@10001000"), std::string::npos);
+
+  // Invalid PCIe host descriptor (zero ECAM size or out-of-range PLIC IRQ) must fail.
+  cfg.pcie_host->ecam_size = 0ULL;
+  auto bad_size = BuildVirtFdt(cfg);
+  ASSERT_FALSE(bad_size.IsOk());
+  EXPECT_EQ(bad_size.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+
+  cfg.pcie_host = vm::PcieHostFdtDesc{};
+  cfg.pcie_host->irq_base = vm::kPlicNumSources;
+  auto bad_irq = BuildVirtFdt(cfg);
+  ASSERT_FALSE(bad_irq.IsOk());
+  EXPECT_EQ(bad_irq.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+}
+
 }  // namespace

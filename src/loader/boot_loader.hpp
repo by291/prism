@@ -70,6 +70,7 @@ struct BootLoadRequest {
   uint32_t num_harts = 1U;
   IsaConfig isa;
   std::vector<virt_map::VirtioMmioSlotDesc> virtio_mmio_slots;
+  std::optional<virt_map::PcieHostFdtDesc> pcie_host;
 };
 
 // Resolved physical addresses returned to `Machine::Create` for hart reset.

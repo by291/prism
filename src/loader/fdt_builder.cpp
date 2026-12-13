@@ -285,6 +285,18 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
                          "BuildVirtFdt: initrd_range start exceeds end");
   }
 
+  if (cfg.pcie_host.has_value()) {
+    const virt_map::PcieHostFdtDesc& pci = *cfg.pcie_host;
+    if (pci.ecam_size == 0ULL || pci.mmio32_size == 0ULL || pci.mmio64_size == 0ULL ||
+        pci.irq_base == 0U ||
+        pci.irq_base + virt_map::kPcieIrqCount - 1U > virt_map::kPlicNumSources) {
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "BuildVirtFdt: invalid PCIe host descriptor (ecam=0x{:x}+0x{:x}, "
+                            "irq_base={})",
+                            pci.ecam_base, pci.ecam_size, pci.irq_base);
+    }
+  }
+
   // Validate active VirtIO-MMIO slot descriptors up front so malformed or
   // colliding apertures fail cleanly instead of emitting broken Devicetrees.
   for (size_t i = 0U; i < cfg.virtio_mmio_slots.size(); ++i) {
@@ -503,6 +515,61 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
     fdt.PropU64Array("reg", reg);
     fdt.PropU32("interrupt-parent", kPlicPhandle);
     fdt.PropU32("interrupts", slot.irq);
+    fdt.EndNode();
+  }
+
+  // QEMU `virt`-compatible PCIe ECAM Root Complex (`pci-host-ecam-generic`).
+  if (cfg.pcie_host.has_value()) {
+    const virt_map::PcieHostFdtDesc& pci = *cfg.pcie_host;
+    auto hi32 = [](uint64_t v) noexcept { return static_cast<uint32_t>(v >> 32); };
+    auto lo32 = [](uint64_t v) noexcept { return static_cast<uint32_t>(v & 0xFFFF'FFFFULL); };
+
+    fdt.BeginNode(fmt::format("pci@{:x}", pci.ecam_base));
+    fdt.PropU32("#address-cells", 3U);
+    fdt.PropU32("#size-cells", 2U);
+    fdt.PropU32("#interrupt-cells", 1U);
+    fdt.PropString("compatible", "pci-host-ecam-generic");
+    fdt.PropString("device_type", "pci");
+    fdt.PropU32("linux,pci-domain", 0U);
+    const std::array<uint32_t, 2> bus_range{0x00U, 0xFFU};
+    fdt.PropU32Array("bus-range", bus_range);
+    fdt.PropEmpty("dma-coherent");
+
+    const std::array<uint64_t, 2> ecam_reg{pci.ecam_base, pci.ecam_size};
+    fdt.PropU64Array("reg", ecam_reg);
+
+    // PCI `ranges` (each entry = 3-cell PCI addr + 2-cell CPU addr + 2-cell size):
+    //   - `0x02000000`: 32-bit non-prefetchable MMIO (`mmio32_base`, 1:1 mapped)
+    //   - `0x03000000`: 64-bit non-prefetchable MMIO (`mmio64_base`, 1:1 mapped)
+    const std::array<uint32_t, 14> ranges{
+        0x0200'0000U,          hi32(pci.mmio32_base), lo32(pci.mmio32_base), hi32(pci.mmio32_base),
+        lo32(pci.mmio32_base), hi32(pci.mmio32_size), lo32(pci.mmio32_size), 0x0300'0000U,
+        hi32(pci.mmio64_base), lo32(pci.mmio64_base), hi32(pci.mmio64_base), lo32(pci.mmio64_base),
+        hi32(pci.mmio64_size), lo32(pci.mmio64_size),
+    };
+    fdt.PropU32Array("ranges", ranges);
+
+    // Standard QEMU `virt` 4-slot x 4-pin INTx swizzle onto PLIC IRQs `irq_base..+3`.
+    // Mask `0x1800` selects device bits `[12:11]` (`slot & 3`), and `0x07` selects `pin`.
+    const std::array<uint32_t, 4> irq_mask{0x1800U, 0U, 0U, 0x07U};
+    fdt.PropU32Array("interrupt-map-mask", irq_mask);
+
+    std::vector<uint32_t> irq_map;
+    irq_map.reserve(16U * 6U);
+    for (uint32_t slot_mod = 0U; slot_mod < virt_map::kPcieIrqCount; ++slot_mod) {
+      const uint32_t phys_hi = slot_mod << 11;
+      for (uint32_t pin = 1U; pin <= virt_map::kPcieIrqCount; ++pin) {
+        const uint32_t plic_irq = pci.irq_base + ((slot_mod + (pin - 1U)) & 3U);
+        irq_map.push_back(phys_hi);
+        irq_map.push_back(0U);
+        irq_map.push_back(0U);
+        irq_map.push_back(pin);
+        irq_map.push_back(kPlicPhandle);
+        irq_map.push_back(plic_irq);
+      }
+    }
+    fdt.PropU32Array("interrupt-map", irq_map);
+
     fdt.EndNode();
   }
 

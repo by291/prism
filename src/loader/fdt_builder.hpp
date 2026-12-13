@@ -104,6 +104,7 @@ struct VirtFdtConfig {
   std::string bootargs;
   std::optional<std::pair<uint64_t, uint64_t>> initrd_range;  // `[start, end)` physical range.
   std::vector<virt_map::VirtioMmioSlotDesc> virtio_mmio_slots;
+  std::optional<virt_map::PcieHostFdtDesc> pcie_host;
 };
 
 // Generates a complete QEMU `virt`-compatible RISC-V DTB v17 binary image.
