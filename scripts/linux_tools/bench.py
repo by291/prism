@@ -73,7 +73,7 @@ def _run_once(
                 disk=disk_copy,
                 smp=smp,
                 enable_net=False,
-                accel="hvf" if exec_mode == "hvf" else None,
+                accel=exec_mode if exec_mode in ("hvf", "kvm") else None,
             )
 
         t_boot0 = time.monotonic()
@@ -133,9 +133,9 @@ def add_bench_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--exec",
         dest="exec_mode",
-        choices=("jit", "ir-interp", "hvf"),
+        choices=("jit", "ir-interp", "hvf", "kvm"),
         default="jit",
-        help="Execution backend: jit (default), ir-interp, or hvf (compares vs. QEMU -accel hvf).",
+        help="Execution backend: jit (default), ir-interp, hvf, or kvm (compares vs. QEMU -accel hvf/kvm).",
     )
     p.add_argument(
         "--runs", type=int, default=3, help="Timed runs per case (default: 3)."
@@ -243,7 +243,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         cases = list(ALL_CASES)
 
     other = "(skipped)" if args.prism_only else (
-        f"{qemu_bin} -accel hvf" if args.exec_mode == "hvf" else qemu_bin
+        f"{qemu_bin} -accel {args.exec_mode}" if args.exec_mode in ("hvf", "kvm") else qemu_bin
     )
     print(f"Benchmarking ({arch}, {args.exec_mode}, {args.runs}-run median): prism vs. {other}")
     print("-" * 86)

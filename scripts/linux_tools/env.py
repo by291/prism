@@ -195,6 +195,16 @@ def build_qemu_cmd(
                 "-cpu",
                 "host",
             ]
+        elif accel == "kvm":
+            cmd = [
+                "qemu-system-aarch64",
+                "-accel",
+                "kvm",
+                "-machine",
+                f"{board},gic-version=3",
+                "-cpu",
+                "host",
+            ]
         else:
             cmd = [
                 "qemu-system-aarch64",

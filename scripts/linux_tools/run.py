@@ -58,14 +58,14 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Guest RAM in MiB (default: 512 with --desktop, else 256).",
     )
     p.add_argument(
-        "--stats", action="store_true", help="Print JIT/HVF stats on exit (prism only)."
+        "--stats", action="store_true", help="Print JIT/HVF/KVM stats on exit (prism only)."
     )
     p.add_argument(
         "--exec",
         dest="exec_mode",
-        choices=("jit", "ir-interp", "hvf"),
+        choices=("jit", "ir-interp", "hvf", "kvm"),
         default=None,
-        help="Execution backend: jit (default), ir-interp, or hvf (Apple Silicon aarch64).",
+        help="Execution backend: jit (default), ir-interp, hvf (macOS arm64), or kvm (Linux arm64).",
     )
     p.add_argument(
         "--qemu",
@@ -367,7 +367,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 smp=smp,
                 disk=active_disk,
                 enable_net=not no_net,
-                accel="hvf" if args.exec_mode == "hvf" else None,
+                accel=args.exec_mode if args.exec_mode in ("hvf", "kvm") else None,
                 aia=args.aia,
                 hostfwd=args.hostfwd,
                 extra_args=extra,
