@@ -39,11 +39,11 @@ For the shared arch-neutral `CpuState`, 4-bank `SoftTlb`, and `AddressSpace` sub
 
 ## 2. Declarative Frontend Decoder Codegen & 16-Bit RVC
 
-### Single Source of Truth (`src/jit/frontend/riscv/rv64_isa.def` + `scripts/gen_decoder.py`)
+### Single Source of Truth (`src/jit/frontend/riscv/rv64_isa.def` + `scripts/gen_rv64_decoder.py`)
 
 All **209** uncompressed 32-bit RV64 instructions are declared in `rv64_isa.def` using a 5-field schema (`<mnemonic> <32-bit MSB..LSB pattern> <InstGroup> <IsaExt> <InstFormat>`) across 8 `InstGroup`s (`RVI`: 52, `RVM`: 13, `RVA`: 22, `RVF`: 30, `RVD`: 32, `ZICSR`: 6, `PRIV`: 11, `RVB`: 43) and 15 `InstFormat`s (`R`, `R_RM`, `AMO`, `I`, `I_SHAMT6`, `R4`, `B`, `S`, `CSR`, `NONE`, `I_SHAMT5`, `U`, `J`, `FENCE`, `RS1_RS2`).
 
-At build time (`prism_generate_isa` → `prism_isa_codegen`) and in local checks (`--validate-only` + `tests/scripts/test_gen_decoder.py`), `scripts/gen_decoder.py` (Python 3 stdlib only) enforces six validations:
+At build time (`prism_generate_isa` → `prism_isa_codegen`) and in local checks (`--validate-only` + `tests/scripts/test_gen_rv64_decoder.py`), `scripts/gen_rv64_decoder.py` (Python 3 stdlib only) enforces six validations:
 1. Syntax, mnemonic regex, and valid group/extension/format enums.
 2. Exact 32-bit pattern length (`0`/`1`/`.` after stripping `_`).
 3. 32-bit RISC-V major-opcode invariant (`(mask & 0x7F) == 0x7F`, `(match & 0x3) == 0x3`).

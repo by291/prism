@@ -470,7 +470,7 @@ def _banner(title: str, note: str) -> list[str]:
         "// =============================================================================",
         "// AUTO-GENERATED FILE — DO NOT EDIT.",
         "// Source:    src/jit/frontend/riscv/rv64_isa.def",
-        "// Generator: scripts/gen_decoder.py",
+        "// Generator: scripts/gen_rv64_decoder.py",
         "//",
         f"// {note}",
         "// =============================================================================",

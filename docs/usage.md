@@ -39,7 +39,7 @@ Run from the repository root:
 
 ```bash
 python3 scripts/check_include_dag.py --verbose
-python3 scripts/gen_decoder.py --input src/jit/frontend/riscv/rv64_isa.def --validate-only
+python3 scripts/gen_rv64_decoder.py --input src/jit/frontend/riscv/rv64_isa.def --validate-only
 python3 scripts/gen_a64_decoder.py --input src/jit/frontend/aarch64/a64_isa.def --validate-only
 python3 -m unittest discover -s tests/scripts -p 'test_*.py' -v
 find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 clang-format --dry-run --Werror

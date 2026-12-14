@@ -1,4 +1,4 @@
-"""Unit tests for `scripts/gen_decoder.py` and `src/jit/frontend/riscv/rv64_isa.def`.
+"""Unit tests for `scripts/gen_rv64_decoder.py` and `src/jit/frontend/riscv/rv64_isa.def`.
 
 Covers:
 1. Full parsing and validation of the live `src/jit/frontend/riscv/rv64_isa.def` (209 ops).
@@ -30,12 +30,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 ISA_DEF_PATH = REPO_ROOT / "src" / "jit" / "frontend" / "riscv" / "rv64_isa.def"
-GEN_SCRIPT_PATH = SCRIPTS_DIR / "gen_decoder.py"
+GEN_SCRIPT_PATH = SCRIPTS_DIR / "gen_rv64_decoder.py"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import gen_decoder
+import gen_rv64_decoder
 
 
 def _write_temp_def(tmpdir: Path, content: str, name: str = "test.def") -> Path:
@@ -48,9 +48,9 @@ class TestLiveIsaDef(unittest.TestCase):
     """Validate `src/jit/frontend/riscv/rv64_isa.def` end-to-end."""
 
     def test_live_def_parses_and_validates_209_entries(self) -> None:
-        entries = gen_decoder.parse_isa_def(ISA_DEF_PATH)
+        entries = gen_rv64_decoder.parse_isa_def(ISA_DEF_PATH)
         self.assertEqual(len(entries), 209)
-        gen_decoder.validate_entries(entries)
+        gen_rv64_decoder.validate_entries(entries)
 
     def test_cli_validate_only_succeeds(self) -> None:
         result = subprocess.run(
@@ -69,8 +69,8 @@ class TestLiveIsaDef(unittest.TestCase):
 
     def test_live_def_structural_invariants_and_known_encodings(self) -> None:
         """Verify exact group/ext counts and representative encodings in `rv64_isa.def`."""
-        entries = gen_decoder.parse_isa_def(ISA_DEF_PATH)
-        gen_decoder.validate_entries(entries)
+        entries = gen_rv64_decoder.parse_isa_def(ISA_DEF_PATH)
+        gen_rv64_decoder.validate_entries(entries)
 
         self.assertEqual(len(entries), 209)
 
@@ -154,9 +154,9 @@ bar  000000._....._....._000_....._0110011  RVI  I  R
 """
         with tempfile.TemporaryDirectory() as tmp:
             def_path = _write_temp_def(Path(tmp), content)
-            entries = gen_decoder.parse_isa_def(def_path)
-            with self.assertRaises(gen_decoder.ValidationError) as ctx:
-                gen_decoder.validate_entries(entries)
+            entries = gen_rv64_decoder.parse_isa_def(def_path)
+            with self.assertRaises(gen_rv64_decoder.ValidationError) as ctx:
+                gen_rv64_decoder.validate_entries(entries)
 
             msg = str(ctx.exception)
             self.assertIn("foo", msg)
@@ -196,9 +196,9 @@ class TestMalformedInputs(unittest.TestCase):
     def _assert_invalid(self, content: str, expected_substring: str) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             def_path = _write_temp_def(Path(tmp), content)
-            with self.assertRaises(gen_decoder.ValidationError) as ctx:
-                entries = gen_decoder.parse_isa_def(def_path)
-                gen_decoder.validate_entries(entries)
+            with self.assertRaises(gen_rv64_decoder.ValidationError) as ctx:
+                entries = gen_rv64_decoder.parse_isa_def(def_path)
+                gen_rv64_decoder.validate_entries(entries)
             self.assertIn(
                 expected_substring.lower(),
                 str(ctx.exception).lower(),
@@ -276,7 +276,7 @@ class TestMalformedInputs(unittest.TestCase):
         )
 
         # Directly verify duplicate derived `RvOpcode` detection in `validate_entries`.
-        e1 = gen_decoder.IsaEntry(
+        e1 = gen_rv64_decoder.IsaEntry(
             line_no=1,
             source_path="synthetic.def",
             mnemonic="foo.bar",
@@ -289,7 +289,7 @@ class TestMalformedInputs(unittest.TestCase):
             opcode_name="FOO_BAR",
             asm_name="FooBar",
         )
-        e2 = gen_decoder.IsaEntry(
+        e2 = gen_rv64_decoder.IsaEntry(
             line_no=2,
             source_path="synthetic.def",
             mnemonic="foo.baz",
@@ -302,8 +302,8 @@ class TestMalformedInputs(unittest.TestCase):
             opcode_name="FOO_BAR",
             asm_name="FooBaz",
         )
-        with self.assertRaises(gen_decoder.ValidationError) as ctx:
-            gen_decoder.validate_entries([e1, e2])
+        with self.assertRaises(gen_rv64_decoder.ValidationError) as ctx:
+            gen_rv64_decoder.validate_entries([e1, e2])
         self.assertIn("FOO_BAR", str(ctx.exception))
 
     def test_unknown_group_ext_format(self) -> None:
@@ -447,10 +447,10 @@ class TestConditionalWriteAndCodegen(unittest.TestCase):
             self.assertEqual(before, after, "Unchanged outputs must not be rewritten")
 
     def test_rendered_headers_contain_expected_symbols_and_signatures(self) -> None:
-        entries = gen_decoder.parse_isa_def(ISA_DEF_PATH)
-        gen_decoder.validate_entries(entries)
+        entries = gen_rv64_decoder.parse_isa_def(ISA_DEF_PATH)
+        gen_rv64_decoder.validate_entries(entries)
 
-        opcodes_hpp = gen_decoder.render_opcodes_header(entries)
+        opcodes_hpp = gen_rv64_decoder.render_opcodes_header(entries)
         self.assertIn("enum class RvOpcode : uint16_t", opcodes_hpp)
         self.assertIn("ILLEGAL = 0,", opcodes_hpp)
         self.assertIn("kRvOpcodeCount = 210;", opcodes_hpp)
@@ -459,14 +459,14 @@ class TestConditionalWriteAndCodegen(unittest.TestCase):
         self.assertIn('"czero.eqz"', opcodes_hpp)
         self.assertIn('"cbo.zero"', opcodes_hpp)
 
-        table_hpp = gen_decoder.render_decode_table_header(entries)
+        table_hpp = gen_rv64_decoder.render_decode_table_header(entries)
         self.assertIn("std::array<DecodeEntry, 209> kAllDecodeEntries", table_hpp)
         self.assertIn(
             "{0xF9F0707FU, 0x1000302FU, RvOpcode::LR_D, InstGroup::RVA, IsaExt::A, InstFormat::AMO}",
             table_hpp,
         )
 
-        asm_hpp = gen_decoder.render_asm_header(entries)
+        asm_hpp = gen_rv64_decoder.render_asm_header(entries)
         self.assertIn("namespace prism::test_asm {", asm_hpp)
         # Spot-check all 15 format families & subcases.
         expected_signatures = [

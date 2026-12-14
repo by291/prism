@@ -6,7 +6,7 @@
 # instructions across RV64IMAFD, Zicsr, Zifencei, Privileged/System, Zicond,
 # Zicbom/Zicboz, and RV64 Bitmanip (Zba/Zbb/Zbc/Zbs).
 #
-# Processed at build time by `scripts/gen_decoder.py` to generate:
+# Processed at build time by `scripts/gen_rv64_decoder.py` to generate:
 #   - `frontend/rv64_opcodes_gen.hpp`       (`RvOpcode`, `RvOpcodeName`)
 #   - `frontend/rv64_decode_table_gen.hpp`  (`kAllDecodeEntries`)
 #   - `tests/rv64_asm_gen.hpp`              (`prism::test_asm::*` encoders)

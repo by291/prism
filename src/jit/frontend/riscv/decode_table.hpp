@@ -10,7 +10,7 @@
 //     for every 32-bit uncompressed RISC-V instruction.
 //   - `prism::kAllDecodeEntries`: unified `constexpr` array of all 209 RV64
 //     entries generated from `src/frontend/rv64_isa.def` via
-//     `scripts/gen_decoder.py` into `frontend/rv64_decode_table_gen.hpp`
+//     `scripts/gen_rv64_decoder.py` into `frontend/rv64_decode_table_gen.hpp`
 //     (with build-time pairwise disjointness and format-vs-mask validation).
 //   - `DecodeRv32` / `DecodeInstruction`: O(1) major-opcode bucketed 32-bit
 //     decoder and unified 16/32-bit `IsaConfig`-gated decoder entrypoint.

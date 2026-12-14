@@ -15,7 +15,7 @@
 # -----------------------------------------------------------------------------
 
 set(PRISM_ISA_DEF ${CMAKE_CURRENT_SOURCE_DIR}/frontend/riscv/rv64_isa.def)
-set(PRISM_GEN_DECODER ${PROJECT_SOURCE_DIR}/scripts/gen_decoder.py)
+set(PRISM_GEN_RV64_DECODER ${PROJECT_SOURCE_DIR}/scripts/gen_rv64_decoder.py)
 set(PRISM_GENERATED_DIR ${PROJECT_BINARY_DIR}/generated)
 set(PRISM_GEN_OPCODES_HPP ${PRISM_GENERATED_DIR}/jit/frontend/riscv/rv64_opcodes_gen.hpp)
 set(PRISM_GEN_DECODE_TABLE_HPP ${PRISM_GENERATED_DIR}/jit/frontend/riscv/rv64_decode_table_gen.hpp)
@@ -26,14 +26,14 @@ add_custom_command(
     ${PRISM_GEN_OPCODES_HPP}
     ${PRISM_GEN_DECODE_TABLE_HPP}
     ${PRISM_GEN_ASM_HPP}
-  COMMAND ${Python3_EXECUTABLE} ${PRISM_GEN_DECODER}
+  COMMAND ${Python3_EXECUTABLE} ${PRISM_GEN_RV64_DECODER}
     --input ${PRISM_ISA_DEF}
     --out-opcodes ${PRISM_GEN_OPCODES_HPP}
     --out-table ${PRISM_GEN_DECODE_TABLE_HPP}
     --out-asm ${PRISM_GEN_ASM_HPP}
   DEPENDS
     ${PRISM_ISA_DEF}
-    ${PRISM_GEN_DECODER}
+    ${PRISM_GEN_RV64_DECODER}
   COMMENT "Generating RV64 ISA opcode, decode table, and test assembler headers"
   VERBATIM
 )

@@ -198,4 +198,4 @@ Root `CMakeLists.txt`, `src/CMakeLists.txt`, 6 per-module `src/<module>/CMakeLis
 ### Presets & Local Verification
 
 - **4 CMake presets (`CMakePresets.json`):** `default` (`RelWithDebInfo`), `debug` (`Debug`), `asan-ubsan` (ASan + UBSan with `-D__SANITIZER_DISABLE_CONTAINER_OVERFLOW__`), `tsan` (ThreadSanitizer).
-- **Static & format gates:** `clang-format --dry-run --Werror`, `python3 scripts/check_include_dag.py --verbose`, `scripts/gen_decoder.py --validate-only`, `scripts/gen_a64_decoder.py --validate-only`, and `python3 -m unittest discover -s tests/scripts`.
+- **Static & format gates:** `clang-format --dry-run --Werror`, `python3 scripts/check_include_dag.py --verbose`, `scripts/gen_rv64_decoder.py --validate-only`, `scripts/gen_a64_decoder.py --validate-only`, and `python3 -m unittest discover -s tests/scripts`.
