@@ -39,7 +39,8 @@ class MachineGdbAdapter final : public GdbTarget {
  public:
   MachineGdbAdapter(std::vector<std::unique_ptr<CpuContext>>& cpus,
                     std::function<void()> on_flush_all_jit,
-                    std::function<void()> on_flush_all_tlb = {}, uint32_t primary_app_cpu_id = 0U);
+                    std::function<void()> on_flush_all_tlb = {}, uint32_t primary_app_cpu_id = 0U,
+                    uint32_t max_hw_breakpoints = 0U, uint32_t max_hw_watchpoints = 0U);
 
   std::unordered_map<std::string, std::string> BuildTargetXmlMap() const override;
   uint32_t CoreRegCount() const noexcept override;
@@ -81,6 +82,9 @@ class MachineGdbAdapter final : public GdbTarget {
   std::function<void()> on_flush_all_jit_;
   std::function<void()> on_flush_all_tlb_;
   uint32_t primary_app_cpu_id_ = 0U;
+  // Hardware debug slot caps (`0` = unlimited software emulation in JIT/IR mode).
+  uint32_t max_hw_breakpoints_ = 0U;
+  uint32_t max_hw_watchpoints_ = 0U;
 
   std::unordered_set<Addr> sw_breakpoints_;
   std::unordered_set<Addr> hw_breakpoints_;

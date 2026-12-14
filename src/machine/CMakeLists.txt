@@ -21,6 +21,7 @@ add_library(prism_machine STATIC
   smp_coordinator.cpp
 
   # Hardware-accelerated virtualization adapters (`HypervisorIrqController`, HVF engine).
+  accel/accel_execution_engine.cpp
   accel/hypervisor_irq_controller.cpp
 
   # Guest architecture CPU plugins (`ArchCpu` implementations).

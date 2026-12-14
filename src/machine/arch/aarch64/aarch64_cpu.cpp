@@ -353,10 +353,12 @@ void Aarch64Cpu::FlushTlbLocal(CpuContext& ctx, uint8_t scope, Addr vaddr, bool 
 }
 
 void Aarch64Cpu::SetGdbWatchpoints(const std::vector<Watchpoint>* watchpoints) {
+  gdb_watchpoints_ = watchpoints;
   mmu_.SetWatchpoints(watchpoints);
 }
 
 void Aarch64Cpu::SetSuppressWatchpointsOnce(bool suppress) noexcept {
+  suppress_watchpoints_once_ = suppress;
   mmu_.SetSuppressWatchpointsOnce(suppress);
 }
 

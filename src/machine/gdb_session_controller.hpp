@@ -81,7 +81,8 @@ class GdbSessionController {
   static Result<std::unique_ptr<GdbSessionController>> Create(
       std::shared_ptr<spdlog::logger> logger, std::vector<std::unique_ptr<CpuContext>>& cpus,
       SmpCoordinator& smp, IoEventLoop& io_loop, std::string_view listen_addr, bool wait_on_start,
-      bool no_reboot, uint64_t max_insns, GdbHostHooks hooks, uint32_t primary_app_cpu_id = 0U);
+      bool no_reboot, uint64_t max_insns, GdbHostHooks hooks, uint32_t primary_app_cpu_id = 0U,
+      uint32_t max_hw_breakpoints = 0U, uint32_t max_hw_watchpoints = 0U);
 
   // Detaches any armed fd watch from `io_loop_` and clears watchpoint pointers
   // on all CPUs strictly BEFORE `stub_` closes its sockets and `adapter_` is

@@ -91,6 +91,15 @@ class ExecutionEngine {
   virtual void FlushSpecVaddr(CpuContext& ctx, bool user_only, bool fp_only = false) = 0;
   virtual void FlushVaddrPage(CpuContext& ctx, Addr vaddr, bool napot_active, bool asid_scoped) = 0;
   virtual void SyncPriv(CpuContext& ctx, uint8_t priv_bank) = 0;
+
+  // Optional lifecycle & register-sync hooks for hardware-accelerated backends
+  // (`HVF` / future `KVM`) whose vCPU handles are thread-affine.
+  virtual Status OnThreadStart(CpuContext& /*ctx*/) { return Status::Ok(); }
+  virtual void OnThreadStop(CpuContext& /*ctx*/) {}
+  virtual void SyncStateToContext(CpuContext& /*ctx*/) {}
+  virtual void SyncStateFromContext(CpuContext& /*ctx*/) {}
+  virtual void OnCpuPoweredOn(CpuContext& /*ctx*/) {}
+  virtual bool IsHardwareAccelerated() const noexcept { return false; }
 };
 
 // Creates a machine-wide thread-safe `SharedTbStore` (used when `--smp > 1`).

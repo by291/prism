@@ -19,11 +19,14 @@ namespace prism {
 MachineGdbAdapter::MachineGdbAdapter(std::vector<std::unique_ptr<CpuContext>>& cpus,
                                      std::function<void()> on_flush_all_jit,
                                      std::function<void()> on_flush_all_tlb,
-                                     uint32_t primary_app_cpu_id)
+                                     uint32_t primary_app_cpu_id, uint32_t max_hw_breakpoints,
+                                     uint32_t max_hw_watchpoints)
     : cpus_(cpus),
       on_flush_all_jit_(std::move(on_flush_all_jit)),
       on_flush_all_tlb_(std::move(on_flush_all_tlb)),
-      primary_app_cpu_id_(primary_app_cpu_id) {
+      primary_app_cpu_id_(primary_app_cpu_id),
+      max_hw_breakpoints_(max_hw_breakpoints),
+      max_hw_watchpoints_(max_hw_watchpoints) {
   // Align all CPUs with the primary application CPU's GDB Target XML schema
   // so heterogeneous boards (e.g., FU540 E51 + U54) return zero for unavailable
   // registers advertised in the shared XML description.
@@ -120,6 +123,11 @@ bool MachineGdbAdapter::WriteMemory(uint32_t cpu_id, Addr vaddr, std::span<const
 }
 
 bool MachineGdbAdapter::AddBreakpoint(Addr vaddr, bool is_hw) {
+  if (max_hw_breakpoints_ > 0U && !all_breakpoints_.contains(vaddr) &&
+      all_breakpoints_.size() >= max_hw_breakpoints_) {
+    return false;
+  }
+
   auto& specific = is_hw ? hw_breakpoints_ : sw_breakpoints_;
   specific.insert(vaddr);
   const bool newly_added = all_breakpoints_.insert(vaddr).second;
@@ -149,6 +157,14 @@ bool MachineGdbAdapter::AddWatchpoint(Addr vaddr, uint64_t len, WatchpointType t
 
   const Watchpoint wp{.addr = vaddr, .len = len, .type = type};
   if (std::find(watchpoints_.begin(), watchpoints_.end(), wp) == watchpoints_.end()) {
+    if (max_hw_watchpoints_ > 0U) {
+      // ARM64 hardware `DBGWVR`/`DBGWCR` BAS encoding supports 1..8-byte
+      // watchpoints strictly contained within a single aligned 8-byte doubleword.
+      if (watchpoints_.size() >= max_hw_watchpoints_ || len > 8ULL ||
+          ((vaddr & 7ULL) + len) > 8ULL) {
+        return false;
+      }
+    }
     watchpoints_.push_back(wp);
     if (on_flush_all_tlb_) {
       // Flush all SoftTLB banks across every CPU so no stale fast-path tag

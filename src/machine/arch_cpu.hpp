@@ -164,7 +164,14 @@ class ArchCpu {
   }
   virtual void SetGdbWatchpoints(const std::vector<Watchpoint>* watchpoints) = 0;
   virtual void SetSuppressWatchpointsOnce(bool suppress) noexcept = 0;
+  virtual bool IsSuppressWatchpointsOnce() const noexcept { return false; }
   virtual WatchpointHit LastWatchpointHit() const noexcept = 0;
+
+  // Dispatches a guest hypercall (`HVC` / `SMC`) trapped by a hardware
+  // virtualization backend (e.g., ARM64 PSCI 1.1). Returns `true` if handled.
+  virtual bool HandleHypercall(CpuState& /*cpu*/, uint32_t /*imm16*/, bool /*is_smc*/) {
+    return false;
+  }
 
   // GDB Target XML, core register sizing, register/memory inspection, and
   // thread summary hooks. `ConfigureGdbSchema()` aligns heterogeneous CPUs

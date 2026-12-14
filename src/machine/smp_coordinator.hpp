@@ -59,6 +59,30 @@ class SmpCoordinator {
   // Attaches the machine-owned `SharedTbStore` used when `--smp > 1`.
   void AttachSharedTbStore(SharedTbStore* shared_store) noexcept { shared_store_ = shared_store; }
 
+  // Attaches an optional hardware-accelerator kick callback (e.g., `hv_vcpus_exit`)
+  // invoked on stop, reboot, global safepoint entry, SIGINT, and GDB readiness.
+  // Never invoked on routine `NotifyWakeAll()` I/O completions.
+  void SetKickCpusCallback(std::function<void()> cb) { kick_cpus_cb_ = std::move(cb); }
+  void KickRunningCpus() const noexcept;
+
+  // RAII guard binding the current OS thread to `cpu_id` so `RunOnParkedCpu()`
+  // can dispatch hardware-affine tasks (such as GDB `StepOne`) onto the exact
+  // owning thread of any parked vCPU.
+  class ScopedCpuThreadBind {
+   public:
+    explicit ScopedCpuThreadBind(uint32_t cpu_id) noexcept;
+    ~ScopedCpuThreadBind() noexcept;
+    ScopedCpuThreadBind(const ScopedCpuThreadBind&) = delete;
+    ScopedCpuThreadBind& operator=(const ScopedCpuThreadBind&) = delete;
+
+   private:
+    uint32_t prev_cpu_id_ = 0U;
+  };
+
+  // Executes `task` on `target_cpu`'s owning OS thread while all CPUs are parked
+  // inside a global safepoint (or directly if already running on `target_cpu`).
+  void RunOnParkedCpu(uint32_t target_cpu, std::function<void()> task);
+
   // Resets all per-run stop, reboot, error, counter, and WFI coordination state.
   void ResetRunState();
 
@@ -150,12 +174,14 @@ class SmpCoordinator {
   // safepoints without ever nesting `safepoint_mu_` with `wake_mu_`.
   void EnterWfiSafepoint();
   void LeaveWfiSafepoint();
+  void WaitSafepointRelease(std::unique_lock<std::mutex>& lock);
 
   PlatformBoard& board_;
   std::vector<std::unique_ptr<CpuContext>>& cpus_;
   HostConsole& console_;
   std::shared_ptr<spdlog::logger> logger_;
   SharedTbStore* shared_store_ = nullptr;
+  std::function<void()> kick_cpus_cb_;
 
   std::mutex wake_mu_;
   std::condition_variable wake_cv_;
@@ -168,6 +194,9 @@ class SmpCoordinator {
   std::atomic<bool> safepoint_requested_{false};
   uint32_t total_active_cpus_ = 0;
   uint32_t parked_cpus_ = 0;
+  uint32_t parked_task_cpu_ = ~uint32_t{0};
+  std::function<void()>* parked_task_ = nullptr;
+  bool parked_task_done_ = false;
 
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> reboot_requested_{false};

@@ -39,6 +39,7 @@
 #include "core/arch/aarch64/a64_defs.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/types.hpp"
+#include "host/virt/hypervisor.hpp"
 #include "machine/arch/aarch64/aarch64_cpu.hpp"
 #include "machine/board_factory.hpp"
 #include "machine/boards/arm_virt/arm_virt_board.hpp"
@@ -883,6 +884,154 @@ TEST(ArmVirtMachineTest, Aarch64GdbSysregsActiveSpAndMmuOffWatchpoints) {
   EXPECT_EQ(hit.type, prism::WatchpointType::WRITE);
   EXPECT_EQ(hit.addr, watch_va);
   raw->SetGdbWatchpoints(nullptr);
+}
+
+// -----------------------------------------------------------------------------
+// 7. Full `Machine` HVF SMP2, PSCI (`CPU_ON`/`CPU_SUSPEND`/`SYSTEM_OFF`),
+//    `ISV=0` Post-Index MMIO Fallback, and `ValidateBoardConfig` HVF Checks
+// -----------------------------------------------------------------------------
+
+TEST(ArmVirtMachineTest, HvfValidationAndFullSmp2MachinePsciIsv0Mmio) {
+  // 7a. ValidateBoardConfig rejects unsupported HVF flag combinations.
+  {
+    MachineConfig bad_arch{};
+    bad_arch.platform.arch = GuestArch::RISCV64;
+    bad_arch.platform.exec_mode = MachineConfig::ExecMode::HVF;
+    EXPECT_FALSE(prism::ValidateBoardConfig(bad_arch).IsOk());
+
+    MachineConfig base{};
+    base.platform.arch = GuestArch::AARCH64;
+    base.platform.board_kind = BoardKind::VIRT;
+    base.platform.exec_mode = MachineConfig::ExecMode::HVF;
+    base.platform.virtio_fs_dax_mb = 0U;
+    EXPECT_TRUE(prism::ValidateBoardConfig(base).IsOk());
+
+    auto bad_insns = base;
+    bad_insns.runtime.max_insns = 100ULL;
+    EXPECT_FALSE(prism::ValidateBoardConfig(bad_insns).IsOk());
+
+    auto bad_dax = base;
+    bad_dax.platform.virtio_fs_dax_explicit = true;
+    bad_dax.platform.virtio_fs_dax_mb = 64U;
+    EXPECT_FALSE(prism::ValidateBoardConfig(bad_dax).IsOk());
+  }
+
+  const auto caps = prism::QueryHostHypervisorCapabilities();
+  if (!caps.available || caps.backend != prism::HypervisorBackendKind::HVF) {
+    GTEST_SKIP() << "Apple Silicon HVF unavailable on this host";
+  }
+
+  // Build an ARM64 Linux-header image exercising:
+  //   - CPU 0 calls `PSCI CPU_ON` to start CPU 1 at `entry + 0x100` with `x0 = 'H'`.
+  //   - CPU 0 calls `PSCI CPU_SUSPEND` (must return immediately without hanging!).
+  //   - CPU 1 writes `'H'` to PL011 using a POST-INDEX store `str w0, [x1], #4`
+  //     (`ISV = 0` Data Abort!) to prove the `ISV=0` fallback + writeback work,
+  //     then sets shared flag in DRAM and calls `PSCI CPU_OFF`.
+  //   - CPU 0 observes flag + writes `'!'` to PL011 and calls `PSCI SYSTEM_OFF`.
+  TempDir tmp("hvf_smp2");
+  const auto img_path = tmp.Path() / "Image";
+  constexpr uint64_t kTextOffset = 0x80000ULL;
+  constexpr uint64_t kEntry = vmap::kDramBase + kTextOffset;
+  constexpr uint64_t kCpu1Entry = kEntry + 0x100ULL;
+  constexpr uint64_t kFlagAddr = kEntry + 0x200ULL;
+
+  std::vector<uint8_t> img(0x1000U, 0U);
+  WriteLe32(img, 0x00U, 0x1400'0010U);  // `b +0x40`
+  WriteLe64(img, 0x08U, kTextOffset);
+  WriteLe64(img, 0x10U, 0x1000ULL);
+  WriteLe32(img, 0x38U, 0x644D5241U);  // `"ARM\x64"`
+
+  auto emit_u64 = [](std::vector<uint32_t>& out, uint8_t reg, uint64_t val) {
+    out.push_back(asm64::Movz(true, reg, static_cast<uint16_t>(val & 0xFFFFU), 0U));
+    if ((val >> 16) != 0ULL) {
+      out.push_back(asm64::Movk(true, reg, static_cast<uint16_t>((val >> 16) & 0xFFFFU), 1U));
+    }
+    if ((val >> 32) != 0ULL) {
+      out.push_back(asm64::Movk(true, reg, static_cast<uint16_t>((val >> 32) & 0xFFFFU), 2U));
+    }
+  };
+
+  // CPU 0 code at `+0x40`.
+  std::vector<uint32_t> cpu0;
+  emit_u64(cpu0, 0U, 0xC400'0003ULL);  // `PSCI_CPU_ON_64`
+  emit_u64(cpu0, 1U, 1ULL);            // target_cpu = 1
+  emit_u64(cpu0, 2U, kCpu1Entry);
+  emit_u64(cpu0, 3U, static_cast<uint64_t>('H'));
+  cpu0.push_back(0xD400'0002U);  // `hvc #0`
+
+  // Exercise `PSCI_CPU_SUSPEND_64` (must return cleanly under HVF without hanging).
+  emit_u64(cpu0, 0U, 0xC400'0001ULL);
+  emit_u64(cpu0, 1U, 0ULL);
+  emit_u64(cpu0, 2U, 0ULL);
+  emit_u64(cpu0, 3U, 0ULL);
+  cpu0.push_back(0xD400'0002U);  // `hvc #0`
+
+  // Spin until CPU 1 sets `*(uint64_t*)kFlagAddr == 1`.
+  emit_u64(cpu0, 4U, kFlagAddr);
+  cpu0.push_back(0xF940'0085U);  // `ldr x5, [x4]`
+  cpu0.push_back(0xB4FF'FFE5U);  // `cbz x5, -4`
+
+  // Write `'!'` to PL011 and power off (`PSCI_SYSTEM_OFF`).
+  emit_u64(cpu0, 6U, vmap::kPl011Base);
+  emit_u64(cpu0, 7U, static_cast<uint64_t>('!'));
+  cpu0.push_back(0xB900'00C7U);        // `str w7, [x6]`
+  emit_u64(cpu0, 0U, 0x8400'0008ULL);  // `PSCI_SYSTEM_OFF`
+  cpu0.push_back(0xD400'0002U);        // `hvc #0`
+
+  for (size_t i = 0U; i < cpu0.size(); ++i) {
+    WriteLe32(img, 0x40U + i * 4U, cpu0[i]);
+  }
+
+  // CPU 1 code at `+0x100`:
+  //   mov x1, kPl011Base
+  //   str w0, [x1], #4   ; post-index writeback (`ISV = 0` MMIO fallback!)
+  //   mov x2, kFlagAddr
+  //   sub x3, x1, x6? -> check writeback: x1 must equal kPl011Base + 4!
+  //   mov x3, #1; str x3, [x2]; PSCI_CPU_OFF
+  std::vector<uint32_t> cpu1;
+  emit_u64(cpu1, 1U, vmap::kPl011Base);
+  // `STR W0, [X1], #4`: size=10, V=0, opc=00, imm9=4, idx=01 (post), Rn=1, Rt=0 -> 0xB8004420
+  cpu1.push_back(0xB800'4420U);
+  emit_u64(cpu1, 2U, kFlagAddr);
+  // Store `x1 - kPl011Base` (must be 4 if post-index writeback worked!) to `kFlagAddr`.
+  emit_u64(cpu1, 3U, vmap::kPl011Base);
+  cpu1.push_back(0xCB03'0024U);        // `sub x4, x1, x3`
+  cpu1.push_back(0xF900'0044U);        // `str x4, [x2]`
+  emit_u64(cpu1, 0U, 0x8400'0002ULL);  // `PSCI_CPU_OFF`
+  cpu1.push_back(0xD400'0002U);        // `hvc #0`
+
+  for (size_t i = 0U; i < cpu1.size(); ++i) {
+    WriteLe32(img, 0x100U + i * 4U, cpu1[i]);
+  }
+
+  WriteBinaryFile(img_path, img);
+
+  std::string tx_out;
+  MachineConfig cfg{};
+  cfg.platform.arch = GuestArch::AARCH64;
+  cfg.platform.board_kind = BoardKind::VIRT;
+  cfg.platform.ram_mb = 32U;
+  cfg.platform.num_cpus = 2U;
+  cfg.platform.exec_mode = MachineConfig::ExecMode::HVF;
+  cfg.platform.virtio_fs_dax_mb = 0U;
+  cfg.boot.kernel_path = img_path.string();
+  cfg.runtime.enable_stdin = false;
+  cfg.runtime.uart_tx_callback = [&](uint8_t byte) { tx_out.push_back(static_cast<char>(byte)); };
+
+  auto m = Machine::Create(cfg);
+  ASSERT_TRUE(m.IsOk()) << m.GetStatus().Message();
+  auto r = m.Value()->Run();
+  ASSERT_TRUE(r.IsOk()) << r.GetStatus().Message();
+  EXPECT_EQ(r.Value(), 0);
+  EXPECT_EQ(tx_out, "H!");
+
+  // Verify CPU 1's post-index `str w0, [x1], #4` actually wrote back `x1 += 4`!
+  uint64_t flag_val = 0ULL;
+  ASSERT_TRUE(m.Value()->Bus().ReadPhys(kFlagAddr, 8U, flag_val));
+  EXPECT_EQ(flag_val, 4ULL);
+  EXPECT_GT(m.Value()->Stats().vm_exits, 0ULL);
+  EXPECT_GE(m.Value()->Stats().mmio_exits, 2ULL);
+  EXPECT_GE(m.Value()->Stats().hypercall_exits, 4ULL);
 }
 
 }  // namespace

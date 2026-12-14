@@ -63,9 +63,9 @@ int main(int argc, char** argv) {
   smp_opt->default_val(1U)->check(CLI::Range(1U, prism::Machine::kMaxCpus));
   app.add_option("--isa", cfg.platform.isa_str, "Guest ISA / CPU profile string")
       ->default_val(std::string(prism::kDefaultRiscv64Isa));
-  app.add_option("--exec", exec_mode, "Execution mode: jit or ir-interp")
+  app.add_option("--exec", exec_mode, "Execution mode: jit, ir-interp, or hvf")
       ->default_val("jit")
-      ->check(CLI::IsMember({"jit", "ir-interp"}));
+      ->check(CLI::IsMember({"jit", "ir-interp", "hvf"}));
   auto* virtio_transport_opt =
       app.add_option("--virtio-transport", virtio_transport,
                      "VirtIO transport bus: pci (default, QEMU virt) or mmio");
@@ -91,10 +91,10 @@ int main(int argc, char** argv) {
   app.add_option("--virtio-fs-queues", cfg.platform.virtio_fs_queues,
                  "Request virtqueues per VirtIO-fs share (0 = auto match --smp up to 4, max 16)")
       ->default_val(0);
-  app.add_option("--virtio-fs-dax-mb", cfg.platform.virtio_fs_dax_mb,
-                 "VirtIO-fs PCI DAX cache window size in MiB per share (0 = disable, power of two "
-                 "2..1024)")
-      ->default_val(prism::kVirtioFsDefaultDaxMb);
+  auto* virtio_fs_dax_opt = app.add_option(
+      "--virtio-fs-dax-mb", cfg.platform.virtio_fs_dax_mb,
+      "VirtIO-fs PCI DAX cache window size in MiB per share (0 = disable, power of two 2..1024)");
+  virtio_fs_dax_opt->default_val(prism::kVirtioFsDefaultDaxMb);
   app.add_option("--vnc", cfg.platform.vnc_listen,
                  "Enable VNC (RFB 3.8) display server with VirtIO-GPU & VirtIO-Input on "
                  "<port|host:port>[,password=<pwd>] (0 = ephemeral port)");
@@ -158,9 +158,19 @@ int main(int argc, char** argv) {
 
   cfg.platform.virtio_transport_explicit = (virtio_transport_opt->count() > 0U);
   cfg.platform.console_virtio_explicit = (console_opt->count() > 0U && console_mode == "virtio");
+  cfg.platform.virtio_fs_dax_explicit = (virtio_fs_dax_opt->count() > 0U);
 
-  cfg.platform.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IR_INTERP
-                                                      : prism::MachineConfig::ExecMode::JIT;
+  if (exec_mode == "ir-interp") {
+    cfg.platform.exec_mode = prism::MachineConfig::ExecMode::IR_INTERP;
+  } else if (exec_mode == "hvf") {
+    cfg.platform.exec_mode = prism::MachineConfig::ExecMode::HVF;
+    if (!cfg.platform.virtio_fs_dax_explicit) {
+      // Standard DMA VirtIO-fs works natively under HVF; disable BAR4 DAX by default.
+      cfg.platform.virtio_fs_dax_mb = 0U;
+    }
+  } else {
+    cfg.platform.exec_mode = prism::MachineConfig::ExecMode::JIT;
+  }
   cfg.platform.virtio_transport = (virtio_transport == "mmio") ? prism::VirtioTransportMode::MMIO
                                                                : prism::VirtioTransportMode::PCI;
   if (aia_mode == "aplic") {

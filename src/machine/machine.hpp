@@ -42,6 +42,7 @@ class logger;
 
 namespace prism {
 
+class AccelStartupBarrier;
 class AddressSpace;
 class ConsoleDevice;
 struct CpuContext;
@@ -50,8 +51,10 @@ class CsrBank;
 class GdbSessionController;
 class HostAudioBackend;
 class HostConsole;
+class HypervisorVm;
 class IoEventLoop;
 class PlatformBoard;
+class PlatformIrqController;
 class SharedTbStore;
 class SmpCoordinator;
 class UserNetBackend;
@@ -64,6 +67,7 @@ struct MachineConfig {
   enum class ExecMode {
     JIT,
     IR_INTERP,
+    HVF,
   };
 
   enum class ConsoleMode {
@@ -106,6 +110,7 @@ struct MachineConfig {
     std::vector<ShareConfig> shares;  // Up to 16 (PCI) or 4 (MMIO) VirtIO-fs shares (`--share`).
     uint32_t virtio_fs_queues = 0U;   // 0 = auto (`clamp(num_cpus, 1, 4)`), else `1..16`.
     uint32_t virtio_fs_dax_mb = kVirtioFsDefaultDaxMb;  // PCI DAX window size in MiB.
+    bool virtio_fs_dax_explicit = false;                // True iff `--virtio-fs-dax-mb` was set.
     std::string vnc_listen;           // Non-empty enables VNC server + VirtIO-GPU + VirtIO-Input.
     uint32_t display_width = 1024U;   // Initial VirtIO-GPU scanout width (`--display`).
     uint32_t display_height = 768U;   // Initial VirtIO-GPU scanout height (`--display`).
@@ -191,7 +196,7 @@ class Machine {
 
   Status ConfigureTracing();
   Status PerformWarmReboot();
-  Status RunCpuLoop(CpuContext& ctx, bool is_primary);
+  Status RunCpuLoop(CpuContext& ctx, bool is_primary, bool enter_initial_gdb_pause = false);
   bool SyncAfterSlice(CpuContext& ctx, uint64_t max_expected_delta, int& exit_code);
   void AdvanceTimerFromRetired(CpuContext& ctx, uint64_t max_expected_delta);
   bool DeliverPendingIrq(CpuContext& ctx);
@@ -211,17 +216,21 @@ class Machine {
   //   3. `cpus_` (engines, `ArchCpu`s, SoftTLBs referencing `shared_tb_store_`/`board_`)
   //   4. `shared_tb_store_` (code-page invalidation hooks into `board_->Bus()`)
   //   5. `board_` (VirtIO-snd holds `audio_backend_.get()`; GPU holds `vnc_server_.get()`;
-  //      VirtIO-net holds `user_net_.get()`)
-  //   6. `audio_backend_` (`~HostAudioBackend` detaches cleanly from live `io_loop_`)
-  //   7. `vnc_server_` (`~VncServer` detaches cleanly from live `io_loop_`)
-  //   8. `user_net_` (`~UserNetBackend` detaches cleanly from live `io_loop_`)
-  //   9. `console_` (`~HostConsole` detaches cleanly from live `io_loop_`)
-  //  10. `io_loop_` (destroyed LAST after every watcher/console/net/vnc/audio/gdb has detached)
+  //      VirtIO-net holds `user_net_.get()`; peripherals may hold `hv_irq_ctrl_.get()`)
+  //   6. `accel_startup_barrier_` / `hv_irq_ctrl_` / `hv_vm_` (destroyed after all vCPUs & board!)
+  //   7. `audio_backend_` (`~HostAudioBackend` detaches cleanly from live `io_loop_`)
+  //   8. `vnc_server_` (`~VncServer` detaches cleanly from live `io_loop_`)
+  //   9. `user_net_` (`~UserNetBackend` detaches cleanly from live `io_loop_`)
+  //  10. `console_` (`~HostConsole` detaches cleanly from live `io_loop_`)
+  //  11. `io_loop_` (destroyed LAST after every watcher/console/net/vnc/audio/gdb has detached)
   std::unique_ptr<IoEventLoop> io_loop_;
   std::unique_ptr<HostConsole> console_;
   std::unique_ptr<UserNetBackend> user_net_;
   std::unique_ptr<VncServer> vnc_server_;
   std::unique_ptr<HostAudioBackend> audio_backend_;
+  std::unique_ptr<HypervisorVm> hv_vm_;
+  std::shared_ptr<PlatformIrqController> hv_irq_ctrl_;
+  std::shared_ptr<AccelStartupBarrier> accel_startup_barrier_;
   std::unique_ptr<PlatformBoard> board_;
   std::unique_ptr<SharedTbStore> shared_tb_store_;
   std::vector<std::unique_ptr<CpuContext>> cpus_;

@@ -44,7 +44,7 @@ Status ValidateHypervisorIpaBounds(GuestArch arch, BoardKind kind, size_t ram_mb
 
 // Creates a `PlatformIrqController` forwarding peripheral SPIs and GICv2m MSIs
 // into `vm`'s in-kernel GIC without exposing `hw/intc/*` to `machine.cpp`.
-std::unique_ptr<PlatformIrqController> CreateHypervisorIrqController(
+std::shared_ptr<PlatformIrqController> CreateHypervisorIrqController(
     HypervisorVm& vm, const HypervisorIrqChipConfig& cfg);
 
 }  // namespace prism

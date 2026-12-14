@@ -88,8 +88,12 @@ class A64SysRegBank {
   uint64_t MpidrEl1() const noexcept { return 0x8000'0000ULL | static_cast<uint64_t>(cpu_id_); }
   uint64_t CntvCtlEl0() const noexcept { return cntv_ctl_el0_; }
   uint64_t CntvCvalEl0() const noexcept { return cntv_cval_el0_; }
+  uint64_t CntpCtlEl0() const noexcept { return cntp_ctl_el0_; }
+  uint64_t CntpCvalEl0() const noexcept { return cntp_cval_el0_; }
+  uint64_t CntkctlEl1() const noexcept { return cntkctl_el1_; }
+  uint64_t ContextidrEl1() const noexcept { return contextidr_el1_; }
 
-  // Direct mutators used by `DeliverA64Exception`, `AT`, and unit tests.
+  // Direct mutators used by `DeliverA64Exception`, `AT`, HVF state sync, and tests.
   void SetEsrEl1(uint64_t val) noexcept { esr_el1_ = val; }
   void SetFarEl1(uint64_t val) noexcept { far_el1_ = val; }
   void SetElrEl1(uint64_t val) noexcept { elr_el1_ = val; }
@@ -97,6 +101,13 @@ class A64SysRegBank {
   void SetParEl1(uint64_t val) noexcept { par_el1_ = val; }
   void SetSpEl1Shadow(uint64_t val) noexcept { sp_el1_ = val; }
   void SetVbarEl1(uint64_t val) noexcept { vbar_el1_ = val; }
+  void SetSctlrEl1Raw(uint64_t val) noexcept { sctlr_el1_ = val; }
+  void SetContextidrEl1(uint64_t val) noexcept { contextidr_el1_ = val; }
+  void SetCntkctlEl1(uint64_t val) noexcept { cntkctl_el1_ = val; }
+  void SetCntvCtlEl0(uint64_t val) noexcept { cntv_ctl_el0_ = val; }
+  void SetCntvCvalEl0(uint64_t val) noexcept { cntv_cval_el0_ = val; }
+  void SetCntpCtlEl0(uint64_t val) noexcept { cntp_ctl_el0_ = val; }
+  void SetCntpCvalEl0(uint64_t val) noexcept { cntp_cval_el0_ = val; }
   void SetSctlrEl1ForTest(uint64_t val) noexcept { sctlr_el1_ = val | a64::kSctlrEl1Res1; }
   void SetTcrEl1ForTest(uint64_t val) noexcept { tcr_el1_ = val; }
   void SetTtbr0El1ForTest(uint64_t val) noexcept { ttbr0_el1_ = val; }

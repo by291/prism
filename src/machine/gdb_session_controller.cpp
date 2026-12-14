@@ -80,7 +80,8 @@ GdbSessionController::~GdbSessionController() {
 Result<std::unique_ptr<GdbSessionController>> GdbSessionController::Create(
     std::shared_ptr<spdlog::logger> logger, std::vector<std::unique_ptr<CpuContext>>& cpus,
     SmpCoordinator& smp, IoEventLoop& io_loop, std::string_view listen_addr, bool wait_on_start,
-    bool no_reboot, uint64_t max_insns, GdbHostHooks hooks, uint32_t primary_app_cpu_id) {
+    bool no_reboot, uint64_t max_insns, GdbHostHooks hooks, uint32_t primary_app_cpu_id,
+    uint32_t max_hw_breakpoints, uint32_t max_hw_watchpoints) {
   std::unique_ptr<GdbSessionController> ctrl(
       new GdbSessionController(std::move(logger), cpus, smp, io_loop, wait_on_start, no_reboot,
                                max_insns, std::move(hooks)));
@@ -101,7 +102,7 @@ Result<std::unique_ptr<GdbSessionController>> GdbSessionController::Create(
           }
         }
       },
-      primary_app_cpu_id);
+      primary_app_cpu_id, max_hw_breakpoints, max_hw_watchpoints);
 
   auto stub_res = GdbStub::Create(std::string(listen_addr), *ctrl->adapter_, ctrl->logger_);
   if (!stub_res.IsOk()) {
@@ -159,6 +160,7 @@ void GdbSessionController::SyncWatch(bool arm) {
         [this](int /*fd*/, PollEvents /*revents*/) {
           gdb_wake_requested_.store(true, std::memory_order_release);
           smp_.NotifyWakeAll();
+          smp_.KickRunningCpus();
         },
         /*oneshot=*/true);
     watched_gdb_fd_ = fd;
@@ -284,6 +286,13 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
   // breakpoint (without suppressing watchpoints so a co-located BP + watchpoint
   // on the same load/store reports the watchpoint immediately instead of
   // infinitely re-hitting the breakpoint).
+  auto run_step_on_owner = [&](CpuContext& target, bool& step_hit_watch) -> bool {
+    bool exited = false;
+    smp_.RunOnParkedCpu(target.cpu_id,
+                        [&]() { exited = hooks_.step_one(target, exit_code, step_hit_watch); });
+    return exited;
+  };
+
   auto step_over_if_bp_or_watch = [&](uint32_t cid, bool& hit_new_watch,
                                       WatchpointHit& new_watch) -> bool {
     hit_new_watch = false;
@@ -298,7 +307,7 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
       target.arch->ClearWfiRequested();
       target.arch->SetSuppressWatchpointsOnce(true);
       bool step_hit_watch = false;
-      const bool exited = hooks_.step_one(target, exit_code, step_hit_watch);
+      const bool exited = run_step_on_owner(target, step_hit_watch);
       target.arch->SetSuppressWatchpointsOnce(false);
       if (exited) {
         notify_exit_once(exit_code);
@@ -314,7 +323,7 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
     reported_bp_cpus[cid] = false;
     target.arch->ClearWfiRequested();
     bool step_hit_watch = false;
-    const bool exited = hooks_.step_one(target, exit_code, step_hit_watch);
+    const bool exited = run_step_on_owner(target, step_hit_watch);
     if (step_hit_watch) {
       new_watch = target.arch->LastWatchpointHit();
       hit_new_watch = true;
@@ -372,7 +381,7 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
       target.arch->ClearWfiRequested();
       target.arch->SetSuppressWatchpointsOnce(stepping_reported_watch);
       bool step_hit_watch = false;
-      const bool exited = hooks_.step_one(target, exit_code, step_hit_watch);
+      const bool exited = run_step_on_owner(target, step_hit_watch);
       target.arch->SetSuppressWatchpointsOnce(false);
 
       if (step_hit_watch) {

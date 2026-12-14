@@ -29,6 +29,29 @@ uint32_t DefaultCpuCountForBoard(GuestArch arch, BoardKind kind) noexcept {
 }
 
 Status ValidateBoardConfig(const MachineConfig& cfg) {
+  if (cfg.platform.exec_mode == MachineConfig::ExecMode::HVF) {
+    if (cfg.platform.arch != GuestArch::AARCH64 || cfg.platform.board_kind != BoardKind::VIRT) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "--exec hvf is only supported with --arch aarch64 --machine virt");
+    }
+    if (cfg.runtime.enable_htif) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT, "--exec hvf does not support --htif");
+    }
+    if (cfg.debug.dump_ir || cfg.debug.dump_asm) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "--exec hvf does not support --dump-ir or --dump-asm");
+    }
+    if (cfg.runtime.max_insns > 0ULL) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "--exec hvf does not support --max-insns instruction budgets");
+    }
+    if (cfg.platform.virtio_fs_dax_explicit && cfg.platform.virtio_fs_dax_mb > 0U) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "--exec hvf does not support --virtio-fs-dax-mb > 0 yet (omit or pass "
+                           "--virtio-fs-dax-mb 0 to use standard DMA VirtIO-fs)");
+    }
+  }
+
   if (cfg.platform.arch == GuestArch::AARCH64) {
     switch (cfg.platform.board_kind) {
       case BoardKind::SIFIVE_U:
@@ -215,9 +238,9 @@ Status ValidateHypervisorIpaBounds(GuestArch arch, BoardKind kind, size_t ram_mb
   return Status::Ok();
 }
 
-std::unique_ptr<PlatformIrqController> CreateHypervisorIrqController(
+std::shared_ptr<PlatformIrqController> CreateHypervisorIrqController(
     HypervisorVm& vm, const HypervisorIrqChipConfig& cfg) {
-  return std::make_unique<HypervisorIrqController>(vm, cfg);
+  return std::make_shared<HypervisorIrqController>(vm, cfg);
 }
 
 }  // namespace prism

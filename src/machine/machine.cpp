@@ -28,10 +28,12 @@
 #include "host/display/vnc_server.hpp"
 #include "host/io/io_event_loop.hpp"
 #include "host/net/user_net_backend.hpp"
+#include "host/virt/hypervisor.hpp"
 #include "hw/misc/console_device.hpp"
 #include "hw/virtio/virtio_console.hpp"
 #include "hw/virtio/virtio_transport.hpp"
 #include "jit/backend/shared_tb_store.hpp"
+#include "machine/accel/accel_execution_engine.hpp"
 #include "machine/arch_cpu.hpp"
 #include "machine/board_factory.hpp"
 #include "machine/cpu_context.hpp"
@@ -183,6 +185,43 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     }
   }
 
+  // 2d. Optionally initialize the host hardware hypervisor VM and in-kernel GIC
+  //     strictly BEFORE assembling the board so `ArmVirtBoard` binds its
+  //     peripherals to `HypervisorIrqController` and emits the GICv2m FDT.
+  const bool use_hvf = (cfg.platform.exec_mode == MachineConfig::ExecMode::HVF);
+  if (use_hvf) {
+    auto irq_cfg_res = BuildHypervisorIrqChipConfig(cfg.platform.arch, cfg.platform.board_kind);
+    if (!irq_cfg_res.IsOk()) {
+      return irq_cfg_res.GetStatus();
+    }
+    const HypervisorIrqChipConfig irq_cfg = irq_cfg_res.Value();
+
+    auto vm_res = CreateHostHypervisorVm(HypervisorVmConfig{
+        .arch = cfg.platform.arch,
+        .num_cpus = cfg.platform.num_cpus,
+        .ipa_bits = 40U,
+        .enable_in_kernel_gic = true,
+    });
+    if (!vm_res.IsOk()) {
+      return vm_res.GetStatus();
+    }
+    machine->hv_vm_ = std::move(vm_res).Value();
+
+    if (const Status ipa_st =
+            ValidateHypervisorIpaBounds(cfg.platform.arch, cfg.platform.board_kind,
+                                        cfg.platform.ram_mb, machine->hv_vm_->ConfiguredIpaBits());
+        !ipa_st.IsOk()) {
+      return ipa_st;
+    }
+
+    if (const Status gic_st = machine->hv_vm_->CreateIrqChip(irq_cfg); !gic_st.IsOk()) {
+      return gic_st;
+    }
+
+    machine->hv_irq_ctrl_ = CreateHypervisorIrqController(*machine->hv_vm_, irq_cfg);
+    machine->accel_startup_barrier_ = std::make_shared<AccelStartupBarrier>(cfg.platform.num_cpus);
+  }
+
   // 3. Assemble the selected `PlatformBoard` (DRAM, MMIO devices, optional
   //    VirtIO backends, and boot images) via `CreateBoard()`.
   PlatformBoardConfig board_cfg{};
@@ -206,7 +245,9 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   board_cfg.audio_sink = machine->audio_backend_.get();
   board_cfg.shares = cfg.platform.shares;
   board_cfg.virtio_fs_queues = cfg.platform.virtio_fs_queues;
-  board_cfg.virtio_fs_dax_mb = cfg.platform.virtio_fs_dax_mb;
+  board_cfg.virtio_fs_dax_mb = use_hvf ? 0U : cfg.platform.virtio_fs_dax_mb;
+  board_cfg.external_irq_ctrl = machine->hv_irq_ctrl_.get();
+  board_cfg.use_in_kernel_gic = use_hvf;
   board_cfg.uart_tx_callback = cfg.runtime.uart_tx_callback;
   board_cfg.on_poweroff = [raw = machine.get()](int exit_code) {
     if (raw->smp_ != nullptr) {
@@ -245,9 +286,28 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   machine->board_ = std::move(board_res).Value();
   machine->board_->BindHostBackends(machine->user_net_.get(), machine->vnc_server_.get());
 
+  // Map guest DRAM zero-copy into the hardware VM (`AlignedDramBuffer` guarantees
+  // 16 KiB host-page alignment on Apple Silicon).
+  if (machine->hv_vm_ != nullptr) {
+    AddressSpace& bus = machine->board_->Bus();
+    if (const Status map_st = machine->hv_vm_->MapMemory(
+            bus.DramHostPtr(bus.DramBase(), bus.DramSize()), bus.DramBase(), bus.DramSize(),
+            /*writable=*/true, /*executable=*/true);
+        !map_st.IsOk()) {
+      return map_st;
+    }
+  }
+
   // 3b. Create the SMP coordinator and portable host async I/O event loop.
   machine->smp_ = std::make_unique<SmpCoordinator>(*machine->board_, machine->cpus_,
                                                    *machine->console_, machine->logger_);
+  if (machine->hv_vm_ != nullptr) {
+    machine->smp_->SetKickCpusCallback([raw = machine.get()]() {
+      if (raw->hv_vm_ != nullptr) {
+        raw->hv_vm_->KickAllVcpus();
+      }
+    });
+  }
 
   auto io_loop_res = IoEventLoop::Create();
   if (!io_loop_res.IsOk()) {
@@ -333,6 +393,10 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
         return eng_res.GetStatus();
       }
       ctx.engine = std::move(eng_res).Value();
+    } else if (cfg.platform.exec_mode == MachineConfig::ExecMode::HVF) {
+      ctx.engine = CreateAccelExecutionEngine(*machine->hv_vm_, machine->board_->Bus(),
+                                              machine->accel_startup_barrier_, cpu_exec_opts,
+                                              exec_cbs, !cfg.debug.gdb_listen.empty());
     } else {
       ctx.engine = CreateIrInterpExecutionEngine(cpu_exec_opts);
     }
@@ -405,10 +469,14 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     };
 
     const uint32_t primary_app_cpu = machine->board_->PrimaryAppCpuId();
+    const uint32_t max_hw_bps =
+        (machine->hv_vm_ != nullptr) ? machine->hv_vm_->Capabilities().hw_breakpoints : 0U;
+    const uint32_t max_hw_wps =
+        (machine->hv_vm_ != nullptr) ? machine->hv_vm_->Capabilities().hw_watchpoints : 0U;
     auto gdb_res = GdbSessionController::Create(
         machine->logger_, machine->cpus_, *machine->smp_, *machine->io_loop_, cfg.debug.gdb_listen,
         cfg.debug.gdb_wait, cfg.platform.no_reboot, cfg.runtime.max_insns, std::move(gdb_hooks),
-        primary_app_cpu);
+        primary_app_cpu, max_hw_bps, max_hw_wps);
     if (!gdb_res.IsOk()) {
       return gdb_res.GetStatus();
     }
@@ -571,6 +639,20 @@ bool Machine::SyncAfterSlice(CpuContext& ctx, uint64_t max_expected_delta, int& 
 }
 
 void Machine::PrintStatsSummary() const {
+  if (hv_vm_ != nullptr) {
+    fmt::print(stderr,
+               "\n--- prism stats (hvf) ---\n"
+               "wall_sec={:.6f}\n"
+               "vm_exits={}\n"
+               "mmio_exits={}\n"
+               "hypercall_exits={}\n"
+               "sysreg_exits={}\n"
+               "canceled_exits={}\n",
+               wall_seconds_, stats_.vm_exits, stats_.mmio_exits, stats_.hypercall_exits,
+               stats_.sysreg_exits, stats_.canceled_exits);
+    return;
+  }
+
   const double mips = (wall_seconds_ > 0.0)
                           ? (static_cast<double>(stats_.guest_insns) / (wall_seconds_ * 1.0e6))
                           : 0.0;
@@ -593,8 +675,15 @@ void Machine::PrintStatsSummary() const {
 
 Status Machine::PerformWarmReboot() {
   // All CPU worker threads and `IoEventLoop` are guaranteed stopped here, so
-  // we can reset peripherals, tear down active guest NAT flows, reload DRAM +
+  // all hardware vCPUs have been destroyed on their owning threads and we can
+  // recreate the HVF VM + `hv_gic` + DRAM mapping, reset peripherals, reload
   // boot images, and reinitialize every CPU cleanly without data races.
+  if (hv_vm_ != nullptr) {
+    if (const Status reset_st = hv_vm_->ResetVm(); !reset_st.IsOk()) {
+      return reset_st;
+    }
+  }
+
   board_->ResetDevices();
   if (user_net_ != nullptr) {
     user_net_->Reset();
@@ -635,16 +724,42 @@ Status Machine::PerformWarmReboot() {
   return Status::Ok();
 }
 
-Status Machine::RunCpuLoop(CpuContext& ctx, bool is_primary) {
-  // Always deregister this CPU from the global safepoint barrier on ANY exit
-  // path (normal shutdown, WFI halt, or error) so a sibling CPU leading a
-  // shared `CodeCache` flush or GDB stop can never stall waiting for an exited worker.
+Status Machine::RunCpuLoop(CpuContext& ctx, bool is_primary, bool enter_initial_gdb_pause) {
+  SmpCoordinator::ScopedCpuThreadBind cpu_thread_bind(ctx.cpu_id);
+
+  // Always tear down any thread-affine hardware vCPU and deregister this CPU
+  // from the global safepoint barrier on ANY exit path (normal shutdown, WFI
+  // halt, or error) so a sibling CPU leading a safepoint can never stall.
   struct CpuExitGuard {
     SmpCoordinator& smp;
-    explicit CpuExitGuard(SmpCoordinator& s) : smp(s) {}
-    ~CpuExitGuard() { smp.MarkCpuExited(); }
+    CpuContext& ctx;
+    CpuExitGuard(SmpCoordinator& s, CpuContext& c) : smp(s), ctx(c) {}
+    ~CpuExitGuard() {
+      ctx.engine->OnThreadStop(ctx);
+      smp.MarkCpuExited();
+    }
   };
-  CpuExitGuard exit_guard(*smp_);
+  CpuExitGuard exit_guard(*smp_, ctx);
+
+  if (const Status start_st = ctx.engine->OnThreadStart(ctx); !start_st.IsOk()) {
+    smp_->RequestStop(1);
+    return start_st;
+  }
+
+  const bool is_hw_accel = ctx.engine->IsHardwareAccelerated();
+
+  // In HVF mode, initial `--gdb` entry pause runs right after all N vCPUs have
+  // been created and passed `AccelStartupBarrier`, parking secondary CPUs via
+  // `RunAtSafepoint` so GDB can inspect and step any CPU with finalized `hv_gic`
+  // topology.
+  if (is_primary && is_hw_accel && gdb_ != nullptr) {
+    if (enter_initial_gdb_pause) {
+      (void)smp_->RunAtSafepoint([this]() { gdb_->EnterInitialPause(); },
+                                 /*wake_wfi_after=*/true);
+    } else {
+      gdb_->SyncWatch(true);
+    }
+  }
 
   int exit_code = 0;
   const uint64_t base_slice_budget =
@@ -686,6 +801,7 @@ Status Machine::RunCpuLoop(CpuContext& ctx, bool is_primary) {
     if (ctx.arch->IsPoweredOff()) {
       if (ctx.arch->ConsumePendingPowerOn(ctx)) {
         smp_->FlushAllCpuJit(ctx);
+        ctx.engine->OnCpuPoweredOn(ctx);
       } else {
         if (!smp_->WaitWhilePoweredOff(ctx)) {
           break;
@@ -699,8 +815,10 @@ Status Machine::RunCpuLoop(CpuContext& ctx, bool is_primary) {
       continue;
     }
 
-    board_->SyncCpuIrqLines(ctx.cpu_id, *ctx.arch);
-    (void)DeliverPendingIrq(ctx);
+    if (!is_hw_accel) {
+      board_->SyncCpuIrqLines(ctx.cpu_id, *ctx.arch);
+      (void)DeliverPendingIrq(ctx);
+    }
 
     if (gdb_ != nullptr && active_bps != nullptr && active_bps->contains(ctx.cpu.pc)) {
       if (const auto bp_reason = gdb_->BreakpointStopReason(ctx.cpu.pc); bp_reason.has_value()) {
@@ -709,7 +827,7 @@ Status Machine::RunCpuLoop(CpuContext& ctx, bool is_primary) {
       }
     }
 
-    if (ctx.arch->IsWfiRequested()) {
+    if (!is_hw_accel && ctx.arch->IsWfiRequested()) {
       const WfiOutcome wfi = smp_->HandleWfiIdle(ctx, has_external_wake_sources, extra_wake_ready);
       if (wfi.external_wake && gdb_ != nullptr) {
         gdb_->MarkWfiInterrupted();
@@ -822,7 +940,12 @@ Result<int> Machine::Run() {
 
     console_->AttachToEventLoop(
         *io_loop_, std::move(route_rx_byte), [this]() { smp_->RequestStop(0); },
-        [this]() { smp_->NotifyWakeAll(); },
+        [this]() {
+          smp_->NotifyWakeAll();
+          if (console_->SigintReceived()) {
+            smp_->KickRunningCpus();
+          }
+        },
         [&](uint16_t cols, uint16_t rows) {
           sync_console_size(cols, rows, /*notify_guest=*/true);
         });
@@ -884,11 +1007,20 @@ Result<int> Machine::Run() {
   const auto t_start = std::chrono::steady_clock::now();
 
   Status primary_st = Status::Ok();
+  const bool is_hw_accel = (hv_vm_ != nullptr);
   for (size_t boot_idx = 0;; ++boot_idx) {
-    // Serve initial `--gdb` entry pause strictly BEFORE spawning secondary CPU
-    // threads so all CPUs start deterministically frozen at the entry PC.
-    if (gdb_ != nullptr) {
-      if (boot_idx == 0U && gdb_->WaitOnStart()) {
+    const bool want_initial_gdb_pause = (boot_idx == 0U && gdb_ != nullptr && gdb_->WaitOnStart());
+
+    if (accel_startup_barrier_ != nullptr) {
+      accel_startup_barrier_->Reset(static_cast<uint32_t>(cpus_.size()));
+    }
+
+    // In JIT/IR mode, serve initial `--gdb` entry pause BEFORE spawning worker
+    // threads. In HVF mode, all N vCPUs must be created first to finalize
+    // `hv_gic` topology, so CPU 0 enters the initial pause right after the
+    // startup barrier inside `RunCpuLoop()`.
+    if (!is_hw_accel && gdb_ != nullptr) {
+      if (want_initial_gdb_pause) {
         gdb_->EnterInitialPause();
       } else {
         gdb_->SyncWatch(true);
@@ -897,7 +1029,7 @@ Result<int> Machine::Run() {
 
     if (!smp_->StopRequested()) {
       if (cpus_.size() == 1U) {
-        primary_st = RunCpuLoop(*cpus_[0], /*is_primary=*/true);
+        primary_st = RunCpuLoop(*cpus_[0], /*is_primary=*/true, want_initial_gdb_pause);
       } else {
         std::vector<std::thread> workers;
         workers.reserve(cpus_.size() - 1U);
@@ -910,9 +1042,9 @@ Result<int> Machine::Run() {
           });
         }
 
-        primary_st = RunCpuLoop(*cpus_[0], /*is_primary=*/true);
+        primary_st = RunCpuLoop(*cpus_[0], /*is_primary=*/true, want_initial_gdb_pause);
 
-        // Ensure all worker threads observe termination and wake from WFI cleanly.
+        // Ensure all worker threads observe termination and wake from WFI/HVF cleanly.
         smp_->RequestStop(smp_->FinalExitCode());
         for (std::thread& worker : workers) {
           if (worker.joinable()) {
@@ -961,6 +1093,11 @@ Result<int> Machine::Run() {
     stats_.indirect_cache_hits += ctx->stats.indirect_cache_hits;
     stats_.code_cache_flushes += ctx->stats.code_cache_flushes;
     stats_.page_invalidations += ctx->stats.page_invalidations;
+    stats_.vm_exits += ctx->stats.vm_exits;
+    stats_.mmio_exits += ctx->stats.mmio_exits;
+    stats_.hypercall_exits += ctx->stats.hypercall_exits;
+    stats_.sysreg_exits += ctx->stats.sysreg_exits;
+    stats_.canceled_exits += ctx->stats.canceled_exits;
   }
   if (shared_tb_store_ != nullptr) {
     stats_.direct_chain_hits += shared_tb_store_->ChainCount();

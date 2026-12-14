@@ -138,7 +138,13 @@ class Aarch64Cpu final : public ArchCpu {
   void FlushTlbLocal(CpuContext& ctx, uint8_t scope, Addr vaddr, bool asid_scoped) override;
   void SetGdbWatchpoints(const std::vector<Watchpoint>* watchpoints) override;
   void SetSuppressWatchpointsOnce(bool suppress) noexcept override;
+  bool IsSuppressWatchpointsOnce() const noexcept override { return suppress_watchpoints_once_; }
   WatchpointHit LastWatchpointHit() const noexcept override { return env_.gdb_watch_info; }
+  void SetLastWatchpointHit(WatchpointHit hit) noexcept { env_.gdb_watch_info = hit; }
+  const std::vector<Watchpoint>* GdbWatchpoints() const noexcept { return gdb_watchpoints_; }
+  bool HandleHypercall(CpuState& cpu, uint32_t imm16, bool is_smc) override {
+    return env_.psci_handler ? env_.psci_handler(cpu, imm16, is_smc) : false;
+  }
 
   std::unordered_map<std::string, std::string> BuildGdbTargetXmlMap() const override;
   uint32_t GdbCoreRegCount() const noexcept override { return kGdbRegCountCore; }
@@ -169,6 +175,10 @@ class Aarch64Cpu final : public ArchCpu {
   std::atomic<bool> pending_power_on_{false};
   Addr pending_start_pc_ = 0ULL;
   uint64_t pending_context_id_ = 0ULL;
+
+  // Cached GDB watchpoint configuration mirrored for hardware-accelerated engines.
+  const std::vector<Watchpoint>* gdb_watchpoints_ = nullptr;
+  bool suppress_watchpoints_once_ = false;
 };
 
 }  // namespace prism

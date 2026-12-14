@@ -26,6 +26,27 @@
 namespace prism {
 namespace {
 
+constexpr uint32_t kUnboundCpuId = ~uint32_t{0};
+thread_local uint32_t t_bound_cpu_id = kUnboundCpuId;
+
+}  // namespace
+
+SmpCoordinator::ScopedCpuThreadBind::ScopedCpuThreadBind(uint32_t cpu_id) noexcept
+    : prev_cpu_id_(t_bound_cpu_id) {
+  t_bound_cpu_id = cpu_id;
+}
+
+SmpCoordinator::ScopedCpuThreadBind::~ScopedCpuThreadBind() noexcept {
+  t_bound_cpu_id = prev_cpu_id_;
+}
+
+void SmpCoordinator::KickRunningCpus() const noexcept {
+  if (kick_cpus_cb_) {
+    kick_cpus_cb_();
+  }
+}
+namespace {
+
 // Converts remaining timer ticks into a bounded host sleep slice (50 us..2 ms)
 // in overflow-free 64-bit arithmetic so wall-clock WFI stays responsive to
 // interactive stdin, GDB `Ctrl-C`, and remote IPIs.
@@ -90,8 +111,10 @@ void SmpCoordinator::RequestStop(int exit_code) {
     final_exit_code_.store(exit_code, std::memory_order_release);
   }
 
-  // Wake any CPU (single-CPU or SMP) parked inside `HandleWfiIdle`.
+  // Wake any CPU (single-CPU or SMP) parked inside `HandleWfiIdle`, and pull
+  // any hardware-accelerated vCPU out of `hv_vcpu_run()` immediately.
   NotifyWakeAll();
+  KickRunningCpus();
 }
 
 void SmpCoordinator::RequestReboot() {
@@ -233,6 +256,48 @@ void SmpCoordinator::FlushAllCpuJit(CpuContext& ctx) {
   board_.Bus().ClearAllCodePages(ctx.cpu_id);
 }
 
+void SmpCoordinator::WaitSafepointRelease(std::unique_lock<std::mutex>& lock) {
+  const uint32_t self_cpu = t_bound_cpu_id;
+  for (;;) {
+    safepoint_cv_.wait(lock, [this, self_cpu]() {
+      return !safepoint_requested_.load(std::memory_order_relaxed) ||
+             (parked_task_ != nullptr && parked_task_cpu_ == self_cpu);
+    });
+    if (parked_task_ != nullptr && parked_task_cpu_ == self_cpu) {
+      std::function<void()>* const task = parked_task_;
+      parked_task_ = nullptr;
+      lock.unlock();
+      (*task)();
+      lock.lock();
+      parked_task_done_ = true;
+      safepoint_cv_.notify_all();
+      continue;
+    }
+    break;
+  }
+}
+
+void SmpCoordinator::RunOnParkedCpu(uint32_t target_cpu, std::function<void()> task) {
+  if (!task) {
+    return;
+  }
+
+  // Execute inline if we are already on `target_cpu`'s owning thread (or if no
+  // worker threads are active, such as single-CPU JIT initial pause).
+  if (t_bound_cpu_id == target_cpu || t_bound_cpu_id == kUnboundCpuId || cpus_.size() <= 1U) {
+    task();
+    return;
+  }
+
+  std::unique_lock<std::mutex> lock(safepoint_mu_);
+  parked_task_cpu_ = target_cpu;
+  parked_task_ = &task;
+  parked_task_done_ = false;
+  safepoint_cv_.notify_all();
+  safepoint_cv_.wait(lock, [this]() { return parked_task_done_; });
+  parked_task_cpu_ = kUnboundCpuId;
+}
+
 void SmpCoordinator::CheckSafepoint() {
   if (!safepoint_requested_.load(std::memory_order_acquire)) {
     return;
@@ -245,8 +310,7 @@ void SmpCoordinator::CheckSafepoint() {
 
   ++parked_cpus_;
   safepoint_cv_.notify_all();
-  safepoint_cv_.wait(lock,
-                     [this]() { return !safepoint_requested_.load(std::memory_order_relaxed); });
+  WaitSafepointRelease(lock);
   --parked_cpus_;
 }
 
@@ -258,8 +322,7 @@ void SmpCoordinator::EnterWfiSafepoint() {
 
 void SmpCoordinator::LeaveWfiSafepoint() {
   std::unique_lock<std::mutex> lock(safepoint_mu_);
-  safepoint_cv_.wait(lock,
-                     [this]() { return !safepoint_requested_.load(std::memory_order_relaxed); });
+  WaitSafepointRelease(lock);
   --parked_cpus_;
 }
 
@@ -279,16 +342,20 @@ bool SmpCoordinator::RunAtSafepoint(const std::function<void()>& action, bool wa
     // a follower until the leader completes so we never double-flush or race.
     ++parked_cpus_;
     safepoint_cv_.notify_all();
-    safepoint_cv_.wait(lock,
-                       [this]() { return !safepoint_requested_.load(std::memory_order_relaxed); });
+    WaitSafepointRelease(lock);
     --parked_cpus_;
     return false;
   }
 
-  // Become the safepoint leader and wait until every active sibling CPU is
-  // parked in `CheckSafepoint`, `WFI`, or as a follower (or has exited).
+  // Become the safepoint leader and kick any hardware-accelerated sibling vCPUs
+  // strictly OUTSIDE `safepoint_mu_` so `safepoint_mu_` stays a leaf lock.
   safepoint_requested_.store(true, std::memory_order_release);
   ++parked_cpus_;
+  if (parked_cpus_ < total_active_cpus_ && kick_cpus_cb_) {
+    lock.unlock();
+    KickRunningCpus();
+    lock.lock();
+  }
   safepoint_cv_.wait(lock, [this]() { return parked_cpus_ >= total_active_cpus_; });
 
   // Release `safepoint_mu_` while executing `action()` (keeping
