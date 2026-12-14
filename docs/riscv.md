@@ -26,10 +26,9 @@ For the shared arch-neutral `CpuState`, 4-bank `SoftTlb`, and `AddressSpace` sub
 - **Hybrid lowering:**
   - *Native IR* (zero helper calls in `FS == Dirty` steady state): FP loads/stores (`FLW`/`FLD`/`FSW`/`FSD`/`C.FLD*`/`C.FSD*`), integer/FP bit moves (`FMV.X.*`/`FMV.*.X`), and sign injections (`FSGNJ{,N,X}.{S,D}` with branchless 64-bit NaN-unboxing).
   - *C-ABI helpers* (`HelperFpArith`, `HelperFpFma`, `HelperFpCmp`, `HelperFpCvt`, `HelperFpMarkDirty`) marked `CallHelperEffect::PRESERVES_GPR` so `IrOptimizer` keeps GPR caches warm across FP calls.
-- **Berkeley SoftFloat-3 + Hardfloat Fast Path:**
-  - `berkeley-softfloat-riscv` (`3e-riscv.1`, local vcpkg overlay compiled with RISC-V `specialize.h` and `-DTHREAD_LOCAL=_Thread_local`) is linked `PRIVATE` to `prism_core` (`softfloat.h` confined to `fp_helpers.cpp`).
-  - Forces `softfloat_tininess_afterRounding` (Spec §11.2) and asserts 1:1 bit parity with `fcsr.fflags[4:0]`.
-  - When effective `rm == RNE (0)` and sticky `fflags.NX` is already set, finite/normal `ADD`/`SUB`/`MUL`/`DIV`/`SQRT`/`FMA` run natively on the host FPU with bit-identical IEEE 754-2008 results, falling back to `[[gnu::noinline]]` SoftFloat tail-calls on edge cases.
+- **Shared Pure-C++20 `prism::softfp` + Hardfloat Fast Path:**
+  - Delegates all cold/edge/conversion operations to the zero-dependency Layer 0 `prism::softfp` core (`src/core/cpu/softfp.{hpp,cpp}`) configured with `TininessMode::AFTER_ROUNDING` (Spec §11.2), `NanToIntPolicy::RETURN_MAX_POS`, `default_nan = true`, and `flush_to_zero = false`, with `static_assert` 1:1 parity between `softfp::flag::*` and `fcsr.fflags[4:0]` and zero `thread_local` global state.
+  - When effective `rm == RNE (0)` and sticky `fflags.NX` is already set, finite/normal `ADD`/`SUB`/`MUL`/`DIV`/`SQRT`/`FMA` run natively on the host FPU with bit-identical IEEE 754-2008 results, falling back to `[[gnu::noinline]]` `softfp` tail-calls on edge cases.
 - **Single-precision NaN-boxing (Spec §12.2):** All `.S` FPR writes set `[63:32] = 0xFFFF'FFFF`; `.S` arithmetic/compare/convert/sign-inject/classify reads verify `(raw >> 32) == 0xFFFF'FFFF` and substitute canonical 32-bit qNaN (`0x7FC0'0000U`) if unboxed. `FSW` and `FMV.X.W` read raw low 32 bits without checking NaN-boxing (`FMV.X.W` sign-extends bit 31). `FCVT.{W,WU}.{S,D}` sign-extend bit 31 to 64 bits (Spec §11.7).
 - **`mstatus.FS` & Dynamic `frm` TB Specialization (`src/core/arch/riscv/tb_spec_flags.hpp`):**
   - `TbSpecFlags` packs: Bit `0` `satp_active`, Bit `1` `straddle` (`(pc & 0xFFF) == 0xFFE`), Bits `[3:2]` `fs_state` (`0 = Off`, `1 = Initial/Clean`, `2 = Dirty`), Bit `4` `frm_invalid` (`fcsr.frm >= 5`), Bit `5` `pcrel`, Bit `6` `cboz_enabled`, Bits `[15:8]` `isa_profile`.

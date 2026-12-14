@@ -6,7 +6,7 @@
 //   - Native IR / ARM64 lowering (zero helper calls in `FS == Dirty` steady
 //     state): `FLW`, `FSW`, `FMV.X.W`, `FMV.W.X`, `FSGNJ.S`, `FSGNJN.S`,
 //     `FSGNJX.S` (with branchless 64-bit NaN-unboxing on `FSGNJ*.S`).
-//   - Berkeley SoftFloat-3 C-ABI helpers (`fp_arith`, `fp_fma`, `fp_cmp`,
+//   - Shared SoftFP C-ABI helpers (`fp_arith`, `fp_fma`, `fp_cmp`,
 //     `fp_cvt`): all rounding, flag-producing, FMA, min/max, comparison,
 //     classification, and conversion instructions.
 //
@@ -133,7 +133,7 @@ TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst) {
     }
 
     // ---------------------------------------------------------------------
-    // SoftFloat-3 Backed Arithmetic, FMA, Min/Max, Comparisons & Converts
+    // SoftFP-Backed Arithmetic, FMA, Min/Max, Comparisons & Converts
     // ---------------------------------------------------------------------
     case RvOpcode::FMADD_S:
       return EmitFpFma(ctx, inst, FpFmaOp::MADD, /*is_double=*/false);

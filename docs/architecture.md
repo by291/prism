@@ -55,7 +55,7 @@ Run `python3 scripts/check_include_dag.py --verbose` locally to verify architect
 
 ### CMake Visibility & Strict-Aliasing Discipline
 
-- `prism_core` exports `PUBLIC fmt::fmt` and `Threads::Threads` only (`berkeley-softfloat-riscv::softfloat` is `PRIVATE` on `prism_core`).
+- `prism_core` exports `PUBLIC fmt::fmt` and `Threads::Threads` only (the shared IEEE 754-2008 `softfp` engine in `src/core/cpu/softfp.{hpp,cpp}` is pure C++20 with zero external dependencies).
 - `prism_jit` links `asmjit::asmjit` `PRIVATE` (tests link it explicitly only on `prism_jit_tests`) and depends on the `prism_isa_codegen` `INTERFACE` target for generated RV64 and AArch64 decode headers.
 - `prism_host` links `prism_libuv`, `PkgConfig::SLIRP`, macOS `AudioToolbox.framework`, and macOS `Hypervisor.framework` (`PRISM_ENABLE_HVF`) strictly `PRIVATE`; Linux `/dev/kvm` (`PRISM_ENABLE_KVM`) requires no extra libraries.
 - `prism_debug` links `capstone::capstone` and `spdlog::spdlog` `PRIVATE`.
@@ -74,6 +74,7 @@ Run `python3 scripts/check_include_dag.py --verbose` locally to verify architect
   - **AArch64 hot fields (appended after RV64 fields so zero RV64 offsets move):** `vreg_hi[32]`, `pstate`, `nzcv` (`[31:28]`), `fpcr`, `fpsr`, `reservation_value_hi` (128-bit `LDXP`/`STXP`), and inline-sysreg fields (`tpidr_el0`, `tpidr_el1`, `tpidrro_el0`, `sp_el0`).
   - **`CpuFieldId` (`uint8_t`):** `PSTATE = 0`, `TPIDR_EL0 = 1`, `TPIDR_EL1 = 2`, `TPIDRRO_EL0 = 3`, `SP_EL0 = 4`, addressed via `CpuFieldOffset()` by `IrOp::READ_CPU_U64` / `WRITE_CPU_U64`.
 - **`JitSlowPathHelpers` (`src/core/cpu/jit_helpers.hpp`):** Arch-neutral `{load_slow, store_slow, cbo_zero}` C-ABI callback pointers + `PackMemArg`/`UnpackMemWidth`/`UnpackMemInsns`, decoupling `src/jit/backend/` from `core/arch/*`.
+- **Shared Pure-C++20 `prism::softfp` (`src/core/cpu/softfp.{hpp,cpp}`):** Zero-dependency IEEE 754-2008 binary16/binary32/binary64 SoftFP engine (portable 128-bit arithmetic, exact single-rounding FMA, restoring division, digit-by-digit sqrt, integer/fixed-point conversions, explicit `uint32_t& flags` output with zero `thread_local` global state) parameterized via `softfp::Policy` (`TininessMode::{BEFORE,AFTER}_ROUNDING`, `NanToIntPolicy`, `default_nan`, `flush_to_zero`) and shared by both `riscv64` and `aarch64`.
 
 ### 4-Bank `SoftTlb` & `BlockRangeFilter` (`src/core/mmu/soft_tlb.{hpp,cpp}`, `block_range_filter.hpp`)
 
@@ -179,7 +180,7 @@ Cross-platform `libuv`-backed (`kqueue` on macOS, `epoll` on Linux) background e
 
 ### Pinned Dependencies (`vcpkg.json`)
 
-All 12 dependencies are pinned via `vcpkg.json`'s `builtin-baseline`: `asmjit`, `berkeley-softfloat-riscv` (local overlay at `cmake/vcpkg-ports/berkeley-softfloat-riscv/`), `capstone` (`arm64`, `riscv`, `x86`), `cli11`, `dtc` (`libfdt`), `elfio`, `fmt`, `gtest`, `libslirp`, `libuv`, `spdlog`, `unordered-dense`. Native OS integrations (`AudioToolbox.framework`, `Hypervisor.framework`, Linux `/dev/kvm`) require zero additional `vcpkg` packages.
+All 11 dependencies are pinned via `vcpkg.json`'s `builtin-baseline` (zero custom overlay ports): `asmjit`, `capstone` (`arm64`, `riscv`, `x86`), `cli11`, `dtc` (`libfdt`), `elfio`, `fmt`, `gtest`, `libslirp`, `libuv`, `spdlog`, `unordered-dense`. Native OS integrations (`AudioToolbox.framework`, `Hypervisor.framework`, Linux `/dev/kvm`) require zero additional `vcpkg` packages.
 
 ### Modular CMake Targets & 6 Layered Test Executables
 

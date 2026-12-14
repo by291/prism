@@ -39,7 +39,7 @@ Source code under `src/` is organized into **6 cohesive domain modules** (6 CMak
 
 ### Prerequisites
 - C++20 compiler (Apple Clang, Clang, or GCC), CMake >= 3.24, Ninja, Python 3, `pkg-config`, and [vcpkg](https://github.com/microsoft/vcpkg) with `VCPKG_ROOT` set in your environment.
-- Dependencies are pinned via `vcpkg.json` (`asmjit`, `berkeley-softfloat-riscv`, `capstone`, `cli11`, `dtc`/`libfdt`, `elfio`, `fmt`, `gtest`, `libslirp`, `libuv`, `spdlog`, `unordered-dense`).
+- Dependencies are pinned via `vcpkg.json` (`asmjit`, `capstone`, `cli11`, `dtc`/`libfdt`, `elfio`, `fmt`, `gtest`, `libslirp`, `libuv`, `spdlog`, `unordered-dense`).
 
 ### CMake Presets
 
@@ -130,8 +130,8 @@ Detailed architectural and subsystem design references live under `docs/`:
 
 | Document | Scope |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | 6-module / 4-layer include DAG & header hygiene, shared `CpuState` / `SoftTlb` / 2 MiB THP `AddressSpace`, `Machine` lifecycle & warm reboot, `libuv` `IoEventLoop` & `HostConsole`, modular CMake & presets |
-| [docs/riscv.md](docs/riscv.md) | `riscv64` ISA matrix, `rv64_isa.def` (209) codegen & RVC, RV64FD SoftFloat, static 72-entry `CsrBank`, `PmpUnit`, `TriggerUnit` (`Sdtrig`), `Sv39`/`Sv48`/`Sv57` + `Svnapot` + `Svpbmt` + CMO MMU |
+| [docs/architecture.md](docs/architecture.md) | 6-module / 4-layer include DAG & header hygiene, shared `CpuState` / `SoftFp` / `SoftTlb` / 2 MiB THP `AddressSpace`, `Machine` lifecycle & warm reboot, `libuv` `IoEventLoop` & `HostConsole`, modular CMake & presets |
+| [docs/riscv.md](docs/riscv.md) | `riscv64` ISA matrix, `rv64_isa.def` (209) codegen & RVC, RV64FD `SoftFp` + hardfloat fast path, static 72-entry `CsrBank`, `PmpUnit`, `TriggerUnit` (`Sdtrig`), `Sv39`/`Sv48`/`Sv57` + `Svnapot` + `Svpbmt` + CMO MMU |
 | [docs/aarch64.md](docs/aarch64.md) | `aarch64` ARMv8.0-A + `FEAT_LSE` + `FEAT_PAN` + `FEAT_CRC32` + SoftFP + 128-bit ASIMD/NEON, `a64_isa.def` (149) codegen, `A64SysRegBank` / SP banking / traps, VMSAv8-64 Stage-1 4K/16K/64K MMU |
 | [docs/jit.md](docs/jit.md) | 86-op `ir_ops.def` flat SSA IR, 4-pass optimizer (5 reg-cache banks) & verifier, folding / linear-scan `RegAlloc` / trampoline ABI, ARM64 & SysV `x86_64` lowering, W^X `CodeCache`, frontend & micro-arch optimizations |
 | [docs/virtualization.md](docs/virtualization.md) | Platform-neutral `HypervisorVm` / `AccelExecutionEngine` / `AccelStartupBarrier`, macOS Apple Silicon HVF (`hv_gic` + GICv2m, `ISV=0`, `codesign`), Linux ARM64 KVM (`VGIC_V3 + ITS`, in-kernel PSCI, `FlushPendingMmio`, 2 MiB THP) |

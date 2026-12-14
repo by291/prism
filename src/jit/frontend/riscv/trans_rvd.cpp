@@ -8,7 +8,7 @@
 //   - Native IR / ARM64 lowering (zero helper calls in `FS == Dirty` steady
 //     state): `FLD`, `FSD`, `FMV.X.D`, `FMV.D.X`, `FSGNJ.D`, `FSGNJN.D`,
 //     `FSGNJX.D`.
-//   - Berkeley SoftFloat-3 C-ABI helpers (`fp_arith`, `fp_fma`, `fp_cmp`,
+//   - Shared SoftFP C-ABI helpers (`fp_arith`, `fp_fma`, `fp_cmp`,
 //     `fp_cvt`): double-precision arithmetic, 4 FMAs, `FMIN.D`/`FMAX.D`,
 //     `FEQ.D`/`FLT.D`/`FLE.D`/`FCLASS.D`, integer <-> double conversions, and
 //     `FCVT.S.D` / `FCVT.D.S`.
@@ -108,7 +108,7 @@ TransStatus TranslateRvd(TransContext& ctx, const DecodedInst& inst) {
     }
 
     // ---------------------------------------------------------------------
-    // SoftFloat-3 Backed Arithmetic, FMA, Min/Max, Comparisons & Converts
+    // SoftFP-Backed Arithmetic, FMA, Min/Max, Comparisons & Converts
     // ---------------------------------------------------------------------
     case RvOpcode::FMADD_D:
       return EmitFpFma(ctx, inst, FpFmaOp::MADD, /*is_double=*/true);

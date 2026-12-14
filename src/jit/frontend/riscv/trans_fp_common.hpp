@@ -9,7 +9,7 @@
 //   - Translate-time rounding-mode validation (`IsInvalidRm`).
 //   - Effective address computation with `imm == 0` elision (`EmitFpEffectiveAddr`).
 //   - `mstatus.FS` `Initial`/`Clean` -> `Dirty` serialization (`FinishFprWrite`).
-//   - SoftFloat-3 helper emitters (`EmitFpArith`, `EmitFpFma`, `EmitFpCmp`,
+//   - SoftFP helper emitters (`EmitFpArith`, `EmitFpFma`, `EmitFpCmp`,
 //     `EmitFpCvt`) with `rd == x0` write elision and
 //     `CallHelperEffect::PRESERVES_GPR` tagging so `IrOptimizer` keeps live
 //     guest GPR caches warm across pure floating-point calls.
