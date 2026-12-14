@@ -1,6 +1,6 @@
 # `prism` Engineering Roadmap
 
-> **Current Architecture Baseline ✅:** `prism` is a multi-architecture C++20 full-system JIT emulator (`--arch riscv64|aarch64`, 6 cohesive static libraries across 4 layers enforced by `scripts/check_include_dag.py`). Its RISC-V 64-bit guest implements `RV64GC + Zicsr + Zifencei + Zicntr + Zba/Zbb/Zbc/Zbs + Zicond + Zicboz + Zicbom + Smaia/Ssaia + Sstc + Svnapot + Svpbmt` across `--machine virt` and `--machine sifive_u`, with native ARM64 and SysV `x86_64` JIT backends, `Sv39`/`Sv48`/`Sv57` MMU + 16-region `PMP` + `Sdtrig` hardware triggers + 4-bank `SoftTLB`, VirtIO 1.2 PCI/MMIO (blk, rng, console, net/`libslirp`, fs/FUSE+DAX, GPU/VNC, input, snd/CoreAudio), all-stop multi-CPU GDB stub, and upstream `OpenSBI + Linux 6.12 LTS + Alpine / Debian` + `xv6-riscv` boot.
+> **Current Architecture Baseline ✅:** `prism` is a multi-architecture C++20 full-system JIT emulator (`--arch riscv64|aarch64`, 6 cohesive static libraries across 4 layers enforced by `scripts/check_include_dag.py`) with native ARM64 and SysV `x86_64` JIT backends. Its **RISC-V 64-bit** guest implements `RV64GC + Zicsr + Zifencei + Zicntr + Zba/Zbb/Zbc/Zbs + Zicond + Zicboz + Zicbom + Smaia/Ssaia + Sstc + Svnapot + Svpbmt` across `--machine virt` and `--machine sifive_u` (`Sv39`/`Sv48`/`Sv57` MMU + `PMP` + `Sdtrig`). Its **ARM64 (`aarch64`)** guest implements ARMv8.0-A + `FEAT_LSE` + `FEAT_PAN` + `FEAT_CRC32` + 128-bit ASIMD/NEON + VMSAv8-64 Stage-1 MMU on `--machine virt` (`GICv3` + `ITS` LPIs + `PL011` + `PL031` + `62.5 MHz` Generic Timer + `PSCI 1.1` + PCIe ECAM/MSI-X). Both architectures share a unified `VirtioBoardHost` (all 8 VirtIO 1.2 PCI/MMIO device classes: blk, rng, console, net/`libslirp`, fs/FUSE+DAX, GPU/VNC, input, snd/CoreAudio/WAV), all-stop multi-CPU GDB remote stub (`riscv64-elf-gdb` & `aarch64-elf-gdb`), and upstream Linux 6.12 LTS boot.
 
 ---
 
@@ -13,7 +13,7 @@ flowchart LR
     M1["Project 1 ✅<br/>Multi-Architecture<br/>Foundation"]
     M2["Project 2 ✅<br/>AArch64 CPU Core, Decoder,<br/>Translator & ARMv8 MMU"]
     M3["Project 3 ✅<br/>ARM64 virt Core Hardware &<br/>Linux 6.12 SMP Boot"]
-    M4["Project 4 (Planned)<br/>VirtIO/MSI-X Parity,<br/>AArch64 GDB & System Tests"]
+    M4["Project 4 ✅<br/>VirtIO/MSI-X Parity,<br/>AArch64 GDB & System Tests"]
 
     M1 --> M2
     M2 --> M3
@@ -33,8 +33,12 @@ flowchart LR
    - Completed AArch64 EL1 GICv3 `ICC_*_EL1` / ID-space RAZ sysreg handling, immediate IRQ/timer slice wakeup, arch-neutral secondary CPU power-state hooks (`IsPoweredOff`/`HasPendingPowerOn`/`ConsumePendingPowerOn`/`WaitWhilePoweredOff`), and safepoint-synchronized cross-CPU `TLBI *IS` / `IC IALLUIS` broadcast.
    - Implemented cohesive `Gicv3` (`GICD` + per-CPU `GICR` + `ICC_*_EL1` including `ICC_AP0R0..3_EL1` / `ICC_AP1R0..3_EL1` / `ICC_SGI1R_EL1` / `EOImode` / live timer PPI 27 & 30 sync), `Pl011` UART (`ttyAMA0`), `Pl031` UTC/alarm RTC, `ArmSystemCounter` (`62.5 MHz` wall-clock & deterministic tick modes), built-in `PSCI 1.1` / `SMCCC 1.1` (`hvc`), `BuildArmVirtFdt` (DTB v17), `LoadArm64BootImages` (`ARM\x64` Linux `Image` + `EM_AARCH64` ELF64), and `ArmVirtBoard` wired in `board_factory.cpp`.
    - Verified: 6-module CMake build with `-Werror` clean, **451/451** CTest unit/differential/SMP tests passing, **42/42** Python tests passing, `check_include_dag.py` 0 violations, `clang-format` clean, and unmodified upstream Alpine Linux `6.12.120-0-virt` `aarch64` `--smp 2` full boot (`2.77 s` on JIT; also passing on `ir-interp`) with interactive `PL011` BusyBox shell, `uname -a`, `nproc == 2`, `PL031` UTC `date`, warm `reboot -f`, and clean `poweroff -f` (exit code `0`, zero panics/oops).
-4. **Project 4 — VirtIO/MSI-X Parity, AArch64 GDB & System Test Suite *(Planned)***
-   - Implement `GICv3` ITS + PCIe MSI-X, full VirtIO device parity (blk/rng/console/net/fs+DAX/GPU+VNC/snd), `aarch64` GDB Target XML & watchpoints, and `scripts/linux.py` & `tests/system/` `--arch aarch64` coverage.
+4. **Project 4 — VirtIO/MSI-X Parity, AArch64 GDB & System Test Suite *(Completed ✅)***
+   - Implemented complete `GICv3 ITS` (`src/hw/intc/gicv3_its.{hpp,cpp}`, `0x0808'0000`, 128 KiB, DRAM command queue with all 12 ITS commands, Device/Collection/ITT tables) and physical LPI `8192..65535` delivery in `Gicv3`, plus PCIe Requester-ID (`slot << 3`) MSI-X routing through `PciHostBridge`.
+   - Extracted arch-neutral `VirtioBoardHost` (`src/machine/boards/virtio_board_host.{hpp,cpp}`) reused identically by both RISC-V `VirtBoard` and ARM64 `ArmVirtBoard`, unlocking all 8 VirtIO 1.2 device classes (`blk`, `rng`, `console`, `net`, `fs`+DAX, `gpu`/VNC, `input`, `snd`) across both `PCI` (`ITS-PCI-MSIX`) and `MMIO` transports, plus `ArmVirtFdt` `its@8080000` / `pcie@3f000000` (`msi-map` + 10-cell `interrupt-map`) / `virtio_mmio@*`.
+   - Expanded AArch64 GDB support with `aarch64-sysregs.xml` (19 EL1/EL0 sysregs with active/shadow `sp_el0`/`sp_el1`), standard `aarch64v` FPU XML, MMU-OFF watchpoint checking (`A64Mmu`), and powered-off CPU `stepi` guard (`GdbSessionController`); fixed AArch64 `FEAT_CRC32` Castagnoli bit-packing bug uncovered by live ext4 superblock verification.
+   - Added `--arch {riscv64,aarch64}` parity across `scripts/linux.py` (`fetch`/`run`/`bench`, including EFI zboot `zimg` unpacking and `/dev/ttyAMA0` fallback) and `tests/system/` (`test_arm64_linux_boot.py` + `aarch64-elf-gdb` suites in `test_gdb_stub.py`).
+   - Verified: 6-module CMake build with `-Werror` clean, **454/454** CTest unit/differential/SMP tests passing, **44/44** Python script tests passing, **7/7** live AArch64 Linux 6.12 (`ITS-PCI-MSIX`, PCI/MMIO VirtIO, ext4, `hvc0` SIGWINCH/Ctrl+C, `net`/`hostfwd`, `fs` multi-queue, `gpu`/VNC+evdev, `snd` WAV, warm PSCI reboot, `--no-reboot`) & `aarch64-elf-gdb` system tests passing, **15/15** RISC-V Linux 6.12 regression tests passing, `check_include_dag.py` 0 violations, and `clang-format` clean.
 
 ---
 
