@@ -205,7 +205,8 @@ bool ExecDramAtomicAmo(AmoOp op, uint8_t* dram_ptr, UInt src_val, std::memory_or
 
 void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* mmu, SoftTlb* tlb,
                      const std::function<void()>& on_flush_vaddr_cache,
-                     const std::function<void()>& on_flush_non_global_vaddr) {
+                     const std::function<void()>& on_flush_non_global_vaddr,
+                     const std::function<void(bool user_only)>& on_flush_spec_vaddr) {
   if (changes == csr_change::kNone) {
     return;
   }
@@ -251,22 +252,35 @@ void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* m
   }
 
   // 3. Virtual-address TB & JumpCache invalidation:
-  //    - Full flush when `satp.MODE`/`menvcfg.PBMTE`, PMP, `Sdtrig`, or
-  //      `FS`/`frm_invalid`/`CBZE` changed.
+  //    - Full flush (with cross-page unchain) when `satp.MODE`/`menvcfg.PBMTE`,
+  //      PMP, or `Sdtrig` changed.
   //    - Non-global selective flush (preserving global `SUPERVISOR` kernel
-  //      chains and `MACHINE` bank) when ONLY `kSatpSwitch` fired.
+  //      chains and `MACHINE` bank) when `kSatpSwitch` fired.
+  //    - Pure specialization-flag flush (clearing `vaddr_slots` + `JumpCache`
+  //      WITHOUT unchaining live direct branches, since `ClassifyTbChain`
+  //      forbids chaining across differing `TbKey::flags`) when ONLY
+  //      `kExecMode` (`mstatus.FS`/`fcsr.frm`/`senvcfg.CBZE`) changed.
   //    - `SUM`/`MPRV`/`MPP`/`MXR` alone do NOT invalidate cached TBs.
-  constexpr uint8_t kFullFlushVaddrMask = csr_change::kAddressTranslation | csr_change::kPmp |
-                                          csr_change::kTriggers | csr_change::kExecMode;
+  constexpr uint8_t kFullFlushVaddrMask =
+      csr_change::kAddressTranslation | csr_change::kPmp | csr_change::kTriggers;
   if ((changes & kFullFlushVaddrMask) != 0U) {
     if (on_flush_vaddr_cache) {
       on_flush_vaddr_cache();
     }
-  } else if ((changes & csr_change::kSatpSwitch) != 0U) {
-    if (on_flush_non_global_vaddr) {
-      on_flush_non_global_vaddr();
-    } else if (on_flush_vaddr_cache) {
-      on_flush_vaddr_cache();
+  } else {
+    if ((changes & csr_change::kSatpSwitch) != 0U) {
+      if (on_flush_non_global_vaddr) {
+        on_flush_non_global_vaddr();
+      } else if (on_flush_vaddr_cache) {
+        on_flush_vaddr_cache();
+      }
+    }
+    if ((changes & csr_change::kExecMode) != 0U) {
+      if (on_flush_spec_vaddr) {
+        on_flush_spec_vaddr(/*user_only=*/false);
+      } else if (on_flush_vaddr_cache) {
+        on_flush_vaddr_cache();
+      }
     }
   }
 
@@ -439,7 +453,7 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 
   if (should_write) {
     ApplyCsrChanges(write_changes, *cpu, *env->csrs, env->mmu, env->tlb, env->on_flush_vaddr_cache,
-                    env->on_flush_non_global_vaddr);
+                    env->on_flush_non_global_vaddr, env->on_flush_spec_vaddr);
   }
 
   return old_val;

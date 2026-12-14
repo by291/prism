@@ -294,6 +294,7 @@ PageWalkResult PageTableWalker::Walk(const CpuState& cpu, const CsrBank& csrs, A
     }
 
     const bool is_superpage = (level > 0);
+    const uint8_t superpage_shift = is_superpage ? static_cast<uint8_t>(12 + level * 9) : 0U;
     const bool user_page = (pte & kPteU) != 0ULL;
     const bool can_read = (pte & kPteR) != 0ULL || (mxr && (pte & kPteX) != 0ULL);
     const bool can_write = (pte & kPteW) != 0ULL;
@@ -339,7 +340,14 @@ PageWalkResult PageTableWalker::Walk(const CpuState& cpu, const CsrBank& csrs, A
     if (debug_mode || policy == WalkAccessPolicy::CBO_READ_OR_WRITE ||
         policy == WalkAccessPolicy::CBO_WRITE) {
       return PageWalkResult{
-          TranslateResult{true, decoded.paddr, {}, decoded.is_napot, is_global, is_superpage, 0U},
+          TranslateResult{true,
+                          decoded.paddr,
+                          {},
+                          decoded.is_napot,
+                          is_global,
+                          is_superpage,
+                          0U,
+                          superpage_shift},
           pte_addr,
           pte,
           0ULL,
@@ -369,8 +377,14 @@ PageWalkResult PageTableWalker::Walk(const CpuState& cpu, const CsrBank& csrs, A
     }
 
     return PageWalkResult{
-        TranslateResult{
-            true, decoded.paddr, {}, decoded.is_napot, is_global, is_superpage, ready_perms},
+        TranslateResult{true,
+                        decoded.paddr,
+                        {},
+                        decoded.is_napot,
+                        is_global,
+                        is_superpage,
+                        ready_perms,
+                        superpage_shift},
         pte_addr,
         pte,
         required_ad,

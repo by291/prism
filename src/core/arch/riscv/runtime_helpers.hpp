@@ -55,6 +55,7 @@ struct RuntimeEnv {
   ExecStats* stats = nullptr;
   std::function<void()> on_flush_vaddr_cache;
   std::function<void()> on_flush_non_global_vaddr;
+  std::function<void(bool user_only)> on_flush_spec_vaddr;
   std::function<void(uint64_t vaddr, bool napot_active, bool asid_scoped)> on_flush_vaddr_page;
   std::function<void(PrivMode)> on_priv_change;
   std::function<void(uint64_t paddr)> on_code_page_write;
@@ -393,7 +394,8 @@ uint64_t HelperFpMarkDirty(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2,
 // between `HelperCsr` and `MachineGdbAdapter::WriteReg`.
 void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* mmu, SoftTlb* tlb,
                      const std::function<void()>& on_flush_vaddr_cache,
-                     const std::function<void()>& on_flush_non_global_vaddr = {});
+                     const std::function<void()>& on_flush_non_global_vaddr = {},
+                     const std::function<void(bool user_only)>& on_flush_spec_vaddr = {});
 
 // Returns the default production `RuntimeHelperTable` wired to `Machine`.
 RuntimeHelperTable MakeDefaultRuntimeHelpers();

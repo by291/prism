@@ -73,6 +73,7 @@ struct TranslateResult {
   bool is_global = false;
   bool is_superpage = false;
   uint8_t ready_perms = 0U;
+  uint8_t superpage_shift = 0U;  // Exact Sv39 superpage shift (`21` or `30`), or `0` for 4 KiB.
 };
 
 // Fine-grained permission and side-effect policy parameterizing `Walk`.

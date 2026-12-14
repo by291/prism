@@ -344,7 +344,8 @@ bool Mmu::ReadSinglePageSliceCore(const CpuState& cpu, const CsrBank& csrs, uint
         }
       }
 
-      tlb_.InstallTags(vaddr, page_host, tag_mask, res.is_global, res.is_superpage);
+      tlb_.InstallTags(vaddr, page_host, tag_mask, res.is_global, res.is_superpage,
+                       res.superpage_shift);
       if (res.is_napot) {
         has_napot_tlb_entry_ = true;
       }
@@ -450,8 +451,8 @@ void Mmu::HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb, boo
 }
 
 bool Mmu::TryFastTranslateExec(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                               uint64_t& paddr_out, bool& is_global_out,
-                               bool& is_superpage_out) noexcept {
+                               uint64_t& paddr_out, bool& is_global_out, bool& is_superpage_out,
+                               uint8_t* superpage_shift_out) noexcept {
   if (!CanUseTlb(cpu, csrs, AccessType::FETCH)) {
     return false;
   }
@@ -469,6 +470,10 @@ bool Mmu::TryFastTranslateExec(CpuState& cpu, const CsrBank& csrs, uint64_t vadd
   paddr_out = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
   is_global_out = tlb_.IsSlotGlobal(vaddr);
   is_superpage_out = tlb_.IsSlotSuperpage(vaddr);
+  if (superpage_shift_out != nullptr) {
+    *superpage_shift_out =
+        is_superpage_out ? tlb_.SlotSuperpageShift(tlb_.ActiveBank(), vaddr) : 0U;
+  }
   return true;
 }
 
@@ -493,7 +498,7 @@ void Mmu::InstallExecTlb(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
     tag_mask |= SoftTlb::kTagRead;
   }
 
-  tlb_.InstallTags(vaddr, page_host, tag_mask, tr.is_global, tr.is_superpage);
+  tlb_.InstallTags(vaddr, page_host, tag_mask, tr.is_global, tr.is_superpage, tr.superpage_shift);
   if (tr.is_napot) {
     has_napot_tlb_entry_ = true;
   }
@@ -570,7 +575,7 @@ void Mmu::InstallDataTlbFromTranslate(CpuState& cpu, const CsrBank& csrs, uint64
                            csrs.CheckPmpPageUniform(tr.paddr, eff_priv, csr::kPmpR);
     const uint8_t tag_mask =
         also_read ? (SoftTlb::kTagWrite | SoftTlb::kTagRead) : SoftTlb::kTagWrite;
-    tlb_.InstallTags(vaddr, page_host, tag_mask, tr.is_global, tr.is_superpage);
+    tlb_.InstallTags(vaddr, page_host, tag_mask, tr.is_global, tr.is_superpage, tr.superpage_shift);
     if (tr.is_napot) {
       has_napot_tlb_entry_ = true;
     }
@@ -597,7 +602,7 @@ void Mmu::InstallDataTlbFromTranslate(CpuState& cpu, const CsrBank& csrs, uint64
     speculative_write = true;
   }
 
-  tlb_.InstallTags(vaddr, page_host, tag_mask, tr.is_global, tr.is_superpage);
+  tlb_.InstallTags(vaddr, page_host, tag_mask, tr.is_global, tr.is_superpage, tr.superpage_shift);
   if (tr.is_napot) {
     has_napot_tlb_entry_ = true;
   }

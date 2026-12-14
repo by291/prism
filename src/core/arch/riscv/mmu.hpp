@@ -169,7 +169,8 @@ class Mmu {
   // and returns the cached `is_global` and `is_superpage` flags without walking
   // guest page tables.
   bool TryFastTranslateExec(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t& paddr_out,
-                            bool& is_global_out, bool& is_superpage_out) noexcept;
+                            bool& is_global_out, bool& is_superpage_out,
+                            uint8_t* superpage_shift_out = nullptr) noexcept;
 
   // Installs an already-validated DRAM execute translation (and optionally its
   // piggybacked `read_tag`) into `SoftTlb` after a `ResolveTbFrontend` miss.

@@ -119,6 +119,7 @@ void RiscvCpu::BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks) {
   env_.stop_requested = hooks.stop_requested;
   env_.on_flush_vaddr_cache = hooks.on_flush_vaddr_cache;
   env_.on_flush_non_global_vaddr = hooks.on_flush_non_global_vaddr;
+  env_.on_flush_spec_vaddr = hooks.on_flush_spec_vaddr;
   env_.on_flush_vaddr_page = hooks.on_flush_vaddr_page;
   if (hooks.on_priv_change) {
     env_.on_priv_change = [cb = hooks.on_priv_change](PrivMode priv) { cb(PrivBankIndex(priv)); };
@@ -159,11 +160,13 @@ TbFetchResult RiscvCpu::PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakp
   Addr paddr1 = 0;
   bool is_global1 = false;
   bool is_superpage1 = false;
+  uint8_t superpage_shift1 = 0U;
   bool pmp_uniform1 = false;
   bool dram_backed1 = false;
   TranslateResult tr1{};
 
-  if (mmu_.TryFastTranslateExec(ctx.cpu, csrs_, pc, paddr1, is_global1, is_superpage1)) {
+  if (mmu_.TryFastTranslateExec(ctx.cpu, csrs_, pc, paddr1, is_global1, is_superpage1,
+                                &superpage_shift1)) {
     // A SoftTLB `exec_tag` hit guarantees a valid DRAM mapping and uniform 4 KiB
     // execute PMP permission without repeating a multi-level page-table walk.
     pmp_uniform1 = true;
@@ -184,6 +187,7 @@ TbFetchResult RiscvCpu::PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakp
     paddr1 = tr1.paddr;
     is_global1 = tr1.is_global;
     is_superpage1 = tr1.is_superpage;
+    superpage_shift1 = tr1.superpage_shift;
     dram_backed1 = (bus_.DramHostPtr(paddr1, 2) != nullptr);
     pmp_uniform1 = csrs_.CheckPmpPageUniform(paddr1, ctx.cpu.priv, csr::kPmpX);
     if (pmp_uniform1 && dram_backed1) {
@@ -210,6 +214,7 @@ TbFetchResult RiscvCpu::PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakp
   std::optional<Addr> straddle_paddr2;
   bool is_global2 = true;
   bool is_superpage2 = false;
+  uint8_t superpage_shift2 = 0U;
   bool pmp_uniform2 = true;
   bool dram_backed2 = true;
 
@@ -223,7 +228,8 @@ TbFetchResult RiscvCpu::PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakp
 
     if ((lo16 & 0x3ULL) == 0x3ULL) {
       Addr paddr2 = 0;
-      if (mmu_.TryFastTranslateExec(ctx.cpu, csrs_, pc + 2ULL, paddr2, is_global2, is_superpage2)) {
+      if (mmu_.TryFastTranslateExec(ctx.cpu, csrs_, pc + 2ULL, paddr2, is_global2, is_superpage2,
+                                    &superpage_shift2)) {
         pmp_uniform2 = true;
         dram_backed2 = true;
       } else {
@@ -242,6 +248,7 @@ TbFetchResult RiscvCpu::PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakp
         paddr2 = tr2.paddr;
         is_global2 = tr2.is_global;
         is_superpage2 = tr2.is_superpage;
+        superpage_shift2 = tr2.superpage_shift;
         dram_backed2 = (bus_.DramHostPtr(paddr2, 2) != nullptr);
         pmp_uniform2 = csrs_.CheckPmpPageUniform(paddr2, ctx.cpu.priv, csr::kPmpX);
         if (pmp_uniform2 && dram_backed2) {
@@ -270,6 +277,16 @@ TbFetchResult RiscvCpu::PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakp
                            ((csrs_.Satp() >> csr::kSatpModeShift) != 0ULL);
   const TbSpecFlags spec = TbSpecFlags::Capture(csrs_, ctx.cpu, pc, allow_pcrel, isa_profile);
 
+  const bool any_superpage = is_superpage1 || is_superpage2;
+  uint8_t combined_shift = 0U;
+  if (is_superpage1 && !is_superpage2) {
+    combined_shift = superpage_shift1;
+  } else if (!is_superpage1 && is_superpage2) {
+    combined_shift = superpage_shift2;
+  } else if (is_superpage1 && is_superpage2 && superpage_shift1 == superpage_shift2) {
+    combined_shift = superpage_shift1;
+  }
+
   return TbFetchResult{
       .outcome = TbFetchResult::Outcome::READY,
       .phys_pc = paddr1,
@@ -277,7 +294,8 @@ TbFetchResult RiscvCpu::PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakp
       .spec_flags = spec.ToRaw(),
       .is_straddle = at_straddle_offset,
       .is_global = is_global1 && is_global2,
-      .is_superpage = is_superpage1 || is_superpage2,
+      .is_superpage = any_superpage,
+      .superpage_shift = combined_shift,
       .allow_pcrel = spec.pcrel,
   };
 }
