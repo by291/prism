@@ -314,11 +314,12 @@ class KvmVm final : public HypervisorVm, public KvmVcpuRegistry {
     msi.flags = KVM_MSI_VALID_DEVID;
     msi.devid = dev_id;
 
-    // `KVM_SIGNAL_MSI` returns `> 0` when delivered and `0` when the guest ITS
-    // device/event table does not yet have a mapping for `(dev_id, data)`. Both
-    // are valid non-error outcomes matching `PlatformIrqController::WriteMsi`.
+    // `KVM_SIGNAL_MSI` returns `> 0` when delivered, `0` when the guest ITS
+    // device/event table does not yet have a mapping for `(dev_id, data)`, and
+    // `-EBUSY` when the guest has not enabled `GITS_CTLR.Enabled` yet. All
+    // three are valid non-error outcomes matching `PlatformIrqController::WriteMsi`.
     const int rc = ::ioctl(vm_fd_, KVM_SIGNAL_MSI, &msi);
-    if (rc < 0) {
+    if (rc < 0 && errno != EBUSY) {
       return MakeKvmError(ErrorCode::IO_ERROR, "KVM_SIGNAL_MSI", errno);
     }
     return Status::Ok();
