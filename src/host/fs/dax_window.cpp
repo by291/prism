@@ -101,10 +101,15 @@ void AtomicStoreLe(uint8_t* ptr, uint8_t size, uint64_t value) noexcept {
 
 uint64_t PreadLeZeroPadded(int fd, uint64_t file_offset, uint8_t size) noexcept {
   std::array<uint8_t, 8> buf{};
+  if (size == 0U || size > buf.size()) {
+    return 0ULL;
+  }
+
   size_t done = 0U;
   while (done < size) {
+    const size_t remaining = static_cast<size_t>(size) - done;
     const ssize_t n =
-        ::pread(fd, buf.data() + done, size - done, static_cast<off_t>(file_offset + done));
+        ::pread(fd, buf.data() + done, remaining, static_cast<off_t>(file_offset + done));
     if (n < 0) {
       if (errno == EINTR) {
         continue;

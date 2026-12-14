@@ -21,8 +21,8 @@
 //    and `IrInterpreter`.
 // 3. Opcode enumerators, mnemonics, source arities, destination rules, and
 //    semantic/barrier/side-effect flags are generated in lockstep from
-//    `src/ir/ir_ops.def` into `enum class IrOp` and `kIrOpTable` so downstream
-//    passes never maintain divergent per-opcode switches or parallel lists.
+//    `src/jit/ir/ir_ops.def` into `enum class IrOp` and `kIrOpTable` so
+//    downstream passes never maintain divergent per-opcode switches.
 // =============================================================================
 
 #include <array>
@@ -53,7 +53,7 @@ enum class CondCode : uint8_t {
 };
 
 // Platform-independent flat 3-address IR opcode set, generated in lockstep
-// with `kIrOpTable` from `src/ir/ir_ops.def` (`CONST_I64 = 0` .. `COUNT = 72`).
+// with `kIrOpTable` from `src/jit/ir/ir_ops.def`.
 enum class IrOp : uint8_t {
 #define PRISM_IR_OP(ENUM_NAME, NAME, NUM_SRCS, DST_KIND, FLAGS) ENUM_NAME,
 #include "jit/ir/ir_ops.def"

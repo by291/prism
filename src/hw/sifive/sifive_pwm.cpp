@@ -37,10 +37,16 @@ void SifivePwm::AdvanceLocked(Clock::time_point now) noexcept {
     return;
   }
 
-  // Convert host nanoseconds to nominal `tlclk` ticks using 128-bit arithmetic
-  // to avoid overflow across long idle intervals.
-  const unsigned __int128 raw_ticks =
-      (static_cast<unsigned __int128>(elapsed_ns) * clock_hz_) / 1'000'000'000ULL;
+  // Convert host nanoseconds to nominal `tlclk` ticks using portable standard
+  // C++20 64-bit arithmetic (no `__int128` extension): `rem_ns < 1e9` and
+  // `hz_mod < 1e9`, so `rem_ns * hz_mod < 1e18 < UINT64_MAX`.
+  constexpr uint64_t kNsPerSec = 1'000'000'000ULL;
+  const uint64_t ns = static_cast<uint64_t>(elapsed_ns);
+  const uint64_t secs = ns / kNsPerSec;
+  const uint64_t rem_ns = ns % kNsPerSec;
+  const uint64_t hz_div = clock_hz_ / kNsPerSec;
+  const uint64_t hz_mod = clock_hz_ % kNsPerSec;
+  const uint64_t raw_ticks = secs * clock_hz_ + rem_ns * hz_div + (rem_ns * hz_mod) / kNsPerSec;
   const uint32_t scale = cfg_ & kCfgScaleMask;
   const uint64_t period_ticks = ((cfg_ & kCfgZeroCmp) != 0U)
                                     ? (static_cast<uint64_t>(cmp_[0] + 1U) << scale)

@@ -115,10 +115,16 @@ uint64_t ComputeBufferDurationNs(size_t byte_count, const AudioStreamParams& par
     return 0ULL;
   }
 
-  // Use 128-bit arithmetic to avoid overflow for large buffers up to 4 MiB.
-  const unsigned __int128 num =
-      static_cast<unsigned __int128>(byte_count) * static_cast<unsigned __int128>(1'000'000'000ULL);
-  return static_cast<uint64_t>(num / static_cast<unsigned __int128>(bytes_per_sec));
+  // Compute `(byte_count * 1e9) / bytes_per_sec` in portable standard C++20
+  // 64-bit arithmetic without `__int128` extensions (clean under `-Wpedantic`).
+  constexpr uint64_t kNsPerSec = 1'000'000'000ULL;
+  const uint64_t bytes = static_cast<uint64_t>(byte_count);
+  const uint64_t whole_secs = bytes / bytes_per_sec;
+  const uint64_t rem_bytes = bytes % bytes_per_sec;
+  const uint64_t frac_ns = (rem_bytes <= std::numeric_limits<uint64_t>::max() / kNsPerSec)
+                               ? ((rem_bytes * kNsPerSec) / bytes_per_sec)
+                               : (rem_bytes / std::max<uint64_t>(1ULL, bytes_per_sec / kNsPerSec));
+  return whole_secs * kNsPerSec + frac_ns;
 }
 
 }  // namespace

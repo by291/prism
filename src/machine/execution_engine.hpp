@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// machine/execution_engine.hpp — Arch-Neutral CPU Execution Engine (`JIT` / `IR`)
+// machine/execution_engine.hpp — Arch-Neutral CPU Execution Engine (`JIT`/`IR`/`HVF`/`KVM`)
 // =============================================================================
 //
 // Extracts all guest instruction execution, TB resolution, host-agnostic JIT

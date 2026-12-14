@@ -5,9 +5,9 @@
 // =============================================================================
 //
 // Thin `PlatformIrqController` adapter forwarding peripheral SPI transitions,
-// PCIe GICv2m MSI-X writes, and warm-reboot resets straight into an in-kernel
-// host hypervisor interrupt controller (Apple Silicon `hv_gic`, future KVM
-// in-kernel GICv3). Keeps `src/hw/` completely free of `host/virt/` headers.
+// PCIe MSI-X writes (GICv2m on macOS HVF, GICv3 ITS on Linux KVM), and warm
+// reboot resets straight into an in-kernel host hypervisor interrupt controller.
+// Keeps `src/hw/` completely free of `host/virt/` headers.
 // =============================================================================
 
 #include <cstdint>
