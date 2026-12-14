@@ -1034,4 +1034,133 @@ TEST(ArmVirtMachineTest, HvfValidationAndFullSmp2MachinePsciIsv0Mmio) {
   EXPECT_GE(m.Value()->Stats().hypercall_exits, 4ULL);
 }
 
+// -----------------------------------------------------------------------------
+// 8. Full `Machine` Linux ARM64 KVM SMP2, In-Kernel PSCI (`CPU_ON`/`CPU_OFF`/
+//    `SYSTEM_OFF`), `KVM_CAP_ARM_NISV_TO_USER` (`ISV=0` MMIO), and Validation
+// -----------------------------------------------------------------------------
+
+TEST(ArmVirtMachineTest, KvmValidationAndFullSmp2MachinePsciIsv0Mmio) {
+  // 8a. ValidateBoardConfig rejects unsupported KVM flag combinations on all hosts.
+  {
+    MachineConfig bad_arch{};
+    bad_arch.platform.arch = GuestArch::RISCV64;
+    bad_arch.platform.exec_mode = MachineConfig::ExecMode::KVM;
+    EXPECT_FALSE(prism::ValidateBoardConfig(bad_arch).IsOk());
+
+    MachineConfig base{};
+    base.platform.arch = GuestArch::AARCH64;
+    base.platform.board_kind = BoardKind::VIRT;
+    base.platform.exec_mode = MachineConfig::ExecMode::KVM;
+    base.platform.virtio_fs_dax_mb = 0U;
+    EXPECT_TRUE(prism::ValidateBoardConfig(base).IsOk());
+
+    auto bad_insns = base;
+    bad_insns.runtime.max_insns = 100ULL;
+    EXPECT_FALSE(prism::ValidateBoardConfig(bad_insns).IsOk());
+
+    auto bad_dax = base;
+    bad_dax.platform.virtio_fs_dax_explicit = true;
+    bad_dax.platform.virtio_fs_dax_mb = 64U;
+    EXPECT_FALSE(prism::ValidateBoardConfig(bad_dax).IsOk());
+  }
+
+  const auto caps = prism::QueryHostHypervisorCapabilities(prism::HypervisorBackendKind::KVM);
+  if (!caps.available || caps.backend != prism::HypervisorBackendKind::KVM) {
+    GTEST_SKIP() << "Linux ARM64 KVM (/dev/kvm) unavailable on this host";
+  }
+
+  // Build an ARM64 Linux-header image exercising Linux KVM's in-kernel PSCI
+  // (`CPU_ON`, `CPU_OFF`, `SYSTEM_OFF`) + `KVM_EXIT_ARM_NISV` post-index store.
+  TempDir tmp("kvm_smp2");
+  const auto img_path = tmp.Path() / "Image";
+  constexpr uint64_t kTextOffset = 0x80000ULL;
+  constexpr uint64_t kEntry = vmap::kDramBase + kTextOffset;
+  constexpr uint64_t kCpu1Entry = kEntry + 0x100ULL;
+  constexpr uint64_t kFlagAddr = kEntry + 0x200ULL;
+
+  std::vector<uint8_t> img(0x1000U, 0U);
+  WriteLe32(img, 0x00U, 0x1400'0010U);  // `b +0x40`
+  WriteLe64(img, 0x08U, kTextOffset);
+  WriteLe64(img, 0x10U, 0x1000ULL);
+  WriteLe32(img, 0x38U, 0x644D5241U);  // `"ARM\x64"`
+
+  auto emit_u64 = [](std::vector<uint32_t>& out, uint8_t reg, uint64_t val) {
+    out.push_back(asm64::Movz(true, reg, static_cast<uint16_t>(val & 0xFFFFU), 0U));
+    if ((val >> 16) != 0ULL) {
+      out.push_back(asm64::Movk(true, reg, static_cast<uint16_t>((val >> 16) & 0xFFFFU), 1U));
+    }
+    if ((val >> 32) != 0ULL) {
+      out.push_back(asm64::Movk(true, reg, static_cast<uint16_t>((val >> 32) & 0xFFFFU), 2U));
+    }
+  };
+
+  // CPU 0 code at `+0x40`: bring up CPU 1 via in-kernel `PSCI_CPU_ON_64`.
+  std::vector<uint32_t> cpu0;
+  emit_u64(cpu0, 0U, 0xC400'0003ULL);  // `PSCI_CPU_ON_64`
+  emit_u64(cpu0, 1U, 1ULL);            // target_cpu = 1
+  emit_u64(cpu0, 2U, kCpu1Entry);
+  emit_u64(cpu0, 3U, static_cast<uint64_t>('K'));
+  cpu0.push_back(0xD400'0002U);  // `hvc #0`
+
+  // Spin until CPU 1 sets `*(uint64_t*)kFlagAddr != 0`.
+  emit_u64(cpu0, 4U, kFlagAddr);
+  cpu0.push_back(0xF940'0085U);  // `ldr x5, [x4]`
+  cpu0.push_back(0xB4FF'FFE5U);  // `cbz x5, -4`
+
+  // Write `'!'` to PL011 and trigger `PSCI_SYSTEM_OFF` (`KVM_EXIT_SYSTEM_EVENT`).
+  emit_u64(cpu0, 6U, vmap::kPl011Base);
+  emit_u64(cpu0, 7U, static_cast<uint64_t>('!'));
+  cpu0.push_back(0xB900'00C7U);        // `str w7, [x6]`
+  emit_u64(cpu0, 0U, 0x8400'0008ULL);  // `PSCI_SYSTEM_OFF`
+  cpu0.push_back(0xD400'0002U);        // `hvc #0`
+
+  for (size_t i = 0U; i < cpu0.size(); ++i) {
+    WriteLe32(img, 0x40U + i * 4U, cpu0[i]);
+  }
+
+  // CPU 1 code at `+0x100`: post-index store `str w0, [x1], #4` (`ISV=0`),
+  // record `x1 - kPl011Base` (must equal 4) to `kFlagAddr`, then `PSCI_CPU_OFF`.
+  std::vector<uint32_t> cpu1;
+  emit_u64(cpu1, 1U, vmap::kPl011Base);
+  cpu1.push_back(0xB800'4420U);  // `str w0, [x1], #4`
+  emit_u64(cpu1, 2U, kFlagAddr);
+  emit_u64(cpu1, 3U, vmap::kPl011Base);
+  cpu1.push_back(0xCB03'0024U);        // `sub x4, x1, x3`
+  cpu1.push_back(0xF900'0044U);        // `str x4, [x2]`
+  emit_u64(cpu1, 0U, 0x8400'0002ULL);  // `PSCI_CPU_OFF`
+  cpu1.push_back(0xD400'0002U);        // `hvc #0`
+
+  for (size_t i = 0U; i < cpu1.size(); ++i) {
+    WriteLe32(img, 0x100U + i * 4U, cpu1[i]);
+  }
+
+  WriteBinaryFile(img_path, img);
+
+  std::string tx_out;
+  MachineConfig cfg{};
+  cfg.platform.arch = GuestArch::AARCH64;
+  cfg.platform.board_kind = BoardKind::VIRT;
+  cfg.platform.ram_mb = 32U;
+  cfg.platform.num_cpus = 2U;
+  cfg.platform.exec_mode = MachineConfig::ExecMode::KVM;
+  cfg.platform.virtio_fs_dax_mb = 0U;
+  cfg.boot.kernel_path = img_path.string();
+  cfg.runtime.enable_stdin = false;
+  cfg.runtime.uart_tx_callback = [&](uint8_t byte) { tx_out.push_back(static_cast<char>(byte)); };
+
+  auto m = Machine::Create(cfg);
+  ASSERT_TRUE(m.IsOk()) << m.GetStatus().Message();
+  auto r = m.Value()->Run();
+  ASSERT_TRUE(r.IsOk()) << r.GetStatus().Message();
+  EXPECT_EQ(r.Value(), 0);
+  EXPECT_EQ(tx_out, "K!");
+
+  uint64_t flag_val = 0ULL;
+  ASSERT_TRUE(m.Value()->Bus().ReadPhys(kFlagAddr, 8U, flag_val));
+  EXPECT_EQ(flag_val, 4ULL);
+  EXPECT_GT(m.Value()->Stats().vm_exits, 0ULL);
+  EXPECT_GE(m.Value()->Stats().mmio_exits, 2ULL);
+  EXPECT_GE(m.Value()->Stats().hypercall_exits, 1ULL);
+}
+
 }  // namespace

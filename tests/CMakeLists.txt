@@ -95,6 +95,7 @@ prism_add_unit_test_target(prism_hw_host_tests
     unit/test_devices.cpp
     unit/test_display.cpp
     unit/test_hvf.cpp
+    unit/test_kvm.cpp
     unit/test_net.cpp
     unit/test_pci.cpp
     unit/test_sifive_u.cpp
