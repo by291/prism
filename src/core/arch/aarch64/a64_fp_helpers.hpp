@@ -4,9 +4,8 @@
 // core/arch/aarch64/a64_fp_helpers.hpp — Deterministic ARMv8 FP & CRC32 Core
 // =============================================================================
 //
-// Self-contained, pure C++20 bit-exact ARMv8-A floating-point engine and
-// `FEAT_CRC32` helpers (completely independent of `berkeley-softfloat-riscv`,
-// which compiles RISC-V-specific NaN canonicalization incompatible with ARMv8):
+// Deterministic ARMv8-A floating-point adapter over `core/cpu/softfp.hpp` and
+// `FEAT_CRC32` helpers:
 //   - Exact `FPCR.RMode` (`RN`, `RP`, `RM`, `RZ`), `FPCR.DN` (Default NaN vs.
 //     ARMv8 NaN payload propagation), `FPCR.FZ` (flush-to-zero), and cumulative
 //     `FPSR` flags (`IOC`, `DZC`, `OFC`, `UFC`, `IXC`, `IDC`).
