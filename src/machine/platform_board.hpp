@@ -44,6 +44,7 @@ class ConsoleDevice;
 class DisplaySink;
 class IoEventLoop;
 class NetBackend;
+class PlatformIrqController;
 class SoftTlb;
 class VirtioConsoleBackend;
 class VirtioTransport;
@@ -88,6 +89,13 @@ struct PlatformBoardConfig {
   std::function<void()> on_reset;
   std::function<void(uint64_t paddr)> on_dma_code_page_write;
   std::function<void()> on_irq_wake;
+
+  // Optional external interrupt controller supplied by a hardware virtualization
+  // backend (e.g., Apple Silicon `hv_gic` via `HypervisorIrqController`). When
+  // non-null, `ArmVirtBoard` routes peripherals and PCIe MSIs into it and emits
+  // the in-kernel GICv3 + GICv2m FDT layout instead of registering userspace `Gicv3`.
+  PlatformIrqController* external_irq_ctrl = nullptr;
+  bool use_in_kernel_gic = false;
 };
 
 // Abstract interface implemented by every supported hardware platform board.

@@ -9,7 +9,9 @@
 #include <utility>
 
 #include "core/arch/riscv/isa_config.hpp"
+#include "machine/accel/hypervisor_irq_controller.hpp"
 #include "machine/boards/arm_virt/arm_virt_board.hpp"
+#include "machine/boards/arm_virt/arm_virt_map.hpp"
 #include "machine/boards/sifive_u/sifive_u_board.hpp"
 #include "machine/boards/sifive_u/sifive_u_map.hpp"
 #include "machine/boards/virt/virt_board.hpp"
@@ -172,6 +174,50 @@ Result<std::unique_ptr<PlatformBoard>> CreateBoard(const PlatformBoardConfig& cf
 
   return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",
                         static_cast<int>(cfg.kind));
+}
+
+Result<HypervisorIrqChipConfig> BuildHypervisorIrqChipConfig(GuestArch arch, BoardKind kind) {
+  if (arch != GuestArch::AARCH64 || kind != BoardKind::VIRT) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "Hardware virtualization (--exec hvf) is only supported for --arch "
+                         "aarch64 --machine virt");
+  }
+
+  return HypervisorIrqChipConfig{
+      .gicd_base = arm_virt_map::kGicdBase,
+      .gicr_base = arm_virt_map::kHvfGicrBase,
+      .gicr_size = arm_virt_map::kHvfGicrSize,
+      .msi_base = arm_virt_map::kGicv2mBase,
+      .msi_spi_base = arm_virt_map::kGicv2mSpiBase,
+      .msi_spi_count = arm_virt_map::kGicv2mSpiCount,
+  };
+}
+
+Status ValidateHypervisorIpaBounds(GuestArch arch, BoardKind kind, size_t ram_mb,
+                                   uint32_t ipa_bits) {
+  if (arch != GuestArch::AARCH64 || kind != BoardKind::VIRT) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "Hardware virtualization (--exec hvf) is only supported for --arch "
+                         "aarch64 --machine virt");
+  }
+
+  const uint64_t ipa_limit = (ipa_bits >= 64U) ? ~uint64_t{0} : (1ULL << ipa_bits);
+  const uint64_t dram_bytes = static_cast<uint64_t>(ram_mb) * 1024ULL * 1024ULL;
+  const uint64_t mmio64_base =
+      arm_virt_map::ComputePcieMmio64Base(arm_virt_map::kDramBase, dram_bytes);
+  if (mmio64_base > ipa_limit || arm_virt_map::kPcieMmio64Size > ipa_limit - mmio64_base) {
+    return Status::Errorf(ErrorCode::OUT_OF_RANGE,
+                          "HVF: --ram-mb {} pushes PCIe MMIO64 end (0x{:x}) past host {}-bit IPA "
+                          "limit (0x{:x})",
+                          ram_mb, mmio64_base + arm_virt_map::kPcieMmio64Size, ipa_bits, ipa_limit);
+  }
+
+  return Status::Ok();
+}
+
+std::unique_ptr<PlatformIrqController> CreateHypervisorIrqController(
+    HypervisorVm& vm, const HypervisorIrqChipConfig& cfg) {
+  return std::make_unique<HypervisorIrqController>(vm, cfg);
 }
 
 }  // namespace prism

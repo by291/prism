@@ -19,13 +19,24 @@ namespace prism::arm_virt_map {
 // Physical DRAM base (QEMU `VIRT_MEM`).
 inline constexpr uint64_t kDramBase = 0x4000'0000ULL;
 
-// GICv3 Distributor (`GICD`), ITS (`GITS`), and Redistributor (`GICR`) apertures.
+// GICv3 Distributor (`GICD`), GICv2m MSI frame (`hv_gic`), ITS (`GITS`), and
+// Redistributor (`GICR`) apertures.
 inline constexpr uint64_t kGicdBase = 0x0800'0000ULL;
 inline constexpr uint64_t kGicdSize = 0x0001'0000ULL;    // 64 KiB
+inline constexpr uint64_t kGicv2mBase = 0x0802'0000ULL;  // QEMU `VIRT_GIC_V2M`
+inline constexpr uint64_t kGicv2mSize = 0x0001'0000ULL;  // 64 KiB
+inline constexpr uint32_t kGicv2mSpiBase = 128U;         // Full GIC SPI INTIDs 128..255
+inline constexpr uint32_t kGicv2mSpiCount = 128U;
 inline constexpr uint64_t kGitsBase = 0x0808'0000ULL;
 inline constexpr uint64_t kGitsSize = 0x0002'0000ULL;    // 128 KiB (control + translation)
 inline constexpr uint64_t kGicrBase = 0x080A'0000ULL;
 inline constexpr uint64_t kGicrStride = 0x0002'0000ULL;  // 128 KiB per CPU
+
+// Non-overlapping 32 MiB GICR aperture used with Apple Silicon `hv_gic`
+// (`hv_gic_get_redistributor_region_size() == 0x2000000`), positioned cleanly
+// between VirtIO-MMIO (`0x0A00'0000`) and PCIe MMIO32 (`0x1000'0000`).
+inline constexpr uint64_t kHvfGicrBase = 0x0C00'0000ULL;
+inline constexpr uint64_t kHvfGicrSize = 0x0200'0000ULL;  // 32 MiB
 
 // Core PrimeCell MMIO peripherals.
 inline constexpr uint64_t kPl011Base = 0x0900'0000ULL;
@@ -92,13 +103,16 @@ constexpr uint64_t ComputePcieMmio64Base(uint64_t dram_base, uint64_t dram_size)
   return (dram_end + kAlignMask) & ~kAlignMask;
 }
 
-static_assert(kGicdBase + kGicdSize <= kGitsBase, "GICD must not overlap GITS");
+static_assert(kGicdBase + kGicdSize <= kGicv2mBase, "GICD must not overlap GICv2m");
+static_assert(kGicv2mBase + kGicv2mSize <= kGitsBase, "GICv2m must not overlap GITS");
 static_assert(kGitsBase + kGitsSize <= kGicrBase, "GITS must not overlap GICR");
 static_assert(kGicrBase + static_cast<uint64_t>(kMaxCpus) * kGicrStride <= kPl011Base,
               "GICR aperture for kMaxCpus must not overlap PL011 UART");
 static_assert(kVirtioMmioBase + static_cast<uint64_t>(kVirtioSlotCount) * kVirtioMmioStride <=
-                  kPcieMmio32Base,
-              "VirtIO-MMIO slots must not overlap PCIe MMIO32");
+                  kHvfGicrBase,
+              "VirtIO-MMIO slots must not overlap HVF GICR");
+static_assert(kHvfGicrBase + kHvfGicrSize <= kPcieMmio32Base,
+              "HVF GICR must not overlap PCIe MMIO32");
 static_assert(kPcieMmio32Base + kPcieMmio32Size <= kPcieEcamBase,
               "PCIe MMIO32 must not overlap PCIe ECAM");
 static_assert(kPcieEcamBase + kPcieEcamSize <= kDramBase, "PCIe ECAM must not overlap DRAM");

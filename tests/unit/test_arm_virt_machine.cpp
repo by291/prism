@@ -497,6 +497,68 @@ TEST(ArmVirtMachineTest, BuildArmVirtFdtValidatesAndDescribesQemuVirt) {
   EXPECT_GE(fdt_path_offset(fdt, "/memory@40000000"), 0);
 }
 
+TEST(ArmVirtMachineTest, BuildArmVirtFdtGicv2mModeForHvf) {
+  prism::ArmVirtFdtConfig cfg{};
+  cfg.num_cpus = 4U;
+  cfg.dram_base = vmap::kDramBase;
+  cfg.dram_size = 256ULL * 1024ULL * 1024ULL;
+  cfg.bootargs = "console=ttyAMA0";
+  cfg.enable_its = false;
+  cfg.msi_mode = prism::ArmMsiMode::GICV2M;
+  cfg.gicr_base = vmap::kHvfGicrBase;
+  cfg.gicr_size = vmap::kHvfGicrSize;
+  cfg.cpu_compatible = "arm,armv8";
+  cfg.pcie_host = prism::PcieHostDesc{
+      .ecam_base = vmap::kPcieEcamBase,
+      .ecam_size = vmap::kPcieEcamSize,
+      .mmio32_base = vmap::kPcieMmio32Base,
+      .mmio32_size = vmap::kPcieMmio32Size,
+      .mmio64_base = vmap::kPcieMmio64DefaultBase,
+      .mmio64_size = vmap::kPcieMmio64Size,
+      .irq_base = vmap::kIntidPcieBase,
+  };
+
+  auto fdt_res = prism::BuildArmVirtFdt(cfg);
+  ASSERT_TRUE(fdt_res.IsOk()) << fdt_res.GetStatus().Message();
+  const void* fdt = fdt_res.Value().data();
+  ASSERT_EQ(fdt_check_header(fdt), 0);
+
+  int len = 0;
+  const int cpu0 = fdt_path_offset(fdt, "/cpus/cpu@0");
+  ASSERT_GE(cpu0, 0);
+  const char* cpu_compat = static_cast<const char*>(fdt_getprop(fdt, cpu0, "compatible", &len));
+  ASSERT_NE(cpu_compat, nullptr);
+  EXPECT_STREQ(cpu_compat, "arm,armv8");
+
+  // GICv3 node must advertise the 32 MiB HVF GICR region and GICv2m frame (no ITS).
+  const int intc = fdt_path_offset(fdt, "/intc@8000000");
+  ASSERT_GE(intc, 0);
+  const auto* reg_be = static_cast<const uint64_t*>(fdt_getprop(fdt, intc, "reg", &len));
+  ASSERT_NE(reg_be, nullptr);
+  ASSERT_EQ(len, 32);
+  EXPECT_EQ(fdt64_to_cpu(reg_be[2]), vmap::kHvfGicrBase);
+  EXPECT_EQ(fdt64_to_cpu(reg_be[3]), vmap::kHvfGicrSize);
+
+  EXPECT_LT(fdt_path_offset(fdt, "/intc@8000000/its@8080000"), 0);
+  const int v2m = fdt_path_offset(fdt, "/intc@8000000/v2m@8020000");
+  ASSERT_GE(v2m, 0);
+  const char* v2m_compat = static_cast<const char*>(fdt_getprop(fdt, v2m, "compatible", &len));
+  ASSERT_NE(v2m_compat, nullptr);
+  EXPECT_STREQ(v2m_compat, "arm,gic-v2m-frame");
+  EXPECT_NE(fdt_getprop(fdt, v2m, "msi-controller", &len), nullptr);
+
+  // PCIe node must use `msi-parent` pointing at `v2m@8020000` (not `msi-map`).
+  const int pcie = fdt_path_offset(fdt, "/pcie@3f000000");
+  ASSERT_GE(pcie, 0);
+  EXPECT_EQ(fdt_getprop(fdt, pcie, "msi-map", &len), nullptr);
+  const auto* msi_parent = static_cast<const uint32_t*>(fdt_getprop(fdt, pcie, "msi-parent", &len));
+  ASSERT_NE(msi_parent, nullptr);
+  ASSERT_EQ(len, 4);
+  const auto* v2m_phandle = static_cast<const uint32_t*>(fdt_getprop(fdt, v2m, "phandle", &len));
+  ASSERT_NE(v2m_phandle, nullptr);
+  EXPECT_EQ(fdt32_to_cpu(*msi_parent), fdt32_to_cpu(*v2m_phandle));
+}
+
 // -----------------------------------------------------------------------------
 // 2. `LoadArm64BootImages` Header, `.bss`, DTB Alignment & Initrd Verification
 // -----------------------------------------------------------------------------

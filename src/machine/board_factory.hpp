@@ -14,11 +14,13 @@
 
 #include "core/status.hpp"
 #include "core/types.hpp"
+#include "host/virt/hypervisor.hpp"
 #include "machine/platform_board.hpp"
 
 namespace prism {
 
 struct MachineConfig;
+class PlatformIrqController;
 
 // Returns the default SMP CPU count for `(arch, kind)` when `--smp` is omitted
 // (`1` for `virt`, `2` for heterogeneous RISC-V `sifive_u`).
@@ -30,5 +32,19 @@ Status ValidateBoardConfig(const MachineConfig& cfg);
 
 // Instantiates the concrete `PlatformBoard` selected by `(cfg.arch, cfg.kind)`.
 Result<std::unique_ptr<PlatformBoard>> CreateBoard(const PlatformBoardConfig& cfg);
+
+// Builds the board-specific in-kernel GIC layout (`GICD`, `GICR`, GICv2m MSI)
+// without leaking concrete board address maps into arch-neutral `machine.cpp`.
+Result<HypervisorIrqChipConfig> BuildHypervisorIrqChipConfig(GuestArch arch, BoardKind kind);
+
+// Validates that the board's DRAM and high-memory PCIe MMIO64 apertures fit
+// strictly within the host hypervisor's configured `ipa_bits` address space.
+Status ValidateHypervisorIpaBounds(GuestArch arch, BoardKind kind, size_t ram_mb,
+                                   uint32_t ipa_bits);
+
+// Creates a `PlatformIrqController` forwarding peripheral SPIs and GICv2m MSIs
+// into `vm`'s in-kernel GIC without exposing `hw/intc/*` to `machine.cpp`.
+std::unique_ptr<PlatformIrqController> CreateHypervisorIrqController(
+    HypervisorVm& vm, const HypervisorIrqChipConfig& cfg);
 
 }  // namespace prism

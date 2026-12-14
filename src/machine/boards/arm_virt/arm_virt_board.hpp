@@ -165,6 +165,8 @@ class ArmVirtBoard final : public PlatformBoard {
   // Declared BEFORE `rtc_`, `uart_`, and `virtio_host_` so every peripheral
   // holds a valid `PlatformIrqController&` reference across construction and
   // reverse destruction drains all VirtIO workers before `gic_` / `bus_` drop.
+  PlatformIrqController* external_irq_ctrl_ = nullptr;
+  bool use_in_kernel_gic_ = false;
   mutable Gicv3 gic_;
   Pl031 rtc_;
   Pl011 uart_;

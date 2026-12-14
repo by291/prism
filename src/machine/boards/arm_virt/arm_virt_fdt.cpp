@@ -69,14 +69,17 @@ Result<std::vector<uint8_t>> BuildArmVirtFdt(const ArmVirtFdtConfig& cfg) {
   fdt.PropU64Array("reg", mem_reg);
   fdt.EndNode();
 
-  // `/cpus`: ARM Cortex-A57 cores booted via PSCI 1.0/0.2 (`hvc`).
+  // `/cpus`: ARMv8 cores booted via PSCI 1.0/0.2 (`hvc`).
+  const std::string_view cpu_compat = cfg.cpu_compatible.empty()
+                                          ? std::string_view("arm,cortex-a57")
+                                          : std::string_view(cfg.cpu_compatible);
   fdt.BeginNode("cpus");
   fdt.PropU32("#address-cells", 1U);
   fdt.PropU32("#size-cells", 0U);
   for (uint32_t c = 0U; c < cfg.num_cpus; ++c) {
     fdt.BeginNode(fmt::format("cpu@{}", c));
     fdt.PropString("device_type", "cpu");
-    fdt.PropString("compatible", "arm,cortex-a57");
+    fdt.PropString("compatible", cpu_compat);
     fdt.PropU32("reg", c);
     fdt.PropString("enable-method", "psci");
     fdt.EndNode();
@@ -99,7 +102,14 @@ Result<std::vector<uint8_t>> BuildArmVirtFdt(const ArmVirtFdtConfig& cfg) {
   fdt.PropU32("phandle", kPhandleApbPclk);
   fdt.EndNode();
 
-  // `/intc@8000000`: GICv3 Distributor + Redistributor + optional child ITS.
+  // `/intc@8000000`: GICv3 Distributor + Redistributor + optional ITS or GICv2m.
+  const uint64_t gicr_base = (cfg.gicr_base != 0ULL) ? cfg.gicr_base : map::kGicrBase;
+  const uint64_t gicr_size = (cfg.gicr_size != 0ULL)
+                                 ? cfg.gicr_size
+                                 : static_cast<uint64_t>(cfg.num_cpus) * map::kGicrStride;
+  const ArmMsiMode effective_msi =
+      (cfg.msi_mode == ArmMsiMode::ITS && !cfg.enable_its) ? ArmMsiMode::NONE : cfg.msi_mode;
+
   fdt.BeginNode(fmt::format("intc@{:x}", map::kGicdBase));
   fdt.PropString("compatible", "arm,gic-v3");
   fdt.PropU32("#interrupt-cells", 3U);
@@ -112,12 +122,12 @@ Result<std::vector<uint8_t>> BuildArmVirtFdt(const ArmVirtFdtConfig& cfg) {
   const std::array<uint64_t, 4> gic_reg = {
       map::kGicdBase,
       map::kGicdSize,
-      map::kGicrBase,
-      static_cast<uint64_t>(cfg.num_cpus) * map::kGicrStride,
+      gicr_base,
+      gicr_size,
   };
   fdt.PropU64Array("reg", gic_reg);
 
-  if (cfg.enable_its) {
+  if (effective_msi == ArmMsiMode::ITS) {
     fdt.BeginNode(fmt::format("its@{:x}", map::kGitsBase));
     fdt.PropString("compatible", "arm,gic-v3-its");
     fdt.PropEmpty("msi-controller");
@@ -125,6 +135,14 @@ Result<std::vector<uint8_t>> BuildArmVirtFdt(const ArmVirtFdtConfig& cfg) {
     fdt.PropU32("phandle", kPhandleIts);
     const std::array<uint64_t, 2> its_reg = {map::kGitsBase, map::kGitsSize};
     fdt.PropU64Array("reg", its_reg);
+    fdt.EndNode();
+  } else if (effective_msi == ArmMsiMode::GICV2M) {
+    fdt.BeginNode(fmt::format("v2m@{:x}", map::kGicv2mBase));
+    fdt.PropString("compatible", "arm,gic-v2m-frame");
+    fdt.PropEmpty("msi-controller");
+    fdt.PropU32("phandle", kPhandleIts);
+    const std::array<uint64_t, 2> v2m_reg = {map::kGicv2mBase, map::kGicv2mSize};
+    fdt.PropU64Array("reg", v2m_reg);
     fdt.EndNode();
   }
 
@@ -203,10 +221,12 @@ Result<std::vector<uint8_t>> BuildArmVirtFdt(const ArmVirtFdtConfig& cfg) {
     fdt.PropU32Array("bus-range", bus_range);
     fdt.PropEmpty("dma-coherent");
 
-    if (cfg.enable_its) {
+    if (effective_msi == ArmMsiMode::ITS) {
       // 1:1 PCI Requester ID (`0x0000..0xFFFF`) -> GICv3 ITS DeviceID.
       const std::array<uint32_t, 4> msi_map = {0x00U, kPhandleIts, 0x00U, 0x10000U};
       fdt.PropU32Array("msi-map", msi_map);
+    } else if (effective_msi == ArmMsiMode::GICV2M) {
+      fdt.PropU32("msi-parent", kPhandleIts);
     }
 
     const std::array<uint64_t, 2> ecam_reg = {pci.ecam_base, pci.ecam_size};

@@ -127,9 +127,15 @@ void ArmSystemCounter::AdvanceTo(uint64_t target) noexcept {
 ArmVirtBoard::ArmVirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg)
     : bus_(std::move(bus)),
       counter_(arm_virt_map::kTimerFreqHz),
+      external_irq_ctrl_(cfg.external_irq_ctrl),
+      use_in_kernel_gic_(cfg.use_in_kernel_gic && cfg.external_irq_ctrl != nullptr),
       gic_(cfg.num_cpus, arm_virt_map::kGicdBase, arm_virt_map::kGicrBase, arm_virt_map::kGitsBase),
-      rtc_(gic_, arm_virt_map::kIntidRtc),
-      uart_(gic_, arm_virt_map::kIntidUart,
+      rtc_((external_irq_ctrl_ != nullptr) ? *external_irq_ctrl_
+                                           : static_cast<PlatformIrqController&>(gic_),
+           arm_virt_map::kIntidRtc),
+      uart_((external_irq_ctrl_ != nullptr) ? *external_irq_ctrl_
+                                            : static_cast<PlatformIrqController&>(gic_),
+            arm_virt_map::kIntidUart,
             cfg.uart_tx_callback ? cfg.uart_tx_callback
                                  : std::function<void(uint8_t)>(HostConsole::WriteStdoutByte)),
       psci_(cfg.num_cpus, cfg.on_poweroff, cfg.on_reset, cfg.on_irq_wake),
@@ -161,12 +167,18 @@ Result<std::unique_ptr<ArmVirtBoard>> ArmVirtBoard::Create(const PlatformBoardCo
 
   std::unique_ptr<ArmVirtBoard> board(new ArmVirtBoard(std::move(bus_res).Value(), cfg));
 
-  if (cfg.on_irq_wake) {
+  PlatformIrqController& active_irq_ctrl = (board->external_irq_ctrl_ != nullptr)
+                                               ? *board->external_irq_ctrl_
+                                               : static_cast<PlatformIrqController&>(board->gic_);
+  if (cfg.on_irq_wake && board->external_irq_ctrl_ == nullptr) {
     board->gic_.SetIrqWakeCallback(cfg.on_irq_wake);
   }
 
-  // Register QEMU `virt` ARM64 core MMIO peripherals (`GICv3`+`ITS`, `PL011`, `PL031`).
-  if (const Status st = board->gic_.RegisterMmio(board->bus_); !st.IsOk()) {
+  // Register QEMU `virt` ARM64 core MMIO peripherals (`GICv3`+`ITS` when using
+  // userspace GIC, plus `PL011` and `PL031`). When an in-kernel GIC is active,
+  // `active_irq_ctrl.RegisterMmio()` is a no-op so GICD/GICR/GICv2m IPA ranges
+  // remain owned exclusively by the hypervisor.
+  if (const Status st = active_irq_ctrl.RegisterMmio(board->bus_); !st.IsOk()) {
     return st;
   }
   if (const Status st = board->bus_.RegisterMmio(arm_virt_map::kPl011Base, arm_virt_map::kPl011Size,
@@ -180,7 +192,7 @@ Result<std::unique_ptr<ArmVirtBoard>> ArmVirtBoard::Create(const PlatformBoardCo
     return st;
   }
 
-  // Assemble the shared PCIe ECAM + VirtIO 1.2 subsystem wired into `Gicv3` + `Gicv3Its`.
+  // Assemble the shared PCIe ECAM + VirtIO 1.2 subsystem wired into `active_irq_ctrl`.
   const std::function<void(uint8_t)> tx_sink =
       cfg.uart_tx_callback ? cfg.uart_tx_callback
                            : std::function<void(uint8_t)>(&HostConsole::WriteStdoutByte);
@@ -199,7 +211,8 @@ Result<std::unique_ptr<ArmVirtBoard>> ArmVirtBoard::Create(const PlatformBoardCo
       .virtio_mmio_slot_count = arm_virt_map::kVirtioSlotCount,
       .transport_mode = cfg.virtio_transport,
   };
-  auto virtio_res = VirtioBoardHost::Create(board->bus_, board->gic_, virtio_topo, cfg, tx_sink);
+  auto virtio_res =
+      VirtioBoardHost::Create(board->bus_, active_irq_ctrl, virtio_topo, cfg, tx_sink);
   if (!virtio_res.IsOk()) {
     return virtio_res.GetStatus();
   }
@@ -243,7 +256,16 @@ Status ArmVirtBoard::LoadConfiguredBootImages() {
     fdt_cfg.dram_size = dram_size;
     fdt_cfg.bootargs = effective_cmdline;
     fdt_cfg.initrd_range = initrd_range;
-    fdt_cfg.enable_its = true;
+    if (use_in_kernel_gic_) {
+      fdt_cfg.enable_its = false;
+      fdt_cfg.msi_mode = ArmMsiMode::GICV2M;
+      fdt_cfg.gicr_base = arm_virt_map::kHvfGicrBase;
+      fdt_cfg.gicr_size = arm_virt_map::kHvfGicrSize;
+      fdt_cfg.cpu_compatible = "arm,armv8";
+    } else {
+      fdt_cfg.enable_its = true;
+      fdt_cfg.msi_mode = ArmMsiMode::ITS;
+    }
     fdt_cfg.virtio_mmio_slots = active_slots;
     fdt_cfg.pcie_host = pcie_desc;
     return BuildArmVirtFdt(fdt_cfg);
@@ -271,22 +293,26 @@ Status ArmVirtBoard::LoadConfiguredBootImages() {
 std::unique_ptr<ArchCpu> ArmVirtBoard::CreateArchCpu(
     uint32_t cpu_id, SoftTlb& tlb, std::function<void(uint64_t)> on_code_page_write,
     bool smp_mode) {
+  A64GicSysRegTarget* const gic_target =
+      (external_irq_ctrl_ == nullptr) ? gic_.CpuGicTarget(cpu_id) : nullptr;
   auto cpu = std::make_unique<Aarch64Cpu>(
       bus_, tlb, cpu_id, std::move(on_code_page_write), smp_mode,
-      [this]() { return counter_.Now(); }, gic_.CpuGicTarget(cpu_id), psci_.MakeHandler(cpu_id));
+      [this]() { return counter_.Now(); }, gic_target, psci_.MakeHandler(cpu_id));
 
   Aarch64Cpu* const raw = cpu.get();
   psci_.RegisterCpu(cpu_id, raw);
-  gic_.SetCpuTimerPoll(cpu_id, [raw](bool& vtimer_pending, bool& ptimer_pending) {
-    vtimer_pending = raw->SysRegs().TimerPendingVirtual();
-    ptimer_pending = raw->SysRegs().TimerPendingPhysical();
-  });
+  if (external_irq_ctrl_ == nullptr) {
+    gic_.SetCpuTimerPoll(cpu_id, [raw](bool& vtimer_pending, bool& ptimer_pending) {
+      vtimer_pending = raw->SysRegs().TimerPendingVirtual();
+      ptimer_pending = raw->SysRegs().TimerPendingPhysical();
+    });
+  }
 
   return cpu;
 }
 
 void ArmVirtBoard::SyncCpuIrqLines(uint32_t cpu_id, ArchCpu& arch_cpu) const noexcept {
-  if (arch_cpu.Arch() != GuestArch::AARCH64) {
+  if (external_irq_ctrl_ != nullptr || arch_cpu.Arch() != GuestArch::AARCH64) {
     return;
   }
 
@@ -343,7 +369,11 @@ void ArmVirtBoard::ResetDevices() {
 
   rtc_.Reset();
   uart_.Reset();
-  gic_.Reset();
+  if (external_irq_ctrl_ != nullptr) {
+    external_irq_ctrl_->Reset();
+  } else {
+    gic_.Reset();
+  }
   psci_.Reset(/*secondary_start_off=*/true);
   counter_.Reset();
 }
