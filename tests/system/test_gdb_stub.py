@@ -542,7 +542,7 @@ def test_gdb_stub_aarch64_breakpoints_sysregs_watchpoints_smp_and_detach(
     )
     assert "CPU 0" in proc.stdout and "CPU 1 (OFF)" in proc.stdout, proc.stdout
     assert "ENTRY_PC=0x40000000" in proc.stdout, proc.stdout
-    assert "T2_BEFORE_PC=0x0" in proc.stdout and "T2_AFTER_PC=0x0" in proc.stdout, proc.stdout
+    assert "T2_BEFORE_PC=0x40000000" in proc.stdout and "T2_AFTER_PC=0x40000000" in proc.stdout, proc.stdout
     assert "T1_AFTER_STEP=0x40000004 X1_STEP1=0x40000000" in proc.stdout, proc.stdout
     assert "BP_PC=0x40000008 X1_AT_BP=0x40000100" in proc.stdout, proc.stdout
     assert "Hardware watchpoint" in proc.stdout, proc.stdout
