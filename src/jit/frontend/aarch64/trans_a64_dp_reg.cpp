@@ -349,9 +349,9 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
     // 1-source integer ops (`RBIT`/`REV*`/`CLZ`/`CLS`)
     // -------------------------------------------------------------------------
     case A64Opcode::RBIT:
-      ctx.WriteRegOrZero(
-          insn.rd, b.EmitAlu(is64 ? IrOp::RBIT : IrOp::RBIT_W, ctx.ReadRegRawOrZero(insn.rn)),
-          is64);
+      ctx.WriteRegOrZero(insn.rd,
+                         b.EmitAlu(is64 ? IrOp::RBIT : IrOp::RBIT_W, ctx.ReadRegRawOrZero(insn.rn)),
+                         is64);
       return A64TransStatus::CONTINUE;
 
     case A64Opcode::REV16:
@@ -372,8 +372,7 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
 
     case A64Opcode::CLZ:
       ctx.WriteRegOrZero(
-          insn.rd, b.EmitAlu(is64 ? IrOp::CLZ : IrOp::CLZ_W, ctx.ReadRegRawOrZero(insn.rn)),
-          is64);
+          insn.rd, b.EmitAlu(is64 ? IrOp::CLZ : IrOp::CLZ_W, ctx.ReadRegRawOrZero(insn.rn)), is64);
       return A64TransStatus::CONTINUE;
 
     case A64Opcode::CLS: {

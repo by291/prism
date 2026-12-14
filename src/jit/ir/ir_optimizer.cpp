@@ -334,9 +334,8 @@ void FoldAndSimplifyPass(IrBlock& block, IrOptScratch& s) {
             ((inst.op == IrOp::OR || inst.op == IrOp::XOR) && z1 && z2) ||
             ((inst.op == IrOp::ANDN || inst.op == IrOp::CZERO_EQZ || inst.op == IrOp::CZERO_NEZ) &&
              z1) ||
-            (inst.op == IrOp::SHR_U &&
-             (z1 || (inst.src2 < tc && s.is_const[inst.src2] != 0U &&
-                     (s.const_val[inst.src2] & 63ULL) >= 32ULL)))) {
+            (inst.op == IrOp::SHR_U && (z1 || (inst.src2 < tc && s.is_const[inst.src2] != 0U &&
+                                               (s.const_val[inst.src2] & 63ULL) >= 32ULL)))) {
           s.is_zext32[inst.dst] = 1U;
         }
       }
