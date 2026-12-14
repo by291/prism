@@ -22,6 +22,18 @@
 #define MAP_ANONYMOUS MAP_ANON
 #endif
 
+#if defined(__SANITIZE_ADDRESS__)
+#define PRISM_ASAN_ENABLED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PRISM_ASAN_ENABLED 1
+#else
+#define PRISM_ASAN_ENABLED 0
+#endif
+#else
+#define PRISM_ASAN_ENABLED 0
+#endif
+
 namespace prism {
 namespace {
 
@@ -33,6 +45,7 @@ constexpr bool IsValidDramRange(uint64_t dram_base, size_t dram_size) noexcept {
   return dram_base <= std::numeric_limits<uint64_t>::max() - span_minus_one;
 }
 
+#if !PRISM_ASAN_ENABLED
 // Allocates a `kDramHugePageAlign` (2 MiB) aligned anonymous mapping by
 // over-allocating `size + 2 MiB`, trimming unaligned head/tail pages, and
 // advertising `MADV_HUGEPAGE` on Linux before any page is faulted in.
@@ -70,6 +83,7 @@ uint8_t* TryAllocateHugeAlignedMmap(size_t size) noexcept {
 #endif
   return ptr;
 }
+#endif
 
 }  // namespace
 
@@ -78,7 +92,7 @@ AlignedDramBuffer::AlignedDramBuffer(size_t size) : size_(size) {
     return;
   }
 
-#if !defined(__SANITIZE_ADDRESS__)
+#if !PRISM_ASAN_ENABLED
   if (uint8_t* const mapped = TryAllocateHugeAlignedMmap(size_); mapped != nullptr) {
     ptr_ = mapped;
     mmap_backed_ = true;
