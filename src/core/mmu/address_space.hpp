@@ -51,19 +51,26 @@
 
 namespace prism {
 
-// Move-only RAII buffer owning 4 KiB-aligned guest DRAM storage.
+// Move-only RAII buffer owning host-page-aligned (16 KiB) guest DRAM storage.
 //
-// Uses `::operator new(size, std::align_val_t{kPageSize})` rather than
+// Aligning to 16 KiB satisfies both 4 KiB guest/host pages and Apple Silicon's
+// 16 KiB `hv_vm_map` page alignment requirement without copying DRAM. Uses
+// `::operator new(size, std::align_val_t{kDramPageAlign})` rather than
 // `std::aligned_alloc` (whose macOS libc++ implementation rejects sizes not
-// divisible by `kPageSize`, breaking arbitrary-sized unit test buffers) or
+// divisible by alignment, breaking arbitrary-sized unit test buffers) or
 // `mmap` (which loses ASan sub-page redzones at exact `dram_size` boundaries).
 class AlignedDramBuffer {
  public:
+  static constexpr size_t kDramPageAlign = 16384U;
+  static_assert(kDramPageAlign >= kPageSize && (kDramPageAlign % kPageSize) == 0U,
+                "kDramPageAlign must be a non-zero multiple of kPageSize");
+
   AlignedDramBuffer() noexcept = default;
 
   explicit AlignedDramBuffer(size_t size)
-      : ptr_(size > 0U ? static_cast<uint8_t*>(::operator new(size, std::align_val_t{kPageSize}))
-                       : nullptr),
+      : ptr_(size > 0U
+                 ? static_cast<uint8_t*>(::operator new(size, std::align_val_t{kDramPageAlign}))
+                 : nullptr),
         size_(size) {
     if (ptr_ != nullptr) {
       std::memset(ptr_, 0, size_);
@@ -92,7 +99,7 @@ class AlignedDramBuffer {
 
   void Reset() noexcept {
     if (ptr_ != nullptr) {
-      ::operator delete(ptr_, std::align_val_t{kPageSize});
+      ::operator delete(ptr_, std::align_val_t{kDramPageAlign});
       ptr_ = nullptr;
     }
     size_ = 0U;

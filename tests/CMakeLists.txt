@@ -10,9 +10,10 @@
 include(GoogleTest)
 
 # Helper registering a layered unit-test binary with shared include paths,
-# warning flags, optional `-fno-strict-aliasing`, and GoogleTest discovery.
+# warning flags, optional `-fno-strict-aliasing`, optional HVF entitlement
+# signing (strictly before `gtest_discover_tests`), and GoogleTest discovery.
 function(prism_add_unit_test_target TARGET_NAME)
-  cmake_parse_arguments(ARG "NO_STRICT_ALIASING" "" "SOURCES;LIBS" ${ARGN})
+  cmake_parse_arguments(ARG "NO_STRICT_ALIASING;SIGN_HYPERVISOR" "" "SOURCES;LIBS" ${ARGN})
 
   add_executable(${TARGET_NAME} ${ARG_SOURCES})
   target_include_directories(${TARGET_NAME} PRIVATE
@@ -31,6 +32,10 @@ function(prism_add_unit_test_target TARGET_NAME)
     prism_warnings
     GTest::gtest_main
   )
+
+  if(ARG_SIGN_HYPERVISOR)
+    prism_sign_hypervisor_target(${TARGET_NAME})
+  endif()
 
   gtest_discover_tests(${TARGET_NAME})
 endfunction()

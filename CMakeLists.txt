@@ -98,6 +98,35 @@ if(PRISM_WARNINGS_AS_ERRORS)
 endif()
 
 # -----------------------------------------------------------------------------
+# Host Hardware Virtualization Detection & macOS Entitlement Signing
+# -----------------------------------------------------------------------------
+
+# Enable Apple Silicon `Hypervisor.framework` (HVF) acceleration on arm64 macOS.
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+  set(PRISM_ENABLE_HVF ON)
+  set(PRISM_HVF_ENTITLEMENTS "${CMAKE_SOURCE_DIR}/packaging/prism.entitlements")
+else()
+  set(PRISM_ENABLE_HVF OFF)
+endif()
+
+# Applies ad-hoc `com.apple.security.hypervisor` code signing on Apple Silicon
+# macOS so built executables can create hardware VMs immediately without an
+# Apple Developer certificate.
+function(prism_sign_hypervisor_target TARGET_NAME)
+  if(PRISM_ENABLE_HVF)
+    add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
+      COMMAND /usr/bin/codesign
+        --entitlements "${PRISM_HVF_ENTITLEMENTS}"
+        --force
+        -s -
+        "$<TARGET_FILE:${TARGET_NAME}>"
+      COMMENT "Signing ${TARGET_NAME} with com.apple.security.hypervisor entitlement"
+      VERBATIM
+    )
+  endif()
+endfunction()
+
+# -----------------------------------------------------------------------------
 # Domain Libraries (6 Static Modules in 4 Layers) & Top-Level CLI Executable
 # -----------------------------------------------------------------------------
 
@@ -113,6 +142,7 @@ target_link_libraries(prism PRIVATE
   prism_machine
   prism_warnings
 )
+prism_sign_hypervisor_target(prism)
 
 # -----------------------------------------------------------------------------
 # Layered Unit & Differential Test Suite

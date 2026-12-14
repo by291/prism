@@ -39,6 +39,9 @@ add_library(prism_host STATIC
   # Host audio backend (macOS CoreAudio, paced null, WAV capture) and parser.
   audio/audio_config.cpp
   audio/host_audio_backend.cpp
+
+  # Platform-neutral host hypervisor contracts and factory dispatch.
+  virt/hypervisor.cpp
 )
 
 target_link_libraries(prism_host

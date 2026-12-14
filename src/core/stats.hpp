@@ -25,6 +25,13 @@ struct ExecStats {
   uint64_t code_cache_flushes = 0;   // Full CodeCache flushes (exhaustion / explicit reset)
   uint64_t page_invalidations = 0;   // Page-granular TB invalidations on code-page writes
 
+  // Hardware-accelerated virtualization VM-exit counters (`--exec hvf`).
+  uint64_t vm_exits = 0;         // Total hardware vCPU exits observed
+  uint64_t mmio_exits = 0;       // Data Abort exits dispatched to emulated MMIO
+  uint64_t hypercall_exits = 0;  // Guest HVC / SMC hypercall exits (PSCI)
+  uint64_t sysreg_exits = 0;     // Trapped MRS / MSR system-register exits
+  uint64_t canceled_exits = 0;   // Asynchronous kick / safepoint exits (`hv_vcpus_exit`)
+
   double TlbHitRate() const noexcept {
     const uint64_t total = tlb_hits + tlb_misses;
     if (total == 0) {

@@ -116,7 +116,7 @@ MACHINE_GENERIC_FORBIDDEN_PREFIXES = (
 FORBIDDEN_PUBLIC_HEADERS = frozenset(
     {"uv.h", "libslirp.h", "slirp/libslirp.h", "glib.h", "libfdt.h"}
 )
-FORBIDDEN_PUBLIC_PREFIXES = ("spdlog/", "AudioToolbox/")
+FORBIDDEN_PUBLIC_PREFIXES = ("spdlog/", "AudioToolbox/", "Hypervisor/")
 
 # Only these internal JIT backend headers (plus `.cpp` files under
 # `src/jit/backend/`) may pull in `asmjit/`; all public JIT headers and
