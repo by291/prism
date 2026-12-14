@@ -754,6 +754,7 @@ void EmitAluAndShiftInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSlot 
     case IrOp::ROL_W:
     case IrOp::ROR_W: {
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
+      const bool zext_only = ctx.folding.zext32_w_op[idx] != 0U;
 
       if (fold != FoldSlot::NONE) {
         const IrTemp var_temp = (fold == FoldSlot::SRC2) ? inst.src1 : inst.src2;
@@ -764,11 +765,15 @@ void EmitAluAndShiftInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSlot 
         switch (inst.op) {
           case IrOp::ADD_W:
             EmitAddSubImm32(ctx, d.w(), a1.w(), /*is_sub=*/false, imm_val);
-            ctx.Check(a.sxtw(d, d.w()), "sxtw");
+            if (!zext_only) {
+              ctx.Check(a.sxtw(d, d.w()), "sxtw");
+            }
             break;
           case IrOp::SUB_W:
             EmitAddSubImm32(ctx, d.w(), a1.w(), /*is_sub=*/true, imm_val);
-            ctx.Check(a.sxtw(d, d.w()), "sxtw");
+            if (!zext_only) {
+              ctx.Check(a.sxtw(d, d.w()), "sxtw");
+            }
             break;
           case IrOp::SHL_W:
           case IrOp::SHR_UW:
@@ -778,7 +783,11 @@ void EmitAluAndShiftInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSlot 
             const uint32_t shamt = static_cast<uint32_t>(imm_val & 31ULL);
             const uint32_t ror_amt = (inst.op == IrOp::ROL_W) ? ((32U - shamt) & 31U) : shamt;
             if (shamt == 0U) {
-              ctx.Check(a.sxtw(d, a1.w()), "sxtw shiftw0");
+              if (zext_only) {
+                ctx.Check(a.mov(d.w(), a1.w()), "zext32 shiftw0");
+              } else {
+                ctx.Check(a.sxtw(d, a1.w()), "sxtw shiftw0");
+              }
             } else {
               if (inst.op == IrOp::SHL_W) {
                 ctx.Check(a.lsl(d.w(), a1.w(), shamt), "lslw imm");
@@ -789,7 +798,9 @@ void EmitAluAndShiftInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSlot 
               } else {
                 ctx.Check(a.ror(d.w(), a1.w(), ror_amt), "rorw imm");
               }
-              ctx.Check(a.sxtw(d, d.w()), "sxtw");
+              if (!zext_only) {
+                ctx.Check(a.sxtw(d, d.w()), "sxtw");
+              }
             }
             break;
           }
@@ -831,7 +842,9 @@ void EmitAluAndShiftInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSlot 
         default:
           break;
       }
-      ctx.Check(a.sxtw(d, d.w()), "sxtw");
+      if (!zext_only) {
+        ctx.Check(a.sxtw(d, d.w()), "sxtw");
+      }
       ctx.CommitDst(inst.dst, d);
       return;
     }
@@ -844,7 +857,7 @@ void EmitAluAndShiftInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSlot 
 // Lowers sign/zero width extensions (`SEXT*`/`ZEXT*`), RV64 `Zbb`/`Zbc`
 // bit-manipulation ops (`ANDN`/`ORN`/`XNOR`, `MIN*`/`MAX*`, `CLZ*`/`CTZ*`,
 // `CPOP*`, `REV8`, `ORC_B`, `CLMUL*`), and `Zicond` conditional-zero ops.
-void EmitBitmanipAndExtInst(EmitCtx& ctx, const IrInst& inst) {
+void EmitBitmanipAndExtInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSlot fold) {
   asmjit::a64::Assembler& a = ctx.a;
 
   switch (inst.op) {
@@ -881,6 +894,26 @@ void EmitBitmanipAndExtInst(EmitCtx& ctx, const IrInst& inst) {
     }
 
     case IrOp::ZEXT32: {
+      if (ctx.folding.elided_zext32[idx] != 0U) {
+        // Producer 32-bit `*_W` op already zero-extended bits `[63:32]` in
+        // hardware; treat as a pure `MOV` (0 instructions when registers match).
+        const TempLocation& dst_loc = ctx.regalloc.locations[inst.dst];
+        const TempLocation& src_loc = ctx.regalloc.locations[inst.src1];
+        if (!dst_loc.is_spilled && !src_loc.is_spilled) {
+          if (dst_loc.reg != src_loc.reg) {
+            ctx.Check(a.mov(asmjit::a64::x(dst_loc.reg), asmjit::a64::x(src_loc.reg)),
+                      "mov elided zext32");
+          }
+        } else if (!dst_loc.is_spilled && src_loc.is_spilled) {
+          ctx.LoadSpill(asmjit::a64::x(dst_loc.reg), src_loc.spill_offset);
+        } else if (dst_loc.is_spilled && !src_loc.is_spilled) {
+          ctx.StoreSpill(asmjit::a64::x(src_loc.reg), dst_loc.spill_offset);
+        } else {
+          ctx.LoadSpill(asmjit::a64::x16, src_loc.spill_offset);
+          ctx.StoreSpill(asmjit::a64::x16, dst_loc.spill_offset);
+        }
+        return;
+      }
       const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
       ctx.Check(a.mov(d.w(), s.w()), "zext32");
@@ -1025,23 +1058,45 @@ void EmitBitmanipAndExtInst(EmitCtx& ctx, const IrInst& inst) {
       // Native 2-instruction ARM64 lowering: set host NZCV with `adds`/`subs`
       // discarding the result into `xzr`/`wzr`, then read NZCV `[31:28]`.
       const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
-      const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
-      switch (inst.op) {
-        case IrOp::NZCV_ADD:
-          ctx.Check(a.adds(asmjit::a64::xzr, a1, a2), "adds nzcv");
-          break;
-        case IrOp::NZCV_SUB:
-          ctx.Check(a.subs(asmjit::a64::xzr, a1, a2), "subs nzcv");
-          break;
-        case IrOp::NZCV_ADD_W:
-          ctx.Check(a.adds(asmjit::a64::wzr, a1.w(), a2.w()), "addsw nzcv");
-          break;
-        case IrOp::NZCV_SUB_W:
-          ctx.Check(a.subs(asmjit::a64::wzr, a1.w(), a2.w()), "subsw nzcv");
-          break;
-        default:
-          break;
+      if (fold == FoldSlot::SRC2) {
+        const uint64_t imm_val = ctx.folding.const_val[inst.src2];
+        switch (inst.op) {
+          case IrOp::NZCV_ADD:
+            ctx.Check(a.adds(asmjit::a64::xzr, a1, imm_val), "adds nzcv imm");
+            break;
+          case IrOp::NZCV_SUB:
+            ctx.Check(a.subs(asmjit::a64::xzr, a1, imm_val), "subs nzcv imm");
+            break;
+          case IrOp::NZCV_ADD_W:
+            ctx.Check(a.adds(asmjit::a64::wzr, a1.w(), static_cast<uint32_t>(imm_val)),
+                      "addsw nzcv imm");
+            break;
+          case IrOp::NZCV_SUB_W:
+            ctx.Check(a.subs(asmjit::a64::wzr, a1.w(), static_cast<uint32_t>(imm_val)),
+                      "subsw nzcv imm");
+            break;
+          default:
+            break;
+        }
+      } else {
+        const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
+        switch (inst.op) {
+          case IrOp::NZCV_ADD:
+            ctx.Check(a.adds(asmjit::a64::xzr, a1, a2), "adds nzcv");
+            break;
+          case IrOp::NZCV_SUB:
+            ctx.Check(a.subs(asmjit::a64::xzr, a1, a2), "subs nzcv");
+            break;
+          case IrOp::NZCV_ADD_W:
+            ctx.Check(a.adds(asmjit::a64::wzr, a1.w(), a2.w()), "addsw nzcv");
+            break;
+          case IrOp::NZCV_SUB_W:
+            ctx.Check(a.subs(asmjit::a64::wzr, a1.w(), a2.w()), "subsw nzcv");
+            break;
+          default:
+            break;
+        }
       }
       ctx.Check(a.mrs(d, asmjit::a64::Predicate::SysReg::kNZCV), "mrs nzcv");
       ctx.CommitDst(inst.dst, d);
@@ -1433,7 +1488,7 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::NZCV_SUB_W:
     case IrOp::CZERO_EQZ:
     case IrOp::CZERO_NEZ:
-      EmitBitmanipAndExtInst(ctx, inst);
+      EmitBitmanipAndExtInst(ctx, idx, inst, fold);
       return;
 
     case IrOp::GUEST_LOAD:

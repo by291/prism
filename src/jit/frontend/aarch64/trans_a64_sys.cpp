@@ -164,6 +164,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       };
       b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.msr), args, 4U, /*has_ret=*/false,
                        CallHelperEffect::CLOBBER_ALL);
+      ctx.sp_known_aligned = false;
       return MsrMustEndBlock(key) ? ctx.EmitSerializedExit() : A64TransStatus::CONTINUE;
     }
 

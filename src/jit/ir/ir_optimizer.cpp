@@ -324,6 +324,21 @@ void FoldAndSimplifyPass(IrBlock& block, IrOptScratch& s) {
       }
       if (IrOpIsZext32(inst.op)) {
         s.is_zext32[inst.dst] = 1U;
+      } else {
+        // Propagate 32-bit zero-extension through bitwise, shift-right, and
+        // conditional-zero ops so AArch64 32-bit `W` ALU chains avoid redundant
+        // trailing `ZEXT32` instructions.
+        const bool z1 = inst.src1 < tc && s.is_zext32[inst.src1] != 0U;
+        const bool z2 = inst.src2 < tc && s.is_zext32[inst.src2] != 0U;
+        if ((inst.op == IrOp::AND && (z1 || z2)) ||
+            ((inst.op == IrOp::OR || inst.op == IrOp::XOR) && z1 && z2) ||
+            ((inst.op == IrOp::ANDN || inst.op == IrOp::CZERO_EQZ || inst.op == IrOp::CZERO_NEZ) &&
+             z1) ||
+            (inst.op == IrOp::SHR_U &&
+             (z1 || (inst.src2 < tc && s.is_const[inst.src2] != 0U &&
+                     (s.const_val[inst.src2] & 63ULL) >= 32ULL)))) {
+          s.is_zext32[inst.dst] = 1U;
+        }
       }
     }
   }

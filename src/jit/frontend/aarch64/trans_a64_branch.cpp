@@ -51,8 +51,32 @@ A64TransStatus TranslateA64Branch(A64TransCtx& ctx, const DecodedA64Insn& insn) 
         return A64TransStatus::END_BLOCK;
       }
 
-      const IrTemp taken = ctx.EmitEvalCond(cond);
-      const size_t br_fall = b.EmitBranchCond(CondCode::EQ, taken, b.EmitConst(0ULL), 0ULL);
+      // Direct flag-bit branch fast paths for single-bit (`EQ`/`NE`/`CS`/`CC`/
+      // `MI`/`PL`/`VS`/`VC`) and unsigned `HI`/`LS` conditions, avoiding an
+      // intermediate `SET_COND` + `XOR 1` + second `CMP`.
+      size_t br_fall = 0U;
+      const uint8_t cond_pair = cond >> 1;
+      const bool invert = (cond & 1U) != 0U;
+      if (cond_pair <= 3U) {
+        static constexpr uint64_t kFlagMasks[4] = {
+            a64::kPstateZ,
+            a64::kPstateC,
+            a64::kPstateN,
+            a64::kPstateV,
+        };
+        const IrTemp flag = b.EmitAlu(IrOp::AND, b.EmitReadNzcv(), b.EmitConst(kFlagMasks[cond_pair]));
+        const CondCode fall_cc = invert ? CondCode::NE : CondCode::EQ;
+        br_fall = b.EmitBranchCond(fall_cc, flag, b.EmitConst(0ULL), 0ULL);
+      } else if (cond_pair == 4U) {
+        const IrTemp cz = b.EmitAlu(IrOp::AND, b.EmitReadNzcv(),
+                                    b.EmitConst(a64::kPstateC | a64::kPstateZ));
+        const CondCode fall_cc = invert ? CondCode::EQ : CondCode::NE;
+        br_fall = b.EmitBranchCond(fall_cc, cz, b.EmitConst(a64::kPstateC), 0ULL);
+      } else {
+        const IrTemp taken = ctx.EmitEvalCond(cond);
+        br_fall = b.EmitBranchCond(CondCode::EQ, taken, b.EmitConst(0ULL), 0ULL);
+      }
+
       b.EmitExitDirect(/*exit_slot=*/0U, target, next_insns);
       b.PatchBranchTarget(br_fall, b.NextInstIndex());
       b.EmitExitDirect(/*exit_slot=*/1U, ctx.pc + 4ULL, next_insns);

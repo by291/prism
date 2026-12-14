@@ -81,6 +81,7 @@ IrBlock A64Translator::TranslateBlock(const CpuState& cpu, const A64SysRegBank& 
   Addr pc = start_pc;
   uint16_t insns = 0U;
   bool terminated = false;
+  A64TransCtx ctx{builder, helpers_, spec, start_pc, 0U, /*sp_known_aligned=*/false};
 
   while (insns < limit) {
     // Stop before a debugger breakpoint on any instruction after index 0.
@@ -110,7 +111,8 @@ IrBlock A64Translator::TranslateBlock(const CpuState& cpu, const A64SysRegBank& 
 
     builder.SetCurrentGuestPc(pc, insns);
     const DecodedA64Insn decoded = DecodeA64(raw_insn);
-    A64TransCtx ctx{builder, helpers_, spec, pc, insns};
+    ctx.pc = pc;
+    ctx.insns_so_far = insns;
 
     A64TransStatus status = A64TransStatus::CONTINUE;
     switch (decoded.group) {

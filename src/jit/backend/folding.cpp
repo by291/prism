@@ -33,6 +33,8 @@ void AnalyzeFolding(const IrBlock& block, const FoldingPolicy& policy, FoldingPl
   plan.fold_slot.assign(block.insts.size(), FoldSlot::NONE);
   plan.elided_shl.assign(block.insts.size(), 0U);
   plan.shifted_add.assign(block.insts.size(), ShiftedAddFusion{});
+  plan.zext32_w_op.assign(block.insts.size(), 0U);
+  plan.elided_zext32.assign(block.insts.size(), 0U);
   plan.is_branch_target.assign(block.insts.size(), 0U);
 
   if (block.temp_count == 0U || block.insts.empty()) {
@@ -136,6 +138,40 @@ void AnalyzeFolding(const IrBlock& block, const FoldingPolicy& policy, FoldingPl
         .scaled = shl_inst.src1,
         .shift = static_cast<uint8_t>(shamt),
     };
+  }
+
+  // Pass 2c: fuse adjacent single-use 32-bit `*_W` ALU/shift/rotate ops
+  // immediately followed by `ZEXT32`. On 64-bit hosts (ARM64 / x86_64), 32-bit
+  // register writes already zero-extend bits `[63:32]` in hardware, so skipping
+  // the trailing sign-extension turns `*_W + ZEXT32` into 1 host instruction.
+  auto is_zext_fusable_w_op = [](IrOp op) noexcept {
+    switch (op) {
+      case IrOp::ADD_W:
+      case IrOp::SUB_W:
+      case IrOp::MUL_W:
+      case IrOp::SHL_W:
+      case IrOp::SHR_UW:
+      case IrOp::SHR_SW:
+      case IrOp::ROL_W:
+      case IrOp::ROR_W:
+        return true;
+      default:
+        return false;
+    }
+  };
+  for (size_t i = 0; i + 1U < block.insts.size(); ++i) {
+    const IrInst& w_inst = block.insts[i];
+    const IrInst& z_inst = block.insts[i + 1U];
+    if (!is_zext_fusable_w_op(w_inst.op) || z_inst.op != IrOp::ZEXT32) {
+      continue;
+    }
+    if (plan.is_branch_target[i + 1U] != 0U || w_inst.dst == kInvalidTemp ||
+        w_inst.dst >= block.temp_count || use_count[w_inst.dst] != 1U ||
+        z_inst.src1 != w_inst.dst) {
+      continue;
+    }
+    plan.zext32_w_op[i] = 1U;
+    plan.elided_zext32[i + 1U] = 1U;
   }
 
   // Pass 3: mark a live `CONST_I64` temp as elided iff EVERY use in the block

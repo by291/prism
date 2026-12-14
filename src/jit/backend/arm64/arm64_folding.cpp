@@ -102,6 +102,15 @@ FoldSlot SelectArm64ImmFold(const IrInst& inst, bool s1_const, uint64_t s1_val, 
       }
       return FoldSlot::NONE;
 
+    case IrOp::NZCV_ADD:
+    case IrOp::NZCV_SUB:
+      return (s2_const && IsArm64AddSubImm(s2_val)) ? FoldSlot::SRC2 : FoldSlot::NONE;
+
+    case IrOp::NZCV_ADD_W:
+    case IrOp::NZCV_SUB_W:
+      return (s2_const && IsArm64AddSubImm(static_cast<uint32_t>(s2_val))) ? FoldSlot::SRC2
+                                                                           : FoldSlot::NONE;
+
     default:
       return FoldSlot::NONE;
   }

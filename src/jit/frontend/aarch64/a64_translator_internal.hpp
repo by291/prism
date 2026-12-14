@@ -33,6 +33,10 @@ struct A64TransCtx {
   A64TbSpecFlags spec{};
   Addr pc = 0ULL;
   uint16_t insns_so_far = 0U;
+  // Proven `(SP & 0xF) == 0` within the current straight-line TB segment.
+  // Eliminates redundant `BRANCH_COND` SP-alignment barriers across back-to-back
+  // stack accesses (`LDP`/`STP`/`LDR`/`STR [SP, #imm]`).
+  bool sp_known_aligned = false;
 
   // Reads `Xn`/`Wn` where register 31 denotes `XZR`/`WZR` (`0`).
   IrTemp ReadRegOrZero(uint8_t reg, bool is_64) const {
@@ -43,11 +47,20 @@ struct A64TransCtx {
     return is_64 ? raw : builder.EmitAlu(IrOp::ZEXT32, raw);
   }
 
+  // Reads raw 64-bit `Xn` (or `0` for `XZR`) without a 32-bit zero-extension
+  // mask, for 32-bit `*_W` ops and stores whose semantics ignore bits `[63:32]`.
+  IrTemp ReadRegRawOrZero(uint8_t reg) const {
+    return (reg == 31U) ? builder.EmitConst(0ULL) : builder.EmitReadGpr(reg);
+  }
+
   // Reads `Xn`/`Wn` where register 31 denotes `SP`/`WSP` (`gpr[31]`).
   IrTemp ReadRegOrSp(uint8_t reg, bool is_64) const {
     const IrTemp raw = builder.EmitReadGpr(reg);
     return is_64 ? raw : builder.EmitAlu(IrOp::ZEXT32, raw);
   }
+
+  // Reads raw 64-bit `Xn`/`SP` without a 32-bit zero-extension mask.
+  IrTemp ReadRegRawOrSp(uint8_t reg) const { return builder.EmitReadGpr(reg); }
 
   // Writes `Xd`/`Wd` where register 31 denotes `XZR`/`WZR` (discarded).
   // 32-bit writes (`!is_64`) always zero-extend bits `[63:32]` per A64 rules.
@@ -60,7 +73,12 @@ struct A64TransCtx {
   }
 
   // Writes `Xd`/`Wd` where register 31 denotes `SP`/`WSP` (`gpr[31]`).
-  void WriteRegOrSp(uint8_t reg, IrTemp val, bool is_64) const {
+  // Any write to `SP` clears `sp_known_aligned` unless the caller proves
+  // 16-byte alignment is preserved (e.g. `ADD/SUB SP, SP, #(16 * k)`).
+  void WriteRegOrSp(uint8_t reg, IrTemp val, bool is_64, bool preserves_sp_align = false) {
+    if (reg == 31U && !preserves_sp_align) {
+      sp_known_aligned = false;
+    }
     const IrTemp out = is_64 ? val : builder.EmitAlu(IrOp::ZEXT32, val);
     builder.EmitWriteGpr(reg, out);
   }
@@ -174,9 +192,10 @@ struct A64TransCtx {
   }
 
   // Emits an inline SP 16-byte alignment check (`SP & 0xF != 0 -> EC = SP_ALIGN`)
-  // whenever `spec.sp_align_check` is enabled and `rn == 31`.
-  void EmitSpAlignCheckIfNeeded(uint8_t rn, IrTemp base_val) const {
-    if (!spec.sp_align_check || rn != 31U) {
+  // whenever `spec.sp_align_check` is enabled, `rn == 31`, and `SP` has not
+  // already been verified 16-byte aligned in this TB segment.
+  void EmitSpAlignCheckIfNeeded(uint8_t rn, IrTemp base_val) {
+    if (!spec.sp_align_check || rn != 31U || sp_known_aligned) {
       return;
     }
     const IrTemp low4 = builder.EmitAlu(IrOp::AND, base_val, builder.EmitConst(0xFULL));
@@ -191,6 +210,7 @@ struct A64TransCtx {
                            CallHelperEffect::CLOBBER_ALL);
     builder.EmitExitTrap(insns_so_far);
     builder.PatchBranchTarget(ok_br, builder.NextInstIndex());
+    sp_known_aligned = true;
   }
 
   // Canonicalizes an indirect branch target PC when `tbi0_fetch`/`tbi1_fetch`

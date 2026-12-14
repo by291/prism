@@ -188,7 +188,7 @@ A64TransStatus TranslateA64LdSt(A64TransCtx& ctx, const DecodedA64Insn& insn) {
         const IrTemp val = EmitIntLoad(ctx, addr, k.width, k.bytes, false, false);
         ctx.WriteRegOrZero(insn.rd, val, k.dst_is_64);
       } else {
-        const IrTemp val = ctx.ReadRegOrZero(insn.rd, k.dst_is_64);
+        const IrTemp val = ctx.ReadRegRawOrZero(insn.rd);
         EmitIntStore(ctx, addr, val, k.width, k.bytes, false, false);
       }
       return A64TransStatus::CONTINUE;
@@ -223,17 +223,18 @@ A64TransStatus TranslateA64LdSt(A64TransCtx& ctx, const DecodedA64Insn& insn) {
                        : b.EmitAlu(IrOp::ADD, base, b.EmitConst(static_cast<uint64_t>(simm9)));
       const IrTemp addr = post_idx ? base : updated;
 
+      const bool preserves_sp = (insn.rn == 31U) && ((simm9 & 0xF) == 0);
       if (k.is_load) {
         const IrTemp val = EmitIntLoad(ctx, addr, k.width, k.bytes, unpriv, false);
         if (writeback) {
-          ctx.WriteRegOrSp(insn.rn, updated, /*is_64=*/true);
+          ctx.WriteRegOrSp(insn.rn, updated, /*is_64=*/true, preserves_sp);
         }
         ctx.WriteRegOrZero(insn.rd, val, k.dst_is_64);
       } else {
-        const IrTemp val = ctx.ReadRegOrZero(insn.rd, k.dst_is_64);
+        const IrTemp val = ctx.ReadRegRawOrZero(insn.rd);
         EmitIntStore(ctx, addr, val, k.width, k.bytes, unpriv, false);
         if (writeback) {
-          ctx.WriteRegOrSp(insn.rn, updated, /*is_64=*/true);
+          ctx.WriteRegOrSp(insn.rn, updated, /*is_64=*/true, preserves_sp);
         }
       }
       return A64TransStatus::CONTINUE;
@@ -273,7 +274,7 @@ A64TransStatus TranslateA64LdSt(A64TransCtx& ctx, const DecodedA64Insn& insn) {
         const IrTemp val = EmitIntLoad(ctx, addr, k.width, k.bytes, false, false);
         ctx.WriteRegOrZero(insn.rd, val, k.dst_is_64);
       } else {
-        const IrTemp val = ctx.ReadRegOrZero(insn.rd, k.dst_is_64);
+        const IrTemp val = ctx.ReadRegRawOrZero(insn.rd);
         EmitIntStore(ctx, addr, val, k.width, k.bytes, false, false);
       }
       return A64TransStatus::CONTINUE;
@@ -311,23 +312,24 @@ A64TransStatus TranslateA64LdSt(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const IrTemp addr1 = post_idx ? base : updated;
       const IrTemp addr2 = b.EmitAlu(IrOp::ADD, addr1, b.EmitConst(bytes));
 
+      const bool preserves_sp = (insn.rn == 31U) && ((off & 0xF) == 0);
       if (is_load) {
         // Perform both loads BEFORE mutating `Rt`, `Rt2`, or `Rn` so a fault on
         // the second element leaves all guest registers untouched!
         const IrTemp v1 = EmitIntLoad(ctx, addr1, width, bytes, false, false);
         const IrTemp v2 = EmitIntLoad(ctx, addr2, width, bytes, false, false);
         if (writeback) {
-          ctx.WriteRegOrSp(insn.rn, updated, /*is_64=*/true);
+          ctx.WriteRegOrSp(insn.rn, updated, /*is_64=*/true, preserves_sp);
         }
         ctx.WriteRegOrZero(insn.rd, v1, dst_is_64);
         ctx.WriteRegOrZero(insn.ra, v2, dst_is_64);
       } else {
-        const IrTemp v1 = ctx.ReadRegOrZero(insn.rd, is_64_elem);
-        const IrTemp v2 = ctx.ReadRegOrZero(insn.ra, is_64_elem);
+        const IrTemp v1 = ctx.ReadRegRawOrZero(insn.rd);
+        const IrTemp v2 = ctx.ReadRegRawOrZero(insn.ra);
         EmitIntStore(ctx, addr1, v1, width, bytes, false, false);
         EmitIntStore(ctx, addr2, v2, width, bytes, false, false);
         if (writeback) {
-          ctx.WriteRegOrSp(insn.rn, updated, /*is_64=*/true);
+          ctx.WriteRegOrSp(insn.rn, updated, /*is_64=*/true, preserves_sp);
         }
       }
       return A64TransStatus::CONTINUE;

@@ -106,8 +106,8 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
         return ctx.EmitIllegal();
       }
 
-      const IrTemp lhs = ctx.ReadRegOrZero(insn.rn, is64);
-      const IrTemp rhs = EmitShiftReg(b, ctx.ReadRegOrZero(insn.rm, is64), shift_type, imm6, is64);
+      const IrTemp lhs = ctx.ReadRegRawOrZero(insn.rn);
+      const IrTemp rhs = EmitShiftReg(b, ctx.ReadRegRawOrZero(insn.rm), shift_type, imm6, is64);
 
       IrTemp res = kInvalidTemp;
       switch (insn.opcode) {
@@ -159,8 +159,8 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const bool set_flags =
           (insn.opcode == A64Opcode::ADDS_SR || insn.opcode == A64Opcode::SUBS_SR);
 
-      const IrTemp lhs = ctx.ReadRegOrZero(insn.rn, is64);
-      const IrTemp rhs = EmitShiftReg(b, ctx.ReadRegOrZero(insn.rm, is64), shift_type, imm6, is64);
+      const IrTemp lhs = ctx.ReadRegRawOrZero(insn.rn);
+      const IrTemp rhs = EmitShiftReg(b, ctx.ReadRegRawOrZero(insn.rm), shift_type, imm6, is64);
 
       if (set_flags) {
         const IrOp nzcv_op = is_sub ? (is64 ? IrOp::NZCV_SUB : IrOp::NZCV_SUB_W)
@@ -191,8 +191,8 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const bool set_flags =
           (insn.opcode == A64Opcode::ADDS_ER || insn.opcode == A64Opcode::SUBS_ER);
 
-      const IrTemp lhs = ctx.ReadRegOrSp(insn.rn, is64);
-      const IrTemp rhs = EmitExtendReg(b, ctx.ReadRegOrZero(insn.rm, true), option, imm3, is64);
+      const IrTemp lhs = ctx.ReadRegRawOrSp(insn.rn);
+      const IrTemp rhs = EmitExtendReg(b, ctx.ReadRegRawOrZero(insn.rm), option, imm3, is64);
 
       if (set_flags) {
         const IrOp nzcv_op = is_sub ? (is64 ? IrOp::NZCV_SUB : IrOp::NZCV_SUB_W)
@@ -270,8 +270,8 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const uint64_t imm_nzcv = static_cast<uint64_t>(raw & 0xFU) << 28;
 
       const IrTemp cond_ok = ctx.EmitEvalCond(cond);
-      const IrTemp lhs = ctx.ReadRegOrZero(insn.rn, is64);
-      const IrTemp rhs = is_imm ? b.EmitConst(insn.rm) : ctx.ReadRegOrZero(insn.rm, is64);
+      const IrTemp lhs = ctx.ReadRegRawOrZero(insn.rn);
+      const IrTemp rhs = is_imm ? b.EmitConst(insn.rm) : ctx.ReadRegRawOrZero(insn.rm);
 
       const IrOp nzcv_op = is_sub ? (is64 ? IrOp::NZCV_SUB : IrOp::NZCV_SUB_W)
                                   : (is64 ? IrOp::NZCV_ADD : IrOp::NZCV_ADD_W);
@@ -292,8 +292,8 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
     case A64Opcode::CSNEG: {
       const uint8_t cond = static_cast<uint8_t>((raw >> 12) & 0xFU);
       const IrTemp cond_ok = ctx.EmitEvalCond(cond);
-      const IrTemp t_val = ctx.ReadRegOrZero(insn.rn, is64);
-      IrTemp f_val = ctx.ReadRegOrZero(insn.rm, is64);
+      const IrTemp t_val = ctx.ReadRegRawOrZero(insn.rn);
+      IrTemp f_val = ctx.ReadRegRawOrZero(insn.rm);
 
       if (insn.opcode == A64Opcode::CSINC) {
         f_val = b.EmitAlu(is64 ? IrOp::ADD : IrOp::ADD_W, f_val, b.EmitConst(1ULL));
@@ -329,8 +329,8 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
     case A64Opcode::LSRV:
     case A64Opcode::ASRV:
     case A64Opcode::RORV: {
-      const IrTemp lhs = ctx.ReadRegOrZero(insn.rn, is64);
-      const IrTemp rhs = ctx.ReadRegOrZero(insn.rm, is64);
+      const IrTemp lhs = ctx.ReadRegRawOrZero(insn.rn);
+      const IrTemp rhs = ctx.ReadRegRawOrZero(insn.rm);
       IrOp op = IrOp::SHL;
       if (insn.opcode == A64Opcode::LSLV) {
         op = is64 ? IrOp::SHL : IrOp::SHL_W;
@@ -350,29 +350,29 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
     // -------------------------------------------------------------------------
     case A64Opcode::RBIT:
       ctx.WriteRegOrZero(
-          insn.rd, b.EmitAlu(is64 ? IrOp::RBIT : IrOp::RBIT_W, ctx.ReadRegOrZero(insn.rn, is64)),
+          insn.rd, b.EmitAlu(is64 ? IrOp::RBIT : IrOp::RBIT_W, ctx.ReadRegRawOrZero(insn.rn)),
           is64);
       return A64TransStatus::CONTINUE;
 
     case A64Opcode::REV16:
-      ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::REV16, ctx.ReadRegOrZero(insn.rn, is64)), is64);
+      ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::REV16, ctx.ReadRegRawOrZero(insn.rn)), is64);
       return A64TransStatus::CONTINUE;
 
     case A64Opcode::REV32:
-      ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::REV32, ctx.ReadRegOrZero(insn.rn, true)), true);
+      ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::REV32, ctx.ReadRegRawOrZero(insn.rn)), true);
       return A64TransStatus::CONTINUE;
 
     case A64Opcode::REV_W:
-      ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::REV32, ctx.ReadRegOrZero(insn.rn, false)), false);
+      ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::REV32, ctx.ReadRegRawOrZero(insn.rn)), false);
       return A64TransStatus::CONTINUE;
 
     case A64Opcode::REV_X:
-      ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::REV8, ctx.ReadRegOrZero(insn.rn, true)), true);
+      ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::REV8, ctx.ReadRegRawOrZero(insn.rn)), true);
       return A64TransStatus::CONTINUE;
 
     case A64Opcode::CLZ:
       ctx.WriteRegOrZero(
-          insn.rd, b.EmitAlu(is64 ? IrOp::CLZ : IrOp::CLZ_W, ctx.ReadRegOrZero(insn.rn, is64)),
+          insn.rd, b.EmitAlu(is64 ? IrOp::CLZ : IrOp::CLZ_W, ctx.ReadRegRawOrZero(insn.rn)),
           is64);
       return A64TransStatus::CONTINUE;
 
@@ -392,9 +392,9 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
     // -------------------------------------------------------------------------
     case A64Opcode::MADD:
     case A64Opcode::MSUB: {
-      const IrTemp rn = ctx.ReadRegOrZero(insn.rn, is64);
-      const IrTemp rm = ctx.ReadRegOrZero(insn.rm, is64);
-      const IrTemp ra = ctx.ReadRegOrZero(insn.ra, is64);
+      const IrTemp rn = ctx.ReadRegRawOrZero(insn.rn);
+      const IrTemp rm = ctx.ReadRegRawOrZero(insn.rm);
+      const IrTemp ra = ctx.ReadRegRawOrZero(insn.ra);
       const IrTemp prod = b.EmitAlu(is64 ? IrOp::MUL : IrOp::MUL_W, rn, rm);
       const IrOp acc_op = (insn.opcode == A64Opcode::MADD) ? (is64 ? IrOp::ADD : IrOp::ADD_W)
                                                            : (is64 ? IrOp::SUB : IrOp::SUB_W);

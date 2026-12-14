@@ -49,6 +49,8 @@ struct FoldingPlan {
   std::vector<FoldSlot> fold_slot;    // Per-instruction immediate-folding choice.
   std::vector<uint8_t> elided_shl;  // Non-zero iff `SHL` is fused into the immediately next `ADD`.
   std::vector<ShiftedAddFusion> shifted_add;  // Per-instruction shifted-add fusion metadata.
+  std::vector<uint8_t> zext32_w_op;    // Non-zero iff 32-bit `*_W` op should zero-extend (skip sxtw).
+  std::vector<uint8_t> elided_zext32;  // Non-zero iff `ZEXT32` consumes a `zext32_w_op` (pure MOV).
   std::vector<uint8_t> is_branch_target;      // Non-zero iff any `BRANCH_COND` targets this inst.
   std::vector<uint32_t> use_count;            // Reusable scratch: per-temp total use counts.
   std::vector<uint32_t> folded_use_count;     // Reusable scratch: per-temp folded use counts.

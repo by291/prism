@@ -58,7 +58,7 @@ A64TransStatus TranslateA64DpImm(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const bool sh12 = ((raw >> 22) & 1U) != 0U;
       const uint64_t imm = static_cast<uint64_t>((raw >> 10) & 0xFFFU) << (sh12 ? 12U : 0U);
 
-      const IrTemp lhs = ctx.ReadRegOrSp(insn.rn, is64);
+      const IrTemp lhs = ctx.ReadRegRawOrSp(insn.rn);
       const IrTemp rhs = b.EmitConst(imm);
 
       if (set_flags) {
@@ -74,7 +74,8 @@ A64TransStatus TranslateA64DpImm(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       if (set_flags) {
         ctx.WriteRegOrZero(insn.rd, res, is64);
       } else {
-        ctx.WriteRegOrSp(insn.rd, res, is64);
+        const bool preserves_sp = is64 && (insn.rn == 31U) && ((imm & 0xFULL) == 0ULL);
+        ctx.WriteRegOrSp(insn.rd, res, is64, preserves_sp);
       }
       return A64TransStatus::CONTINUE;
     }
@@ -91,7 +92,7 @@ A64TransStatus TranslateA64DpImm(A64TransCtx& ctx, const DecodedA64Insn& insn) {
         return ctx.EmitIllegal();
       }
 
-      const IrTemp lhs = ctx.ReadRegOrZero(insn.rn, is64);
+      const IrTemp lhs = ctx.ReadRegRawOrZero(insn.rn);
       const IrTemp rhs = b.EmitConst(masks->wmask);
       IrTemp res = kInvalidTemp;
 
@@ -129,7 +130,7 @@ A64TransStatus TranslateA64DpImm(A64TransCtx& ctx, const DecodedA64Insn& insn) {
         const uint64_t val = is64 ? ~shifted : (~shifted & 0xFFFF'FFFFULL);
         ctx.WriteRegOrZero(insn.rd, b.EmitConst(val), is64);
       } else {
-        const IrTemp prev = ctx.ReadRegOrZero(insn.rd, is64);
+        const IrTemp prev = ctx.ReadRegRawOrZero(insn.rd);
         const uint64_t clear_mask = ~(0xFFFFULL << shift);
         const IrTemp cleared = b.EmitAlu(IrOp::AND, prev, b.EmitConst(clear_mask));
         const IrTemp merged = b.EmitAlu(IrOp::OR, cleared, b.EmitConst(shifted));
@@ -150,6 +151,64 @@ A64TransStatus TranslateA64DpImm(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const auto masks = DecodeA64BitMasks(n, imms, immr, /*immediate=*/false, is64);
       if (!masks.has_value()) {
         return ctx.EmitIllegal();
+      }
+
+      const uint8_t max_bit = is64 ? 63U : 31U;
+
+      // Fast paths for the dominant A64 bitfield aliases (`LSR`, `LSL`, `ASR`,
+      // `UXTB`, `UXTH`, `SXTB`, `SXTH`, `SXTW`), replacing 5–7 generic
+      // rotate-and-mask IR ops with a single native shift or extension op.
+      if (insn.opcode == A64Opcode::UBFM) {
+        const IrTemp src = ctx.ReadRegRawOrZero(insn.rn);
+        if (imms == max_bit) {
+          // `LSR Xd/Wd, Xn/Wn, #immr`
+          const IrTemp res = (immr == 0U)
+                                 ? src
+                                 : b.EmitAlu(is64 ? IrOp::SHR_U : IrOp::SHR_UW, src,
+                                             b.EmitConst(immr));
+          ctx.WriteRegOrZero(insn.rd, res, is64);
+          return A64TransStatus::CONTINUE;
+        }
+        if (imms + 1U == immr) {
+          // `LSL Xd/Wd, Xn/Wn, #(width - immr)`
+          const uint8_t shamt = static_cast<uint8_t>((max_bit + 1U) - immr);
+          const IrTemp res = b.EmitAlu(is64 ? IrOp::SHL : IrOp::SHL_W, src, b.EmitConst(shamt));
+          ctx.WriteRegOrZero(insn.rd, res, is64);
+          return A64TransStatus::CONTINUE;
+        }
+        if (immr == 0U && imms == 7U) {
+          // `UXTB`
+          ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::AND, src, b.EmitConst(0xFFULL)), is64);
+          return A64TransStatus::CONTINUE;
+        }
+        if (immr == 0U && imms == 15U) {
+          // `UXTH`
+          ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::ZEXT16, src), is64);
+          return A64TransStatus::CONTINUE;
+        }
+      } else if (insn.opcode == A64Opcode::SBFM) {
+        const IrTemp src = ctx.ReadRegRawOrZero(insn.rn);
+        if (imms == max_bit) {
+          // `ASR Xd/Wd, Xn/Wn, #immr`
+          const IrTemp res = (immr == 0U)
+                                 ? src
+                                 : b.EmitAlu(is64 ? IrOp::SHR_S : IrOp::SHR_SW, src,
+                                             b.EmitConst(immr));
+          ctx.WriteRegOrZero(insn.rd, res, is64);
+          return A64TransStatus::CONTINUE;
+        }
+        if (immr == 0U && imms == 7U) {
+          ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::SEXT8, src), is64);
+          return A64TransStatus::CONTINUE;
+        }
+        if (immr == 0U && imms == 15U) {
+          ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::SEXT16, src), is64);
+          return A64TransStatus::CONTINUE;
+        }
+        if (immr == 0U && imms == 31U && is64) {
+          ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::SEXT32, src), true);
+          return A64TransStatus::CONTINUE;
+        }
       }
 
       const uint64_t wmask = masks->wmask;
@@ -190,17 +249,18 @@ A64TransStatus TranslateA64DpImm(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       if (n != is64 || (!is64 && imms >= 32U)) {
         return ctx.EmitIllegal();
       }
+      if (insn.rn == insn.rm) {
+        const IrTemp raw_rm = ctx.ReadRegRawOrZero(insn.rm);
+        const IrTemp r = b.EmitAlu(is64 ? IrOp::ROR : IrOp::ROR_W, raw_rm, b.EmitConst(imms));
+        ctx.WriteRegOrZero(insn.rd, r, is64);
+        return A64TransStatus::CONTINUE;
+      }
+
       const IrTemp rn_val = ctx.ReadRegOrZero(insn.rn, is64);
       const IrTemp rm_val = ctx.ReadRegOrZero(insn.rm, is64);
 
       if (imms == 0U) {
         ctx.WriteRegOrZero(insn.rd, rm_val, is64);
-        return A64TransStatus::CONTINUE;
-      }
-
-      if (insn.rn == insn.rm) {
-        const IrTemp r = b.EmitAlu(is64 ? IrOp::ROR : IrOp::ROR_W, rm_val, b.EmitConst(imms));
-        ctx.WriteRegOrZero(insn.rd, r, is64);
         return A64TransStatus::CONTINUE;
       }
 
