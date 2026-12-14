@@ -49,29 +49,13 @@
 #include "hw/misc/uart16550.hpp"
 #include "hw/sifive/sifive_test.hpp"
 #include "machine/boards/virt/virt_map.hpp"
+#include "machine/boards/virtio_board_host.hpp"
 #include "machine/platform_board.hpp"
 
 namespace prism {
 
-// Forward-declared to keep heavy VirtIO/PCI headers and `AsyncIoPool` out of
-// `virt_board.hpp`; only the 5 fixed QEMU `virt` peripherals + `AddressSpace`
-// are stored inline by value, while PCI and VirtIO devices live behind pointers.
-class AsyncIoPool;
-class AudioSink;
 class CsrBank;
-class DisplaySink;
-class NetBackend;
-class PciHostBridge;
 class Plic;
-class VirtioBlkBackend;
-class VirtioConsoleBackend;
-class VirtioDeviceBackend;
-class VirtioGpuBackend;
-class VirtioInputBackend;
-class VirtioMmioDevice;
-class VirtioNetBackend;
-class VirtioSndBackend;
-class VirtioTransport;
 
 // Resolved boot entry state alias retained for `VirtBoard` unit tests.
 using VirtBootInfo = PlatformBootInfo;
@@ -151,15 +135,15 @@ class VirtBoard final : public PlatformBoard {
   GoldfishRtc& Rtc() noexcept { return rtc_; }
   const GoldfishRtc& Rtc() const noexcept { return rtc_; }
 
-  PciHostBridge& PciHost() noexcept { return *pci_host_; }
-  const PciHostBridge& PciHost() const noexcept { return *pci_host_; }
+  PciHostBridge& PciHost() noexcept { return virtio_host_->PciHost(); }
+  const PciHostBridge& PciHost() const noexcept { return virtio_host_->PciHost(); }
 
-  virt_map::VirtioTransportMode TransportMode() const noexcept { return virtio_transport_; }
+  virt_map::VirtioTransportMode TransportMode() const noexcept {
+    return virtio_host_->TransportMode();
+  }
   virt_map::PcieHostFdtDesc PcieHostDesc() const noexcept;
 
-  // Unified VirtIO attachment entry point: mounts `backend` onto `PciHostBridge`
-  // when `virtio_transport_ == PCI`, or onto VirtIO-MMIO slot `mmio_slot` (or
-  // the next free MMIO slot if omitted) when `virtio_transport_ == MMIO`.
+  // Unified VirtIO attachment entry point delegating to `VirtioBoardHost`.
   Result<VirtioTransport*> AttachVirtioBackend(std::unique_ptr<VirtioDeviceBackend> backend,
                                                std::optional<uint32_t> mmio_slot = std::nullopt);
 
@@ -175,117 +159,85 @@ class VirtBoard final : public PlatformBoard {
   // (PCIe host & VirtIO devices first -> RTC/UART/Test -> PLIC -> CLINT).
   void ResetDevices() override;
 
-  // Returns `true` iff any async VirtIO disk or filesystem request is currently
-  // reserved, queued, or executing on the board's shared `AsyncIoPool`.
   bool HasInFlightAsyncIo() const noexcept override;
-
-  // Non-destructively waits until all in-flight async VirtIO requests have
-  // completed without resetting device state or discarding pending writes.
   void DrainAsyncIo() override;
-
-  // Cancels & drains all VirtIO devices and joins the shared `AsyncIoPool`
-  // worker threads. Safe to call multiple times (called from `~Machine()`).
   void ShutdownAsyncIo() override;
 
   // Zeroes guest DRAM and reloads the configured ELF64 or OpenSBI + Linux +
   // initrd + freshly generated DTB boot images for a clean warm reboot.
   Status ReloadBootImages() override;
 
-  VirtioMmioDevice* VirtioSlot(uint32_t slot) noexcept {
-    return (slot < virt_map::kVirtioSlotCount) ? virtio_mmio_slots_[slot].get() : nullptr;
-  }
+  VirtioMmioDevice* VirtioSlot(uint32_t slot) noexcept { return virtio_host_->VirtioSlot(slot); }
   const VirtioMmioDevice* VirtioSlot(uint32_t slot) const noexcept {
-    return (slot < virt_map::kVirtioSlotCount) ? virtio_mmio_slots_[slot].get() : nullptr;
+    return virtio_host_->VirtioSlot(slot);
   }
 
-  VirtioTransport* VirtioBlkDev() noexcept { return virtio_blk_transport_; }
-  const VirtioTransport* VirtioBlkDev() const noexcept { return virtio_blk_transport_; }
-  VirtioBlkBackend* VirtioBlk() noexcept { return virtio_blk_backend_; }
-  const VirtioBlkBackend* VirtioBlk() const noexcept { return virtio_blk_backend_; }
+  VirtioTransport* VirtioBlkDev() noexcept { return virtio_host_->VirtioBlkDev(); }
+  const VirtioTransport* VirtioBlkDev() const noexcept { return virtio_host_->VirtioBlkDev(); }
+  VirtioBlkBackend* VirtioBlk() noexcept { return virtio_host_->VirtioBlk(); }
+  const VirtioBlkBackend* VirtioBlk() const noexcept { return virtio_host_->VirtioBlk(); }
 
-  VirtioTransport* VirtioConsoleDev() noexcept override { return virtio_console_transport_; }
+  VirtioTransport* VirtioConsoleDev() noexcept override { return virtio_host_->VirtioConsoleDev(); }
   const VirtioTransport* VirtioConsoleDev() const noexcept override {
-    return virtio_console_transport_;
+    return virtio_host_->VirtioConsoleDev();
   }
-  VirtioConsoleBackend* VirtioConsole() noexcept override { return virtio_console_backend_; }
+  VirtioConsoleBackend* VirtioConsole() noexcept override { return virtio_host_->VirtioConsole(); }
   const VirtioConsoleBackend* VirtioConsole() const noexcept override {
-    return virtio_console_backend_;
+    return virtio_host_->VirtioConsole();
   }
 
-  VirtioTransport* VirtioNetDev() noexcept { return virtio_net_transport_; }
-  const VirtioTransport* VirtioNetDev() const noexcept { return virtio_net_transport_; }
-  VirtioNetBackend* VirtioNet() noexcept { return virtio_net_backend_; }
-  const VirtioNetBackend* VirtioNet() const noexcept { return virtio_net_backend_; }
+  VirtioTransport* VirtioNetDev() noexcept { return virtio_host_->VirtioNetDev(); }
+  const VirtioTransport* VirtioNetDev() const noexcept { return virtio_host_->VirtioNetDev(); }
+  VirtioNetBackend* VirtioNet() noexcept { return virtio_host_->VirtioNet(); }
+  const VirtioNetBackend* VirtioNet() const noexcept { return virtio_host_->VirtioNet(); }
 
-  VirtioTransport* VirtioGpuDev() noexcept { return virtio_gpu_transport_; }
-  const VirtioTransport* VirtioGpuDev() const noexcept { return virtio_gpu_transport_; }
-  VirtioGpuBackend* VirtioGpu() noexcept { return virtio_gpu_backend_; }
-  const VirtioGpuBackend* VirtioGpu() const noexcept { return virtio_gpu_backend_; }
+  VirtioTransport* VirtioGpuDev() noexcept { return virtio_host_->VirtioGpuDev(); }
+  const VirtioTransport* VirtioGpuDev() const noexcept { return virtio_host_->VirtioGpuDev(); }
+  VirtioGpuBackend* VirtioGpu() noexcept { return virtio_host_->VirtioGpu(); }
+  const VirtioGpuBackend* VirtioGpu() const noexcept { return virtio_host_->VirtioGpu(); }
 
-  VirtioTransport* VirtioKeyboardDev() noexcept { return virtio_kbd_transport_; }
-  const VirtioTransport* VirtioKeyboardDev() const noexcept { return virtio_kbd_transport_; }
-  VirtioInputBackend* VirtioKeyboard() noexcept { return virtio_kbd_backend_; }
-  const VirtioInputBackend* VirtioKeyboard() const noexcept { return virtio_kbd_backend_; }
+  VirtioTransport* VirtioKeyboardDev() noexcept { return virtio_host_->VirtioKeyboardDev(); }
+  const VirtioTransport* VirtioKeyboardDev() const noexcept {
+    return virtio_host_->VirtioKeyboardDev();
+  }
+  VirtioInputBackend* VirtioKeyboard() noexcept { return virtio_host_->VirtioKeyboard(); }
+  const VirtioInputBackend* VirtioKeyboard() const noexcept {
+    return virtio_host_->VirtioKeyboard();
+  }
 
-  VirtioTransport* VirtioTabletDev() noexcept { return virtio_tablet_transport_; }
-  const VirtioTransport* VirtioTabletDev() const noexcept { return virtio_tablet_transport_; }
-  VirtioInputBackend* VirtioTablet() noexcept { return virtio_tablet_backend_; }
-  const VirtioInputBackend* VirtioTablet() const noexcept { return virtio_tablet_backend_; }
+  VirtioTransport* VirtioTabletDev() noexcept { return virtio_host_->VirtioTabletDev(); }
+  const VirtioTransport* VirtioTabletDev() const noexcept {
+    return virtio_host_->VirtioTabletDev();
+  }
+  VirtioInputBackend* VirtioTablet() noexcept { return virtio_host_->VirtioTablet(); }
+  const VirtioInputBackend* VirtioTablet() const noexcept { return virtio_host_->VirtioTablet(); }
 
-  VirtioTransport* VirtioSndDev() noexcept { return virtio_snd_transport_; }
-  const VirtioTransport* VirtioSndDev() const noexcept { return virtio_snd_transport_; }
-  VirtioSndBackend* VirtioSnd() noexcept { return virtio_snd_backend_; }
-  const VirtioSndBackend* VirtioSnd() const noexcept { return virtio_snd_backend_; }
+  VirtioTransport* VirtioSndDev() noexcept { return virtio_host_->VirtioSndDev(); }
+  const VirtioTransport* VirtioSndDev() const noexcept { return virtio_host_->VirtioSndDev(); }
+  VirtioSndBackend* VirtioSnd() noexcept { return virtio_host_->VirtioSnd(); }
+  const VirtioSndBackend* VirtioSnd() const noexcept { return virtio_host_->VirtioSnd(); }
 
   const std::vector<VirtioTransport*>& VirtioTransports() const noexcept {
-    return virtio_transports_;
+    return virtio_host_->VirtioTransports();
   }
 
   const PlatformBootInfo& BootInfo() const noexcept override { return boot_info_; }
 
  private:
   VirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg, IsaConfig isa);
-  Result<VirtioTransport*> AttachVirtioMmioSlot(uint32_t slot,
-                                                std::unique_ptr<VirtioDeviceBackend> backend);
   Status LoadConfiguredBootImages();
 
   AddressSpace bus_;
   Clint clint_;
-  // Declared BEFORE `rtc_`, `uart_`, `io_pool_`, `pci_host_`, and
-  // `virtio_mmio_slots_` so every peripheral holds a valid reference during
-  // initialization and reverse member destruction tears down devices first.
+  // Declared BEFORE `rtc_`, `uart_`, and `virtio_host_` so every peripheral
+  // holds a valid reference during initialization and reverse member destruction
+  // drains all VirtIO backends strictly before `irq_ctrl_` and `bus_` tear down.
   std::unique_ptr<PlatformIrqController> irq_ctrl_;
   SifiveTest sifive_test_;
   GoldfishRtc rtc_;
   Uart16550 uart_;
-  std::function<void(uint64_t paddr)> on_dma_code_page_write_;
-  virt_map::VirtioTransportMode virtio_transport_ = virt_map::VirtioTransportMode::PCI;
   virt_map::AiaMode aia_mode_ = virt_map::AiaMode::NONE;
-
-  // Declared BEFORE `pci_host_` and `virtio_mmio_slots_` so reverse member
-  // destruction drains every VirtIO backend (PCI and MMIO) before `io_pool_`
-  // joins workers, and strictly before `plic_` / `bus_` are destroyed.
-  std::unique_ptr<AsyncIoPool> io_pool_;
-  std::unique_ptr<PciHostBridge> pci_host_;
-  std::array<std::unique_ptr<VirtioMmioDevice>, virt_map::kVirtioSlotCount> virtio_mmio_slots_{};
-
-  // Non-owning unified registry of every mounted VirtIO transport (PCI or MMIO)
-  // for transport-agnostic `DrainAsyncIo()` and device accessors.
-  std::vector<VirtioTransport*> virtio_transports_;
-  VirtioTransport* virtio_blk_transport_ = nullptr;
-  VirtioBlkBackend* virtio_blk_backend_ = nullptr;
-  VirtioTransport* virtio_console_transport_ = nullptr;
-  VirtioConsoleBackend* virtio_console_backend_ = nullptr;
-  VirtioTransport* virtio_net_transport_ = nullptr;
-  VirtioNetBackend* virtio_net_backend_ = nullptr;
-  VirtioTransport* virtio_gpu_transport_ = nullptr;
-  VirtioGpuBackend* virtio_gpu_backend_ = nullptr;
-  VirtioTransport* virtio_kbd_transport_ = nullptr;
-  VirtioInputBackend* virtio_kbd_backend_ = nullptr;
-  VirtioTransport* virtio_tablet_transport_ = nullptr;
-  VirtioInputBackend* virtio_tablet_backend_ = nullptr;
-  VirtioTransport* virtio_snd_transport_ = nullptr;
-  VirtioSndBackend* virtio_snd_backend_ = nullptr;
+  std::unique_ptr<VirtioBoardHost> virtio_host_;
 
   // Immutable boot-image configuration retained so `ReloadBootImages()` can
   // reconstruct a clean DRAM image + fresh DTB on warm reboot (`0x7777`).

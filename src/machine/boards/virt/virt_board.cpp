@@ -4,36 +4,19 @@
 
 #include "machine/boards/virt/virt_board.hpp"
 
-#include <algorithm>
 #include <array>
-#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <span>
 #include <utility>
+#include <vector>
 
 #include "core/arch/riscv/csr.hpp"
-#include "host/display/display_backend.hpp"
-#include "host/fs/dax_window.hpp"
 #include "host/io/io_event_loop.hpp"
-#include "host/net/net_backend.hpp"
 #include "hw/intc/aia_controller.hpp"
 #include "hw/intc/plic.hpp"
-#include "hw/pci/pci_host.hpp"
-#include "hw/virtio/async_io_pool.hpp"
-#include "hw/virtio/virtio_blk.hpp"
-#include "hw/virtio/virtio_console.hpp"
-#include "hw/virtio/virtio_fs.hpp"
-#include "hw/virtio/virtio_gpu.hpp"
-#include "hw/virtio/virtio_input.hpp"
-#include "hw/virtio/virtio_mmio.hpp"
-#include "hw/virtio/virtio_net.hpp"
-#include "hw/virtio/virtio_pci.hpp"
-#include "hw/virtio/virtio_rng.hpp"
-#include "hw/virtio/virtio_snd.hpp"
 #include "hw/virtio/virtio_transport.hpp"
 #include "machine/arch/riscv/riscv_cpu.hpp"
 #include "machine/boards/virt/virt_fdt.hpp"
@@ -79,8 +62,6 @@ VirtBoard::VirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg, IsaConfig
       sifive_test_(cfg.on_poweroff, cfg.on_reset),
       rtc_(*irq_ctrl_, virt_map::kGoldfishRtcIrq),
       uart_(*irq_ctrl_, virt_map::kUartIrq),
-      on_dma_code_page_write_(cfg.on_dma_code_page_write),
-      virtio_transport_(cfg.virtio_transport),
       aia_mode_(cfg.aia_mode),
       num_harts_(cfg.num_cpus),
       isa_(std::move(isa)),
@@ -90,114 +71,49 @@ VirtBoard::VirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg, IsaConfig
       cmdline_(cfg.cmdline),
       dtb_dump_path_(cfg.dtb_dump_path) {}
 
-// Defined out-of-line so `std::unique_ptr<AsyncIoPool>`,
-// `std::unique_ptr<PciHostBridge>`, and `std::unique_ptr<VirtioMmioDevice>`
-// destroy complete types in reverse member declaration order (all VirtIO
-// transports drain before `io_pool_` joins workers).
 VirtBoard::~VirtBoard() = default;
 
 virt_map::PcieHostFdtDesc VirtBoard::PcieHostDesc() const noexcept {
+  const ::prism::PcieHostDesc desc = virtio_host_->PcieDesc();
   return virt_map::PcieHostFdtDesc{
-      .ecam_base = virt_map::kPcieEcamBase,
-      .ecam_size = virt_map::kPcieEcamSize,
-      .mmio32_base = pci_host_->Mmio32Base(),
-      .mmio32_size = pci_host_->Mmio32Size(),
-      .mmio64_base = pci_host_->Mmio64Base(),
-      .mmio64_size = pci_host_->Mmio64Size(),
-      .irq_base = pci_host_->IrqBase(),
+      .ecam_base = desc.ecam_base,
+      .ecam_size = desc.ecam_size,
+      .mmio32_base = desc.mmio32_base,
+      .mmio32_size = desc.mmio32_size,
+      .mmio64_base = desc.mmio64_base,
+      .mmio64_size = desc.mmio64_size,
+      .irq_base = desc.irq_base,
   };
 }
 
-Result<VirtioTransport*> VirtBoard::AttachVirtioMmioSlot(
-    uint32_t slot, std::unique_ptr<VirtioDeviceBackend> backend) {
-  if (slot >= virt_map::kVirtioSlotCount) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "VirtBoard: VirtIO slot {} out of range (0..{})", slot,
-                          virt_map::kVirtioSlotCount - 1U);
-  }
-  if (backend == nullptr) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT, "VirtBoard: VirtIO backend must not be null");
-  }
-  if (virtio_mmio_slots_[slot] != nullptr) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "VirtBoard: VirtIO slot {} already occupied",
-                          slot);
-  }
-
-  const virt_map::VirtioMmioSlotDesc desc = virt_map::MakeVirtioSlotDesc(slot);
-  auto dev = std::make_unique<VirtioMmioDevice>(bus_, *irq_ctrl_, desc.irq, std::move(backend),
-                                                on_dma_code_page_write_);
-  const Status st = bus_.RegisterMmio(desc.base, desc.size, dev.get());
-  if (!st.IsOk()) {
-    return st;
-  }
-
-  VirtioTransport* const transport = &dev->Transport();
-  virtio_mmio_slots_[slot] = std::move(dev);
-  virtio_transports_.push_back(transport);
-  return transport;
-}
-
 Status VirtBoard::AttachVirtioDevice(uint32_t slot, std::unique_ptr<VirtioDeviceBackend> backend) {
-  auto res = AttachVirtioMmioSlot(slot, std::move(backend));
+  auto res = virtio_host_->AttachVirtioMmioSlot(slot, std::move(backend));
   return res.IsOk() ? Status::Ok() : res.GetStatus();
 }
 
 Result<VirtioTransport*> VirtBoard::AttachVirtioBackend(
     std::unique_ptr<VirtioDeviceBackend> backend, std::optional<uint32_t> mmio_slot) {
-  if (backend == nullptr) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT, "VirtBoard: VirtIO backend must not be null");
-  }
-
-  if (virtio_transport_ == virt_map::VirtioTransportMode::PCI) {
-    auto pci_dev =
-        std::make_unique<VirtioPciDevice>(bus_, std::move(backend), on_dma_code_page_write_);
-    VirtioTransport* const transport = &pci_dev->Transport();
-    auto slot_res = pci_host_->AttachDevice(std::move(pci_dev));
-    if (!slot_res.IsOk()) {
-      return slot_res.GetStatus();
-    }
-
-    virtio_transports_.push_back(transport);
-    return transport;
-  }
-
-  uint32_t target_slot = virt_map::kVirtioSlotCount;
-  if (mmio_slot.has_value()) {
-    target_slot = *mmio_slot;
-  } else {
-    for (uint32_t s = 0U; s < virt_map::kVirtioSlotCount; ++s) {
-      if (virtio_mmio_slots_[s] == nullptr) {
-        target_slot = s;
-        break;
-      }
-    }
-  }
-
-  return AttachVirtioMmioSlot(target_slot, std::move(backend));
+  return virtio_host_->AttachVirtioBackend(std::move(backend), mmio_slot);
 }
 
 std::vector<virt_map::VirtioMmioSlotDesc> VirtBoard::ActiveVirtioSlots() const {
   std::vector<virt_map::VirtioMmioSlotDesc> active;
-  for (uint32_t slot = 0U; slot < virt_map::kVirtioSlotCount; ++slot) {
-    if (virtio_mmio_slots_[slot] != nullptr && virtio_mmio_slots_[slot]->DeviceId() != 0U) {
-      active.push_back(virt_map::MakeVirtioSlotDesc(slot));
-    }
+  for (const VirtioMmioSlotDesc& slot : virtio_host_->ActiveVirtioSlots()) {
+    active.push_back(virt_map::VirtioMmioSlotDesc{
+        .slot = slot.slot,
+        .base = slot.base,
+        .size = slot.size,
+        .irq = slot.irq,
+    });
   }
   return active;
 }
 
 void VirtBoard::ResetDevices() {
-  // Reset PCIe endpoints (clearing BARs, Command, INTx, and draining async
-  // backends) and any MMIO VirtIO slots first so every device lowers its PLIC
-  // lines cleanly before the PLIC and CLINT reset.
-  if (pci_host_ != nullptr) {
-    pci_host_->Reset();
-  }
-
-  for (auto& dev : virtio_mmio_slots_) {
-    if (dev != nullptr) {
-      dev->Reset();
-    }
+  // Reset PCIe endpoints and MMIO VirtIO slots first so every device lowers its
+  // IRQ lines cleanly before the IRQ controller and CLINT reset.
+  if (virtio_host_ != nullptr) {
+    virtio_host_->Reset();
   }
 
   rtc_.Reset();
@@ -208,29 +124,26 @@ void VirtBoard::ResetDevices() {
 }
 
 bool VirtBoard::HasInFlightAsyncIo() const noexcept {
-  return io_pool_ != nullptr && io_pool_->HasInFlight();
+  return virtio_host_ != nullptr && virtio_host_->HasInFlightAsyncIo();
 }
 
 void VirtBoard::DrainAsyncIo() {
-  for (VirtioTransport* transport : virtio_transports_) {
-    if (transport != nullptr && transport->Backend() != nullptr) {
-      transport->Backend()->DrainAsync();
-    }
+  if (virtio_host_ != nullptr) {
+    virtio_host_->DrainAsyncIo();
   }
 }
 
 void VirtBoard::ShutdownAsyncIo() {
   ResetDevices();
-  if (io_pool_ != nullptr) {
-    io_pool_->Shutdown();
+  if (virtio_host_ != nullptr) {
+    virtio_host_->ShutdownAsyncIo();
   }
 }
 
 Status VirtBoard::LoadConfiguredBootImages() {
   boot_info_ = VirtBootInfo{};
 
-  // Load guest boot images when a kernel path is provided (standalone unit tests
-  // may construct a blank board with `kernel_path_.empty()`).
+  // Standalone unit tests may construct a blank board with `kernel_path_.empty()`.
   if (kernel_path_.empty()) {
     return Status::Ok();
   }
@@ -333,34 +246,14 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const PlatformBoardConfig& 
 
   std::unique_ptr<VirtBoard> board(new VirtBoard(std::move(bus_res).Value(), cfg, std::move(isa)));
 
-  // Wire multi-hart WFI wakeup callbacks on CLINT IPIs and external IRQs when requested.
+  // Wire multi-hart WFI wakeup callbacks on CLINT IPIs and external IRQs.
   if (cfg.on_irq_wake) {
     board->clint_.SetIpiWakeCallback([cb = cfg.on_irq_wake](uint32_t /*target_hart*/) { cb(); });
     board->irq_ctrl_->SetIrqWakeCallback(cfg.on_irq_wake);
   }
 
-  // Create the shared bounded async I/O worker pool backing `VirtioBlkBackend`
-  // and `VirtioFsBackend`. Passing `cfg.on_irq_wake` ensures a headless hart
-  // parked in `WFI` re-evaluates its halt state when the last task drains.
-  board->io_pool_ = std::make_unique<AsyncIoPool>(
-      AsyncIoPool::DefaultWorkerCount(), AsyncIoPool::kDefaultMaxQueueDepth, cfg.on_irq_wake);
-
-  // Create the QEMU `virt`-compatible PCIe ECAM host bridge with dynamic BAR
-  // routing across 32-bit (`0x4000_0000`) and 64-bit (`0x4_0000_0000+`) windows,
-  // plus both legacy INTx and posted MSI-X sinks routed into `irq_ctrl_`.
-  const uint64_t mmio64_base =
-      virt_map::ComputePcieMmio64Base(virt_map::kDramBase, static_cast<uint64_t>(dram_bytes));
-  board->pci_host_ = std::make_unique<PciHostBridge>(
-      virt_map::kPcieMmio32Base, virt_map::kPcieMmio32Size, mmio64_base, virt_map::kPcieMmio64Size,
-      [ctrl = board->irq_ctrl_.get()](uint32_t irq, bool level) { ctrl->SetIrq(irq, level); },
-      virt_map::kPcieIrqBase,
-      [ctrl = board->irq_ctrl_.get()](uint64_t addr, uint32_t data) {
-        ctrl->WriteMsi(addr, data);
-      });
-
-  // Register every core QEMU `virt` MMIO peripheral, active IRQ controller
-  // apertures (PLIC or M/S APLIC + optional M/S IMSIC), and PCIe windows.
-  const std::array<Status, 8> mmio_statuses = {
+  // Register core RV64 QEMU `virt` MMIO peripherals and interrupt controller.
+  const std::array<Status, 5> core_statuses = {
       board->bus_.RegisterMmio(virt_map::kSifiveTestBase, virt_map::kSifiveTestSize,
                                &board->sifive_test_),
       board->bus_.RegisterMmio(virt_map::kGoldfishRtcBase, virt_map::kGoldfishRtcSize,
@@ -368,45 +261,10 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const PlatformBoardConfig& 
       board->bus_.RegisterMmio(virt_map::kClintBase, virt_map::kClintSize, &board->clint_),
       board->irq_ctrl_->RegisterMmio(board->bus_),
       board->bus_.RegisterMmio(virt_map::kUartBase, virt_map::kUartSize, &board->uart_),
-      board->bus_.RegisterMmio(virt_map::kPcieEcamBase, virt_map::kPcieEcamSize,
-                               board->pci_host_->EcamDevice()),
-      board->bus_.RegisterMmio(virt_map::kPcieMmio32Base, virt_map::kPcieMmio32Size,
-                               board->pci_host_->Mmio32Device()),
-      board->bus_.RegisterMmio(mmio64_base, virt_map::kPcieMmio64Size,
-                               board->pci_host_->Mmio64Device()),
   };
-  for (const Status& st : mmio_statuses) {
+  for (const Status& st : core_statuses) {
     if (!st.IsOk()) {
       return st;
-    }
-  }
-
-  // Mount primary block device ONLY when a disk image is provided (matching
-  // QEMU `virt` uniformly across both `PCI` and `MMIO` transports).
-  if (!cfg.disk_path.empty()) {
-    auto blk_backend = std::make_unique<VirtioBlkBackend>();
-    if (!blk_backend->AttachImage(cfg.disk_path)) {
-      return Status::Errorf(ErrorCode::IO_ERROR,
-                            "VirtBoard: failed to attach VirtIO disk image '{}'", cfg.disk_path);
-    }
-
-    VirtioBlkBackend* const blk_raw = blk_backend.get();
-    auto blk_res = board->AttachVirtioBackend(std::move(blk_backend), virt_map::kVirtioBlkSlot);
-    if (!blk_res.IsOk()) {
-      return blk_res.GetStatus();
-    }
-
-    board->virtio_blk_backend_ = blk_raw;
-    board->virtio_blk_transport_ = blk_res.Value();
-    blk_raw->AttachAsyncIo(board->io_pool_.get(), blk_res.Value());
-  }
-
-  // Optionally install VirtIO-RNG.
-  if (cfg.enable_virtio_rng) {
-    auto rng_res =
-        board->AttachVirtioBackend(std::make_unique<VirtioRngBackend>(), virt_map::kVirtioRngSlot);
-    if (!rng_res.IsOk()) {
-      return rng_res.GetStatus();
     }
   }
 
@@ -415,136 +273,28 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const PlatformBoardConfig& 
                            : std::function<void(uint8_t)>(&HostConsole::WriteStdoutByte);
   board->uart_.SetTxCallback(tx_sink);
 
-  // Optionally install single-port VirtIO-console.
-  if (cfg.enable_virtio_console) {
-    auto console_backend = std::make_unique<VirtioConsoleBackend>(tx_sink);
-    VirtioConsoleBackend* const console_raw = console_backend.get();
-    auto con_res =
-        board->AttachVirtioBackend(std::move(console_backend), virt_map::kVirtioConsoleSlot);
-    if (!con_res.IsOk()) {
-      return con_res.GetStatus();
-    }
-
-    board->virtio_console_backend_ = console_raw;
-    board->virtio_console_transport_ = con_res.Value();
+  // Assemble the shared PCIe ECAM + VirtIO 1.2 subsystem for RV64 `virt`.
+  const VirtioBoardTopology virtio_topo{
+      .pcie_ecam_base = virt_map::kPcieEcamBase,
+      .pcie_ecam_size = virt_map::kPcieEcamSize,
+      .pcie_mmio32_base = virt_map::kPcieMmio32Base,
+      .pcie_mmio32_size = virt_map::kPcieMmio32Size,
+      .pcie_mmio64_base =
+          virt_map::ComputePcieMmio64Base(virt_map::kDramBase, static_cast<uint64_t>(dram_bytes)),
+      .pcie_mmio64_size = virt_map::kPcieMmio64Size,
+      .pcie_irq_base = virt_map::kPcieIrqBase,
+      .virtio_mmio_base = virt_map::kVirtioMmioBase,
+      .virtio_mmio_stride = virt_map::kVirtioMmioStride,
+      .virtio_mmio_irq_base = virt_map::kVirtioIrqBase,
+      .virtio_mmio_slot_count = virt_map::kVirtioSlotCount,
+      .transport_mode = cfg.virtio_transport,
+  };
+  auto virtio_res =
+      VirtioBoardHost::Create(board->bus_, *board->irq_ctrl_, virtio_topo, cfg, tx_sink);
+  if (!virtio_res.IsOk()) {
+    return virtio_res.GetStatus();
   }
-
-  // Optionally install VirtIO-net.
-  if (cfg.net_backend != nullptr) {
-    auto net_dev_backend = std::make_unique<VirtioNetBackend>(cfg.net_backend);
-    VirtioNetBackend* const net_raw = net_dev_backend.get();
-    auto net_res = board->AttachVirtioBackend(std::move(net_dev_backend), virt_map::kVirtioNetSlot);
-    if (!net_res.IsOk()) {
-      return net_res.GetStatus();
-    }
-
-    board->virtio_net_backend_ = net_raw;
-    board->virtio_net_transport_ = net_res.Value();
-  }
-
-  // Optionally install VirtIO-GPU 2D + VirtIO-Input (keyboard & absolute tablet)
-  // when a host `DisplaySink` (e.g. `VncServer`) is provided.
-  if (cfg.display_sink != nullptr) {
-    auto gpu_backend = std::make_unique<VirtioGpuBackend>(cfg.display_sink);
-    VirtioGpuBackend* const gpu_raw = gpu_backend.get();
-    auto gpu_res = board->AttachVirtioBackend(std::move(gpu_backend));
-    if (!gpu_res.IsOk()) {
-      return gpu_res.GetStatus();
-    }
-    board->virtio_gpu_backend_ = gpu_raw;
-    board->virtio_gpu_transport_ = gpu_res.Value();
-
-    auto kbd_backend = std::make_unique<VirtioInputBackend>(VirtioInputKind::KEYBOARD);
-    VirtioInputBackend* const kbd_raw = kbd_backend.get();
-    auto kbd_res = board->AttachVirtioBackend(std::move(kbd_backend));
-    if (!kbd_res.IsOk()) {
-      return kbd_res.GetStatus();
-    }
-    board->virtio_kbd_backend_ = kbd_raw;
-    board->virtio_kbd_transport_ = kbd_res.Value();
-
-    auto tablet_backend = std::make_unique<VirtioInputBackend>(VirtioInputKind::TABLET);
-    VirtioInputBackend* const tablet_raw = tablet_backend.get();
-    auto tablet_res = board->AttachVirtioBackend(std::move(tablet_backend));
-    if (!tablet_res.IsOk()) {
-      return tablet_res.GetStatus();
-    }
-    board->virtio_tablet_backend_ = tablet_raw;
-    board->virtio_tablet_transport_ = tablet_res.Value();
-  }
-
-  // Optionally install VirtIO-snd playback device when a host `AudioSink`
-  // (e.g. `HostAudioBackend`) is provided.
-  if (cfg.audio_sink != nullptr) {
-    auto snd_backend = std::make_unique<VirtioSndBackend>(cfg.audio_sink);
-    VirtioSndBackend* const snd_raw = snd_backend.get();
-    auto snd_res = board->AttachVirtioBackend(std::move(snd_backend));
-    if (!snd_res.IsOk()) {
-      return snd_res.GetStatus();
-    }
-    board->virtio_snd_backend_ = snd_raw;
-    board->virtio_snd_transport_ = snd_res.Value();
-    snd_raw->AttachTransport(snd_res.Value());
-  }
-
-  if (cfg.virtio_fs_queues > kVirtioFsMaxRequestQueues) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "VirtBoard: virtio_fs_queues must be 0 (auto) or in range 1..{} (got {})",
-                          kVirtioFsMaxRequestQueues, cfg.virtio_fs_queues);
-  }
-  if (cfg.virtio_fs_dax_mb != 0U &&
-      (cfg.virtio_fs_dax_mb < kVirtioFsMinDaxMb || cfg.virtio_fs_dax_mb > kVirtioFsMaxDaxMb ||
-       !std::has_single_bit(cfg.virtio_fs_dax_mb))) {
-    return Status::Errorf(
-        ErrorCode::INVALID_ARGUMENT,
-        "VirtBoard: virtio_fs_dax_mb must be 0 or a power of two in {}..{} MiB (got {})",
-        kVirtioFsMinDaxMb, kVirtioFsMaxDaxMb, cfg.virtio_fs_dax_mb);
-  }
-
-  // Optionally install VirtIO-fs host shares (up to 16 over PCI, 4 over MMIO).
-  if (!cfg.shares.empty()) {
-    const size_t max_shares = (cfg.virtio_transport == virt_map::VirtioTransportMode::PCI)
-                                  ? kMaxVirtioFsSharesPci
-                                  : kMaxVirtioFsShares;
-    if (const Status st = ValidateShareConfigs(cfg.shares, max_shares); !st.IsOk()) {
-      return st;
-    }
-
-    const uint32_t num_request_queues = (cfg.virtio_fs_queues == 0U)
-                                            ? std::clamp(cfg.num_cpus, 1U, kVirtioFsAutoMaxQueues)
-                                            : cfg.virtio_fs_queues;
-    const uint64_t dax_bytes =
-        (cfg.virtio_transport == virt_map::VirtioTransportMode::PCI && cfg.virtio_fs_dax_mb > 0U)
-            ? (static_cast<uint64_t>(cfg.virtio_fs_dax_mb) << 20U)
-            : 0ULL;
-    if (dax_bytes > 0ULL &&
-        static_cast<uint64_t>(cfg.shares.size()) * dax_bytes > virt_map::kPcieMmio64Size / 2ULL) {
-      return Status::Errorf(
-          ErrorCode::INVALID_ARGUMENT,
-          "VirtBoard: combined VirtIO-fs DAX BAR size ({} x {} MiB) exceeds PCIe MMIO64 budget",
-          cfg.shares.size(), cfg.virtio_fs_dax_mb);
-    }
-
-    for (size_t i = 0U; i < cfg.shares.size(); ++i) {
-      std::shared_ptr<DaxWindow> dax_window =
-          (dax_bytes > 0ULL) ? std::make_shared<DaxWindow>(dax_bytes) : nullptr;
-      auto srv_res = FuseServer::Create(cfg.shares[i], {}, std::move(dax_window));
-      if (!srv_res.IsOk()) {
-        return srv_res.GetStatus();
-      }
-
-      const uint32_t mmio_slot = virt_map::kVirtioFsSlotBase + static_cast<uint32_t>(i);
-      auto fs_backend =
-          std::make_unique<VirtioFsBackend>(std::move(srv_res).Value(), num_request_queues);
-      VirtioFsBackend* const fs_raw = fs_backend.get();
-      auto fs_res = board->AttachVirtioBackend(std::move(fs_backend), mmio_slot);
-      if (!fs_res.IsOk()) {
-        return fs_res.GetStatus();
-      }
-
-      fs_raw->AttachAsyncIo(board->io_pool_.get(), fs_res.Value());
-    }
-  }
+  board->virtio_host_ = std::move(virtio_res).Value();
 
   if (const Status load_st = board->LoadConfiguredBootImages(); !load_st.IsOk()) {
     return load_st;
@@ -567,33 +317,8 @@ void VirtBoard::DetachEventLoop() {
 }
 
 void VirtBoard::BindHostBackends(NetBackend* net_backend, DisplaySink* display_sink) {
-  if (net_backend != nullptr) {
-    net_backend->SetRxCallback([this](std::span<const uint8_t> frame) {
-      if (virtio_net_transport_ == nullptr || virtio_net_backend_ == nullptr) {
-        return;
-      }
-      virtio_net_transport_->WithLockedAccess(
-          [&](VirtioTransportAccess& access) { virtio_net_backend_->PushRxFrame(frame, access); });
-    });
-  }
-
-  if (display_sink != nullptr) {
-    display_sink->SetKeyboardCallback([this](std::span<const InputEvent> events) {
-      if (virtio_kbd_transport_ == nullptr || virtio_kbd_backend_ == nullptr) {
-        return;
-      }
-      virtio_kbd_transport_->WithLockedAccess(
-          [&](VirtioTransportAccess& access) { virtio_kbd_backend_->PushEvents(events, access); });
-    });
-
-    display_sink->SetPointerCallback([this](std::span<const InputEvent> events) {
-      if (virtio_tablet_transport_ == nullptr || virtio_tablet_backend_ == nullptr) {
-        return;
-      }
-      virtio_tablet_transport_->WithLockedAccess([&](VirtioTransportAccess& access) {
-        virtio_tablet_backend_->PushEvents(events, access);
-      });
-    });
+  if (virtio_host_ != nullptr) {
+    virtio_host_->BindHostBackends(net_backend, display_sink);
   }
 }
 

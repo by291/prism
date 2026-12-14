@@ -29,6 +29,9 @@ add_library(prism_machine STATIC
   boot/elf_loader.cpp
   boot/fdt_builder.cpp
 
+  # Shared arch-neutral PCIe & VirtIO board assembly component.
+  boards/virtio_board_host.cpp
+
   # Self-contained ARM64 QEMU `virt` board assembly, PSCI 1.1, and Devicetree.
   boards/arm_virt/arm_psci.cpp
   boards/arm_virt/arm_virt_board.cpp
