@@ -130,7 +130,8 @@ Detailed architectural and subsystem design references live under `docs/`:
 
 | Document | Scope |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | 6-module / 4-layer include DAG & header hygiene, shared `CpuState` / `SoftFp` / `SoftTlb` / 2 MiB THP `AddressSpace`, `Machine` lifecycle & warm reboot, `libuv` `IoEventLoop` & `HostConsole`, modular CMake & presets |
+| [docs/architecture.md](docs/architecture.md) | 6-module / 4-layer include DAG & header hygiene, shared `CpuState` / `SoftTlb` / 2 MiB THP `AddressSpace`, `Machine` lifecycle & warm reboot, `libuv` `IoEventLoop` & `HostConsole`, modular CMake & presets |
+| [docs/softfp.md](docs/softfp.md) | Zero-dependency pure-C++20 IEEE 754-2008 `prism::softfp` core, `Policy` & flag mapping, `AFTER_ROUNDING` vs. `BEFORE_ROUNDING` tininess, O(1) `FpDiv`/`FpSqrt`, and RV64/ARMv8 HardFloat fast paths |
 | [docs/riscv.md](docs/riscv.md) | `riscv64` ISA matrix, `rv64_isa.def` (209) codegen & RVC, RV64FD `SoftFp` + hardfloat fast path, static 72-entry `CsrBank`, `PmpUnit`, `TriggerUnit` (`Sdtrig`), `Sv39`/`Sv48`/`Sv57` + `Svnapot` + `Svpbmt` + CMO MMU |
 | [docs/aarch64.md](docs/aarch64.md) | `aarch64` ARMv8.0-A + `FEAT_LSE` + `FEAT_PAN` + `FEAT_CRC32` + SoftFP/HardFloat + 128-bit ASIMD/NEON, `a64_isa.def` (149) codegen, `A64SysRegBank` / SP banking / traps, VMSAv8-64 Stage-1 4K/16K/64K MMU |
 | [docs/jit.md](docs/jit.md) | 86-op `ir_ops.def` flat SSA IR, 4-pass optimizer (5 reg-cache banks) & verifier, folding / linear-scan `RegAlloc` / trampoline ABI, ARM64 & SysV `x86_64` lowering, W^X `CodeCache`, frontend & micro-arch optimizations |
@@ -141,5 +142,4 @@ Detailed architectural and subsystem design references live under `docs/`:
 | [docs/virtio.md](docs/virtio.md) | Shared `VirtioBoardHost`, PCIe ECAM + MSI-X, unified `VirtioTransport` (PCI & MMIO), `AsyncIoPool` & `VirtioAsyncDispatcher`, `blk`/`rng`/`console`/`net` (`libslirp`), `gpu`/`input` (`VncServer` RFB 3.8 + VncAuth + Hextile), and `snd` (`HostAudioBackend`) |
 | [docs/virtio-fs.md](docs/virtio-fs.md) | VirtIO-fs multi-queue (`1..16`), PCI BAR4 DAX shared memory window (`DaxWindow`, `FUSE_SETUPMAPPING`), embedded sandboxed FUSE v7.31 server, ABI translation, and persistent Alpine rootfs/desktop workflows |
 | [docs/debugging.md](docs/debugging.md) | Multi-arch (`riscv64` & `aarch64`) all-stop GDB RSP stub, Target XML & AArch64 sysregs/SP banking, breakpoints & pre-access watchpoints (incl. MMU-OFF & `Sdtrig`), HVF/KVM hardware debug, and Capstone disassembly |
-| [docs/roadmap.md](docs/roadmap.md) | Completed engineering milestones & verification history |
 | [tests/system/README.md](tests/system/README.md) | Running `riscv-tests`, `xv6-riscv`, RISC-V & ARM64 Linux 6.12 suites (JIT, HVF, KVM), RV64 & AArch64 GDB system tests, and `scripts/linux.py bench` |
