@@ -26,6 +26,14 @@ if(PRISM_ENABLE_HVF)
   list(APPEND PRISM_HOST_EXTRA_DEFS PRISM_ENABLE_HVF=1)
 endif()
 
+if(PRISM_ENABLE_KVM)
+  list(APPEND PRISM_HOST_EXTRA_SOURCES
+    virt/kvm/kvm_vm.cpp
+    virt/kvm/kvm_vcpu.cpp
+  )
+  list(APPEND PRISM_HOST_EXTRA_DEFS PRISM_ENABLE_KVM=1)
+endif()
+
 add_library(prism_host STATIC
   # Cross-platform `libuv`-backed async host I/O event loop.
   io/io_event_loop.cpp
