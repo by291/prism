@@ -47,7 +47,6 @@ target_link_libraries(prism_core
     fmt::fmt
     Threads::Threads
   PRIVATE
-    berkeley-softfloat-riscv::softfloat
     prism_warnings
 )
 

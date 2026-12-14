@@ -21,7 +21,6 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # -----------------------------------------------------------------------------
 
 find_package(asmjit CONFIG REQUIRED)
-find_package(berkeley-softfloat-riscv CONFIG REQUIRED)
 find_package(capstone CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
 find_package(elfio CONFIG REQUIRED)
@@ -63,7 +62,6 @@ endif()
 # downstream modules fail fast rather than producing obscure linker errors.
 foreach(_prism_dep IN ITEMS
     asmjit::asmjit
-    berkeley-softfloat-riscv::softfloat
     capstone::capstone
     CLI11::CLI11
     elfio::elfio
