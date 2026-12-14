@@ -1,22 +1,22 @@
-# `prism` System Architecture, Lifecycle & Build Infrastructure
+# `prism` System Architecture, Shared Runtime Substrate & Build Infrastructure
 
-This document describes the module layering, machine lifecycle, host I/O integration, firmware boot ABI, warm reboot flow, and build infrastructure of `prism`.
+This document describes `prism`'s 6-module / 4-layer architecture, automated dependency and header-hygiene enforcement, shared arch-neutral CPU/MMU runtime substrate (`CpuState`, `SoftTlb`, `AddressSpace` with 2 MiB THP DRAM), `Machine` lifecycle and warm reboot flow, `libuv` host I/O loop, interactive TTY console, `libfdt` / boot infrastructure, and modular CMake build & test matrix.
 
 ---
 
 ## 1. Strict 6-Module / 4-Layer Architecture & Header Hygiene
 
-`prism` organizes `src/` into **6 cohesive domain modules** (mapped 1:1 to 6 CMake static libraries across 4 library layers + the thin CLI entrypoint) so lower layers remain independently testable, fast to compile, easy to navigate, and free of circular dependencies or leaking third-party headers.
+`prism` organizes `src/` into **6 cohesive domain modules** mapped 1:1 to 6 CMake static libraries across 4 library layers plus a thin CLI entrypoint (`src/main.cpp`), ensuring lower layers remain independently testable, fast to compile, easy to navigate, and structurally free of circular dependencies or leaking third-party/OS headers.
 
 ```mermaid
 flowchart TD
     L4["Layer 4 (CLI): src/main.cpp -> prism (--arch riscv64|aarch64 --exec jit|ir-interp|hvf|kvm)"]
-    L3["Layer 3: machine -> prism_machine<br/>(Machine, PlatformBoard, BoardFactory, ArchCpu, CpuContext, ExecutionEngine, SmpCoordinator, HostConsole, GdbSessionController, accel/, boot/, arch/{riscv,aarch64}/, boards/{virt,sifive_u,arm_virt}/)"]
-    L2["Layer 2: hw -> prism_hw<br/>(intc/{clint,plic,aplic,imsic,gicv3*}, pci/, virtio/, sifive/, misc/{uart,pl011,goldfish,pl031})"]
+    L3["Layer 3: machine -> prism_machine<br/>(Machine, PlatformBoard, BoardFactory, ArchCpu, CpuContext, ExecutionEngine, SmpCoordinator,<br/>HostConsole, GdbSessionController, accel/, boot/, arch/{riscv,aarch64}/, boards/{virt,sifive_u,arm_virt}/)"]
+    L2["Layer 2: hw -> prism_hw<br/>(intc/{clint,plic,aplic,imsic,gicv3*}, pci/, virtio/, sifive/, misc/{uart16550,pl011,goldfish_rtc,pl031})"]
     L1J["Layer 1: jit -> prism_jit<br/>(ir/, frontend/{riscv,aarch64}/, backend/{arm64,x86_64}/)"]
     L1H["Layer 1: host -> prism_host<br/>(io/, fs/, net/, display/, audio/, virt/{hvf,kvm}/)"]
-    L1D["Layer 1: debug -> prism_debug<br/>(Capstone disassembler, arch-neutral GDB RSP stub & RV64/AArch64 XML)"]
-    L0["Layer 0: core -> prism_core<br/>(GuestArch & base contracts, cpu/, mmu/ + THP DRAM, arch/{riscv,aarch64}/)"]
+    L1D["Layer 1: debug -> prism_debug<br/>(Capstone disassembler, arch-neutral GDB RSP stub & RV64/AArch64 Target XML)"]
+    L0["Layer 0: core -> prism_core<br/>(GuestArch & base contracts, cpu/, mmu/ + 2 MiB THP DRAM, arch/{riscv,aarch64}/)"]
 
     L4 --> L3
     L4 --> L1H
@@ -34,146 +34,167 @@ flowchart TD
 
 ### Automated Enforcement (`scripts/check_include_dag.py`)
 
-Run `python3 scripts/check_include_dag.py --verbose` locally to verify architectural invariants. The script strips comments and raw string literals, resolves both `"<dir>/..."` and relative `"../<dir>/..."` includes, and enforces four invariants:
+Run `python3 scripts/check_include_dag.py --verbose` locally to verify architectural invariants across all 320+ source files and 2,300+ `#include` directives. The checker strips comments and raw string literals, resolves relative includes, and enforces four gates:
 
 1. **Explicit Top-Level Module Allowlist (`ALLOWED_EDGES`):** Every top-level directory under `src/` must be registered; unregistered directories fail the gate.
-   - **Layer 0:** `core -> {}` (root base contracts `GuestArch`, `AiaMode`, `kMaxCpus`, `Status`, `MmioDevice`, `host_entropy`, `stats.hpp`; arch-neutral `cpu/` `CpuState`, `TrapCause`, `Watchpoint`, `JitSlowPathHelpers`; arch-neutral `mmu/` `AddressSpace`/`SoftTlb`; isolated `arch/<arch>/` plugins such as `arch/riscv/`).
-   - **Layer 1:** `debug -> {core}`, `host -> {core}`, `jit -> {core}`.
-   - **Layer 2:** `hw -> {core, host}`.
-   - **Layer 3:** `machine -> {core, debug, host, hw, jit}`.
-   - **Layer 4:** `. (src/main.cpp) -> {core, host, machine}`.
-2. **Intra-Module Layering & Multi-Arch Isolation Gates (prevents internal rot inside consolidated libraries):**
-   - **`core/`:** root base -> `cpu/` -> `mmu/` -> `arch/<arch>/` (strictly one-way); generic `core/` never includes `core/arch/*`, and sibling `core/arch/<arch>/` trees never include each other.
-   - **`jit/`:** `ir/` <- `frontend/<arch>/` and `ir/` <- `backend/` (`frontend/` and `backend/` stay disjoint); `jit/ir/` and `jit/backend/` never include `core/arch/*`, and sibling `jit/frontend/<arch>/` trees stay isolated.
+   - **Layer 0:** `core -> {}`
+   - **Layer 1:** `debug -> {core}`, `host -> {core}`, `jit -> {core}`
+   - **Layer 2:** `hw -> {core, host}`
+   - **Layer 3:** `machine -> {core, debug, host, hw, jit}`
+   - **Layer 4:** `. (src/main.cpp) -> {core, host, machine}`
+2. **Intra-Module Layering & Multi-Arch Isolation Gates:**
+   - **`core/`:** strictly one-way root base ← `cpu/` ← `mmu/` ← `arch/<arch>/`. Generic `core/` never includes `core/arch/*`, and sibling `core/arch/riscv/` and `core/arch/aarch64/` never include each other.
+   - **`jit/`:** `ir/` ← `frontend/<arch>/` and `ir/` ← `backend/` (`frontend/` and `backend/` stay disjoint). `jit/ir/` and `jit/backend/` never include `core/arch/*`, and sibling `jit/frontend/{riscv,aarch64}/` trees stay isolated.
    - **`debug/`:** arch-neutral `disassembler.*`, `gdb_rsp.*`, `gdb_stub.*`, and `gdb_target.hpp` never include `core/arch/*` (only `gdb_target_xml.*` may).
-   - **`hw/` -> `host/` contract boundary:** `hw/` may only include `host/fs/*` and the three pure abstract contracts (`host/audio/audio_backend.hpp`, `host/display/display_backend.hpp`, `host/net/net_backend.hpp`); concrete host implementations (`host/io/*`, `user_net_backend.hpp`, `vnc_*.hpp`, `host_audio_backend.hpp`) are forbidden.
-   - **`machine/` multi-arch & board isolation:** generic `machine/*.{hpp,cpp}` (excluding `board_factory.cpp`) and `machine/boot/*` never include `core/arch/*`, `jit/frontend/*`, `hw/intc/*`, `machine/arch/*`, or `machine/boards/*`; sibling `machine/arch/<arch>/` and `machine/boards/<board>/` trees never include each other.
+   - **`hw/` → `host/` contract boundary:** `hw/` may only include `host/fs/*` and the three pure abstract contracts (`host/audio/audio_backend.hpp`, `host/display/display_backend.hpp`, `host/net/net_backend.hpp`). Concrete host implementations (`host/io/*`, `host/virt/*`, `user_net_backend.hpp`, `vnc_*.hpp`, `host_audio_backend.hpp`) are forbidden in `hw/`.
+   - **`machine/` multi-arch & board isolation:** generic `machine/*.{hpp,cpp}` (excluding `board_factory.cpp`) and `machine/boot/*` never include `core/arch/*`, `jit/frontend/*`, `hw/intc/*`, `machine/arch/*`, or `machine/boards/*`; concrete AArch64 hypervisor bridging is confined to `machine/accel/accel_execution_engine.cpp`; sibling `machine/arch/<arch>/` and `machine/boards/<board>/` trees never include each other (shared PCIe/VirtIO board wiring lives in `machine/boards/virtio_board_host.*`).
 3. **Kahn's Topological Sort Acyclicity Gate:** Verifies both the declared policy and the live include graph are strictly acyclic.
 4. **Third-Party & OS Header Hygiene:**
-   - **Forbidden in all `src/**/*.hpp` headers:** `uv.h`, `libslirp.h`, `slirp/libslirp.h`, `glib.h`, `libfdt.h`, `linux/kvm.h`, `asm/kvm.h`, and any `spdlog/*`, `AudioToolbox/*`, or `Hypervisor/*` header. C/OS/logging/hypervisor libraries stay strictly inside `.cpp` translation units behind pImpl or opaque contracts.
-   - **`asmjit` containment:** Forbidden outside `src/jit/backend/`; inside `src/jit/backend/`, permitted only in `.cpp` files and four internal emitter/trampoline headers (`jit/backend/jit_abi_offsets.hpp`, `jit/backend/trampoline_common.hpp`, `jit/backend/arm64/arm64_emitter.hpp`, `jit/backend/x86_64/x86_64_emitter.hpp`).
+   - **Forbidden in all `src/**/*.hpp` headers:** `uv.h`, `libslirp.h`, `slirp/libslirp.h`, `glib.h`, `libfdt.h`, `linux/kvm.h`, `asm/kvm.h`, and any `spdlog/*`, `AudioToolbox/*`, or `Hypervisor/*` header. OS, C, logging, audio, and hypervisor SDK headers remain strictly inside `.cpp` translation units behind pImpl or opaque contracts.
+   - **`asmjit/` containment:** Forbidden outside `src/jit/backend/`; inside `src/jit/backend/`, permitted only in `.cpp` files and four internal emitter/trampoline headers (`jit_abi_offsets.hpp`, `trampoline_common.hpp`, `arm64/arm64_emitter.hpp`, `x86_64/x86_64_emitter.hpp`).
 
-### CMake Visibility Discipline
+### CMake Visibility & Strict-Aliasing Discipline
 
-- `prism_core` exports `PUBLIC fmt::fmt` and `Threads::Threads` only (`berkeley-softfloat-riscv::softfloat` is `PRIVATE` on `prism_core`; `spdlog::spdlog` is `PRIVATE` solely on `prism_debug` and `prism_machine`).
-- `asmjit::asmjit` is linked `PRIVATE` on `prism_jit` (and explicitly only on `prism_jit_tests`).
-- `prism_host` keeps `prism_libuv`, `PkgConfig::SLIRP`, macOS `AudioToolbox`, and macOS `Hypervisor.framework` (`PRISM_ENABLE_HVF`) strictly `PRIVATE`; Linux `/dev/kvm` (`PRISM_ENABLE_KVM`) requires no extra external libraries.
+- `prism_core` exports `PUBLIC fmt::fmt` and `Threads::Threads` only (`berkeley-softfloat-riscv::softfloat` is `PRIVATE` on `prism_core`).
+- `prism_jit` links `asmjit::asmjit` `PRIVATE` (tests link it explicitly only on `prism_jit_tests`) and depends on the `prism_isa_codegen` `INTERFACE` target for generated RV64 and AArch64 decode headers.
+- `prism_host` links `prism_libuv`, `PkgConfig::SLIRP`, macOS `AudioToolbox.framework`, and macOS `Hypervisor.framework` (`PRISM_ENABLE_HVF`) strictly `PRIVATE`; Linux `/dev/kvm` (`PRISM_ENABLE_KVM`) requires no extra libraries.
+- `prism_debug` links `capstone::capstone` and `spdlog::spdlog` `PRIVATE`.
 - `prism_machine` exports a minimal `PUBLIC` link surface (`prism_core`, `prism_host`) while encapsulating `prism_jit`, `prism_hw`, `prism_debug`, `elfio::elfio`, `prism_libfdt`, and `spdlog::spdlog` privately.
-- Pure architectural `csr_change::*` flags live in `core/arch/riscv/csr.hpp` and are translated into micro-architectural SoftTLB/TB actions in `ApplyCsrChanges()` (`src/core/arch/riscv/runtime_helpers.cpp`).
+- `-fno-strict-aliasing` is scoped strictly to targets/TUs that perform C++20 `std::atomic_ref` accesses over `uint8_t`-backed DRAM, DAX SHM, or JIT code buffers.
 
 ---
 
-## 2. `Machine` Orchestration, Configuration & Teardown
+## 2. Shared Arch-Neutral CPU & Memory Substrate (`src/core/`)
+
+### Core Contracts & `CpuState` ABI (`src/core/types.hpp`, `src/core/cpu/`)
+
+- **Global Types (`src/core/types.hpp`):** `GuestArch { RISCV64 = 0, AARCH64 = 1 }`, `kMaxCpus = 8U`, `kPageSize = 4096U`, `kStraddlePageOffset = 0xFFE`, `PrivMode { USER = 0, SUPERVISOR = 1, MACHINE = 3 }`, `AiaMode { NONE = 0, APLIC = 1, APLIC_IMSIC = 2 }`.
+- **`CpuState` (`src/core/cpu/cpu_state.hpp`):** Standard-layout, trivially copyable POD with `offsetof(gpr) == 0` and `sizeof(CpuState) <= 4096` so every hot JIT field is addressable via a single ARM64 `[x19, #off]` or `x86_64` `[r12 + disp]` access:
+  - **Shared fields:** `gpr[32]` (`x0..x31` on RV64; `X0..X30` + active `SP` in `gpr[31]` on AArch64), `pc`, `priv`, `exec_budget`, `slice_start_budget`, `instret`, `cpu_id`, exclusive reservation state (`reservation_{valid,paddr,value,size}`), exit latches (`trap_pending`, `debug_exit_pending`, `TrapCause pending_trap`), hot pointers (`tlb_ptr`, `jump_cache_ptr`, `machine_ptr`), TB exit handoff (`exit_reason`, `exit_slot_addr`, `next_pc`, `pc_page_base`), inline counters (`tlb_hits`, `indirect_cache_hits`), `fpr[32]` (`f0..f31` on RV64; `V0..V31` low 64 bits on AArch64), `fcsr`.
+  - **AArch64 hot fields (appended after RV64 fields so zero RV64 offsets move):** `vreg_hi[32]`, `pstate`, `nzcv` (`[31:28]`), `fpcr`, `fpsr`, `reservation_value_hi` (128-bit `LDXP`/`STXP`), and inline-sysreg fields (`tpidr_el0`, `tpidr_el1`, `tpidrro_el0`, `sp_el0`).
+  - **`CpuFieldId` (`uint8_t`):** `PSTATE = 0`, `TPIDR_EL0 = 1`, `TPIDR_EL1 = 2`, `TPIDRRO_EL0 = 3`, `SP_EL0 = 4`, addressed via `CpuFieldOffset()` by `IrOp::READ_CPU_U64` / `WRITE_CPU_U64`.
+- **`JitSlowPathHelpers` (`src/core/cpu/jit_helpers.hpp`):** Arch-neutral `{load_slow, store_slow, cbo_zero}` C-ABI callback pointers + `PackMemArg`/`UnpackMemWidth`/`UnpackMemInsns`, decoupling `src/jit/backend/` from `core/arch/*`.
+
+### 4-Bank `SoftTlb` & `BlockRangeFilter` (`src/core/mmu/soft_tlb.{hpp,cpp}`, `block_range_filter.hpp`)
+
+- **Geometry:** 4 direct-mapped banks × 1,024 entries × 32 bytes = **128 KiB per CPU**:
+  - `TlbBank::USER = 0`, `SUPERVISOR = 1`, `SUPERVISOR_SUM = 2`, `MACHINE = 3`.
+  - **RISC-V:** `M-mode → MACHINE`, `U-mode → USER`, `S-mode (SUM=0) → SUPERVISOR`, `S-mode (SUM=1) → SUPERVISOR_SUM`.
+  - **AArch64:** `SCTLR_EL1.M == 0 → MACHINE`, `EL0 → USER`, `EL1 (PAN=1) → SUPERVISOR`, `EL1 (PAN=0) → SUPERVISOR_SUM`.
+- **32-byte `SoftTlbEntry` ABI (`alignas(32)`):** `read_tag` (`+0`), `write_tag` (`+8`), `exec_tag` (`+16`), `host_addend` (`+24`). Invalid sentinel `kInvalidTlbTag = ~0ULL` (bit 0 = 1, impossible for any 4 KiB-aligned page). `host_addend = uintptr_t(page_host_ptr) - uintptr_t(page_vaddr)` (mod $2^{64}$) computes host pointer from guest VA in a single addition even for canonical high-half kernel addresses.
+- **Precision flush metadata:** `global_bits_[4][16]`, `superpage_bits_[4][16]`, `superpage_shift_[4][1024]` (`21`/`30`/`25`/`29`), `has_global_[4]`, `has_low_half_[4]`, and `dirty_[4]`:
+  - `FlushBank`, `FlushNonGlobalBank`, and `FlushLowHalfBank` issue relaxed invalidation stores followed by one trailing `std::atomic_thread_fence(memory_order_release)` (replacing 1,024 `stlr` barriers with one `dmb ish`).
+  - `FlushLowHalf()` invalidates only low-half (`bit[55] == 0`) entries so `TTBR1_EL1` kernel mappings stay warm across `TTBR0_EL1` / KPTI switches.
+  - `ClearWriteTagAtomic(vaddr)` and `InvalidateAllWriteTags()` update *only* `write_tag` via `std::atomic_ref<uint64_t>` (`release`) for wait-free remote Dekker SMC shootdowns.
+- **`BlockRangeFilter`:** 1,024-bit 2-hash Bloom filter for 2 MiB blocks (`shift == 21`) + 16-entry exact `{base, mask}` list for other block shifts (`16 KiB`..`1 GiB`) + overflow fallback. Prevents 4 KiB `TLBI VAE1IS` / `sfence.vma` invalidations from wiping unrelated 2 MiB/1 GiB kernel linear-map blocks.
+- **Caching exclusions:** Pages never receive `write_tag` if `bus.IsCodePage(paddr)`, never cache Device/MMIO pages, and never cache data tags when covered by an active host GDB watchpoint, `Sdtrig` data trigger, or non-uniform PMP region.
+
+### `AddressSpace` & 2 MiB THP `AlignedDramBuffer` (`src/core/mmu/address_space.{hpp,cpp}`, `dram_atomic.hpp`)
+
+- **`AlignedDramBuffer`:** Move-only guest DRAM buffer enforcing `kDramPageAlign = 16 KiB` (Apple Silicon `hv_vm_map`) and `kDramHugePageAlign = 2 MiB`:
+  - When `!PRISM_ASAN_ENABLED` (checking both `__SANITIZE_ADDRESS__` and `__has_feature(address_sanitizer)`) and `size >= 2 MiB && (size % 2 MiB) == 0`: over-allocates `size + 2 MiB` via `mmap(MAP_PRIVATE | MAP_ANONYMOUS)`, trims unaligned head/tail pages via `munmap`, and advises `MADV_HUGEPAGE` on Linux before touching any byte. This avoids eager cold-boot `memset` page faults and lets Linux KVM Stage-2 map 2 MiB huge pages directly.
+  - `ZeroFill()` (warm reboot) uses `madvise(ptr, size, MADV_DONTNEED)` on Linux `mmap`-backed buffers to discard backing pages without faulting, falling back to `std::memset` elsewhere.
+  - Small buffers and ASan builds allocate via `::operator new(size, std::align_val_t{16384U})` + `memset` to preserve ASan redzones.
+- **MMIO & relaxed-atomic DRAM:** `RegisterMmio` enforces disjointness and maintains sorted regions for O(log M) `std::upper_bound` dispatch (`PeekPhys` delegates to side-effect-free `MmioDevice::Peek`; `ZeroMmioBlock` supports opt-in `cbo.zero` on VirtIO-fs DAX BAR4 while preserving CMO §2.3 access faults on register MMIO). C++ DRAM accesses use `DramLoadRelaxed` / `DramStoreRelaxed` (`std::atomic_ref` on aligned 1/2/4/8 B, byte-wise fallback on unaligned) for C++20/TSan soundness.
+- **Per-4-KiB-page atomic code-page bitmap (`code_page_harts_`):** `std::atomic<uint32_t>` per DRAM page: bits `0..30` (`kMaxHartBits = 31`) track per-CPU TB residency; bit `31` (`kSharedCodePageBit`) tracks `SharedTbStore` residency so `IsCodePage()` never clears prematurely while any shared TB spans the page.
+
+---
+
+## 3. `Machine` Orchestration, Lifecycle, Warm Reboot & Teardown
 
 ### Component Decomposition (`src/machine/`)
 
-`Machine` (`src/machine/machine.{hpp,cpp}`) is a thin, arch-neutral top-level orchestrator (`kDramBase = 0x8000'0000`, `kMaxCpus = 8`, `kSmpCodeCacheBytes = 64 MiB`) that forward-declares all internal subsystems in `machine.hpp` so `src/main.cpp` incurs zero transitive header dependencies on peripherals or JIT backends. It composes:
+`Machine` (`src/machine/machine.{hpp,cpp}`) is a thin, arch-neutral top-level orchestrator that forward-declares all internal subsystems in `machine.hpp` so `src/main.cpp` incurs zero transitive header dependencies on peripherals, hypervisors, or JIT backends:
 
-- **`PlatformBoard` & `BoardFactory`** (`platform_board.hpp`, `board_factory.{hpp,cpp}`): Arch-neutral polymorphic hardware board contract, `(GuestArch, BoardKind)` factory routing, centralized CPU defaults (`DefaultCpuCountForBoard`), and early CLI validation (`ValidateBoardConfig` runs before creating host sockets/VNC/audio backends). Exposes `Arch()`, `CpuCount()`, `CpuIsaProfile(cpu_id)` (packed into `TbKey::flags` so heterogeneous SMP CPUs share `SharedTbStore` safely), `PrimaryAppCpuId()`, `PrimaryConsole()` (`ConsoleDevice*`), `CreateArchCpu(...)`, `SyncCpuIrqLines(...)`, board timer/lock-free WFI wake contracts (`TimerNow`, `TimerFreqHz`, `TimerIsWallClock`, `AdvanceTimerTicks`, `AdvanceTimerTo`, `CpuTimerCompare`, `HasPendingWfiIrq`), `AttachEventLoop`/`DetachEventLoop`, and `BindHostBackends(NetBackend*, DisplaySink*)`.
-- **`VirtBoard`** (`boards/virt/virt_board.{hpp,cpp}`, `boards/virt/virt_map.hpp`, `boards/virt/virt_fdt.{hpp,cpp}`): Self-contained `PlatformBoard` for QEMU `virt` (`--arch riscv64 --machine virt`). Owns `AddressSpace`, `Clint` (10 MHz), a polymorphic `PlatformIrqController` (`Plic` for `--aia none`, or `AiaController` owning dual-domain M/S `Aplic` + optional M/S `Imsic` for `--aia aplic|aplic-imsic`), `SifiveTest`, `GoldfishRtc`, `Uart16550`, `std::unique_ptr<AsyncIoPool>`, `std::unique_ptr<PciHostBridge>` (with both legacy INTx and posted MSI-X sinks), optional `VirtioMmioDevice` slots, and a unified non-owning `VirtioTransport*` registry (out-of-line `~VirtBoard()` keeps VirtIO/PCI headers out of `virt_board.hpp`).
-- **`SifiveUBoard`** (`boards/sifive_u/sifive_u_board.{hpp,cpp}`, `boards/sifive_u/sifive_u_map.hpp`, `boards/sifive_u/sifive_u_fdt.{hpp,cpp}`): Self-contained `PlatformBoard` for SiFive HiFive Unleashed / FU540-C000 (`--arch riscv64 --machine sifive_u`, `2..5` CPUs). Owns heterogeneous `e51_isa_` (`rv64imac`, M-only, `MaxSatpMode = 0`, `isa_profile = 0`) and `u54_isa_` (`Sv39` ceiling `8`, `isa_profile = 1`), 1 MHz `Clint`, 53-source asymmetric `Plic` (`HART0_M_ONLY`), `SifiveCCache`, 1.875 MiB `SifiveLimSram`, `SifivePrci`, `SifiveUart` UART0/UART1, `SifivePwm` PWM0/PWM1, `SifivePdma`, `SifiveQspi` QSPI0 (`SpiNorFlash`) & QSPI2 (`SdSpiCard` wired to `--drive`), `CadenceGem` + `SifiveGemGxl` (wired to `NetBackend` / `--net user` & `--hostfwd`), `SifiveGpio` (pin 10 reset + pin 11 poweroff with external pull-ups), and `SifiveOtp`. Pins OpenSBI `FwDynamicInfo::boot_hart = 1` and synthesizes its DTB via `BuildSifiveUFdt`.
-- **`ArmVirtBoard`** (`boards/arm_virt/arm_virt_board.{hpp,cpp}`, `boards/arm_virt/arm_virt_map.hpp`, `boards/arm_virt/arm_virt_fdt.{hpp,cpp}`, `boards/arm_virt/arm_psci.{hpp,cpp}`): Self-contained `PlatformBoard` for QEMU `virt` ARM64 (`--arch aarch64 --machine virt`, `1..8` CPUs). Owns `AddressSpace` (`kDramBase = 0x4000'0000`), `ArmSystemCounter` (62.5 MHz), `Gicv3` + `Gicv3Its` (or binds to an external `HypervisorIrqController` for in-kernel HVF `hv_gic` GICv2m or KVM `VGIC_V3 + VGIC_ITS`), `Pl011` (`ttyAMA0`), `Pl031` RTC, `ArmPsciController` (PSCI 1.1 / SMCCC 1.1), and the shared `VirtioBoardHost`.
-- **`AccelExecutionEngine` & `HypervisorIrqController`** (`src/machine/accel/`, backed by `src/host/virt/{hvf,kvm}/`): Unified hardware-accelerated `ExecutionEngine` and `PlatformIrqController` bridging native macOS HVF and Linux ARM64 KVM vCPUs cleanly to `AddressSpace` MMIO, `SmpCoordinator` safepoints, in-kernel or userspace PSCI, warm reboot (`ResetVm()`), and all-stop multi-CPU GDB hardware debugging.
-- **`ArchCpu` & `CpuContext`** (`arch_cpu.hpp`, `cpu_context.{hpp,cpp}`, `arch/{riscv,aarch64}/`): One individually heap-allocated, cache-line-aligned (`alignas(64) CpuState cpu`) `CpuContext` per guest CPU owning private `SoftTlb`, `ExecStats`, an arch plugin (`RiscvCpu` or `Aarch64Cpu`), `ExecutionEngine`, and cross-CPU `pending_smc_pages` queue. Declaration order (`tlb`, `stats`, `arch`, `engine`) guarantees reverse destruction tears down `engine` → `arch` → `tlb`.
-- **`ExecutionEngine`** (`execution_engine.{hpp,cpp}`, `accel/accel_execution_engine.{hpp,cpp}`): Arch-neutral pluggable per-CPU `JitExecutionEngine<StorePolicy>`, `IrInterpExecutionEngine`, or hardware-accelerated `AccelExecutionEngine` (`HVF` / `KVM`).
-- **`SmpCoordinator`** (`smp_coordinator.{hpp,cpp}`): Arch-neutral cross-CPU SMC broadcast, unified lock-free WFI idle wakeup (`SnapshotWfiWakeMask` + `PlatformBoard::HasPendingWfiIrq`), safepoint barriers, and shutdown/reboot coordination.
-- **`HostConsole`** (`host_console.{hpp,cpp}`): Interactive POSIX raw TTY session, `Ctrl-A` escape state machine, and `libuv` signal/stdin integration.
-- **`GdbSessionController`** (`gdb_session_controller.{hpp,cpp}`) + **`MachineGdbAdapter`** (`gdb_adapter.{hpp,cpp}`): Arch-neutral multi-CPU all-stop GDB RSP session and watchpoint lifecycle delegating XML/register/memory operations to `ArchCpu`.
-- **`IoEventLoop`** (`src/host/io/io_event_loop.{hpp,cpp}`), optional **`HostAudioBackend`** (`src/host/audio/host_audio_backend.{hpp,cpp}`), optional **`VncServer`** (`src/host/display/vnc_server.{hpp,cpp}`), optional **`UserNetBackend`** (`src/host/net/user_net_backend.{hpp,cpp}`), and **`SharedTbStore`** (`src/jit/backend/shared_tb_store.{hpp,cpp}`).
+- **`PlatformBoard` & `BoardFactory`** (`platform_board.hpp`, `board_factory.{hpp,cpp}`): Polymorphic board contract, `(GuestArch, BoardKind)` routing, `DefaultCpuCountForBoard`, hypervisor IRQ/IPA configuration helpers (`BuildHypervisorIrqChipConfig`, `ValidateHypervisorIpaBounds`), and early CLI validation (`ValidateBoardConfig`). Implemented by `VirtBoard`, `SifiveUBoard`, and `ArmVirtBoard` (see [docs/boards.md](boards.md)).
+- **`ArchCpu` & `CpuContext`** (`arch_cpu.hpp`, `cpu_context.{hpp,cpp}`, `arch/{riscv,aarch64}/`): Individually heap-allocated, cache-line-aligned (`alignas(64) CpuState cpu`) per-CPU container owning `SoftTlb`, `ExecStats`, `ArchCpu` (`RiscvCpu` or `Aarch64Cpu`), `ExecutionEngine`, and `pending_smc_pages`. Declaration order (`tlb`, `stats`, `arch`, `engine`) guarantees reverse destruction tears down `engine` → `arch` → `tlb`.
+- **`ExecutionEngine` & `AccelExecutionEngine`** (`execution_engine.{hpp,cpp}`, `accel/`): Pluggable per-CPU `JitExecutionEngine<StorePolicy>`, `IrInterpExecutionEngine`, or hardware-accelerated `AccelExecutionEngine` (`HVF` / `KVM`), paired with `HypervisorIrqController` and `AccelStartupBarrier`.
+- **`SmpCoordinator`**, **`HostConsole`**, **`GdbSessionController`** + **`MachineGdbAdapter`**, **`IoEventLoop`**, optional **`UserNetBackend`**, **`VncServer`**, **`HostAudioBackend`**, **`HypervisorVm`**, and **`SharedTbStore`**.
 
-### Grouped `MachineConfig`
+### Staged `Machine::Create()` Pipeline
 
-`MachineConfig` (`src/machine/machine.hpp`) groups configuration into four semantic sub-structs:
+`Machine::Create(const MachineConfig& cfg)` executes five strictly ordered initialization stages:
+
+1. **`ValidateMachineConfig(cfg)`:** Checks non-empty `kernel_path`, `1 <= num_cpus <= kMaxCpus`, `ValidateBoardConfig(cfg)`, and RV64 `--initrd`/`--dtb-dump` ↔ `--bios` coupling before allocating host resources.
+2. **`ConfigureTracing()` & `InitHostBackends()`:** Configures `spdlog` trace channels (`tb,trap,irq,all`) and creates optional `UserNetBackend` (`libslirp` + eager `--hostfwd` bind), `VncServer` (`--vnc`), and `HostAudioBackend` (`--audio`).
+3. **`InitPlatform()`:**
+   - For `--exec hvf|kvm`: calls `CreateHypervisorPlatform(cfg)` to create `HypervisorVm`, build `HypervisorIrqChipConfig`, validate host IPA bounds, create the in-kernel GIC, and wrap `HypervisorIrqController` + `AccelStartupBarrier` + `PlatformBoardConfig::InKernelGicLayout`.
+   - Builds `PlatformBoardConfig`, calls `CreateBoard(board_cfg)`, binds host net/display backends (`BindHostBackends`), maps guest DRAM zero-copy into `hv_vm_` (`MapMemory`), creates `SmpCoordinator` (wiring `hv_vm_->KickAllVcpus()` on accelerated runs), and creates `IoEventLoop`.
+4. **`InitCpuEngines()`:** Allocates `CpuContext`s and `ArchCpu`s, creates `SharedTbStore` (for SMP JIT), attaches per-CPU `ExecutionEngine`s and `CpuRuntimeHooks`, and runs `ctx.ResetToBoot(cpu_boot, /*is_warm_reboot=*/false)`.
+5. **`InitGdb()`:** Wires `GdbHostHooks` and creates `GdbSessionController` with the board's `PrimaryAppCpuId()` and hypervisor hardware breakpoint/watchpoint capacities.
+
+### Grouped `MachineConfig` (`src/machine/machine.hpp`)
 
 | Sub-Struct | Key Fields & Defaults |
 |---|---|
-| `boot` (`BootConfig`) | `bios_path`, `kernel_path`, `initrd_path`, `cmdline` (board default: `"console=ttyS0 earlycon=sbi"` on `virt`, `"console=ttySIF0 earlycon=sbi"` on `sifive_u`), `dtb_dump_path`, `disk_path` |
-| `platform` (`PlatformConfig`) | `arch = RISCV64` (`--arch riscv64\|aarch64`), `board_kind = VIRT` (`-M`/`--machine virt\|sifive_u`), `isa_str` (`rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt`), `ram_mb = 128`, `num_cpus = 1` (`virt`: `1..8` default `1`; `sifive_u`: `2..5` default `2`), `exec_mode = JIT`, `virtio_transport = PCI` (`--virtio-transport pci\|mmio`), `aia_mode = NONE` (`--aia none\|aplic\|aplic-imsic`), `console_mode = AUTO`, `net_mode = NONE`, `hostfwd_rules`, `shares` (max 16 PCI / 4 MMIO), `vnc_listen`, `display_width = 1024`, `display_height = 768`, `audio_spec = "none"`, `enable_virtio_rng = true`, `no_reboot = false` |
-| `debug` (`DebugConfig`) | `gdb_listen`, `gdb_wait = true`, `dump_ir`, `dump_asm`, `print_stats`, `enable_inline_stats`, `trace_channels` (strictly validated comma-separated `tb,trap,irq,all`) |
-| `runtime` (`RuntimeConfig`) | `enable_htif`, `max_insns = 0`, `enable_stdin = true`, `insns_per_tick = 1`, `shared_code_cache_bytes = 0` (`0` → `64 MiB`), `uart_tx_callback` |
+| `boot` (`BootConfig`) | `bios_path`, `kernel_path`, `initrd_path`, `cmdline` (board default: `ttyS0` / `ttySIF0` / `ttyAMA0`), `dtb_dump_path`, `disk_path` |
+| `platform` (`PlatformConfig`) | `arch = RISCV64`, `board_kind = VIRT`, `isa_str` (`kDefaultRiscv64Isa`), `ram_mb = 128`, `num_cpus` (`virt`: `1..8` default `1`; `sifive_u`: `2..5` default `2`), `exec_mode = JIT` (`jit\|ir-interp\|hvf\|kvm`), `virtio_transport = PCI` (`pci\|mmio`), `aia_mode = NONE`, `console_mode = AUTO`, `net_mode = NONE`, `hostfwd_rules`, `shares` (max 16 PCI / 4 MMIO), `virtio_fs_queues = 0` (`auto = clamp(num_cpus, 1, 4)`), `virtio_fs_dax_mb = 64` (`0` under HVF/KVM), `vnc_listen`, `display_width = 1024`, `display_height = 768`, `audio_spec = "none"`, `enable_virtio_rng = true`, `no_reboot = false` |
+| `debug` (`DebugConfig`) | `gdb_listen`, `gdb_wait = true`, `dump_ir`, `dump_asm`, `print_stats`, `enable_inline_stats`, `trace_channels` (`tb,trap,irq,all`) |
+| `runtime` (`RuntimeConfig`) | `enable_htif`, `max_insns = 0`, `enable_stdin = true`, `insns_per_tick = 1`, `shared_code_cache_bytes = 0` (`0` → `64 MiB` SMP default), `uart_tx_callback` |
 
-### `CpuContext::ResetToBoot()` & Warm Reboot
+### `CpuContext::ResetToBoot()` & Unified Warm Reboot
 
-`CpuContext::ResetToBoot(const CpuBootParams& boot, bool is_warm_reboot)` unifies cold boot (`Machine::Create`) and warm reboot (`Machine::PerformWarmReboot`):
+`CpuContext::ResetToBoot(const CpuBootParams& boot, bool is_warm_reboot)` unifies cold boot and warm reboot: on warm reboot it drains `pending_smc_pages`, resets `cpu = CpuState{}` while preserving cumulative `tlb_hits`, `indirect_cache_hits`, and engine-owned `jump_cache_ptr`, and delegates architectural reset to `arch->ResetToBoot(...)`.
 
-- On `is_warm_reboot == true`: drains `pending_smc_pages` under `smc_mu`, resets `cpu = CpuState{}` while preserving `tlb_hits`, `indirect_cache_hits`, and engine-owned `jump_cache_ptr`, and delegates architectural reset to `arch->ResetToBoot(*this, boot, true)`.
-- On `RiscvCpu`, flushes all 4 SoftTLB banks, cached `(satp, MXR)` contexts, and `Svnapot` state, resets `CsrBank` and `RuntimeEnv`, applies the RISC-V M-mode boot ABI (`pc = boot.entry_pc`, `priv = MACHINE`, `cpu_id = cpu_id`, `a0 = cpu_id`, `a1 = boot.dtb_addr`, `a2 = boot.fw_dynamic_info_addr`, `tlb_ptr = tlb.Data()`, `machine_ptr = &env`), synchronizes `Mmu` to `TlbBank::MACHINE`, and calls `engine->SyncPriv(*this, priv_bank)`.
-
-**Warm Reboot Flow (`SifiveTest` `0x7777`):**
-1. Guest writes `0x7777` (`kFinisherReset`) to `SifiveTest` (e.g., Linux `reboot -f` via OpenSBI SRST). If `--no-reboot` is set, `Machine` treats reset as clean exit `0`; otherwise `SmpCoordinator::RequestReboot()` halts all harts.
-2. In `Machine::Run()`'s outer reboot loop, all secondary hart threads join and `detach_io_and_stop()` detaches GDB watch, `VncServer`, `UserNetBackend`, RTC alarm hooks, and `HostConsole`, stops `IoEventLoop`, and drains `VirtBoard::DrainAsyncIo()`.
-3. With all worker threads and I/O stopped, `PerformWarmReboot()` resets peripherals in leaf-first order (`VirtBoard::ResetDevices()`: PCIe host & VirtIO slots → RTC → UART → SiFive Test → PLIC → CLINT), resets `UserNetBackend` (recreating `libslirp` while preserving bound `hostfwd` listeners) and `VncServer` (blanking the framebuffer while preserving the bound VNC listener), clears DRAM and reloads boot images + fresh DTB (`VirtBoard::ReloadBootImages()`), flushes `SharedTbStore` and per-hart JIT caches, invokes `ResetToBoot(..., /*is_warm_reboot=*/true)` on every hart, preserves active GDB connections/breakpoints (`gdb_->ResetForWarmReboot()`), and calls `smp_->PrepareForReboot()` (preserving cumulative `total_guest_insns_` for `--max-insns` and `--stats`).
-4. `attach_io_and_start()` re-attaches I/O backends, re-seeds `VirtioConsole` terminal dimensions, restarts `IoEventLoop`, and resumes execution.
+**Warm Reboot Sequence (`SifiveTest 0x7777`, `SifiveGpio` pin 10, `PSCI SYSTEM_RESET`, or `KVM_EXIT_SYSTEM_EVENT`):**
+1. If `--no-reboot` is set, `Machine` converts reset into clean exit `0`; otherwise `SmpCoordinator::RequestReboot()` halts all CPUs (kicking running HVF/KVM vCPUs).
+2. All worker threads exit `RunCpuLoop` (`CpuExitGuard` calls `OnThreadStop()` so HVF/KVM vCPUs destroy on their owning OS threads strictly before `MarkCpuExited()`) and join. `detach_io_and_stop()` detaches GDB, `VncServer`, `UserNetBackend`, `HostAudioBackend`, board timers, and `HostConsole`, stops `IoEventLoop`, and drains `board_->DrainAsyncIo()`.
+3. `PerformWarmReboot()` calls `hv_vm_->ResetVm()` (on HVF/KVM, while `active_vcpu_count_ == 0`), runs `board_->ResetDevices()` in leaf-first order, resets host net/VNC/audio backends (preserving bound `hostfwd` and VNC listeners), clears DRAM (`AlignedDramBuffer::ZeroFill()`) and reloads boot images + fresh DTB (`board_->ReloadBootImages()`), flushes `SharedTbStore` and per-CPU JIT caches, resets all `CpuContext`s, preserves active GDB sessions/breakpoints (`gdb_->ResetForWarmReboot()`), and calls `smp_->PrepareForReboot()` (preserving cumulative stats).
+4. The next boot pass resets `accel_startup_barrier_`, re-attaches host I/O backends, re-seeds `VirtioConsole` dimensions, restarts `IoEventLoop`, and spawns fresh workers.
 
 ### Teardown & Destruction Ordering
 
-Both `~Machine()` and `Machine`'s member declaration order are explicitly engineered so teardown is race-free even if `Machine::Create()` fails mid-way or `Run()` was never invoked:
-
 - **`~Machine()` body:**
-  1. `board_->ShutdownAsyncIo()` (resets VirtIO devices and joins `AsyncIoPool` workers before `smp_`/`harts_`/`shared_tb_store_` are destroyed so workers cannot invoke callbacks on destroyed objects) and `board_->Rtc().SetAlarmScheduler({}, {})` (prevents live timers from touching `board_`).
-  2. Detach all `IoEventLoop` watchers: `gdb_->SyncWatch(false)` → `console_->DetachFromEventLoop()` → `user_net_->DetachFromEventLoop()` → `vnc_server_->DetachFromEventLoop()`.
+  1. `board_->ShutdownAsyncIo()` and `board_->DetachEventLoop()` (joins `AsyncIoPool` workers and cancels RTC timers strictly before `smp_`, `cpus_`, or `shared_tb_store_` destroy).
+  2. Detach all `IoEventLoop` watchers: `gdb_->SyncWatch(false)` → `console_->DetachFromEventLoop()` → `user_net_->DetachFromEventLoop()` → `vnc_server_->DetachFromEventLoop()` → `audio_backend_->DetachFromEventLoop()`.
   3. `io_loop_->Stop()` (joins the background `libuv` thread).
-- **Reverse member destruction order (`machine.hpp`):**
-  `gdb_` → `smp_` → `harts_` → `shared_tb_store_` → `board_` → `vnc_server_` → `user_net_` → `console_` → **`io_loop_` (destroyed last)**.
-- Inside `VirtBoard`, `pci_host_` and `virtio_mmio_slots_` are declared *after* `io_pool_` so all VirtIO backends (PCI and MMIO) detach and drain before `AsyncIoPool` joins workers, and strictly before `plic_` and `bus_` destroy.
+- **Exact reverse member destruction order (`src/machine/machine.hpp`):**
+  `gdb_` → `smp_` → `cpus_` → `shared_tb_store_` → `board_` → `accel_startup_barrier_` → `hv_irq_ctrl_` → `hv_vm_` → `audio_backend_` → `vnc_server_` → `user_net_` → `console_` → **`io_loop_` (destroyed last)**.
 
 ---
 
-## 3. Host I/O (`libuv`), Interactive TTY, Devicetree (`libfdt`) & Boot ABI
+## 4. Host I/O Loop (`libuv`) & Interactive TTY (`HostConsole`)
 
 ### `IoEventLoop` (`src/host/io/io_event_loop.{hpp,cpp}`)
 
-A cross-platform `libuv`-backed (`kqueue` on macOS, `epoll` on Linux) background event loop behind pImpl (keeping `<uv.h>` strictly private to `.cpp`). Shared by `HostConsole`, `GdbSessionController`, `UserNetBackend` (`libslirp`), `VncServer`, and `GoldfishRtc`.
+Cross-platform `libuv`-backed (`kqueue` on macOS, `epoll` on Linux) background event loop behind pImpl (`<uv.h>` strictly private to `.cpp`), shared by `HostConsole`, `GdbSessionController`, `UserNetBackend`, `VncServer`, `HostAudioBackend`, `GoldfishRtc`, and `Pl031`:
 
-- **Single-thread loop ownership:** All handle mutations (`AddFd`, `UpdateFd`, `RemoveFd`, `AddTimer`, `RemoveTimer`, `AddSignal`, `RemoveSignal`) marshal onto the I/O thread via `RunOnLoopSync()` when running, or execute inline when stopped or called re-entrantly from the loop thread.
+- **Single-thread ownership:** Handle mutations (`AddFd`, `UpdateFd`, `RemoveFd`, `AddTimer`, `RemoveTimer`, `AddSignal`, `RemoveSignal`) marshal onto the I/O thread via `RunOnLoopSync()` when running, or execute inline when stopped or called re-entrantly from the loop thread.
 - **Lock hierarchy:** `lifecycle_mu_` → `task_mu_` → `SyncOp::mu`. Neither `lifecycle_mu_` nor `task_mu_` is ever held across user callbacks or `io_thread_.join()`.
-- **Non-blocking `Post(TaskCallback)`:** Takes only `task_mu_` and calls lock-free `uv_async_send()`, avoiding ABBA deadlocks when invoked while holding a device mutex such as `VirtioMmioDevice::mu_`.
-- **Synchronous removal barrier:** `RemoveFd`/`RemoveTimer`/`RemoveSignal` wait until `uv_close` has detached the OS descriptor and any active callback has returned, allowing callers to immediately `::close(fd)` or destroy objects.
-- **Oneshot & WFI wake continuity:** Oneshot fd watches call `uv_poll_stop` before running the callback while keeping `HasActiveFdWatches()` non-zero until the callback returns, closing any race with WFI idle detection.
+- **Non-blocking `Post(TaskCallback)`:** Acquires only `task_mu_` and calls lock-free `uv_async_send()`, avoiding AB-BA deadlocks when invoked under device locks such as `VirtioTransport::mu_`.
+- **Synchronous removal barrier:** `RemoveFd`/`RemoveTimer`/`RemoveSignal` wait until `uv_close` detaches the OS descriptor and any active callback returns, allowing immediate `::close(fd)` or destruction.
+- **Oneshot & WFI wake continuity:** Oneshot fd watches call `uv_poll_stop` before executing the callback while keeping `HasActiveFdWatches()` non-zero until the callback returns.
 - **Deterministic testing:** `PollOnce(timeout_ms)` drives a single loop tick synchronously when `!IsRunning()`.
 
 ### `HostConsole` & `--console` Routing (`src/machine/host_console.{hpp,cpp}`)
 
-- **RAII `Session`:** Snapshots and restores `fcntl(stdin_fd, F_GETFL, 0)` on any fd so `uv_poll_init`'s `O_NONBLOCK` never leaks to the parent shell. On interactive TTYs (`isatty(fd)`), clears `ICANON | ECHO | ISIG` and `IXON` (preserving `OPOST`), passing `Ctrl+C`/`Ctrl+Z`/`Ctrl+\` straight to guest foreground jobs (matching QEMU `-nographic`).
-- **`Ctrl-A` escape state machine (TTY only):** `Ctrl-A x` exits cleanly (`RequestStop(0)`), `Ctrl-A a` forwards literal `0x01`, `Ctrl-A h`/`?` prints help to stderr, and `Ctrl-A <other>` forwards both bytes. Piped/non-TTY input passes verbatim.
-- **Zero process-global signal state:** Uses `IoEventLoop::AddSignal(SIGINT, ...)` (external `kill -INT` handling) and `IoEventLoop::AddSignal(SIGWINCH, ...)` (`TIOCGWINSZ` → `VirtioConsoleBackend::SetSize` + config-change IRQ). Regular files or non-pollable fds (`/dev/null`) fall back to posted 64-byte chunk-drain tasks guarded by a shared `attach_active_` token.
-- **Console routing (`--console`):**
-  - `auto` (default): Mounts `VirtioConsole` (Slot 2, IRQ 3); routes stdin to `UART16550` until `VirtioConsole`'s RX queue becomes ready, then switches stdin to `hvc0`.
-  - `uart`: Omits `VirtioConsole`; 100% of stdin/stdout uses `UART16550`.
-  - `virtio`: Mounts `VirtioConsole` and routes all stdin unconditionally to `hvc0` (buffering up to 4 KiB until ready) while keeping `UART16550` TX visible.
-
-### `FdtBuilder` (`libfdt`) & `BootLoader` (`src/machine/boot/`)
-
-- **`FdtBuilder` (`src/machine/boot/fdt_builder.{hpp,cpp}`):** Wraps `libfdt`'s O(N) Sequential Write API (`fdt_create` → `fdt_begin_node`/`fdt_property`/`fdt_end_node` → `fdt_finish` → `fdt_check_full`), starting at `4 KiB` and doubling up to `16 MiB` via `fdt_resize`. Tracks node nesting depth and root uniqueness explicitly, uses a non-null sentinel for 0-length properties (UBSan-clean), and finalizes idempotently on a buffer copy in `Finish() const`.
-- **Generated QEMU `virt` DTB v17 (`BuildVirtFdt` in `src/machine/boards/virt/virt_fdt.cpp`):** Emits `/` (`riscv-virtio,qemu`), `/poweroff` (`0x5555`), `/reboot` (`0x7777`), `/memory@80000000`, `/cpus` (`10 MHz`, `cpu@0..N-1` with `riscv,sv57`, canonical `riscv,isa` & `riscv,isa-extensions` including `smaia`/`ssaia` when `--aia aplic-imsic`, 64 B `cboz`/`cbom` block sizes, `riscv,cpu-intc`, `cpu-map`), `/aliases`, `/chosen` (`stdout-path`, `bootargs`, `linux,initrd-start`/`end`, 32 B `rng-seed`), and `/soc` (`clint`, `plic` or M/S `aplic` + optional M/S `imsics`, `uart0`, `sifive_test`, `goldfish-rtc`, `pci@30000000` `pci-host-ecam-generic` with optional `msi-parent`, and any active `virtio_mmio` slots).
-- **Two Boot Modes (`src/machine/boot/boot_loader.{hpp,cpp}`):**
-  1. **Bare-metal ELF64 (no `--bios`):** `LoadElf64` (`elfio`) loads `PT_LOAD` segments + `.bss` zero-fill into DRAM and extracts `entry_pc` + optional `.symtab` `tohost`. Harts enter M-mode with `a0 = hart_id`, `a1 = 0`, `a2 = 0`; CLINT uses retired-instruction ticks.
-  2. **OpenSBI + Linux firmware mode (`--bios` provided):** Auto-detects ELF64 (`\x7fELF`) vs flat binary for both `--bios` (default `0x8000_0000`, `<= 2 MiB`) and `--kernel` (default `0x8020_0000`, verified non-overlapping). Performs two-pass DTB placement near top of DRAM (`2 MiB`-aligned when `ram >= 4 MiB` for Linux early fixmap), places optional `--initrd` immediately below the DTB (`4 KiB`-aligned), writes the 48-byte OpenSBI v2 `FwDynamicInfo` (`magic = "OSBI"`, `version = 2`, `next_addr = kernel_entry`, `next_mode = S`, `boot_hart = ~0ULL`) immediately above the DTB, hands off `a0 = hart_id`, `a1 = dtb_addr`, `a2 = fw_dynamic_info_addr`, and activates CLINT 10 MHz wall-clock timing.
+- **RAII `Session`:** Snapshots and restores `fcntl(stdin_fd, F_GETFL, 0)` so `O_NONBLOCK` never leaks to the parent shell. On interactive TTYs (`isatty(fd)`), clears `ICANON | ECHO | ISIG` and `IXON` (preserving `OPOST`), passing `Ctrl+C`/`Ctrl+Z`/`Ctrl+\` straight to guest foreground jobs (matching QEMU `-nographic`).
+- **`Ctrl-A` escape state machine (TTY only):** `Ctrl-A x` exits cleanly (`RequestStop(0)`), `Ctrl-A a` sends literal `0x01`, `Ctrl-A h`/`?` prints help to stderr, and `Ctrl-A <other>` forwards both bytes. Non-TTY piped stdin passes verbatim.
+- **Zero process-global signal state:** Uses `IoEventLoop::AddSignal(SIGINT, ...)` and `IoEventLoop::AddSignal(SIGWINCH, ...)` (`TIOCGWINSZ` → `VirtioConsoleBackend::SetSize` + config-change IRQ). Non-pollable fds (regular files, `/dev/null`) fall back to posted 64-byte chunk-drain tasks guarded by a shared `attach_active_` token.
+- **`--console` modes:** `auto` (default: routes stdin to primary UART until `VirtioConsole` RX queue is ready, then switches to `hvc0`), `uart` (omits `VirtioConsole`), and `virtio` (routes all stdin unconditionally to `hvc0`, buffering up to 4 KiB until ready).
 
 ---
 
-## 4. Build System, Dependencies & Testing
+## 5. Build System, Dependencies & Test Matrix
 
 ### Pinned Dependencies (`vcpkg.json`)
 
-All 12 dependencies are pinned via `vcpkg.json`'s `builtin-baseline`:
-- **Runtime & Platform:** `asmjit` (JIT emitter), `berkeley-softfloat-riscv` (local overlay port at `cmake/vcpkg-ports/berkeley-softfloat-riscv/` compiled with RISC-V `specialize.h`), `capstone` (`arm64`, `riscv`, `x86`), `cli11`, `dtc` (`libfdt`), `elfio`, `fmt`, `libslirp`, `libuv`, `spdlog`, `unordered-dense`.
-- **Testing:** `gtest`.
+All 12 dependencies are pinned via `vcpkg.json`'s `builtin-baseline`: `asmjit`, `berkeley-softfloat-riscv` (local overlay at `cmake/vcpkg-ports/berkeley-softfloat-riscv/`), `capstone` (`arm64`, `riscv`, `x86`), `cli11`, `dtc` (`libfdt`), `elfio`, `fmt`, `gtest`, `libslirp`, `libuv`, `spdlog`, `unordered-dense`. Native OS integrations (`AudioToolbox.framework`, `Hypervisor.framework`, Linux `/dev/kvm`) require zero additional `vcpkg` packages.
 
-### Modular CMake Targets & Test Matrix (`CMakeLists.txt`, `src/*/CMakeLists.txt`, `tests/CMakeLists.txt`)
+### Modular CMake Targets & 6 Layered Test Executables
 
-The build system is decomposed into a concise root `CMakeLists.txt`, `src/CMakeLists.txt`, 6 per-module `src/<module>/CMakeLists.txt` files (`prism_core`, `prism_jit`, `prism_host`, `prism_debug`, `prism_hw`, `prism_machine`; `C++20`, `-Wall -Wextra -Wpedantic`, optional `-Werror` via `-DPRISM_WARNINGS_AS_ERRORS=ON`; `-fno-strict-aliasing` scoped strictly to libraries/TUs using `std::atomic_ref` over byte-backed DRAM/SHM/JIT buffers), and `tests/CMakeLists.txt` registering 6 layered test executables:
+Root `CMakeLists.txt`, `src/CMakeLists.txt`, 6 per-module `src/<module>/CMakeLists.txt` files (`C++20`, `-Wall -Wextra -Wpedantic`, optional `-DPRISM_WARNINGS_AS_ERRORS=ON`), and `tests/CMakeLists.txt` build 6 layered CTest binaries (**473** unit & differential tests):
 
 | Test Executable | Test Files | Architectural Layer Scope |
 |---|---|---|
-| `prism_core_tests` | `test_core`, `test_csr_trap`, `test_fp_helpers`, `test_a64_core` | Layer 0–1: RV64 & AArch64 CPU, CSR/sysregs, PMP, Sdtrig, traps, SoftFloat/ASIMD, disassembler |
-| `prism_mmu_tests` | `test_mmu_tlb`, `test_a64_mmu` | Layer 0–2: RV64 Sv39/48/57 & ARMv8 VMSAv8-64 walkers, SoftTLB, MMIO bus routing |
-| `prism_jit_tests` | `test_ir`, `test_decoder`, `test_translators`, `test_translator_tb`, `test_a64_frontend`, `test_reg_alloc`, `test_jit_runtime`, `test_chaining`, `test_shared_tb_store` | Layer 1: Flat SSA IR, generated RV64/A64 decoders & translators, linear-scan RegAlloc, ARM64/`x86_64` backends, TB chaining, SMP store |
-| `prism_hw_host_tests` | `test_aia`, `test_arm_hw`, `test_audio`, `test_devices`, `test_display`, `test_hvf`, `test_kvm`, `test_net`, `test_pci`, `test_sifive_u`, `test_virtio_fs` | Layer 1–2: AIA, GICv3/ITS/PL011/PL031, PCIe/VirtIO, SiFive FU540, VNC, audio, FUSE/DAX, `libslirp`, macOS HVF, Linux ARM64 KVM |
-| `prism_machine_tests` | `test_fdt_boot`, `test_gdb_stub`, `test_machine_components`, `test_machine_elf`, `test_smp` | Layer 3: Boot/FDT, GDB RSP & watchpoints, `Machine`, `VirtBoard`, `SifiveUBoard`, SMP |
-| `prism_diff_tests` | `tests/diff/test_ir_vs_jit.cpp` | Differential IR interpreter vs native JIT parity |
+| `prism_core_tests` | `test_core`, `test_csr_trap`, `test_fp_helpers`, `test_a64_core` | Layer 0–1: RV64 & AArch64 CPU, CSR/sysregs, PMP, Sdtrig, traps, SoftFloat/ARMv8 FP/ASIMD, disassembler |
+| `prism_mmu_tests` | `test_mmu_tlb`, `test_a64_mmu` | Layer 0–2: RV64 Sv39/48/57 & ARMv8 VMSAv8-64 walkers, SoftTLB, `BlockRangeFilter`, `AlignedDramBuffer`, MMIO routing |
+| `prism_jit_tests` | `test_ir`, `test_decoder`, `test_translators`, `test_translator_tb`, `test_a64_frontend`, `test_reg_alloc`, `test_jit_runtime`, `test_chaining`, `test_shared_tb_store` | Layer 1: 86-op Flat SSA IR, generated RV64 (209) & A64 (149) decoders & translators, linear-scan RegAlloc, ARM64/`x86_64` backends, TB chaining, SMP store |
+| `prism_hw_host_tests` | `test_aia`, `test_arm_hw`, `test_audio`, `test_devices`, `test_display`, `test_hvf`, `test_kvm`, `test_net`, `test_pci`, `test_sifive_u`, `test_virtio_fs` | Layer 1–2: AIA/IMSIC, GICv3/ITS/PL011/PL031, PCIe/MSI-X/VirtIO, SiFive FU540, VNC, audio, FUSE/DAX, `libslirp`, macOS HVF, Linux ARM64 KVM |
+| `prism_machine_tests` | `test_a64_baremetal`, `test_arm_virt_machine`, `test_fdt_boot`, `test_gdb_stub`, `test_machine_components`, `test_machine_elf`, `test_smp` | Layer 3: Boot/FDT, RV64 & AArch64 GDB RSP/watchpoints, `Machine`, `VirtBoard`, `SifiveUBoard`, `ArmVirtBoard`, HVF/KVM SMP2 bare-metal, SMP |
+| `prism_diff_tests` | `tests/diff/test_ir_vs_jit.cpp`, `tests/diff/test_a64_ir_vs_jit.cpp` | Differential IR interpreter vs native JIT parity (both RV64 & AArch64) |
 
 ### Presets & Local Verification
 
 - **4 CMake presets (`CMakePresets.json`):** `default` (`RelWithDebInfo`), `debug` (`Debug`), `asan-ubsan` (ASan + UBSan with `-D__SANITIZER_DISABLE_CONTAINER_OVERFLOW__`), `tsan` (ThreadSanitizer).
-- **Static & format checks:** `clang-format --dry-run --Werror`, `scripts/check_include_dag.py --verbose`, `scripts/gen_decoder.py --input src/jit/frontend/riscv/rv64_isa.def --validate-only`, and `tests/scripts` unit tests.
+- **Static & format gates:** `clang-format --dry-run --Werror`, `python3 scripts/check_include_dag.py --verbose`, `scripts/gen_decoder.py --validate-only`, `scripts/gen_a64_decoder.py --validate-only`, and `python3 -m unittest discover -s tests/scripts`.

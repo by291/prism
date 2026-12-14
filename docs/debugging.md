@@ -1,116 +1,111 @@
-# Debugging: Multi-Hart GDB Remote Stub, Target XML, Watchpoints & Disassembly
+# Multi-Arch & Hardware-Accelerated GDB Debugging, Watchpoints & Disassembly
 
-This document describes `prism`'s all-stop multi-hart GDB Remote Serial Protocol (RSP) server, static-CSR-driven Target XML generation, software/hardware breakpoints, pre-access hardware watchpoints, interaction with architectural `Sdtrig` triggers, and Capstone-based diagnostics.
+This document specifies `prism`'s all-stop multi-CPU GDB Remote Serial Protocol (RSP) server across both **`riscv64`** (`riscv64-elf-gdb`) and **`aarch64`** (`aarch64-elf-gdb`) and across all four execution engines (`jit`, `ir-interp`, `hvf`, `kvm`), covering Target XML generation, active/shadow SP banking, breakpoints and pre-access watchpoints (including MMU-OFF and `Sdtrig` priority), HVF/KVM hardware debug integration, and Capstone diagnostics.
 
 ---
 
-## 1. GDB Subsystem Architecture & Layering
+## 1. GDB Subsystem Architecture & `libuv` Wakeups
 
-`prism_debug` (Layer 1, depending only on `prism_core`, with `capstone::capstone` and `spdlog::spdlog` linked `PRIVATE`) separates wire framing, XML generation, TCP transport, and multi-hart session orchestration:
+`prism_debug` (Layer 1, depending only on `prism_core`, with `capstone::capstone` and `spdlog::spdlog` linked `PRIVATE`) is strictly arch-neutral except for `gdb_target_xml.*`:
 
 | Component | Files | Responsibility |
 |---|---|---|
-| **RSP Wire Codec** | `src/debug/gdb_rsp.{hpp,cpp}` | Socket-free `ComputeChecksum`, `EncodePacket`, `EscapeBinary`/`UnescapeBinary`, hex/LE codecs, and 7-state `RspParser` (`kMaxPacketBytes = 65536`) |
-| **Target XML Builder** | `src/debug/gdb_target_xml.{hpp,cpp}` | `BuildDefaultGdbCsrList(isa)` & `BuildGdbTargetXmlMap(isa, csrs)` for `qXfer:features:read` |
-| **TCP Server & Dispatcher** | `src/debug/gdb_stub.{hpp,cpp}` | Single-client IPv4 TCP stub (`--gdb <port>` / `<host>:<port>`, ephemeral port `0`, `CreateForTest`), RSP protocol dispatch, `QStartNoAckMode`, thread-safe `std::atomic<int> client_fd_` |
-| **Target Adapter** | `src/debug/gdb_target.hpp`, `src/machine/gdb_adapter.{hpp,cpp}` | Stateless-per-thread `GdbTarget` interface & `MachineGdbAdapter` owning breakpoints, watchpoints, and CSR metadata |
-| **Session Controller** | `src/machine/gdb_session_controller.{hpp,cpp}` | Multi-hart all-stop safepoint coordination, `IoEventLoop` one-shot socket wakeups, watchpoint step-over state machine, warm-reboot & teardown safety |
+| **RSP Wire Codec** | `src/debug/gdb_rsp.{hpp,cpp}` | Socket-free `ComputeChecksum`, `EncodePacket`, `EscapeBinary`/`UnescapeBinary`, hex/LE codecs, 7-state `RspParser` (`kMaxPacketBytes = 65536`) |
+| **Target XML Builder** | `src/debug/gdb_target_xml.{hpp,cpp}` | `BuildDefaultGdbCsrList(isa)` & `BuildGdbTargetXmlMap(isa, csrs)` for RISC-V `qXfer:features:read` |
+| **TCP Server & Dispatcher** | `src/debug/gdb_stub.{hpp,cpp}` | Arch-neutral single-client IPv4 TCP stub (`--gdb <port>` / `<host>:<port>`, ephemeral port `0`), RSP dispatch, `QStartNoAckMode`, mixed-width `g`/`G` serialization, atomic `client_fd_` |
+| **Target Adapter** | `src/debug/gdb_target.hpp`, `src/machine/gdb_adapter.{hpp,cpp}` | Arch-neutral `GdbTarget` interface & `MachineGdbAdapter` delegating XML/registers/memory to `ArchCpu` and enforcing hardware BP/WP limits |
+| **Session Controller** | `src/machine/gdb_session_controller.{hpp,cpp}` | Multi-CPU all-stop safepoint coordination, `IoEventLoop` one-shot socket wakeups, step-over & watchpoint state machine, warm-reboot & teardown safety |
 
-### Wire Framing & `RspParser` (`src/debug/gdb_rsp.{hpp,cpp}`)
-
-- `RspParser` is a 7-state incremental byte-stream FSM (`IDLE`, `IN_BODY`, `CSUM_HI`, `CSUM_LO`, `DISCARD_OVERSIZED`, `DISCARD_CSUM_HI`, `DISCARD_CSUM_LO`) yielding FIFO `RspEvent`s (`PACKET`, `BAD_CHECKSUM`, `INTERRUPT` on `0x03`, `ACK` on `+`, `NACK` on `-`).
-- Handles fragmented TCP reads, mid-frame `$` restarts, runaway oversized frames (draining until `#xx` or a fresh `$` so embedded `+`/`-`/`0x03` bytes never fire spurious events), and pipelined `Ctrl-C` arriving in the same `recv()` as `$c#63` (`HasPendingEvents()`).
-- `EscapeBinary` / `UnescapeBinary` escape `#`, `$`, `}`, and `*` via `}` + `(byte ^ 0x20)` for `qXfer` and `X` binary memory packets (run-length encoding is not used).
-- `qSupported` advertises `PacketSize=4096;QStartNoAckMode+;qXfer:features:read+;swbreak+;hwbreak+;vContSupported+`.
-
-### Thread-Safe Socket Lifecycle & `libuv` Wakeups
-
-- **`std::atomic<int> client_fd_{-1}`:** `TryAcceptClient()` finishes configuring the socket (`FD_CLOEXEC`, `O_NONBLOCK`, `TCP_NODELAY`, `SO_NOSIGPIPE`/`MSG_NOSIGNAL`) before `client_fd_.store(fd, release)`. `CloseClient()` and `~GdbStub()` execute `client_fd_.exchange(-1, acq_rel)` strictly *before* `::close(fd)`, and `PollFd()` loads once into a local (`fd >= 0 ? fd : listen_fd_`), eliminating torn check-then-use races with WFI harts.
-- **Zero-poll `IoEventLoop` integration (`GdbSessionController::SyncWatch`):** Registers `stub_->PollFd()` on the background `libuv` thread as a one-shot `PollEvents::kRead` watch, eliminating polling syscalls from the JIT hot path. Readiness sets `gdb_wake_requested_` (`release`) and calls `smp_.NotifyWakeAll()`. A synchronous `SyncWatch(false)` (`RemoveFd` barrier) always executes before `PollRunningDeferredDisconnect`, before entering `ServeSession`, and in `~GdbSessionController()` before sockets close.
-- `IsWakeRequested()` is a non-consuming `acquire` load for `HandleWfiIdle()`'s CV predicate; only Hart 0's `PollPrimarySocket()` consumes it via `ConsumeWakeRequested()`. On `CONTINUE` with `stub_->HasPendingEvents()` (pipelined `$c#63\x03`), `gdb_wake_requested_` is armed immediately.
+- **`RspParser` & Capabilities:** 7-state incremental FSM handling fragmented TCP reads, mid-frame `$` restarts, runaway oversized frames, and pipelined `Ctrl-C` (`HasPendingEvents()`). `qSupported` advertises `PacketSize=4096;QStartNoAckMode+;qXfer:features:read+;swbreak+;hwbreak+;vContSupported+`.
+- **Thread-Safe Socket Lifecycle & Zero-Poll `IoEventLoop` Integration:**
+  - `std::atomic<int> client_fd_{-1}` stores the configured socket (`FD_CLOEXEC`, `O_NONBLOCK`, `TCP_NODELAY`, `SO_NOSIGPIPE`/`MSG_NOSIGNAL`) with `release`, and exchanges to `-1` (`acq_rel`) strictly *before* `::close(fd)`.
+  - `GdbSessionController::SyncWatch(true)` arms a one-shot `PollEvents::kRead` watch on `IoEventLoop` (eliminating polling syscalls from JIT/accel hot loops). Readiness sets `gdb_wake_requested_` (`release`), calls `smp_.NotifyWakeAll()`, and kicks running HVF/KVM vCPUs. A synchronous `SyncWatch(false)` (`RemoveFd` barrier) runs before `PollRunningDeferredDisconnect`, `ServeSession`, and `~GdbSessionController()`.
 
 ---
 
-## 2. Canonical RISC-V Register Numbering, Target XML & Memory Access
+## 2. Multi-Arch Register Layouts, Target XML & Memory Inspection
 
-### Register Layout (Matches QEMU `target/riscv` & GNU GDB `riscv:rv64`)
+`GdbStub` delegates `BuildTargetXmlMap()`, `CoreRegCount()`, `CoreRegByteSize(regnum)`, `PcRegNum()`, and `ThreadExtraInfo(cpu_id)` to `MachineGdbAdapter` → `ArchCpu`, supporting both uniform 64-bit layouts (`riscv64`) and mixed-width layouts (`aarch64`). On heterogeneous boards (e.g., FU540 E51 + U54), all CPUs align to `PrimaryAppCpuId()`'s XML schema via `ArchCpu::ConfigureGdbSchema(*primary->arch)`.
 
-| Register Number(s) | Register(s) | Width / Encoding | Notes |
-|---|---|---|---|
-| `0..31` | GPRs `x0..x31` | 64-bit LE | Writes to `x0` validate size 8 and are ignored |
-| `32` (`kGdbRegPc`) | `pc` | 64-bit LE | Writing `pc` clears `hart->env.wfi_requested` |
-| `33..64` (`kGdbRegFprBase`) | FPRs `f0..f31` | 64-bit (`D`) or 32-bit (`F`-only) | Omitted if `!IsaExt::F`; `F`-only writes NaN-box `[63:32] = 0xFFFF'FFFF`; writes mark `FS = Dirty` |
-| `65` (`kGdbRegPriv`) | Virtual `priv` | 64-bit LE (`0=U, 1=S, 3=M`) | Validates ISA S/U availability; syncs `Mmu` & `ExecutionEngine` |
-| `65 + csr_addr` (`66..4160`) | 12-bit CSRs | 64-bit LE | Uses `CsrBank::DebugRead` / `DebugWriteWithChanges` + `ApplyCsrChanges` |
+### RISC-V (`riscv:rv64`, `src/debug/gdb_target_xml.*`, `src/machine/arch/riscv/riscv_cpu.cpp`)
 
-- `g`/`G` transfer core registers `0..32` (`33 × 8 = 264` bytes). `G` snapshots all 33 original registers up front and rolls back atomically on mid-loop failure.
-- **Static-CSR-driven Target XML (`src/debug/gdb_target_xml.{hpp,cpp}`):** `MachineGdbAdapter::InitCsrList()` enumerates `hart0->csrs.ImplementedCsrs()` (ISA-filtered static built-ins plus any `RegisterCsr()` overlay) with zero live `DebugRead` side effects (never touching `ReadMtime()` or `EffectiveMip()`). `BuildGdbTargetXmlMap` serves `target.xml`, `riscv-64bit-cpu.xml`, optional `riscv-64bit-fpu.xml`, `riscv-64bit-virtual.xml`, and `riscv-64bit-csr.xml` via `qXfer:features:read` (`m`/`l` pagination capped at `4091` escaped wire bytes without splitting 2-byte escapes).
+| Register Number(s) | Register(s) | Width / Notes |
+|---|---|---|
+| `0..31` | GPRs `x0..x31` | 64-bit LE (writes to `x0` validate size 8 and are ignored) |
+| `32` | `pc` | 64-bit LE (writes clear `wfi_requested`) |
+| `33..64` | FPRs `f0..f31` | 64-bit (`D`) or 32-bit (`F`-only, NaN-boxed `[63:32] = 0xFFFF'FFFF`); omitted if `!IsaExt::F`; writes mark `FS = Dirty` |
+| `65` | Virtual `priv` | 64-bit LE (`0=U, 1=S, 3=M`); syncs `Mmu` & `ExecutionEngine` |
+| `65 + csr_addr` (`66..4160`) | 12-bit CSRs | 64-bit LE via `CsrBank::DebugRead` / `DebugWriteWithChanges` + `ApplyCsrChanges` |
+
+- `g`/`G` transfer `33 × 8 = 264` bytes with atomic rollback on mid-write failure.
+- Target XML (`target.xml`, `riscv-64bit-cpu.xml`, optional `riscv-64bit-fpu.xml`, `riscv-64bit-virtual.xml`, `riscv-64bit-csr.xml`) enumerates static ISA-filtered `CsrBank::ImplementedCsrs()` with zero live `DebugRead` side effects. `ThreadExtraInfo`: `"Hart <id> (<M|S|U>[, WFI])"`.
+
+### AArch64 (`aarch64`, `src/machine/arch/aarch64/aarch64_cpu.{hpp,cpp}`)
+
+| Register Number(s) | Register(s) | Width / Notes |
+|---|---|---|
+| `0..30` | `x0..x30` | 64-bit LE |
+| `31` | Active `sp` | 64-bit LE (`cpu.gpr[31]`: `SP_EL1` in EL1h, `SP_EL0` in EL0/EL1t) |
+| `32` | `pc` | 64-bit LE |
+| `33` | `cpsr` | **32-bit LE** (`pstate \| nzcv`; writes call `SwapSpForTransition`, sync `A64Mmu` & `ExecutionEngine`) |
+| `34..65` | `v0..v31` | 128-bit `aarch64v` union (`fpr[i]` low 64 B + `vreg_hi[i]` high 64 B) |
+| `66`, `67` | `fpsr`, `fpcr` | 32-bit LE |
+| `68..86` | 19 EL1/EL0 sysregs (`aarch64-sysregs.xml`) | 64-bit LE: `sctlr_el1`, `ttbr0_el1`, `ttbr1_el1`, `tcr_el1`, `mair_el1`, `vbar_el1`, `elr_el1`, `spsr_el1`, `esr_el1`, `far_el1`, `sp_el0`, `sp_el1`, `tpidr_el0`, `tpidr_el1`, `mpidr_el1`, `currentel`, `cntvct_el0`, `cntv_ctl_el0`, `cntv_cval_el0` |
+
+- `g`/`G` transfer `33 × 8 + 4 = 268` bytes (`x0..x30`, `sp`, `pc`, 32-bit `cpsr`).
+- **Active/Shadow SP Banking:** `sp_el0` and `sp_el1` read/write whichever of `cpu.gpr[31]`, `cpu.sp_el0`, or `sysregs_.SpEl1Shadow()` currently holds that bank. Under HVF/KVM, `AccelExecutionEngine::SyncStateToContext`/`SyncStateFromContext` translate cleanly between hardware `{sp_el0, sp_el1}` and `{gpr[31], sp_el0, SpEl1Shadow()}`.
+- **Writable sysregs & write-dirty tracking:** `vbar_el1`, `elr_el1`, `spsr_el1`, `sp_el0`, `sp_el1`, `tpidr_el0`, `tpidr_el1` are writable (RO/MMU-structural sysregs succeed as no-ops on bulk restore). `MachineGdbAdapter::WriteReg` calls `ctx->engine->MarkContextDirty()` so HVF/KVM pushes modified registers back on the next resume.
+- **Powered-off CPUs:** `ThreadExtraInfo` reports `"CPU <id> (OFF)"` when `IsPoweredOff()` (from userspace `ArmPsciController` on JIT/IR/HVF, or live `KVM_GET_MP_STATE` on Linux KVM), else `"CPU <id> (EL<0|1>)"`. `ServeSession` refuses to `STEP` a powered-off CPU (returning `TRAP` immediately without stalling `KVM_RUN`), and `Machine::RunCpuLoop` skips breakpoint pre-checks on powered-off CPUs.
 
 ### Side-Effect-Free Memory Inspection (`m`, `M`, `X`)
 
-- Delegates to `GuestMemoryInspector` (`src/core/mmu/guest_memory_inspector.{hpp,cpp}`):
-  - `m` reads are capped at `2046` bytes (`2046 * 2 + 4 = 4096 == PacketSize`); translation/mapping failures return `"E14"`.
-  - `TranslateDebug` walks using `cpu.priv` directly (ignoring `mstatus.MPRV`), bypasses PTE/PMP permissions, never mutates A/D bits or `SoftTLB`, and never sets `trap_pending`.
-  - `DebugRead` reads DRAM via `DramCopyFromRelaxed` and MMIO via side-effect-free `AddressSpace::PeekPhys` (inspecting UART RBR or PLIC claim never mutates device state).
-  - `DebugWrite` validates every 4 KiB page before writing a single byte, then commits and invokes `on_code_page_write_` on touched DRAM code pages for cross-hart SMC coherence.
+- Delegates to `ArchCpu::DebugReadMemory` / `DebugWriteMemory` (`GuestMemoryInspector` on RV64; `A64Mmu::DebugRead`/`DebugWrite` on AArch64):
+  - `m` reads cap at `2046` bytes (`PacketSize = 4096`); translation failures return `"E14"`.
+  - Walks using current privilege directly (ignoring RV64 `MPRV`), bypasses PTE/PMP permissions, never mutates A/D bits or `SoftTlb`, never sets `trap_pending`, and reads MMIO via side-effect-free `AddressSpace::PeekPhys`.
+  - `DebugWrite` validates all touched 4 KiB pages before committing any byte, then broadcasts `on_code_page_write_` for cross-CPU SMC coherence.
 
 ---
 
-## 3. All-Stop Multi-Hart Protocol & Safepoint Coordination
+## 3. All-Stop Multi-CPU Protocol & Safepoint Coordination
 
-### Thread Model & Packets
-
-- **Thread IDs:** 1-based two-digit lowercase hex `tid = hart_id + 1` (`01..08`). Wildcards `0` and `-1` are accepted in `Hg`, `Hc`, and `vCont` clauses and default to `stop_hart_`.
-- **Supported multi-hart packets:** `qfThreadInfo` (`m01,02,...`), `qsThreadInfo` (`l`), `qC` (`QC<tid>`), `qAttached` (`1`), `T<tid>`, `qThreadExtraInfo,<tid>` (hex `"Hart <N> (<M|S|U>[, WFI])"`), `Hg<tid>` (`general_hart_`), `Hc<tid>` (`continue_hart_`), `vCont?` (`vCont;c;C;s;S`), and multi-clause `vCont` (first `s`/`S` clause steps that hart while siblings stay parked; otherwise first `c`/`C` resumes all harts).
-- **Stop replies:**
-  - `TRAP`/`NONE` → `T05thread:<tid>;`
-  - `SW_BREAK` / `HW_BREAK` → `T05swbreak:;thread:<tid>;` / `T05hwbreak:;thread:<tid>;`
-  - `WATCH_{WRITE,READ,ACCESS}` → `T05{watch,rwatch,awatch}:<hex>;thread:<tid>;`
-  - `INTERRUPT` → `S02` on `--smp 1`, `T02thread:<tid>;` on `--smp > 1`
-  - `EXITED` → `W<xx>` (suppressed across warm reboots so GDB stays attached)
-
-### Safepoint Entry, `--gdb-nowait`, & Abrupt Disconnect
-
-- **`SmpCoordinator::RunAtSafepoint(action, wake_wfi_after)`:** GDB pauses share the single global safepoint barrier with `SharedTbStore` resets (zero AB-BA deadlock). The leader unlocks `safepoint_mu_` while blocking inside `ServeUntilResume()` (keeping `safepoint_requested_ = true` so sibling harts remain parked while WFI transitions never stall). On resume (`wake_wfi_after = true`), `wfi_wake_epoch_` bumps and `NotifyWakeAll()` wakes WFI harts outside `safepoint_mu_`.
-- **`gdb_stop_epoch_`:** Incremented on every `ServeSession()` entry. `EnterStop(..., INTERRUPT)` retries `RunAtSafepoint` if a concurrent `CodeCache` flush won first (never dropping `Ctrl-C`); stale pre-safepoint watchpoint hits observed after an epoch advance are cleanly discarded so the pre-access PC re-executes.
-- **`--gdb` vs `--gdb-nowait`:** Default `--gdb` runs `EnterInitialPause()` strictly before spawning workers `H1..H(N-1)`. `--gdb-nowait` arms `SyncWatch(true)` on `listen_fd_` and spawns workers immediately; late attach wakes Hart 0 into `EnterStop(0, INTERRUPT)`.
-- **Abrupt disconnect:** While stopped, `CloseClient(true)` clears breakpoints/watchpoints inside the active safepoint. While running, `PollPrimarySocket()` detaches `SyncWatch(false)`, calls `PollRunningDeferredDisconnect(disconnected)`, and runs `ClearBreakpointsAtSafepoint()` inside `RunAtSafepoint` before re-arming `listen_fd_`.
+- **Thread IDs & Packets:** 1-based two-digit hex `tid = cpu_id + 1` (`01..08`, wildcards `0`/`-1` default to `stop_cpu_`). Supports `qfThreadInfo`, `qsThreadInfo`, `qC`, `qAttached`, `T<tid>`, `qThreadExtraInfo,<tid>`, `Hg<tid>`, `Hc<tid>`, `vCont?` (`vCont;c;C;s;S`), and multi-clause `vCont` (steps first `s`/`S` CPU while siblings stay parked; otherwise resumes all CPUs).
+- **Stop Replies:** `T05thread:<tid>;` (`TRAP`), `T05{swbreak,hwbreak}:;thread:<tid>;`, `T05{watch,rwatch,awatch}:<hex>;thread:<tid>;`, `S02` (`--smp 1`) / `T02thread:<tid>;` (`--smp > 1`) on `INTERRUPT`, and `W<xx>` on exit (suppressed across warm reboots so GDB stays attached).
+- **Safepoint & Epoch Discipline:** Shares `SmpCoordinator::RunAtSafepoint(action, wake_wfi_after)` with `SharedTbStore` resets and `TLBI *IS` broadcasts (unlocking `safepoint_mu_` while `ServeUntilResume()` blocks so WFI/offline transitions never deadlock). `gdb_stop_epoch_` prevents dropped `Ctrl-C` and discards stale pre-safepoint watchpoint hits.
+- **`--gdb` Initial Pause vs. `--gdb-nowait`:**
+  - On JIT/IR, `--gdb` calls `EnterInitialPause()` before spawning workers `1..N-1`.
+  - On HVF/KVM, `--gdb` spawns all worker threads first so all N vCPUs pass `AccelStartupBarrier` (finalizing `hv_gic` / `VGIC_V3 + ITS`), then CPU 0 runs `smp_->RunAtSafepoint([&]{ gdb_->EnterInitialPause(); }, true)`.
+  - `--gdb-nowait` arms `SyncWatch(true)` on `listen_fd_` and resumes immediately; late attach wakes CPU 0 into `EnterStop(0, INTERRUPT)`.
+- **Abrupt Disconnect:** Clears breakpoints/watchpoints inside the active safepoint (when stopped) or via `ClearBreakpointsAtSafepoint()` (when running) before re-arming `listen_fd_`.
 
 ---
 
-## 4. Breakpoints (`Z0`/`Z1`) & Host Hardware Watchpoints (`Z2`–`Z4`)
+## 4. Software Breakpoints, Pre-Access Watchpoints & Hardware Debug
 
-### Instruction Breakpoints (`Z0` / `Z1`)
+### JIT / IR Breakpoints (`Z0`/`Z1`) & Watchpoints (`Z2`–`Z4`)
 
-- Maintained purely as virtual PC sets (`sw_breakpoints_`, `hw_breakpoints_`, union `all_breakpoints_`) in `MachineGdbAdapter` — never patching guest DRAM with `ebreak` (immune to Sv39 aliasing, read-only text, and real guest `ebreak` exceptions).
-- Membership mutations flush all JIT caches (`SharedTbStore`, `TbCache`, `LocalVaddrCache`, `JumpCache`) inside the safepoint.
-- `Translator::TranslateBlock` truncates any TB right before a breakpoint PC (`insns > 0 && breakpoints->contains(pc)`). `ResolveTbFrontend` disables `pcrel` TBs while breakpoints exist, and `JitExecutionEngine::RunSlice` checks `breakpoints->contains(...)` at hop entry, `DIRECT_UNCHAINED`, and `INDIRECT_MISS` before `UpdateJumpCache()`. Because a TB starting at a breakpoint PC is never compiled or placed in `JumpCache`, indirect jumps (`jalr`) targeting a breakpoint always stop cleanly.
+- **Virtual-PC Breakpoints:** Stored in `MachineGdbAdapter` (`sw_breakpoints_`, `hw_breakpoints_`, union `all_breakpoints_`) without patching guest DRAM with `ebreak`/`brk`. Mutations flush all JIT caches inside the safepoint; translators truncate TBs right before any breakpoint PC, `pcrel` TBs are disabled while breakpoints exist, and `RunSlice` checks breakpoints before `UpdateJumpCache()`.
+- **Zero-Overhead Page-Gated Pre-Access Watchpoints (`Z2` Write, `Z3` Read, `Z4` Access):**
+  - Suppresses `SoftTlb` data tags on watched pages (RV64: `Mmu::IsPageWatchedForData`; AArch64: `A64Mmu::CheckWatchpoint` runs *before* `SctlrEl1MmuEnabled()`, covering both MMU-OFF and MMU-ON paths) and flushes all 4 `SoftTlb` banks across every CPU on mutation.
+  - Uses dedicated 1-byte `CpuState::debug_exit_pending` (separate from architectural `trap_pending`), firing **before** memory commit and preserving RV64 `lr`/`sc` reservations across GDB's remove-step-reinsert cycle.
+  - `GdbSessionController::ServeSession` tracks `reported_watch_pc[kMaxCpus]` and `reported_bp_cpus[kMaxCpus]`: stepping at a reported watchpoint suppresses `sync_irq_and_deliver` and sets `suppress_gdb_watchpoints_once = true`; continuing steps over all parked sibling CPUs; co-located BP+WP runs `step_one` without suppressing watchpoints so the watchpoint fires cleanly without looping.
+- **Host Watchpoints vs. Guest Architectural `Sdtrig` Priority (RISC-V):**
+  - *Execute:* Host GDB breakpoint (`Z0`/`Z1`) > Guest `Sdtrig` `execute=1` > IALIGN / Fetch fault.
+  - *Data:* Illegal instruction > Host GDB watchpoint (`debug_exit_pending`, preserves reservation) > Guest `Sdtrig` `load`/`store` (`ExceptionCode::BREAKPOINT`, latches `hit0`, clears reservation) > Misaligned > Access / Page Fault.
 
-### Host Hardware Watchpoints (`Z2` Write / `Z3` Read / `Z4` Access)
+### HVF & KVM Hardware Debugging (`--exec hvf|kvm`)
 
-1. **Zero-overhead page-gated `SoftTlb` interception:** `Mmu::IsPageWatchedForData` skips `SoftTlb::InstallRead`/`InstallWrite` strictly on 4 KiB pages covered by any active watchpoint (or `Sdtrig` data trigger). Unwatched pages stay 100% on the native JIT fast path; watchpoint mutations flush all 4 SoftTLB banks across every hart.
-2. **Dedicated exit channel (`CpuState::debug_exit_pending`):** A 1-byte flag on `CpuState` (`HasPendingExit() = trap_pending || debug_exit_pending`) separates host debugger stops from architectural `trap_pending`. Matched watchpoint metadata (`WatchpointHit{type, addr}`) lives in `RuntimeEnv::gdb_watch_info`, keeping `CpuState` compact. Checked on cold slow-path helper return stubs and `IrInterpreter` guards; `ExecutionEngine` clears `debug_exit_pending` and returns `hit_watchpoint = true` without invoking `DeliverTrapToHart`.
-3. **Pre-access stop semantics:** `CheckDataWatchOrTrigger` executes *before* memory commit in all 6 slow-path memory helpers (`HelperLoadSlow`, `HelperStoreSlow`, `HelperLr`, `HelperSc`, `HelperAmo`, `HelperCboZero`), emitting `T05{watch,rwatch,awatch}:<hex>;thread:<tid>;` before the access commits (matching GNU GDB RISC-V's `have_nonsteppable_watchpoint == 1`).
-4. **`lr`/`sc` reservation preservation:** Watchpoint hits deliberately leave `cpu->reservation_{valid,paddr,value,size}` untouched (unlike architectural traps), so `sc.w`/`sc.d` succeeds across GDB's stop and remove-step-reinsert cycle.
-5. **Step-over, IRQ suppression, multi-hart resume & co-located BP+WP handoff (`GdbSessionController::ServeSession`):**
-   - Tracks `reported_watch_pc[kMaxHarts]` keyed to the stopped PC (editing `$pc` invalidates suppression) and `reported_bp_harts[kMaxHarts]`.
-   - Stepping (`STEP`) at a reported watchpoint skips `sync_irq_and_deliver` (preventing timer/IPI traps from hijacking GNU GDB's `z3`/`z4` + `vCont;s` step-over) and sets `suppress_gdb_watchpoints_once = true` for `step_one`.
-   - Continuing (`CONTINUE`) steps over `cur_hart` and then **all** sibling harts with parked `reported_bp_harts` or `reported_watch_pc` so no hart is stranded.
-   - Stepping over a co-located breakpoint runs `step_one` *without* suppressing watchpoints; if that instruction hits a watchpoint, `ServeSession` immediately reports `T05{watch,rwatch,awatch}:...` while preserving remaining sibling state, avoiding an infinite breakpoint loop.
-
-### Host Watchpoints vs. Guest Architectural `Sdtrig` Priority
-
-Host GDB breakpoints/watchpoints (global, unbounded, invisible to guest CSRs) and guest `Sdtrig` `mcontrol6` triggers (per-hart CSRs `tselect`/`tdata1`–`tdata3`/`tinfo`) are strictly isolated and share only `IsPageWatchedForData` and `CheckDataWatchOrTrigger`. Priority follows Privileged Spec Table 3.7:
-- **Execute:** Host GDB breakpoint (`Z0`/`Z1`) > Guest `Sdtrig` `execute=1` (per-hart page-scoped 1-insn IR fallback via `HasExecTriggerOnPage`) > IALIGN / Fetch fault.
-- **Data:** Illegal instruction > Host GDB watchpoint (`debug_exit_pending`, preserves reservation) > Guest `Sdtrig` `load`/`store` (`ExceptionCode::BREAKPOINT`, latches `hit0`, clears reservation) > Address Misaligned > Access / Page Fault.
+- **Capacity & Alignment Enforcement:** `Machine::InitGdb()` passes `hv_vm_->Capabilities().{hw_breakpoints, hw_watchpoints}` (`0` = unlimited on JIT/IR) into `GdbSessionController` → `MachineGdbAdapter`. Adding breakpoints beyond hardware slots or watchpoints with `len > 8` or crossing an 8-byte boundary (`(vaddr & 7) + len > 8`) returns `false` → RSP `E01`.
+- **Backend Configuration:** HVF programs `DBGBVR`/`DBGBCR`, `DBGWVR`/`DBGWCR`, `MDSCR_EL1`, `CPSR.SS`, `hv_vcpu_set_trap_debug_reg_accesses(true)` (absorbing Linux `hw_breakpoint_reset()`), and `hv_vcpu_set_trap_debug_exceptions(...)` (only when BPs/WPs/step are armed); Linux KVM configures `KVM_SET_GUEST_DEBUG` (`KVM_GUESTDBG_ENABLE | SINGLESTEP | USE_HW`).
+- **`AccelExecutionEngine::StepOne()`:** Flushes `ctx_dirty_` if set, enables `single_step = true` with `include_bps = false` (so stepping over an active HW breakpoint retires cleanly) and `include_wps = !IsSuppressWatchpointsOnce()`, loops past latched `CANCELED` exits from `KickAllVcpus()`, emulates a single trapped instruction (`MMIO` + `FlushPendingMmio()`, `HYPERCALL`, `SYSREG`, `WFI`, `SYSTEM_SHUTDOWN`/`RESET`) and returns immediately, then restores normal debug config and syncs `vcpu_ → CpuContext`.
+- **Thread-Affine Sibling Stepping (`SmpCoordinator::RunOnParkedCpu`):** Because HVF and KVM vCPUs are thread-affine, stepping any sibling CPU `c != current_thread_cpu` dispatches `step_one` onto CPU `c`'s parked OS thread via `RunOnParkedCpu(c, ...)` while all other CPUs remain parked at the safepoint.
 
 ---
 
 ## 5. Capstone Disassembler & CLI Diagnostics
 
-- **`Disassembler` (`src/debug/disassembler.{hpp,cpp}`):** Lock-free `thread_local` RAII Capstone handle supporting `DisassembleRv64` (`RISCV64 | RISCV_C`), `DisassembleArm64`, `DisassembleX86_64`, and host-agnostic `DisassembleHost(HostArch, ...)`.
-- **CLI flags (`src/main.cpp`, logged to `stderr` via `spdlog`):**
-  - `--dump-ir`: Logs translated flat IR blocks (`[ir]`).
+- **`Disassembler` (`src/debug/disassembler.{hpp,cpp}`):** Lock-free `thread_local` RAII Capstone handle supporting `DisassembleRv64` (`RISCV64 | RISCV_C`), `DisassembleArm64`, `DisassembleX86_64`, and `DisassembleHost(HostArch, ...)`.
+- **CLI Diagnostic Flags (`src/main.cpp`, logged to `stderr` via `spdlog`):**
+  - `--dump-ir`: Logs translated flat SSA IR blocks (`[ir]`).
   - `--dump-asm`: Disassembles and logs newly compiled host machine code (`ARM64`/`x86_64`, `[asm]`).
-  - `--trace <channels>`: Strictly validated comma-separated list of `tb`, `trap`, `irq`, `all` (rejecting unknown or empty tokens with `ErrorCode::INVALID_ARGUMENT`).
-  - `--stats` / `--inline-stats`: Prints execution counters (`guest_insns`, `wall_sec`, `mips`, `tbs_compiled`, `tlb_hits`, `tlb_misses`, `direct_chain_hits`, `indirect_cache_hits`, `code_cache_flushes`, `page_invalidations`).
+  - `--trace <channels>`: Strictly validated comma-separated list of `tb`, `trap`, `irq`, `all`.
+  - `--stats` / `--inline-stats`: Prints execution telemetry (`guest_insns`, `wall_sec`, `mips`, `tbs_compiled`, `tlb_hits`, `tlb_misses`, `direct_chain_hits`, `indirect_cache_hits`, `code_cache_flushes`, `page_invalidations`; or `vm_exits`, `mmio_exits`, `hypercall_exits`, `sysreg_exits`, `canceled_exits` under HVF/KVM).
