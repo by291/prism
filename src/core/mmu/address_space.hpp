@@ -51,32 +51,26 @@
 
 namespace prism {
 
-// Move-only RAII buffer owning host-page-aligned (16 KiB) guest DRAM storage.
+// Move-only RAII buffer owning host-page-aligned guest DRAM storage.
 //
-// Aligning to 16 KiB satisfies both 4 KiB guest/host pages and Apple Silicon's
-// 16 KiB `hv_vm_map` page alignment requirement without copying DRAM. Uses
-// `::operator new(size, std::align_val_t{kDramPageAlign})` rather than
-// `std::aligned_alloc` (whose macOS libc++ implementation rejects sizes not
-// divisible by alignment, breaking arbitrary-sized unit test buffers) or
-// `mmap` (which loses ASan sub-page redzones at exact `dram_size` boundaries).
+// For large guest DRAM allocations (`>= 2 MiB` and 2 MiB-aligned, non-ASan),
+// `address_space.cpp` allocates 2 MiB-aligned `MAP_PRIVATE | MAP_ANONYMOUS`
+// memory with `MADV_HUGEPAGE` on Linux so KVM/HVF can back guest RAM with 2 MiB
+// transparent huge pages and avoid eager 256 MiB cold-boot `memset` faults.
+// Smaller buffers and ASan builds use `::operator new(size, 16 KiB)` to
+// preserve arbitrary test sizes and ASan sub-page redzones while still meeting
+// Apple Silicon's 16 KiB `hv_vm_map` alignment requirement.
 class AlignedDramBuffer {
  public:
   static constexpr size_t kDramPageAlign = 16384U;
+  static constexpr size_t kDramHugePageAlign = 2ULL * 1024ULL * 1024ULL;
   static_assert(kDramPageAlign >= kPageSize && (kDramPageAlign % kPageSize) == 0U,
                 "kDramPageAlign must be a non-zero multiple of kPageSize");
+  static_assert((kDramHugePageAlign % kDramPageAlign) == 0U,
+                "kDramHugePageAlign must be a multiple of kDramPageAlign");
 
   AlignedDramBuffer() noexcept = default;
-
-  explicit AlignedDramBuffer(size_t size)
-      : ptr_(size > 0U
-                 ? static_cast<uint8_t*>(::operator new(size, std::align_val_t{kDramPageAlign}))
-                 : nullptr),
-        size_(size) {
-    if (ptr_ != nullptr) {
-      std::memset(ptr_, 0, size_);
-    }
-  }
-
+  explicit AlignedDramBuffer(size_t size);
   ~AlignedDramBuffer() noexcept { Reset(); }
 
   AlignedDramBuffer(const AlignedDramBuffer&) = delete;
@@ -86,30 +80,22 @@ class AlignedDramBuffer {
   // moved-from `AddressSpace` reports `DramSize() == 0`, returns `nullptr` from
   // `DramHostPtr`, and destroys cleanly without double-free.
   AlignedDramBuffer(AlignedDramBuffer&& other) noexcept
-      : ptr_(std::exchange(other.ptr_, nullptr)), size_(std::exchange(other.size_, 0U)) {}
+      : ptr_(std::exchange(other.ptr_, nullptr)),
+        size_(std::exchange(other.size_, 0U)),
+        mmap_backed_(std::exchange(other.mmap_backed_, false)) {}
 
   AlignedDramBuffer& operator=(AlignedDramBuffer&& other) noexcept {
     if (this != &other) {
       Reset();
       ptr_ = std::exchange(other.ptr_, nullptr);
       size_ = std::exchange(other.size_, 0U);
+      mmap_backed_ = std::exchange(other.mmap_backed_, false);
     }
     return *this;
   }
 
-  void Reset() noexcept {
-    if (ptr_ != nullptr) {
-      ::operator delete(ptr_, std::align_val_t{kDramPageAlign});
-      ptr_ = nullptr;
-    }
-    size_ = 0U;
-  }
-
-  void ZeroFill() noexcept {
-    if (ptr_ != nullptr && size_ > 0U) {
-      std::memset(ptr_, 0, size_);
-    }
-  }
+  void Reset() noexcept;
+  void ZeroFill() noexcept;
 
   uint8_t* data() noexcept { return ptr_; }
   const uint8_t* data() const noexcept { return ptr_; }
@@ -119,6 +105,7 @@ class AlignedDramBuffer {
  private:
   uint8_t* ptr_ = nullptr;
   size_t size_ = 0U;
+  bool mmap_backed_ = false;
 };
 
 // Registered memory-mapped I/O window forwarding physical accesses to `dev`.

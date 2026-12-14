@@ -4,14 +4,23 @@
 
 #include "core/mmu/address_space.hpp"
 
+#include <sys/mman.h>
+
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <limits>
+#include <new>
 
 #include "core/mmu/dram_atomic.hpp"
 #include "core/types.hpp"
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 namespace prism {
 namespace {
@@ -24,7 +33,92 @@ constexpr bool IsValidDramRange(uint64_t dram_base, size_t dram_size) noexcept {
   return dram_base <= std::numeric_limits<uint64_t>::max() - span_minus_one;
 }
 
+// Allocates a `kDramHugePageAlign` (2 MiB) aligned anonymous mapping by
+// over-allocating `size + 2 MiB`, trimming unaligned head/tail pages, and
+// advertising `MADV_HUGEPAGE` on Linux before any page is faulted in.
+uint8_t* TryAllocateHugeAlignedMmap(size_t size) noexcept {
+  constexpr size_t kAlign = AlignedDramBuffer::kDramHugePageAlign;
+  if (size < kAlign || (size % kAlign) != 0U ||
+      size > std::numeric_limits<size_t>::max() - kAlign) {
+    return nullptr;
+  }
+
+  const size_t total = size + kAlign;
+  void* const raw =
+      ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (raw == MAP_FAILED) {
+    return nullptr;
+  }
+
+  const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
+  const uintptr_t aligned_addr = (raw_addr + (kAlign - 1U)) & ~static_cast<uintptr_t>(kAlign - 1U);
+  const size_t prefix = static_cast<size_t>(aligned_addr - raw_addr);
+  const size_t suffix = total - prefix - size;
+
+  if (prefix > 0U) {
+    (void)::munmap(raw, prefix);
+  }
+  if (suffix > 0U) {
+    (void)::munmap(reinterpret_cast<void*>(aligned_addr + size), suffix);
+  }
+
+  auto* const ptr = reinterpret_cast<uint8_t*>(aligned_addr);
+#ifdef MADV_HUGEPAGE
+  // Hint Linux transparent huge pages BEFORE any byte is touched so Stage-2
+  // hypervisor faults (KVM) and host TLB walks map 2 MiB blocks natively.
+  (void)::madvise(ptr, size, MADV_HUGEPAGE);
+#endif
+  return ptr;
+}
+
 }  // namespace
+
+AlignedDramBuffer::AlignedDramBuffer(size_t size) : size_(size) {
+  if (size_ == 0U) {
+    return;
+  }
+
+#if !defined(__SANITIZE_ADDRESS__)
+  if (uint8_t* const mapped = TryAllocateHugeAlignedMmap(size_); mapped != nullptr) {
+    ptr_ = mapped;
+    mmap_backed_ = true;
+    return;
+  }
+#endif
+
+  ptr_ = static_cast<uint8_t*>(::operator new(size_, std::align_val_t{kDramPageAlign}));
+  std::memset(ptr_, 0, size_);
+}
+
+void AlignedDramBuffer::Reset() noexcept {
+  if (ptr_ != nullptr) {
+    if (mmap_backed_) {
+      (void)::munmap(ptr_, size_);
+    } else {
+      ::operator delete(ptr_, std::align_val_t{kDramPageAlign});
+    }
+    ptr_ = nullptr;
+  }
+  size_ = 0U;
+  mmap_backed_ = false;
+}
+
+void AlignedDramBuffer::ZeroFill() noexcept {
+  if (ptr_ == nullptr || size_ == 0U) {
+    return;
+  }
+
+#if defined(__linux__)
+  // On Linux, `MADV_DONTNEED` on private anonymous mappings discards backing
+  // pages immediately so subsequent reads/writes fault fresh zeroed THP pages
+  // without touching all `size_` bytes during warm reboot.
+  if (mmap_backed_ && ::madvise(ptr_, size_, MADV_DONTNEED) == 0) {
+    return;
+  }
+#endif
+
+  std::memset(ptr_, 0, size_);
+}
 
 Result<AddressSpace> AddressSpace::Create(uint64_t dram_base, size_t dram_size) {
   if (!IsValidDramRange(dram_base, dram_size)) {
