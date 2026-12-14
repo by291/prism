@@ -92,7 +92,7 @@ IrTemp EmitIntLoad(A64TransCtx& ctx, IrTemp addr, MemWidth width, uint8_t bytes,
       addr,
       b.EmitConst(PackMemArg(width, ctx.insns_so_far)),
       b.EmitConst(flags),
-      b.EmitConst(ctx.pc),
+      ctx.EmitPcAddr(0),
   };
   return b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.load_special), args, 4U,
                           /*has_ret=*/true, CallHelperEffect::PRESERVES_GPR);
@@ -115,7 +115,7 @@ void EmitIntStore(A64TransCtx& ctx, IrTemp addr, IrTemp val, MemWidth width, uin
       addr,
       val,
       b.EmitConst(mem_arg_flags),
-      b.EmitConst(ctx.pc),
+      ctx.EmitPcAddr(0),
   };
   b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.store_special), args, 4U, /*has_ret=*/false,
                    CallHelperEffect::PRESERVES_GPR);
@@ -137,7 +137,7 @@ A64TransStatus TranslateA64LdSt(A64TransCtx& ctx, const DecodedA64Insn& insn) {
     case A64Opcode::LDR_LIT_INT: {
       const uint8_t opc = static_cast<uint8_t>((raw >> 30) & 3U);
       const int64_t off = SignExtend((raw >> 5) & 0x7'FFFFULL, 19U) << 2;
-      const IrTemp addr = b.EmitConst(ctx.pc + static_cast<uint64_t>(off));
+      const IrTemp addr = ctx.EmitPcAddr(off);
 
       MemWidth w = MemWidth::U32;
       uint8_t bytes = 4U;
@@ -380,7 +380,7 @@ A64TransStatus TranslateA64LdSt(A64TransCtx& ctx, const DecodedA64Insn& insn) {
           static_cast<uint64_t>(insn.rd) | (static_cast<uint64_t>(insn.ra) << 5) |
           (static_cast<uint64_t>(bytes) << 10) | (is_pair ? (1ULL << 15) : 0ULL) |
           (static_cast<uint64_t>(ctx.insns_so_far) << 16);
-      const IrTemp args[4] = {addr, b.EmitConst(packed), b.EmitConst(ctx.pc), b.EmitConst(0ULL)};
+      const IrTemp args[4] = {addr, b.EmitConst(packed), ctx.EmitPcAddr(0), b.EmitConst(0ULL)};
       b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.load_excl), args, 4U, /*has_ret=*/false,
                        CallHelperEffect::CLOBBER_ALL);
       return A64TransStatus::CONTINUE;
@@ -400,7 +400,7 @@ A64TransStatus TranslateA64LdSt(A64TransCtx& ctx, const DecodedA64Insn& insn) {
           static_cast<uint64_t>(insn.rd) | (static_cast<uint64_t>(insn.ra) << 5) |
           (static_cast<uint64_t>(insn.rm) << 10) | (static_cast<uint64_t>(bytes) << 15) |
           (is_pair ? (1ULL << 20) : 0ULL) | (static_cast<uint64_t>(ctx.insns_so_far) << 21);
-      const IrTemp args[4] = {addr, b.EmitConst(packed), b.EmitConst(ctx.pc), b.EmitConst(0ULL)};
+      const IrTemp args[4] = {addr, b.EmitConst(packed), ctx.EmitPcAddr(0), b.EmitConst(0ULL)};
       b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.store_excl), args, 4U, /*has_ret=*/false,
                        CallHelperEffect::CLOBBER_ALL);
       return A64TransStatus::CONTINUE;
@@ -424,7 +424,7 @@ A64TransStatus TranslateA64LdSt(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const IrTemp addr = ctx.ReadRegOrSp(insn.rn, /*is_64=*/true);
       ctx.EmitSpAlignCheckIfNeeded(insn.rn, addr);
 
-      const IrTemp args[4] = {addr, b.EmitConst(raw), b.EmitConst(ctx.pc),
+      const IrTemp args[4] = {addr, b.EmitConst(raw), ctx.EmitPcAddr(0),
                               b.EmitConst(ctx.insns_so_far)};
       b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.lse_atomic), args, 4U, /*has_ret=*/false,
                        CallHelperEffect::CLOBBER_ALL);

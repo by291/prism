@@ -65,7 +65,7 @@ void EmitVecLoad(A64TransCtx& ctx, IrTemp addr, uint8_t rt, uint8_t bytes) {
   const IrTemp args[4] = {
       addr,
       b.EmitConst(PackVecMem(rt, bytes, ctx.insns_so_far)),
-      b.EmitConst(ctx.pc),
+      ctx.EmitPcAddr(0),
       b.EmitConst(flags),
   };
   b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.load_vec), args, 4U, /*has_ret=*/false,
@@ -78,7 +78,7 @@ void EmitVecStore(A64TransCtx& ctx, IrTemp addr, uint8_t rt, uint8_t bytes) {
   const IrTemp args[4] = {
       addr,
       b.EmitConst(PackVecMem(rt, bytes, ctx.insns_so_far)),
-      b.EmitConst(ctx.pc),
+      ctx.EmitPcAddr(0),
       b.EmitConst(flags),
   };
   b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.store_vec), args, 4U, /*has_ret=*/false,
@@ -90,7 +90,7 @@ A64TransStatus EmitScalarFpHelper(A64TransCtx& ctx, A64FpGroup group, uint32_t r
   const IrTemp args[4] = {
       b.EmitConst(static_cast<uint64_t>(group)),
       b.EmitConst(raw),
-      b.EmitConst(ctx.pc),
+      ctx.EmitPcAddr(0),
       b.EmitConst(ctx.insns_so_far),
   };
   b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.fp_exec), args, 4U, /*has_ret=*/false,
@@ -103,7 +103,7 @@ A64TransStatus EmitSimdHelper(A64TransCtx& ctx, A64SimdGroup group, uint32_t raw
   const IrTemp args[4] = {
       b.EmitConst(static_cast<uint64_t>(group)),
       b.EmitConst(raw),
-      b.EmitConst(ctx.pc),
+      ctx.EmitPcAddr(0),
       b.EmitConst(ctx.insns_so_far),
   };
   b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.simd_exec), args, 4U, /*has_ret=*/false,
@@ -133,7 +133,7 @@ A64TransStatus TranslateA64FpSimd(A64TransCtx& ctx, const DecodedA64Insn& insn) 
       }
       const uint8_t bytes = static_cast<uint8_t>(4U << opc);  // 4, 8, or 16
       const int64_t off = SignExtend((raw >> 5) & 0x7'FFFFULL, 19U) << 2;
-      const IrTemp addr = b.EmitConst(ctx.pc + static_cast<uint64_t>(off));
+      const IrTemp addr = ctx.EmitPcAddr(off);
       EmitVecLoad(ctx, addr, insn.rd, bytes);
       return A64TransStatus::CONTINUE;
     }
@@ -188,7 +188,8 @@ A64TransStatus TranslateA64FpSimd(A64TransCtx& ctx, const DecodedA64Insn& insn) 
         EmitVecStore(ctx, addr, insn.rd, k.bytes);
       }
       if (writeback) {
-        ctx.WriteRegOrSp(insn.rn, updated, /*is_64=*/true);
+        ctx.WriteRegOrSp(insn.rn, updated, /*is_64=*/true,
+                         (insn.rn == 31U) && ((simm9 & 0xF) == 0));
       }
       return A64TransStatus::CONTINUE;
     }
@@ -256,7 +257,7 @@ A64TransStatus TranslateA64FpSimd(A64TransCtx& ctx, const DecodedA64Insn& insn) 
         EmitVecStore(ctx, addr2, insn.ra, bytes);
       }
       if (writeback) {
-        ctx.WriteRegOrSp(insn.rn, updated, /*is_64=*/true);
+        ctx.WriteRegOrSp(insn.rn, updated, /*is_64=*/true, (insn.rn == 31U) && ((off & 0xF) == 0));
       }
       return A64TransStatus::CONTINUE;
     }

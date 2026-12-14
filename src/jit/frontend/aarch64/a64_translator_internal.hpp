@@ -166,13 +166,41 @@ struct A64TransCtx {
     return base;
   }
 
+  // Emits a temporary holding `pc + offset`. In PC-relative (`spec.pcrel`)
+  // blocks, anchors on `cpu.pc_page_base` (`READ_PC_PAGE_BASE`) so compiled
+  // user-space TBs share across ASLR virtual addresses in `PhysTbIndex`.
+  IrTemp EmitPcAddr(int64_t offset = 0) const {
+    if (!spec.pcrel) {
+      return builder.EmitConst(pc + static_cast<uint64_t>(offset));
+    }
+    const IrTemp base = builder.EmitReadPcPageBase();
+    const int64_t delta = static_cast<int64_t>(pc & kPageMask) + offset;
+    if (delta == 0) {
+      return base;
+    }
+    return builder.EmitAlu(IrOp::ADD, base, builder.EmitConst(static_cast<uint64_t>(delta)));
+  }
+
+  // Emits `(pc & ~0xFFF) + (imm21 << 12)` for `ADRP`.
+  IrTemp EmitAdrpAddr(int64_t imm21) const {
+    const uint64_t page_delta = static_cast<uint64_t>(imm21) << 12;
+    if (!spec.pcrel) {
+      return builder.EmitConst((pc & ~kPageMask) + page_delta);
+    }
+    const IrTemp base = builder.EmitReadPcPageBase();
+    if (page_delta == 0ULL) {
+      return base;
+    }
+    return builder.EmitAlu(IrOp::ADD, base, builder.EmitConst(page_delta));
+  }
+
   // Emits a synchronous trap via `HelperA64Trap` + `EXIT_TRAP` and ends the TB.
   A64TransStatus EmitTrap(uint32_t esr, uint64_t far = 0ULL) const {
     const IrTemp args[4] = {
         builder.EmitConst(esr),
         builder.EmitConst(far),
         builder.EmitConst(insns_so_far),
-        builder.EmitConst(pc),
+        EmitPcAddr(0),
     };
     builder.EmitCallHelper(reinterpret_cast<void*>(helpers.trap), args, 4U, /*has_ret=*/false,
                            CallHelperEffect::CLOBBER_ALL);
@@ -186,8 +214,7 @@ struct A64TransCtx {
   // Emits an unchainable indirect exit to `pc + 4` so direct TB chaining cannot
   // bypass serializing/context-changing ops (`MSR`, `TLBI`, `ISB`, `WFI`, `HVC`).
   A64TransStatus EmitSerializedExit() const {
-    builder.EmitExitIndirect(builder.EmitConst(pc + 4ULL),
-                             static_cast<uint16_t>(insns_so_far + 1U));
+    builder.EmitExitIndirect(EmitPcAddr(4), static_cast<uint16_t>(insns_so_far + 1U));
     return A64TransStatus::END_BLOCK;
   }
 
@@ -204,7 +231,7 @@ struct A64TransCtx {
         builder.EmitConst(PackA64Esr(A64Ec::SP_ALIGN, 0U)),
         builder.EmitConst(0ULL),
         builder.EmitConst(insns_so_far),
-        builder.EmitConst(pc),
+        EmitPcAddr(0),
     };
     builder.EmitCallHelper(reinterpret_cast<void*>(helpers.trap), args, 4U, /*has_ret=*/false,
                            CallHelperEffect::CLOBBER_ALL);

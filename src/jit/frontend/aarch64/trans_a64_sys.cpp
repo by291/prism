@@ -58,7 +58,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       // `WFI` (`CRm=0, op2=3`): yield CPU via `HelperA64Wfi` and serialize exit.
       if (crm == 0U && op2 == 3U) {
         const IrTemp args[4] = {
-            b.EmitConst(ctx.pc + 4ULL),
+            ctx.EmitPcAddr(4),
             b.EmitConst(ctx.insns_so_far),
             b.EmitConst(0ULL),
             b.EmitConst(0ULL),
@@ -90,7 +90,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       // cleared cleanly in both JIT and `IrInterp`!
       const uint16_t key = static_cast<uint16_t>((raw >> 5) & 0xFFFFU);
       const IrTemp args[4] = {b.EmitConst(key), b.EmitConst(0ULL), b.EmitConst(ctx.insns_so_far),
-                              b.EmitConst(ctx.pc)};
+                              ctx.EmitPcAddr(0)};
       b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.sys_op), args, 4U, /*has_ret=*/false,
                        CallHelperEffect::PRESERVES_GPR);
       return A64TransStatus::CONTINUE;
@@ -107,7 +107,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const IrTemp args[4] = {
           b.EmitConst(packed),
           b.EmitConst(ctx.insns_so_far),
-          b.EmitConst(ctx.pc),
+          ctx.EmitPcAddr(0),
           b.EmitConst(0ULL),
       };
       b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.svc_hvc_smc), args, 4U,
@@ -128,7 +128,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
     case A64Opcode::ERET: {
       const IrTemp args[4] = {
           b.EmitConst(ctx.insns_so_far),
-          b.EmitConst(ctx.pc),
+          ctx.EmitPcAddr(0),
           b.EmitConst(0ULL),
           b.EmitConst(0ULL),
       };
@@ -145,7 +145,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const IrTemp args[4] = {
           b.EmitConst(key),
           b.EmitConst(rd_and_insns),
-          b.EmitConst(ctx.pc),
+          ctx.EmitPcAddr(0),
           b.EmitConst(0ULL),
       };
       b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.mrs), args, 4U, /*has_ret=*/false,
@@ -160,7 +160,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
           b.EmitConst(key),
           val,
           b.EmitConst(ctx.insns_so_far),
-          b.EmitConst(ctx.pc),
+          ctx.EmitPcAddr(0),
       };
       b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.msr), args, 4U, /*has_ret=*/false,
                        CallHelperEffect::CLOBBER_ALL);
@@ -176,7 +176,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const IrTemp args[4] = {
           b.EmitConst(packed),
           b.EmitConst(ctx.insns_so_far),
-          b.EmitConst(ctx.pc),
+          ctx.EmitPcAddr(0),
           b.EmitConst(0ULL),
       };
       b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.msr_pstate_imm), args, 4U,
@@ -206,7 +206,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
           b.EmitConst(key),
           val,
           b.EmitConst(ctx.insns_so_far),
-          b.EmitConst(ctx.pc),
+          ctx.EmitPcAddr(0),
       };
       b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.sys_op), args, 4U, /*has_ret=*/false,
                        CallHelperEffect::CLOBBER_ALL);

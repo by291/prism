@@ -130,9 +130,9 @@ void Aarch64Cpu::BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks)
 }
 
 TbFetchResult Aarch64Cpu::PrepareTbFetch(
-    CpuContext& ctx, Addr pc, bool /*has_breakpoints*/, uint8_t isa_profile,
-    bool mark_before_lookup, const std::function<void(CpuContext&, Addr)>& mark_code_page,
-    bool trace_trap, spdlog::logger* logger) {
+    CpuContext& ctx, Addr pc, bool has_breakpoints, uint8_t isa_profile, bool mark_before_lookup,
+    const std::function<void(CpuContext&, Addr)>& mark_code_page, bool trace_trap,
+    spdlog::logger* logger) {
   // Canonicalize tagged fetch PC when TBI applies (`TBIx == 1 && TBIDx == 0`).
   const Addr canon_pc = a64::CanonicalizeA64Pc(pc, sysregs_.TcrEl1());
   if ((canon_pc & 3ULL) != 0ULL) {
@@ -167,7 +167,12 @@ TbFetchResult Aarch64Cpu::PrepareTbFetch(
     return fallback;
   }
 
-  A64TbSpecFlags spec = sysregs_.CaptureTbSpecFlags(ctx.cpu, /*pcrel=*/false, isa_profile);
+  // Enable VA-page-independent `pcrel` TBs in paged EL0 user mode (mirroring
+  // RV64 `RiscvCpu::PrepareTbFetch`) so shared PIE executables & `musl` pages
+  // reuse compiled TBs in `PhysTbIndex` across `fork`/`exec` ASLR addresses.
+  const bool allow_pcrel =
+      !has_breakpoints && (a64::CurrentEl(ctx.cpu.pstate) == 0U) && sysregs_.SctlrEl1MmuEnabled();
+  A64TbSpecFlags spec = sysregs_.CaptureTbSpecFlags(ctx.cpu, isa_profile, allow_pcrel);
   TbFetchResult ready{};
   ready.outcome = TbFetchResult::Outcome::READY;
   ready.phys_pc = tr.paddr;
@@ -176,7 +181,7 @@ TbFetchResult Aarch64Cpu::PrepareTbFetch(
   ready.is_straddle = false;
   ready.is_global = tr.is_global;
   ready.is_superpage = tr.is_superpage;
-  ready.allow_pcrel = false;
+  ready.allow_pcrel = spec.pcrel;
   return ready;
 }
 
@@ -188,7 +193,7 @@ IrBlock Aarch64Cpu::TranslateBlock(CpuContext& ctx, Addr pc,
   // JIT specialization identically!
   const A64TbSpecFlags passed = A64TbSpecFlags::Unpack(spec_flags);
   const A64TbSpecFlags live =
-      sysregs_.CaptureTbSpecFlags(ctx.cpu, passed.pcrel, passed.isa_profile);
+      sysregs_.CaptureTbSpecFlags(ctx.cpu, passed.isa_profile, passed.pcrel);
   return translator_.TranslateBlock(ctx.cpu, sysregs_, mmu_, pc, breakpoints, max_insns_override,
                                     live);
 }

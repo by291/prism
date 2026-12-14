@@ -291,4 +291,56 @@ TEST(A64FrontendTest, Crc32IeeeAndCastagnoliAllWidths) {
   EXPECT_NE(h.cpu.gpr[5], h.cpu.gpr[9]);
 }
 
+TEST(A64FrontendTest, PcRelAdrAdrpBlAndSpAlignmentTracking) {
+  A64FrontendHarness h;
+  const Addr kCode = kDramBase + 0x5000ULL;
+  const Addr kData = kDramBase + 0x9000ULL;
+
+  // 1. Verify `pcrel = true` anchors `ADR`, `ADRP`, and `BL` on `cpu.pc_page_base`
+  //    so relocating `pc_page_base` shifts computed addresses accurately without
+  //    recompiling the block.
+  const std::vector<uint32_t> pcrel_prog = {
+      asm64::Adr(1, 0x20),  // X1 = pc + 0x20
+      asm64::Adrp(2, 3),    // X2 = (pc & ~0xFFF) + 0x3000
+      asm64::Bl(16),        // X30 = pc + 4; exit to pc + 16
+  };
+  h.WriteProgram(kCode, pcrel_prog);
+  const IrBlock block =
+      h.translator.TranslateBlock(h.cpu, h.sysregs, h.mmu, kCode, nullptr, 0U, /*pcrel=*/true);
+  ASSERT_TRUE(block.pcrel);
+
+  const Addr kRelocPage = 0x0000'FFFF'AA00'0000ULL;
+  h.cpu.pc = kRelocPage;
+  h.cpu.pc_page_base = kRelocPage;
+  h.cpu.trap_pending = false;
+  (void)prism::RunIrBlock(block, h.cpu, h.Hooks());
+
+  EXPECT_FALSE(h.cpu.trap_pending);
+  EXPECT_EQ(h.cpu.gpr[1], kRelocPage + 0x20ULL);
+  EXPECT_EQ(h.cpu.gpr[2], kRelocPage + 0x3000ULL);
+  EXPECT_EQ(h.cpu.gpr[30], kRelocPage + 12ULL);
+  EXPECT_EQ(h.cpu.next_pc, kRelocPage + 24ULL);
+
+  // 2. Verify `sp_known_aligned` tracking allows back-to-back 16-byte-aligned
+  //    `SP` updates/loads without spurious faults, yet STILL traps `SP_ALIGN`
+  //    immediately after a non-16-byte-aligned `SUB SP, SP, #8`.
+  ASSERT_TRUE(h.sysregs.Write(sys::kSctlrEl1, h.cpu, a64::kSctlrSa).ok);
+  h.cpu.gpr[31] = kData + 0x100ULL;  // 16-byte aligned.
+  h.cpu.trap_pending = false;
+  const std::vector<uint32_t> sp_prog = {
+      asm64::LdrStrUimm(3, 1, 0, 31, 0),  // LDR X0, [SP]      (checks SP, marks aligned)
+      asm64::SubImm(true, 31, 31, 16U),   // SUB SP, SP, #16   (preserves 16B alignment)
+      asm64::LdrStrUimm(3, 1, 0, 31, 0),  // LDR X1, [SP]      (fast path: known aligned)
+      asm64::SubImm(true, 31, 31, 8U),    // SUB SP, SP, #8    (breaks 16B alignment!)
+      asm64::LdrStrUimm(3, 1, 0, 31, 0),  // LDR X2, [SP]      (MUST trap SP_ALIGN!)
+      asm64::B(0),
+  };
+  h.WriteProgram(kCode + 0x100ULL, sp_prog);
+  h.RunBlockAt(kCode + 0x100ULL);
+
+  EXPECT_TRUE(h.cpu.trap_pending);
+  EXPECT_EQ(h.cpu.pending_trap.code >> 26, static_cast<uint64_t>(A64Ec::SP_ALIGN));
+  EXPECT_EQ(h.cpu.gpr[31], kData + 0x100ULL - 24ULL);
+}
+
 }  // namespace

@@ -38,13 +38,9 @@ A64TransStatus TranslateA64DpImm(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const uint64_t immhi = (raw >> 5) & 0x7'FFFFULL;
       const int64_t imm21 = SignExtend((immhi << 2) | immlo, 21U);
 
-      uint64_t target = 0ULL;
-      if (insn.opcode == A64Opcode::ADR) {
-        target = ctx.pc + static_cast<uint64_t>(imm21);
-      } else {
-        target = (ctx.pc & ~0xFFFULL) + (static_cast<uint64_t>(imm21) << 12);
-      }
-      ctx.WriteRegOrZero(insn.rd, b.EmitConst(target), /*is_64=*/true);
+      const IrTemp target =
+          (insn.opcode == A64Opcode::ADR) ? ctx.EmitPcAddr(imm21) : ctx.EmitAdrpAddr(imm21);
+      ctx.WriteRegOrZero(insn.rd, target, /*is_64=*/true);
       return A64TransStatus::CONTINUE;
     }
 
@@ -162,10 +158,9 @@ A64TransStatus TranslateA64DpImm(A64TransCtx& ctx, const DecodedA64Insn& insn) {
         const IrTemp src = ctx.ReadRegRawOrZero(insn.rn);
         if (imms == max_bit) {
           // `LSR Xd/Wd, Xn/Wn, #immr`
-          const IrTemp res = (immr == 0U)
-                                 ? src
-                                 : b.EmitAlu(is64 ? IrOp::SHR_U : IrOp::SHR_UW, src,
-                                             b.EmitConst(immr));
+          const IrTemp res =
+              (immr == 0U) ? src
+                           : b.EmitAlu(is64 ? IrOp::SHR_U : IrOp::SHR_UW, src, b.EmitConst(immr));
           ctx.WriteRegOrZero(insn.rd, res, is64);
           return A64TransStatus::CONTINUE;
         }
@@ -190,10 +185,9 @@ A64TransStatus TranslateA64DpImm(A64TransCtx& ctx, const DecodedA64Insn& insn) {
         const IrTemp src = ctx.ReadRegRawOrZero(insn.rn);
         if (imms == max_bit) {
           // `ASR Xd/Wd, Xn/Wn, #immr`
-          const IrTemp res = (immr == 0U)
-                                 ? src
-                                 : b.EmitAlu(is64 ? IrOp::SHR_S : IrOp::SHR_SW, src,
-                                             b.EmitConst(immr));
+          const IrTemp res =
+              (immr == 0U) ? src
+                           : b.EmitAlu(is64 ? IrOp::SHR_S : IrOp::SHR_SW, src, b.EmitConst(immr));
           ctx.WriteRegOrZero(insn.rd, res, is64);
           return A64TransStatus::CONTINUE;
         }

@@ -35,7 +35,7 @@ A64TransStatus TranslateA64Branch(A64TransCtx& ctx, const DecodedA64Insn& insn) 
       const int64_t off = SignExtend(raw & 0x03FF'FFFFULL, 26U) << 2;
       const Addr target = ctx.pc + static_cast<uint64_t>(off);
       if (insn.opcode == A64Opcode::BL) {
-        ctx.WriteRegOrZero(30U, b.EmitConst(ctx.pc + 4ULL), /*is_64=*/true);
+        ctx.WriteRegOrZero(30U, ctx.EmitPcAddr(4), /*is_64=*/true);
       }
       b.EmitExitDirect(/*exit_slot=*/0U, target, next_insns);
       return A64TransStatus::END_BLOCK;
@@ -64,12 +64,13 @@ A64TransStatus TranslateA64Branch(A64TransCtx& ctx, const DecodedA64Insn& insn) 
             a64::kPstateN,
             a64::kPstateV,
         };
-        const IrTemp flag = b.EmitAlu(IrOp::AND, b.EmitReadNzcv(), b.EmitConst(kFlagMasks[cond_pair]));
+        const IrTemp flag =
+            b.EmitAlu(IrOp::AND, b.EmitReadNzcv(), b.EmitConst(kFlagMasks[cond_pair]));
         const CondCode fall_cc = invert ? CondCode::NE : CondCode::EQ;
         br_fall = b.EmitBranchCond(fall_cc, flag, b.EmitConst(0ULL), 0ULL);
       } else if (cond_pair == 4U) {
-        const IrTemp cz = b.EmitAlu(IrOp::AND, b.EmitReadNzcv(),
-                                    b.EmitConst(a64::kPstateC | a64::kPstateZ));
+        const IrTemp cz =
+            b.EmitAlu(IrOp::AND, b.EmitReadNzcv(), b.EmitConst(a64::kPstateC | a64::kPstateZ));
         const CondCode fall_cc = invert ? CondCode::EQ : CondCode::NE;
         br_fall = b.EmitBranchCond(fall_cc, cz, b.EmitConst(a64::kPstateC), 0ULL);
       } else {
@@ -124,7 +125,7 @@ A64TransStatus TranslateA64Branch(A64TransCtx& ctx, const DecodedA64Insn& insn) 
       const IrTemp raw_target = ctx.ReadRegOrZero(insn.rn, /*is_64=*/true);
       const IrTemp target = ctx.EmitCanonicalizeBranchTarget(raw_target);
       if (insn.opcode == A64Opcode::BLR) {
-        ctx.WriteRegOrZero(30U, b.EmitConst(ctx.pc + 4ULL), /*is_64=*/true);
+        ctx.WriteRegOrZero(30U, ctx.EmitPcAddr(4), /*is_64=*/true);
       }
       b.EmitExitIndirect(target, next_insns);
       return A64TransStatus::END_BLOCK;

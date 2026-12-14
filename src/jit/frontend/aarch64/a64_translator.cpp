@@ -17,11 +17,11 @@ namespace {
 
 // Emits a synchronous trap block for a fetch-time or PC-alignment fault on
 // instruction #0 (`insns_so_far == 0`).
-IrBlock BuildFetchFaultBlock(const A64HelperTable& helpers, Addr start_pc, bool pcrel,
+IrBlock BuildFetchFaultBlock(const A64HelperTable& helpers, Addr start_pc, bool /*pcrel*/,
                              const TrapCause& trap, IrOptScratch& scratch) {
   IrBuilder builder(start_pc);
   builder.SetGpr0IsZero(false);
-  builder.SetPcRel(pcrel);
+  builder.SetPcRel(false);
   builder.SetCurrentGuestPc(start_pc, 0U);
   builder.SetGuestInsnCount(1U);
 
@@ -54,7 +54,7 @@ IrBlock A64Translator::TranslateBlock(const CpuState& cpu, const A64SysRegBank& 
                                       A64Mmu& mmu, Addr start_pc,
                                       const std::unordered_set<Addr>* breakpoints,
                                       uint32_t max_insns_override, bool pcrel) {
-  const A64TbSpecFlags spec = sysregs.CaptureTbSpecFlags(cpu, pcrel);
+  const A64TbSpecFlags spec = sysregs.CaptureTbSpecFlags(cpu, /*isa_profile=*/0U, pcrel);
   return TranslateBlock(cpu, sysregs, mmu, start_pc, breakpoints, max_insns_override, spec);
 }
 
