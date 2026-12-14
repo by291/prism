@@ -49,6 +49,100 @@ namespace {
 constexpr uint64_t kDefaultSliceBudget = 4096ULL;
 constexpr uint64_t kHtifSliceBudget = 256ULL;
 
+constexpr bool IsAccelExecMode(MachineConfig::ExecMode mode) noexcept {
+  return mode == MachineConfig::ExecMode::HVF || mode == MachineConfig::ExecMode::KVM;
+}
+
+// Validates top-level CLI / embedding invariants before allocating any host
+// backends, hypervisor handles, or guest memory.
+Status ValidateMachineConfig(const MachineConfig& cfg) {
+  if (cfg.boot.kernel_path.empty()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "MachineConfig::boot.kernel_path must not be empty");
+  }
+
+  if (cfg.platform.num_cpus == 0U || cfg.platform.num_cpus > Machine::kMaxCpus) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "MachineConfig::platform.num_cpus must be in range 1..{} (got {})",
+                          Machine::kMaxCpus, cfg.platform.num_cpus);
+  }
+
+  // Validate architecture, board topology, ISA profile, and feature
+  // compatibility strictly BEFORE creating host networking/VNC/audio backends.
+  if (const Status board_st = ValidateBoardConfig(cfg); !board_st.IsOk()) {
+    return board_st;
+  }
+
+  if (cfg.platform.arch == GuestArch::RISCV64) {
+    if (cfg.boot.bios_path.empty() && !cfg.boot.initrd_path.empty()) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "Machine: --initrd requires --bios (OpenSBI firmware)");
+    }
+
+    if (cfg.boot.bios_path.empty() && !cfg.boot.dtb_dump_path.empty()) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "Machine: --dtb-dump requires --bios (OpenSBI firmware)");
+    }
+  }
+
+  return Status::Ok();
+}
+
+// Creates the host hardware hypervisor VM, validates IPA bounds, provisions the
+// in-kernel GIC, and produces the board-facing GIC layout description.
+struct HypervisorPlatformBundle {
+  std::unique_ptr<HypervisorVm> vm;
+  std::shared_ptr<PlatformIrqController> irq_ctrl;
+  std::shared_ptr<AccelStartupBarrier> startup_barrier;
+  PlatformBoardConfig::InKernelGicLayout gic_layout{};
+};
+
+Result<HypervisorPlatformBundle> CreateHypervisorPlatform(const MachineConfig& cfg) {
+  const HypervisorBackendKind requested_backend =
+      (cfg.platform.exec_mode == MachineConfig::ExecMode::KVM) ? HypervisorBackendKind::KVM
+                                                               : HypervisorBackendKind::HVF;
+  auto vm_res = CreateHostHypervisorVm(HypervisorVmConfig{
+      .backend = requested_backend,
+      .arch = cfg.platform.arch,
+      .num_cpus = cfg.platform.num_cpus,
+      .ipa_bits = 40U,
+      .enable_in_kernel_gic = true,
+  });
+  if (!vm_res.IsOk()) {
+    return vm_res.GetStatus();
+  }
+
+  HypervisorPlatformBundle bundle{};
+  bundle.vm = std::move(vm_res).Value();
+
+  auto irq_cfg_res = BuildHypervisorIrqChipConfig(cfg.platform.arch, cfg.platform.board_kind,
+                                                  bundle.vm->Capabilities(), cfg.platform.num_cpus);
+  if (!irq_cfg_res.IsOk()) {
+    return irq_cfg_res.GetStatus();
+  }
+  const HypervisorIrqChipConfig& irq_cfg = irq_cfg_res.Value();
+
+  if (const Status ipa_st =
+          ValidateHypervisorIpaBounds(cfg.platform.arch, cfg.platform.board_kind,
+                                      cfg.platform.ram_mb, bundle.vm->ConfiguredIpaBits());
+      !ipa_st.IsOk()) {
+    return ipa_st;
+  }
+
+  if (const Status gic_st = bundle.vm->CreateIrqChip(irq_cfg); !gic_st.IsOk()) {
+    return gic_st;
+  }
+
+  bundle.irq_ctrl = CreateHypervisorIrqController(*bundle.vm, irq_cfg);
+  bundle.startup_barrier = std::make_shared<AccelStartupBarrier>(cfg.platform.num_cpus);
+  bundle.gic_layout = PlatformBoardConfig::InKernelGicLayout{
+      .uses_its = (irq_cfg.msi_kind == HypervisorMsiKind::ITS),
+      .gicr_base = irq_cfg.gicr_base,
+      .gicr_size = irq_cfg.gicr_size,
+  };
+  return bundle;
+}
+
 }  // namespace
 
 Machine::Machine(const MachineConfig& cfg)
@@ -97,33 +191,8 @@ Machine::~Machine() {
 
 Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   // 1. Validate CLI / embedding configuration before allocating any hardware.
-  if (cfg.boot.kernel_path.empty()) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "MachineConfig::boot.kernel_path must not be empty");
-  }
-
-  if (cfg.platform.num_cpus == 0U || cfg.platform.num_cpus > kMaxCpus) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "MachineConfig::platform.num_cpus must be in range 1..{} (got {})",
-                          kMaxCpus, cfg.platform.num_cpus);
-  }
-
-  // Validate architecture, board topology, ISA profile, and feature
-  // compatibility strictly BEFORE creating host networking/VNC/audio backends.
-  if (const Status board_st = ValidateBoardConfig(cfg); !board_st.IsOk()) {
-    return board_st;
-  }
-
-  if (cfg.platform.arch == GuestArch::RISCV64) {
-    if (cfg.boot.bios_path.empty() && !cfg.boot.initrd_path.empty()) {
-      return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                           "Machine: --initrd requires --bios (OpenSBI firmware)");
-    }
-
-    if (cfg.boot.bios_path.empty() && !cfg.boot.dtb_dump_path.empty()) {
-      return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                           "Machine: --dtb-dump requires --bios (OpenSBI firmware)");
-    }
+  if (const Status valid_st = ValidateMachineConfig(cfg); !valid_st.IsOk()) {
+    return valid_st;
   }
 
   std::unique_ptr<Machine> machine(new Machine(cfg));
@@ -132,40 +201,66 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     return trace_st;
   }
 
-  // 2. Optionally initialize user-mode networking (`libslirp` NAT + eager `hostfwd` bind).
-  if (cfg.platform.net_mode == MachineConfig::NetMode::USER) {
+  // 2. Initialize optional host I/O backends (networking, VNC, audio).
+  if (const Status host_st = machine->InitHostBackends(); !host_st.IsOk()) {
+    return host_st;
+  }
+
+  // 3. Provision optional hardware hypervisor VM, assemble the board, map DRAM,
+  //    and construct the SMP coordinator and host async I/O event loop.
+  if (const Status plat_st = machine->InitPlatform(); !plat_st.IsOk()) {
+    return plat_st;
+  }
+
+  // 4. Construct per-CPU contexts, optional shared SMP code cache, pluggable
+  //    execution engines, runtime hooks, and reset all CPUs to boot state.
+  if (const Status cpu_st = machine->InitCpuEngines(); !cpu_st.IsOk()) {
+    return cpu_st;
+  }
+
+  // 5. Optionally bind the all-stop multi-CPU GDB RSP server across all CPUs.
+  if (const Status gdb_st = machine->InitGdb(); !gdb_st.IsOk()) {
+    return gdb_st;
+  }
+
+  return machine;
+}
+
+Status Machine::InitHostBackends() {
+  // 1. Optionally initialize user-mode networking (`libslirp` NAT + eager `hostfwd` bind).
+  if (cfg_.platform.net_mode == MachineConfig::NetMode::USER) {
     UserNetConfig net_cfg{};
-    net_cfg.hostfwd_rules = cfg.platform.hostfwd_rules;
+    net_cfg.hostfwd_rules = cfg_.platform.hostfwd_rules;
     auto net_res = UserNetBackend::Create(net_cfg);
     if (!net_res.IsOk()) {
       return net_res.GetStatus();
     }
-    machine->user_net_ = std::move(net_res).Value();
+    user_net_ = std::move(net_res).Value();
   }
 
-  // 2b. Optionally initialize the RFB 3.8 VNC display server (`--vnc`).
-  if (!cfg.platform.vnc_listen.empty()) {
-    auto vnc_cfg_res = ParseVncOption(cfg.platform.vnc_listen);
+  // 2. Optionally initialize the RFB 3.8 VNC display server (`--vnc`).
+  if (!cfg_.platform.vnc_listen.empty()) {
+    auto vnc_cfg_res = ParseVncOption(cfg_.platform.vnc_listen);
     if (!vnc_cfg_res.IsOk()) {
       return vnc_cfg_res.GetStatus();
     }
 
     VncConfig vnc_cfg = vnc_cfg_res.Value();
-    vnc_cfg.width = cfg.platform.display_width;
-    vnc_cfg.height = cfg.platform.display_height;
+    vnc_cfg.width = cfg_.platform.display_width;
+    vnc_cfg.height = cfg_.platform.display_height;
 
     auto vnc_res = VncServer::Create(vnc_cfg);
     if (!vnc_res.IsOk()) {
       return vnc_res.GetStatus();
     }
-    machine->vnc_server_ = std::move(vnc_res).Value();
-    machine->logger_->info("[vnc] listening on {}:{} ({}x{})", machine->vnc_server_->BoundHost(),
-                           machine->vnc_server_->BoundPort(), vnc_cfg.width, vnc_cfg.height);
+    vnc_server_ = std::move(vnc_res).Value();
+    logger_->info("[vnc] listening on {}:{} ({}x{})", vnc_server_->BoundHost(),
+                  vnc_server_->BoundPort(), vnc_cfg.width, vnc_cfg.height);
   }
 
-  // 2c. Optionally initialize the host audio backend (`--audio`).
-  if (!cfg.platform.audio_spec.empty()) {
-    auto audio_cfg_res = ParseAudioOption(cfg.platform.audio_spec);
+  // 3. Optionally initialize the host audio backend (`--audio`).
+  if (!cfg_.platform.audio_spec.empty()) {
+    auto audio_cfg_res = ParseAudioOption(cfg_.platform.audio_spec);
     if (!audio_cfg_res.IsOk()) {
       return audio_cfg_res.GetStatus();
     }
@@ -174,123 +269,91 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       if (!audio_res.IsOk()) {
         return audio_res.GetStatus();
       }
-      machine->audio_backend_ = std::move(audio_res).Value();
+      audio_backend_ = std::move(audio_res).Value();
       if (audio_cfg_res.Value().kind == AudioBackendKind::WAV) {
-        machine->logger_->info("[audio] VirtIO-snd enabled (wav -> {})",
-                               audio_cfg_res.Value().wav_path);
+        logger_->info("[audio] VirtIO-snd enabled (wav -> {})", audio_cfg_res.Value().wav_path);
       } else {
-        machine->logger_->info("[audio] VirtIO-snd enabled (backend={})",
-                               AudioBackendKindName(machine->audio_backend_->EffectiveKind()));
+        logger_->info("[audio] VirtIO-snd enabled (backend={})",
+                      AudioBackendKindName(audio_backend_->EffectiveKind()));
       }
     }
   }
 
-  // 2d. Optionally initialize the host hardware hypervisor VM and in-kernel GIC
-  //     strictly BEFORE assembling the board so `ArmVirtBoard` binds its
-  //     peripherals to `HypervisorIrqController` and emits the backend-matched
-  //     GICv3 FDT layout (GICv2m on HVF; ITS on Linux KVM).
-  const bool use_accel = (cfg.platform.exec_mode == MachineConfig::ExecMode::HVF ||
-                          cfg.platform.exec_mode == MachineConfig::ExecMode::KVM);
-  HypervisorIrqChipConfig irq_cfg{};
-  if (use_accel) {
-    const HypervisorBackendKind requested_backend =
-        (cfg.platform.exec_mode == MachineConfig::ExecMode::KVM) ? HypervisorBackendKind::KVM
-                                                                 : HypervisorBackendKind::HVF;
-    auto vm_res = CreateHostHypervisorVm(HypervisorVmConfig{
-        .backend = requested_backend,
-        .arch = cfg.platform.arch,
-        .num_cpus = cfg.platform.num_cpus,
-        .ipa_bits = 40U,
-        .enable_in_kernel_gic = true,
-    });
-    if (!vm_res.IsOk()) {
-      return vm_res.GetStatus();
-    }
-    machine->hv_vm_ = std::move(vm_res).Value();
+  return Status::Ok();
+}
 
-    auto irq_cfg_res =
-        BuildHypervisorIrqChipConfig(cfg.platform.arch, cfg.platform.board_kind,
-                                     machine->hv_vm_->Capabilities(), cfg.platform.num_cpus);
-    if (!irq_cfg_res.IsOk()) {
-      return irq_cfg_res.GetStatus();
-    }
-    irq_cfg = irq_cfg_res.Value();
-
-    if (const Status ipa_st =
-            ValidateHypervisorIpaBounds(cfg.platform.arch, cfg.platform.board_kind,
-                                        cfg.platform.ram_mb, machine->hv_vm_->ConfiguredIpaBits());
-        !ipa_st.IsOk()) {
-      return ipa_st;
-    }
-
-    if (const Status gic_st = machine->hv_vm_->CreateIrqChip(irq_cfg); !gic_st.IsOk()) {
-      return gic_st;
-    }
-
-    machine->hv_irq_ctrl_ = CreateHypervisorIrqController(*machine->hv_vm_, irq_cfg);
-    machine->accel_startup_barrier_ = std::make_shared<AccelStartupBarrier>(cfg.platform.num_cpus);
-  }
-
-  // 3. Assemble the selected `PlatformBoard` (DRAM, MMIO devices, optional
-  //    VirtIO backends, and boot images) via `CreateBoard()`.
+Status Machine::InitPlatform() {
+  // 1. Provision the host hardware hypervisor VM and in-kernel GIC strictly
+  //    BEFORE assembling the board so `ArmVirtBoard` binds its peripherals to
+  //    `HypervisorIrqController` and emits the backend-matched GICv3 FDT layout
+  //    (GICv2m on HVF; ITS on Linux KVM).
+  const bool use_accel = IsAccelExecMode(cfg_.platform.exec_mode);
   PlatformBoardConfig board_cfg{};
-  board_cfg.arch = cfg.platform.arch;
-  board_cfg.kind = cfg.platform.board_kind;
-  board_cfg.ram_mb = cfg.platform.ram_mb;
-  board_cfg.num_cpus = cfg.platform.num_cpus;
-  board_cfg.isa_str = cfg.platform.isa_str;
-  board_cfg.virtio_transport = cfg.platform.virtio_transport;
-  board_cfg.aia_mode = cfg.platform.aia_mode;
-  board_cfg.bios_path = cfg.boot.bios_path;
-  board_cfg.kernel_path = cfg.boot.kernel_path;
-  board_cfg.initrd_path = cfg.boot.initrd_path;
-  board_cfg.cmdline = cfg.boot.cmdline;
-  board_cfg.dtb_dump_path = cfg.boot.dtb_dump_path;
-  board_cfg.disk_path = cfg.boot.disk_path;
-  board_cfg.enable_virtio_rng = cfg.platform.enable_virtio_rng;
-  board_cfg.enable_virtio_console = (cfg.platform.console_mode != MachineConfig::ConsoleMode::UART);
-  board_cfg.net_backend = machine->user_net_.get();
-  board_cfg.display_sink = machine->vnc_server_.get();
-  board_cfg.audio_sink = machine->audio_backend_.get();
-  board_cfg.shares = cfg.platform.shares;
-  board_cfg.virtio_fs_queues = cfg.platform.virtio_fs_queues;
-  board_cfg.virtio_fs_dax_mb = use_accel ? 0U : cfg.platform.virtio_fs_dax_mb;
-  board_cfg.external_irq_ctrl = machine->hv_irq_ctrl_.get();
   if (use_accel) {
-    board_cfg.in_kernel_gic = PlatformBoardConfig::InKernelGicLayout{
-        .uses_its = (irq_cfg.msi_kind == HypervisorMsiKind::ITS),
-        .gicr_base = irq_cfg.gicr_base,
-        .gicr_size = irq_cfg.gicr_size,
-    };
+    auto hv_res = CreateHypervisorPlatform(cfg_);
+    if (!hv_res.IsOk()) {
+      return hv_res.GetStatus();
+    }
+    HypervisorPlatformBundle hv = std::move(hv_res).Value();
+    hv_vm_ = std::move(hv.vm);
+    hv_irq_ctrl_ = std::move(hv.irq_ctrl);
+    accel_startup_barrier_ = std::move(hv.startup_barrier);
+    board_cfg.in_kernel_gic = hv.gic_layout;
   }
-  board_cfg.uart_tx_callback = cfg.runtime.uart_tx_callback;
-  board_cfg.on_poweroff = [raw = machine.get()](int exit_code) {
-    if (raw->smp_ != nullptr) {
-      raw->smp_->RequestStop(exit_code);
+
+  // 2. Assemble the selected `PlatformBoard` (DRAM, MMIO devices, optional
+  //    VirtIO backends, and boot images) via `CreateBoard()`.
+  board_cfg.arch = cfg_.platform.arch;
+  board_cfg.kind = cfg_.platform.board_kind;
+  board_cfg.ram_mb = cfg_.platform.ram_mb;
+  board_cfg.num_cpus = cfg_.platform.num_cpus;
+  board_cfg.isa_str = cfg_.platform.isa_str;
+  board_cfg.virtio_transport = cfg_.platform.virtio_transport;
+  board_cfg.aia_mode = cfg_.platform.aia_mode;
+  board_cfg.bios_path = cfg_.boot.bios_path;
+  board_cfg.kernel_path = cfg_.boot.kernel_path;
+  board_cfg.initrd_path = cfg_.boot.initrd_path;
+  board_cfg.cmdline = cfg_.boot.cmdline;
+  board_cfg.dtb_dump_path = cfg_.boot.dtb_dump_path;
+  board_cfg.disk_path = cfg_.boot.disk_path;
+  board_cfg.enable_virtio_rng = cfg_.platform.enable_virtio_rng;
+  board_cfg.enable_virtio_console =
+      (cfg_.platform.console_mode != MachineConfig::ConsoleMode::UART);
+  board_cfg.net_backend = user_net_.get();
+  board_cfg.display_sink = vnc_server_.get();
+  board_cfg.audio_sink = audio_backend_.get();
+  board_cfg.shares = cfg_.platform.shares;
+  board_cfg.virtio_fs_queues = cfg_.platform.virtio_fs_queues;
+  board_cfg.virtio_fs_dax_mb = use_accel ? 0U : cfg_.platform.virtio_fs_dax_mb;
+  board_cfg.external_irq_ctrl = hv_irq_ctrl_.get();
+  board_cfg.uart_tx_callback = cfg_.runtime.uart_tx_callback;
+  board_cfg.on_poweroff = [this](int exit_code) {
+    if (smp_ != nullptr) {
+      smp_->RequestStop(exit_code);
     }
   };
-  board_cfg.on_reset = [raw = machine.get()]() {
-    if (raw->smp_ != nullptr) {
-      if (raw->cfg_.platform.no_reboot) {
-        raw->smp_->RequestStop(0);
+  board_cfg.on_reset = [this]() {
+    if (smp_ != nullptr) {
+      if (cfg_.platform.no_reboot) {
+        smp_->RequestStop(0);
       } else {
-        raw->smp_->RequestReboot();
+        smp_->RequestReboot();
       }
     }
   };
-  board_cfg.on_dma_code_page_write = [raw = machine.get()](uint64_t paddr) {
-    if (raw->smp_ != nullptr) {
+  board_cfg.on_dma_code_page_write = [this](uint64_t paddr) {
+    if (smp_ != nullptr) {
       // VirtIO DMA broadcasts with `origin_cpu_id = -1`; the initiating CPU
       // drains its own SMC queue immediately on return from slow store.
-      raw->smp_->BroadcastCodePageWrite(paddr, /*origin_cpu_id=*/-1);
+      smp_->BroadcastCodePageWrite(paddr, /*origin_cpu_id=*/-1);
     }
   };
   // Wire `on_irq_wake` unconditionally for both `--smp 1` and `--smp N` so
   // async host I/O events (UART RX, VirtIO-net/console/blk/fs, RTC alarms) wake
   // parked WFI CPUs immediately on a single unified path.
-  board_cfg.on_irq_wake = [raw = machine.get()]() {
-    if (raw->smp_ != nullptr) {
-      raw->smp_->NotifyWakeAll();
+  board_cfg.on_irq_wake = [this]() {
+    if (smp_ != nullptr) {
+      smp_->NotifyWakeAll();
     }
   };
 
@@ -298,28 +361,27 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   if (!board_res.IsOk()) {
     return board_res.GetStatus();
   }
-  machine->board_ = std::move(board_res).Value();
-  machine->board_->BindHostBackends(machine->user_net_.get(), machine->vnc_server_.get());
+  board_ = std::move(board_res).Value();
+  board_->BindHostBackends(user_net_.get(), vnc_server_.get());
 
-  // Map guest DRAM zero-copy into the hardware VM (`AlignedDramBuffer` guarantees
-  // 16 KiB host-page alignment on Apple Silicon).
-  if (machine->hv_vm_ != nullptr) {
-    AddressSpace& bus = machine->board_->Bus();
-    if (const Status map_st = machine->hv_vm_->MapMemory(
-            bus.DramHostPtr(bus.DramBase(), bus.DramSize()), bus.DramBase(), bus.DramSize(),
-            /*writable=*/true, /*executable=*/true);
+  // 3. Map guest DRAM zero-copy into the hardware VM (`AlignedDramBuffer`
+  //    guarantees host-page / 2 MiB THP alignment).
+  if (hv_vm_ != nullptr) {
+    AddressSpace& bus = board_->Bus();
+    if (const Status map_st = hv_vm_->MapMemory(bus.DramHostPtr(bus.DramBase(), bus.DramSize()),
+                                                bus.DramBase(), bus.DramSize(), /*writable=*/true,
+                                                /*executable=*/true);
         !map_st.IsOk()) {
       return map_st;
     }
   }
 
-  // 3b. Create the SMP coordinator and portable host async I/O event loop.
-  machine->smp_ = std::make_unique<SmpCoordinator>(*machine->board_, machine->cpus_,
-                                                   *machine->console_, machine->logger_);
-  if (machine->hv_vm_ != nullptr) {
-    machine->smp_->SetKickCpusCallback([raw = machine.get()]() {
-      if (raw->hv_vm_ != nullptr) {
-        raw->hv_vm_->KickAllVcpus();
+  // 4. Create the SMP coordinator and portable host async I/O event loop.
+  smp_ = std::make_unique<SmpCoordinator>(*board_, cpus_, *console_, logger_);
+  if (hv_vm_ != nullptr) {
+    smp_->SetKickCpusCallback([this]() {
+      if (hv_vm_ != nullptr) {
+        hv_vm_->KickAllVcpus();
       }
     });
   }
@@ -328,12 +390,14 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   if (!io_loop_res.IsOk()) {
     return io_loop_res.GetStatus();
   }
-  machine->io_loop_ = std::move(io_loop_res).Value();
+  io_loop_ = std::move(io_loop_res).Value();
+  return Status::Ok();
+}
 
-  // 4. Construct per-CPU contexts + `ArchCpu` plugins, optional shared SMP
-  //    `CodeCache`, pluggable execution engines, and runtime hooks.
-  const bool smp_mode = (cfg.platform.num_cpus > 1U);
-  const PlatformBootInfo& boot = machine->board_->BootInfo();
+Status Machine::InitCpuEngines() {
+  const bool smp_mode = (cfg_.platform.num_cpus > 1U);
+  const bool use_accel = IsAccelExecMode(cfg_.platform.exec_mode);
+  const PlatformBootInfo& boot = board_->BootInfo();
   const CpuBootParams cpu_boot{
       .entry_pc = boot.entry_pc,
       .dtb_addr = boot.dtb_addr,
@@ -341,178 +405,173 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       .secondary_start_off = boot.secondary_start_off,
   };
 
-  machine->cpus_.reserve(cfg.platform.num_cpus);
-  for (uint32_t c = 0U; c < cfg.platform.num_cpus; ++c) {
-    auto code_page_cb = [raw = machine.get(), c](uint64_t paddr) {
-      raw->smp_->BroadcastCodePageWrite(paddr, static_cast<int32_t>(c));
+  // 1. Allocate per-CPU contexts and `ArchCpu` plugins.
+  cpus_.reserve(cfg_.platform.num_cpus);
+  for (uint32_t c = 0U; c < cfg_.platform.num_cpus; ++c) {
+    auto code_page_cb = [this, c](uint64_t paddr) {
+      smp_->BroadcastCodePageWrite(paddr, static_cast<int32_t>(c));
     };
 
     auto ctx = std::make_unique<CpuContext>(c);
-    ctx->arch = machine->board_->CreateArchCpu(c, ctx->tlb, code_page_cb, smp_mode);
-    machine->cpus_.push_back(std::move(ctx));
+    ctx->arch = board_->CreateArchCpu(c, ctx->tlb, code_page_cb, smp_mode);
+    cpus_.push_back(std::move(ctx));
   }
 
-  if (smp_mode && cfg.platform.exec_mode == MachineConfig::ExecMode::JIT) {
-    const size_t shared_bytes = (cfg.runtime.shared_code_cache_bytes > 0U)
-                                    ? cfg.runtime.shared_code_cache_bytes
+  // 2. Provision the shared SMP JIT code cache when running multi-CPU JIT.
+  if (smp_mode && cfg_.platform.exec_mode == MachineConfig::ExecMode::JIT) {
+    const size_t shared_bytes = (cfg_.runtime.shared_code_cache_bytes > 0U)
+                                    ? cfg_.runtime.shared_code_cache_bytes
                                     : kSmpCodeCacheBytes;
-    auto shared_res = CreateSharedTbStore(shared_bytes, machine->board_->Bus(),
-                                          machine->cpus_[0]->arch->SlowPathHelpers(),
-                                          cfg.debug.enable_inline_stats);
+    auto shared_res =
+        CreateSharedTbStore(shared_bytes, board_->Bus(), cpus_[0]->arch->SlowPathHelpers(),
+                            cfg_.debug.enable_inline_stats);
     if (!shared_res.IsOk()) {
       return shared_res.GetStatus();
     }
-    machine->shared_tb_store_ = std::move(shared_res).Value();
-    machine->smp_->AttachSharedTbStore(machine->shared_tb_store_.get());
+    shared_tb_store_ = std::move(shared_res).Value();
+    smp_->AttachSharedTbStore(shared_tb_store_.get());
   }
 
+  // 3. Configure shared execution options and coordinator callbacks.
   ExecutionOptions exec_opts{};
-  exec_opts.dump_ir = cfg.debug.dump_ir;
-  exec_opts.dump_asm = cfg.debug.dump_asm;
-  exec_opts.trace_tb = machine->trace_tb_;
-  exec_opts.trace_trap = machine->trace_trap_;
-  exec_opts.enable_inline_stats = cfg.debug.enable_inline_stats;
+  exec_opts.dump_ir = cfg_.debug.dump_ir;
+  exec_opts.dump_asm = cfg_.debug.dump_asm;
+  exec_opts.trace_tb = trace_tb_;
+  exec_opts.trace_trap = trace_trap_;
+  exec_opts.enable_inline_stats = cfg_.debug.enable_inline_stats;
   exec_opts.code_cache_bytes = 0U;
-  exec_opts.logger = machine->logger_;
+  exec_opts.logger = logger_;
 
   ExecutionCallbacks exec_cbs{};
-  exec_cbs.should_stop = [raw = machine.get()]() { return raw->smp_->ShouldStop(); };
-  exec_cbs.safepoint_requested = [raw = machine.get()]() {
-    return raw->smp_->SafepointRequested();
+  exec_cbs.should_stop = [this]() { return smp_->ShouldStop(); };
+  exec_cbs.safepoint_requested = [this]() { return smp_->SafepointRequested(); };
+  exec_cbs.drain_pending_smc = [this](CpuContext& ctx) { smp_->DrainPendingSmc(ctx); };
+  exec_cbs.mark_code_page = [this](CpuContext& ctx, Addr paddr) {
+    smp_->MarkCpuCodePage(ctx, paddr);
   };
-  exec_cbs.drain_pending_smc = [raw = machine.get()](CpuContext& ctx) {
-    raw->smp_->DrainPendingSmc(ctx);
+  exec_cbs.clear_all_code_pages = [this](CpuContext& ctx) {
+    board_->Bus().ClearAllCodePages(ctx.cpu_id);
   };
-  exec_cbs.mark_code_page = [raw = machine.get()](CpuContext& ctx, Addr paddr) {
-    raw->smp_->MarkCpuCodePage(ctx, paddr);
-  };
-  exec_cbs.clear_all_code_pages = [raw = machine.get()](CpuContext& ctx) {
-    raw->board_->Bus().ClearAllCodePages(ctx.cpu_id);
-  };
-  exec_cbs.request_shared_flush = [raw = machine.get()](CpuContext&) {
-    raw->smp_->RequestSharedFlush();
-  };
-  exec_cbs.on_poweroff = [raw = machine.get()](int exit_code) {
-    if (raw->smp_ != nullptr) {
-      raw->smp_->RequestStop(exit_code);
+  exec_cbs.request_shared_flush = [this](CpuContext&) { smp_->RequestSharedFlush(); };
+  exec_cbs.on_poweroff = [this](int exit_code) {
+    if (smp_ != nullptr) {
+      smp_->RequestStop(exit_code);
     }
   };
-  exec_cbs.on_reset = [raw = machine.get()]() {
-    if (raw->smp_ != nullptr) {
-      if (raw->cfg_.platform.no_reboot) {
-        raw->smp_->RequestStop(0);
+  exec_cbs.on_reset = [this]() {
+    if (smp_ != nullptr) {
+      if (cfg_.platform.no_reboot) {
+        smp_->RequestStop(0);
       } else {
-        raw->smp_->RequestReboot();
+        smp_->RequestReboot();
       }
     }
   };
 
-  for (uint32_t c = 0U; c < cfg.platform.num_cpus; ++c) {
-    CpuContext& ctx = *machine->cpus_[c];
-    auto code_page_cb = [raw = machine.get(), c](uint64_t paddr) {
-      raw->smp_->BroadcastCodePageWrite(paddr, static_cast<int32_t>(c));
+  // 4. Attach per-CPU execution engines, runtime hooks, and reset to boot.
+  for (uint32_t c = 0U; c < cfg_.platform.num_cpus; ++c) {
+    CpuContext& ctx = *cpus_[c];
+    auto code_page_cb = [this, c](uint64_t paddr) {
+      smp_->BroadcastCodePageWrite(paddr, static_cast<int32_t>(c));
     };
 
     ExecutionOptions cpu_exec_opts = exec_opts;
-    cpu_exec_opts.isa_profile = machine->board_->CpuIsaProfile(c);
-    if (cfg.platform.exec_mode == MachineConfig::ExecMode::JIT) {
-      auto eng_res = CreateJitExecutionEngine(ctx, machine->board_->Bus(), cpu_exec_opts, exec_cbs,
-                                              machine->shared_tb_store_.get());
+    cpu_exec_opts.isa_profile = board_->CpuIsaProfile(c);
+    if (cfg_.platform.exec_mode == MachineConfig::ExecMode::JIT) {
+      auto eng_res = CreateJitExecutionEngine(ctx, board_->Bus(), cpu_exec_opts, exec_cbs,
+                                              shared_tb_store_.get());
       if (!eng_res.IsOk()) {
         return eng_res.GetStatus();
       }
       ctx.engine = std::move(eng_res).Value();
     } else if (use_accel) {
-      ctx.engine = CreateAccelExecutionEngine(*machine->hv_vm_, machine->board_->Bus(),
-                                              machine->accel_startup_barrier_, cpu_exec_opts,
-                                              exec_cbs, !cfg.debug.gdb_listen.empty());
+      ctx.engine =
+          CreateAccelExecutionEngine(*hv_vm_, board_->Bus(), accel_startup_barrier_, cpu_exec_opts,
+                                     exec_cbs, !cfg_.debug.gdb_listen.empty());
     } else {
       ctx.engine = CreateIrInterpExecutionEngine(cpu_exec_opts);
     }
 
     CpuRuntimeHooks hooks{};
-    hooks.bus = &machine->board_->Bus();
-    hooks.mmio_amo_mutex = &machine->mmio_amo_mutex_;
-    hooks.stop_requested = machine->smp_->StopRequestedFlag();
-    hooks.on_flush_vaddr_cache = [raw = machine.get(), c]() {
-      CpuContext& target = *raw->cpus_[c];
+    hooks.bus = &board_->Bus();
+    hooks.mmio_amo_mutex = &mmio_amo_mutex_;
+    hooks.stop_requested = smp_->StopRequestedFlag();
+    hooks.on_flush_vaddr_cache = [this, c]() {
+      CpuContext& target = *cpus_[c];
       target.engine->FlushVaddr(target);
     };
-    hooks.on_flush_non_global_vaddr = [raw = machine.get(), c]() {
-      CpuContext& target = *raw->cpus_[c];
+    hooks.on_flush_non_global_vaddr = [this, c]() {
+      CpuContext& target = *cpus_[c];
       target.engine->FlushNonGlobalVaddr(target);
     };
-    hooks.on_flush_low_half_vaddr = [raw = machine.get(), c]() {
-      CpuContext& target = *raw->cpus_[c];
+    hooks.on_flush_low_half_vaddr = [this, c]() {
+      CpuContext& target = *cpus_[c];
       target.engine->FlushLowHalfNonGlobalVaddr(target);
     };
-    hooks.on_flush_spec_vaddr = [raw = machine.get(), c](bool user_only, bool fp_only) {
-      CpuContext& target = *raw->cpus_[c];
+    hooks.on_flush_spec_vaddr = [this, c](bool user_only, bool fp_only) {
+      CpuContext& target = *cpus_[c];
       target.engine->FlushSpecVaddr(target, user_only, fp_only);
     };
-    hooks.on_flush_vaddr_page = [raw = machine.get(), c](uint64_t vaddr, bool napot_active,
-                                                         bool asid_scoped) {
-      CpuContext& target = *raw->cpus_[c];
+    hooks.on_flush_vaddr_page = [this, c](uint64_t vaddr, bool napot_active, bool asid_scoped) {
+      CpuContext& target = *cpus_[c];
       target.engine->FlushVaddrPage(target, vaddr, napot_active, asid_scoped);
     };
-    hooks.on_priv_change = [raw = machine.get(), c](uint8_t priv_bank) {
-      CpuContext& target = *raw->cpus_[c];
+    hooks.on_priv_change = [this, c](uint8_t priv_bank) {
+      CpuContext& target = *cpus_[c];
       target.engine->SyncPriv(target, priv_bank);
     };
     hooks.on_code_page_write = code_page_cb;
-    hooks.on_drain_smc = [raw = machine.get(), c]() { raw->smp_->DrainPendingSmc(*raw->cpus_[c]); };
-    hooks.on_broadcast_tlb_flush = [raw = machine.get(), c](uint8_t scope, uint64_t vaddr,
-                                                            bool asid_scoped) {
-      raw->smp_->BroadcastTlbFlush(c, scope, vaddr, asid_scoped);
+    hooks.on_drain_smc = [this, c]() { smp_->DrainPendingSmc(*cpus_[c]); };
+    hooks.on_broadcast_tlb_flush = [this, c](uint8_t scope, uint64_t vaddr, bool asid_scoped) {
+      smp_->BroadcastTlbFlush(c, scope, vaddr, asid_scoped);
     };
-    hooks.on_broadcast_icache_flush = [raw = machine.get(), c]() {
-      raw->smp_->BroadcastIcacheFlush(c);
-    };
+    hooks.on_broadcast_icache_flush = [this, c]() { smp_->BroadcastIcacheFlush(c); };
 
     ctx.arch->BindRuntimeHooks(ctx, hooks);
     ctx.ResetToBoot(cpu_boot, /*is_warm_reboot=*/false);
   }
 
-  // 5. Optionally bind the all-stop multi-CPU GDB RSP server across all CPUs.
-  if (!cfg.debug.gdb_listen.empty()) {
-    GdbHostHooks gdb_hooks{};
-    gdb_hooks.step_one = [raw = machine.get()](CpuContext& ctx, int& exit_code,
-                                               bool& hit_watchpoint) {
-      return raw->StepOneInstruction(ctx, exit_code, hit_watchpoint);
-    };
-    gdb_hooks.sync_irq_and_deliver = [raw = machine.get()](CpuContext& ctx) {
-      raw->board_->SyncCpuIrqLines(ctx.cpu_id, *ctx.arch);
-      return raw->DeliverPendingIrq(ctx);
-    };
-    gdb_hooks.sigint_received = [raw = machine.get()]() { return raw->console_->SigintReceived(); };
-    gdb_hooks.flush_all_jit = [raw = machine.get()]() {
-      // Always invoked while all CPUs are parked at GDB's all-stop safepoint
-      // (or before worker threads spawn), so flush `shared_tb_store_` directly
-      // without re-entering `RunAtSafepoint`.
-      if (raw->shared_tb_store_ != nullptr) {
-        raw->shared_tb_store_->FlushAll();
-      }
-      for (auto& ctx : raw->cpus_) {
-        raw->smp_->FlushAllCpuJit(*ctx);
-      }
-    };
+  return Status::Ok();
+}
 
-    const uint32_t primary_app_cpu = machine->board_->PrimaryAppCpuId();
-    const uint32_t max_hw_bps =
-        (machine->hv_vm_ != nullptr) ? machine->hv_vm_->Capabilities().hw_breakpoints : 0U;
-    const uint32_t max_hw_wps =
-        (machine->hv_vm_ != nullptr) ? machine->hv_vm_->Capabilities().hw_watchpoints : 0U;
-    auto gdb_res = GdbSessionController::Create(
-        machine->logger_, machine->cpus_, *machine->smp_, *machine->io_loop_, cfg.debug.gdb_listen,
-        cfg.debug.gdb_wait, cfg.platform.no_reboot, cfg.runtime.max_insns, std::move(gdb_hooks),
-        primary_app_cpu, max_hw_bps, max_hw_wps);
-    if (!gdb_res.IsOk()) {
-      return gdb_res.GetStatus();
-    }
-    machine->gdb_ = std::move(gdb_res).Value();
+Status Machine::InitGdb() {
+  if (cfg_.debug.gdb_listen.empty()) {
+    return Status::Ok();
   }
 
-  return machine;
+  GdbHostHooks gdb_hooks{};
+  gdb_hooks.step_one = [this](CpuContext& ctx, int& exit_code, bool& hit_watchpoint) {
+    return StepOneInstruction(ctx, exit_code, hit_watchpoint);
+  };
+  gdb_hooks.sync_irq_and_deliver = [this](CpuContext& ctx) {
+    board_->SyncCpuIrqLines(ctx.cpu_id, *ctx.arch);
+    return DeliverPendingIrq(ctx);
+  };
+  gdb_hooks.sigint_received = [this]() { return console_->SigintReceived(); };
+  gdb_hooks.flush_all_jit = [this]() {
+    // Always invoked while all CPUs are parked at GDB's all-stop safepoint
+    // (or before worker threads spawn), so flush `shared_tb_store_` directly
+    // without re-entering `RunAtSafepoint`.
+    if (shared_tb_store_ != nullptr) {
+      shared_tb_store_->FlushAll();
+    }
+    for (auto& ctx : cpus_) {
+      smp_->FlushAllCpuJit(*ctx);
+    }
+  };
+
+  const uint32_t primary_app_cpu = board_->PrimaryAppCpuId();
+  const uint32_t max_hw_bps = (hv_vm_ != nullptr) ? hv_vm_->Capabilities().hw_breakpoints : 0U;
+  const uint32_t max_hw_wps = (hv_vm_ != nullptr) ? hv_vm_->Capabilities().hw_watchpoints : 0U;
+  auto gdb_res = GdbSessionController::Create(
+      logger_, cpus_, *smp_, *io_loop_, cfg_.debug.gdb_listen, cfg_.debug.gdb_wait,
+      cfg_.platform.no_reboot, cfg_.runtime.max_insns, std::move(gdb_hooks), primary_app_cpu,
+      max_hw_bps, max_hw_wps);
+  if (!gdb_res.IsOk()) {
+    return gdb_res.GetStatus();
+  }
+  gdb_ = std::move(gdb_res).Value();
+  return Status::Ok();
 }
 
 uint16_t Machine::GdbBoundPort() const noexcept {

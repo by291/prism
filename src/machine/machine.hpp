@@ -196,6 +196,10 @@ class Machine {
   explicit Machine(const MachineConfig& cfg);
 
   Status ConfigureTracing();
+  Status InitHostBackends();
+  Status InitPlatform();
+  Status InitCpuEngines();
+  Status InitGdb();
   Status PerformWarmReboot();
   Status RunCpuLoop(CpuContext& ctx, bool is_primary, bool enter_initial_gdb_pause = false);
   bool SyncAfterSlice(CpuContext& ctx, uint64_t max_expected_delta, int& exit_code);
