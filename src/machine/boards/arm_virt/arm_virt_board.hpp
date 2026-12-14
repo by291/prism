@@ -4,15 +4,18 @@
 // machine/boards/arm_virt/arm_virt_board.hpp — QEMU `virt` ARM64 Platform Board
 // =============================================================================
 //
-// Self-contained QEMU `virt` ARM64 core hardware platform owning:
+// Self-contained QEMU `virt` ARM64 hardware platform owning:
 //   - Physical `AddressSpace` (`DRAM` at `0x4000'0000` + MMIO apertures).
 //   - Thread-safe `ArmSystemCounter` (`62.5 MHz` wall-clock mode for Linux
 //     `Image` boot, deterministic tick mode for bare-metal ELF64 tests).
-//   - `Gicv3` (`GICD` at `0x0800'0000`, `GICR` at `0x080A'0000`, per-CPU
-//     `ICC_*_EL1` sysreg targets).
+//   - `Gicv3` (`GICD` at `0x0800'0000`, `GITS` at `0x0808'0000`, `GICR` at
+//     `0x080A'0000`, per-CPU `ICC_*_EL1` sysreg targets & Physical LPIs).
 //   - `Pl011` UART (`0x0900'0000`, SPI 1 -> INTID 33, `ttyAMA0`).
 //   - `Pl031` RTC (`0x0901'0000`, SPI 2 -> INTID 34, UTC + `IoEventLoop` alarm).
 //   - `ArmPsciController` (built-in SMCCC 1.1 / PSCI 1.1 over `hvc`).
+//   - Shared `VirtioBoardHost` (PCIe ECAM + MSI-X via GICv3 ITS + shared INTx
+//     SPI `3..6`, 8-slot VirtIO-MMIO at `0x0A00'0000`, and all 8 VirtIO 1.2
+//     device backends: blk, rng, console, net, fs+DAX, gpu/VNC, input, snd).
 //   - Direct ARM64 Linux `Image` (`ARM\x64`) & `EM_AARCH64` ELF64 boot loader
 //     with `BuildArmVirtFdt` DTB v17 synthesis and warm-reboot DRAM reloading.
 // =============================================================================
@@ -33,6 +36,7 @@
 #include "hw/misc/pl031.hpp"
 #include "machine/boards/arm_virt/arm_psci.hpp"
 #include "machine/boards/arm_virt/arm_virt_map.hpp"
+#include "machine/boards/virtio_board_host.hpp"
 #include "machine/platform_board.hpp"
 
 namespace prism {
@@ -71,7 +75,7 @@ class ArmSystemCounter {
 class ArmVirtBoard final : public PlatformBoard {
  public:
   static Result<std::unique_ptr<ArmVirtBoard>> Create(const PlatformBoardConfig& cfg);
-  ~ArmVirtBoard() override = default;
+  ~ArmVirtBoard() override;
 
   ArmVirtBoard(const ArmVirtBoard&) = delete;
   ArmVirtBoard& operator=(const ArmVirtBoard&) = delete;
@@ -104,6 +108,8 @@ class ArmVirtBoard final : public PlatformBoard {
   const ArmPsciController& Psci() const noexcept { return psci_; }
   ArmSystemCounter& Counter() noexcept { return counter_; }
   const ArmSystemCounter& Counter() const noexcept { return counter_; }
+  VirtioBoardHost& VirtioHost() noexcept { return *virtio_host_; }
+  const VirtioBoardHost& VirtioHost() const noexcept { return *virtio_host_; }
 
   // Per-CPU plugin factory and hardware IRQ line synchronization.
   std::unique_ptr<ArchCpu> CreateArchCpu(uint32_t cpu_id, SoftTlb& tlb,
@@ -123,12 +129,29 @@ class ArmVirtBoard final : public PlatformBoard {
   bool HasPendingWfiIrq(uint32_t cpu_id, uint64_t wake_mask,
                         uint64_t cpu_timer_deadline) const noexcept override;
 
-  // Host `IoEventLoop` timer binding for `Pl031` RTC alarms.
+  // Host `IoEventLoop` & VirtIO backend wiring.
   void AttachEventLoop(IoEventLoop& loop) override;
   void DetachEventLoop() override;
+  void BindHostBackends(NetBackend* net_backend, DisplaySink* display_sink) override;
 
-  // Device reset and warm-reboot DRAM image reloading.
+  VirtioTransport* VirtioConsoleDev() noexcept override {
+    return (virtio_host_ != nullptr) ? virtio_host_->VirtioConsoleDev() : nullptr;
+  }
+  const VirtioTransport* VirtioConsoleDev() const noexcept override {
+    return (virtio_host_ != nullptr) ? virtio_host_->VirtioConsoleDev() : nullptr;
+  }
+  VirtioConsoleBackend* VirtioConsole() noexcept override {
+    return (virtio_host_ != nullptr) ? virtio_host_->VirtioConsole() : nullptr;
+  }
+  const VirtioConsoleBackend* VirtioConsole() const noexcept override {
+    return (virtio_host_ != nullptr) ? virtio_host_->VirtioConsole() : nullptr;
+  }
+
+  // Device reset, async I/O drainage, and warm-reboot DRAM image reloading.
   void ResetDevices() override;
+  bool HasInFlightAsyncIo() const noexcept override;
+  void DrainAsyncIo() override;
+  void ShutdownAsyncIo() override;
   Status ReloadBootImages() override;
   const PlatformBootInfo& BootInfo() const noexcept override { return boot_info_; }
 
@@ -139,12 +162,14 @@ class ArmVirtBoard final : public PlatformBoard {
   AddressSpace bus_;
   ArmSystemCounter counter_;
 
-  // Declared BEFORE `rtc_` and `uart_` so both peripherals hold a valid
-  // `PlatformIrqController&` reference across construction and destruction.
+  // Declared BEFORE `rtc_`, `uart_`, and `virtio_host_` so every peripheral
+  // holds a valid `PlatformIrqController&` reference across construction and
+  // reverse destruction drains all VirtIO workers before `gic_` / `bus_` drop.
   mutable Gicv3 gic_;
   Pl031 rtc_;
   Pl011 uart_;
   ArmPsciController psci_;
+  std::unique_ptr<VirtioBoardHost> virtio_host_;
 
   // Immutable boot-image configuration retained for warm reboot (`PSCI SYSTEM_RESET`).
   uint32_t num_cpus_ = 1U;

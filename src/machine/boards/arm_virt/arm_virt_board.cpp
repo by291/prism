@@ -127,7 +127,7 @@ void ArmSystemCounter::AdvanceTo(uint64_t target) noexcept {
 ArmVirtBoard::ArmVirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg)
     : bus_(std::move(bus)),
       counter_(arm_virt_map::kTimerFreqHz),
-      gic_(cfg.num_cpus, arm_virt_map::kGicdBase, arm_virt_map::kGicrBase),
+      gic_(cfg.num_cpus, arm_virt_map::kGicdBase, arm_virt_map::kGicrBase, arm_virt_map::kGitsBase),
       rtc_(gic_, arm_virt_map::kIntidRtc),
       uart_(gic_, arm_virt_map::kIntidUart,
             cfg.uart_tx_callback ? cfg.uart_tx_callback
@@ -138,6 +138,8 @@ ArmVirtBoard::ArmVirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg)
       initrd_path_(cfg.initrd_path),
       cmdline_(cfg.cmdline),
       dtb_dump_path_(cfg.dtb_dump_path) {}
+
+ArmVirtBoard::~ArmVirtBoard() = default;
 
 Result<std::unique_ptr<ArmVirtBoard>> ArmVirtBoard::Create(const PlatformBoardConfig& cfg) {
   if (cfg.num_cpus == 0U || cfg.num_cpus > kMaxCpus) {
@@ -150,8 +152,9 @@ Result<std::unique_ptr<ArmVirtBoard>> ArmVirtBoard::Create(const PlatformBoardCo
   if (!dram_bytes_res.IsOk()) {
     return dram_bytes_res.GetStatus();
   }
+  const size_t dram_bytes = dram_bytes_res.Value();
 
-  auto bus_res = AddressSpace::Create(arm_virt_map::kDramBase, dram_bytes_res.Value());
+  auto bus_res = AddressSpace::Create(arm_virt_map::kDramBase, dram_bytes);
   if (!bus_res.IsOk()) {
     return bus_res.GetStatus();
   }
@@ -162,7 +165,7 @@ Result<std::unique_ptr<ArmVirtBoard>> ArmVirtBoard::Create(const PlatformBoardCo
     board->gic_.SetIrqWakeCallback(cfg.on_irq_wake);
   }
 
-  // Register QEMU `virt` ARM64 core MMIO peripherals (`GICv3`, `PL011`, `PL031`).
+  // Register QEMU `virt` ARM64 core MMIO peripherals (`GICv3`+`ITS`, `PL011`, `PL031`).
   if (const Status st = board->gic_.RegisterMmio(board->bus_); !st.IsOk()) {
     return st;
   }
@@ -176,6 +179,31 @@ Result<std::unique_ptr<ArmVirtBoard>> ArmVirtBoard::Create(const PlatformBoardCo
       !st.IsOk()) {
     return st;
   }
+
+  // Assemble the shared PCIe ECAM + VirtIO 1.2 subsystem wired into `Gicv3` + `Gicv3Its`.
+  const std::function<void(uint8_t)> tx_sink =
+      cfg.uart_tx_callback ? cfg.uart_tx_callback
+                           : std::function<void(uint8_t)>(&HostConsole::WriteStdoutByte);
+  const VirtioBoardTopology virtio_topo{
+      .pcie_ecam_base = arm_virt_map::kPcieEcamBase,
+      .pcie_ecam_size = arm_virt_map::kPcieEcamSize,
+      .pcie_mmio32_base = arm_virt_map::kPcieMmio32Base,
+      .pcie_mmio32_size = arm_virt_map::kPcieMmio32Size,
+      .pcie_mmio64_base = arm_virt_map::ComputePcieMmio64Base(arm_virt_map::kDramBase,
+                                                              static_cast<uint64_t>(dram_bytes)),
+      .pcie_mmio64_size = arm_virt_map::kPcieMmio64Size,
+      .pcie_irq_base = arm_virt_map::kIntidPcieBase,
+      .virtio_mmio_base = arm_virt_map::kVirtioMmioBase,
+      .virtio_mmio_stride = arm_virt_map::kVirtioMmioStride,
+      .virtio_mmio_irq_base = arm_virt_map::kIntidVirtioBase,
+      .virtio_mmio_slot_count = arm_virt_map::kVirtioSlotCount,
+      .transport_mode = cfg.virtio_transport,
+  };
+  auto virtio_res = VirtioBoardHost::Create(board->bus_, board->gic_, virtio_topo, cfg, tx_sink);
+  if (!virtio_res.IsOk()) {
+    return virtio_res.GetStatus();
+  }
+  board->virtio_host_ = std::move(virtio_res).Value();
 
   if (const Status load_st = board->LoadConfiguredBootImages(); !load_st.IsOk()) {
     return load_st;
@@ -195,12 +223,18 @@ Status ArmVirtBoard::LoadConfiguredBootImages() {
 
   const std::string effective_cmdline =
       cmdline_.empty() ? std::string(DefaultBootCmdline()) : cmdline_;
+  const std::vector<VirtioMmioSlotDesc> active_slots = (virtio_host_ != nullptr)
+                                                           ? virtio_host_->ActiveVirtioSlots()
+                                                           : std::vector<VirtioMmioSlotDesc>{};
+  const std::optional<PcieHostDesc> pcie_desc =
+      (virtio_host_ != nullptr) ? std::optional<PcieHostDesc>(virtio_host_->PcieDesc())
+                                : std::nullopt;
 
   Arm64BootLoadRequest req{};
   req.kernel_path = kernel_path_;
   req.initrd_path = initrd_path_;
   req.dtb_dump_path = dtb_dump_path_;
-  req.build_fdt = [this, effective_cmdline](
+  req.build_fdt = [this, effective_cmdline, active_slots, pcie_desc](
                       uint64_t dram_base, uint64_t dram_size,
                       std::optional<std::pair<uint64_t, uint64_t>> initrd_range) {
     ArmVirtFdtConfig fdt_cfg{};
@@ -209,6 +243,9 @@ Status ArmVirtBoard::LoadConfiguredBootImages() {
     fdt_cfg.dram_size = dram_size;
     fdt_cfg.bootargs = effective_cmdline;
     fdt_cfg.initrd_range = initrd_range;
+    fdt_cfg.enable_its = true;
+    fdt_cfg.virtio_mmio_slots = active_slots;
+    fdt_cfg.pcie_host = pcie_desc;
     return BuildArmVirtFdt(fdt_cfg);
   };
 
@@ -291,12 +328,41 @@ void ArmVirtBoard::DetachEventLoop() {
   rtc_.SetAlarmScheduler({}, {});
 }
 
+void ArmVirtBoard::BindHostBackends(NetBackend* net_backend, DisplaySink* display_sink) {
+  if (virtio_host_ != nullptr) {
+    virtio_host_->BindHostBackends(net_backend, display_sink);
+  }
+}
+
 void ArmVirtBoard::ResetDevices() {
+  // Drain & reset PCIe / VirtIO endpoints strictly BEFORE `gic_.Reset()` so no
+  // worker threads assert SPIs or post ITS MSIs during interrupt teardown.
+  if (virtio_host_ != nullptr) {
+    virtio_host_->Reset();
+  }
+
   rtc_.Reset();
   uart_.Reset();
   gic_.Reset();
   psci_.Reset(/*secondary_start_off=*/true);
   counter_.Reset();
+}
+
+bool ArmVirtBoard::HasInFlightAsyncIo() const noexcept {
+  return virtio_host_ != nullptr && virtio_host_->HasInFlightAsyncIo();
+}
+
+void ArmVirtBoard::DrainAsyncIo() {
+  if (virtio_host_ != nullptr) {
+    virtio_host_->DrainAsyncIo();
+  }
+}
+
+void ArmVirtBoard::ShutdownAsyncIo() {
+  ResetDevices();
+  if (virtio_host_ != nullptr) {
+    virtio_host_->ShutdownAsyncIo();
+  }
 }
 
 Status ArmVirtBoard::ReloadBootImages() {

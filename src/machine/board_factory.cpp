@@ -45,41 +45,7 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
         }
         if (cfg.platform.aia_mode != AiaMode::NONE) {
           return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                               "aarch64 virt: --aia is RISC-V only (board uses ARM GICv3)");
-        }
-        if (!cfg.boot.disk_path.empty()) {
-          return Status::Error(
-              ErrorCode::INVALID_ARGUMENT,
-              "aarch64 virt: --drive (VirtIO-blk) is not yet enabled on ARM64 virt");
-        }
-        if (cfg.platform.net_mode != MachineConfig::NetMode::NONE) {
-          return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                               "aarch64 virt: --net (VirtIO-net) is not yet enabled on ARM64 virt");
-        }
-        if (!cfg.platform.vnc_listen.empty()) {
-          return Status::Error(
-              ErrorCode::INVALID_ARGUMENT,
-              "aarch64 virt: --vnc (VirtIO-GPU/Input) is not yet enabled on ARM64 virt");
-        }
-        if (!cfg.platform.audio_spec.empty() && cfg.platform.audio_spec != "none") {
-          return Status::Error(
-              ErrorCode::INVALID_ARGUMENT,
-              "aarch64 virt: --audio (VirtIO-snd) is not yet enabled on ARM64 virt");
-        }
-        if (!cfg.platform.shares.empty()) {
-          return Status::Error(
-              ErrorCode::INVALID_ARGUMENT,
-              "aarch64 virt: --share (VirtIO-fs) is not yet enabled on ARM64 virt");
-        }
-        if (cfg.platform.console_mode == MachineConfig::ConsoleMode::VIRTIO ||
-            cfg.platform.console_virtio_explicit) {
-          return Status::Error(
-              ErrorCode::INVALID_ARGUMENT,
-              "aarch64 virt: --console virtio is not yet enabled (use PL011 UART)");
-        }
-        if (cfg.platform.virtio_transport_explicit) {
-          return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                               "aarch64 virt: --virtio-transport is not yet enabled on ARM64 virt");
+                               "aarch64 virt: --aia is RISC-V only (board uses ARM GICv3 + ITS)");
         }
         return Status::Ok();
       }

@@ -418,6 +418,22 @@ TEST(ArmVirtMachineTest, BuildArmVirtFdtValidatesAndDescribesQemuVirt) {
   cfg.dram_size = 128ULL * 1024ULL * 1024ULL;
   cfg.bootargs = "console=ttyAMA0 earlycon=pl011,0x09000000";
   cfg.initrd_range = std::make_pair(0x4400'0000ULL, 0x4410'0000ULL);
+  cfg.enable_its = true;
+  cfg.virtio_mmio_slots.push_back(prism::VirtioMmioSlotDesc{
+      .slot = 0U,
+      .base = vmap::kVirtioMmioBase,
+      .size = vmap::kVirtioMmioStride,
+      .irq = vmap::kIntidVirtioBase,
+  });
+  cfg.pcie_host = prism::PcieHostDesc{
+      .ecam_base = vmap::kPcieEcamBase,
+      .ecam_size = vmap::kPcieEcamSize,
+      .mmio32_base = vmap::kPcieMmio32Base,
+      .mmio32_size = vmap::kPcieMmio32Size,
+      .mmio64_base = vmap::kPcieMmio64DefaultBase,
+      .mmio64_size = vmap::kPcieMmio64Size,
+      .irq_base = vmap::kIntidPcieBase,
+  };
 
   auto fdt_res = prism::BuildArmVirtFdt(cfg);
   ASSERT_TRUE(fdt_res.IsOk()) << fdt_res.GetStatus().Message();
@@ -462,11 +478,19 @@ TEST(ArmVirtMachineTest, BuildArmVirtFdtValidatesAndDescribesQemuVirt) {
   ASSERT_NE(method, nullptr);
   EXPECT_STREQ(method, "hvc");
 
-  // GICv3, Generic Timer, PL011, PL031, APB clock, and Memory nodes.
+  // GICv3, ITS child node, Generic Timer, PL011, PL031, VirtIO-MMIO, PCIe, APB clock, and Memory.
   EXPECT_GE(fdt_path_offset(fdt, "/intc@8000000"), 0);
+  EXPECT_GE(fdt_path_offset(fdt, "/intc@8000000/its@8080000"), 0);
   EXPECT_GE(fdt_path_offset(fdt, "/timer"), 0);
   EXPECT_GE(fdt_path_offset(fdt, "/pl011@9000000"), 0);
   EXPECT_GE(fdt_path_offset(fdt, "/pl031@9010000"), 0);
+  EXPECT_GE(fdt_path_offset(fdt, "/virtio_mmio@a000000"), 0);
+  const int pcie = fdt_path_offset(fdt, "/pcie@3f000000");
+  ASSERT_GE(pcie, 0);
+  EXPECT_NE(fdt_getprop(fdt, pcie, "msi-map", &len), nullptr);
+  EXPECT_EQ(len, 16);           // 4 u32 cells
+  EXPECT_NE(fdt_getprop(fdt, pcie, "interrupt-map", &len), nullptr);
+  EXPECT_EQ(len, 16 * 10 * 4);  // 16 entries x 10 u32 cells (incl. 2 parent address cells)
   EXPECT_GE(fdt_path_offset(fdt, "/apb-pclk"), 0);
   EXPECT_GE(fdt_path_offset(fdt, "/memory@40000000"), 0);
 }
@@ -581,33 +605,16 @@ TEST(ArmVirtMachineTest, ValidateBoardConfigRejectsUnsupportedArmVirtFlags) {
   bad_aia.platform.aia_mode = prism::AiaMode::APLIC;
   expect_invalid(bad_aia);
 
-  auto bad_drive = base;
-  bad_drive.boot.disk_path = "/tmp/disk.img";
-  expect_invalid(bad_drive);
-
-  auto bad_net = base;
-  bad_net.platform.net_mode = MachineConfig::NetMode::USER;
-  expect_invalid(bad_net);
-
-  auto bad_vnc = base;
-  bad_vnc.platform.vnc_listen = "127.0.0.1:5900";
-  expect_invalid(bad_vnc);
-
-  auto bad_audio = base;
-  bad_audio.platform.audio_spec = "null";
-  expect_invalid(bad_audio);
-
-  auto bad_share = base;
-  bad_share.platform.shares.push_back(prism::ShareConfig{.host_path = "/tmp", .tag = "host"});
-  expect_invalid(bad_share);
-
-  auto bad_con = base;
-  bad_con.platform.console_mode = MachineConfig::ConsoleMode::VIRTIO;
-  expect_invalid(bad_con);
-
-  auto bad_vt = base;
-  bad_vt.platform.virtio_transport_explicit = true;
-  expect_invalid(bad_vt);
+  // Full VirtIO/PCIe parity flags are now accepted on `aarch64 virt`.
+  auto full_virtio = base;
+  full_virtio.boot.disk_path = "/tmp/disk.img";
+  full_virtio.platform.net_mode = MachineConfig::NetMode::USER;
+  full_virtio.platform.vnc_listen = "127.0.0.1:5900";
+  full_virtio.platform.audio_spec = "null";
+  full_virtio.platform.shares.push_back(prism::ShareConfig{.host_path = "/tmp", .tag = "host"});
+  full_virtio.platform.console_mode = MachineConfig::ConsoleMode::VIRTIO;
+  full_virtio.platform.virtio_transport_explicit = true;
+  EXPECT_TRUE(prism::ValidateBoardConfig(full_virtio).IsOk());
 }
 
 // -----------------------------------------------------------------------------

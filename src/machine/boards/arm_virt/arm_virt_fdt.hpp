@@ -5,8 +5,10 @@
 // =============================================================================
 //
 // Generates a `libfdt`-validated Flattened Device Tree (DTB v17) describing
-// the QEMU `virt` ARM64 core hardware topology (`/cpus`, `/psci`, `/intc`,
-// `/timer`, `/pl011`, `/pl031`, `/apb-pclk`, `/memory`, `/chosen`).
+// the QEMU `virt` ARM64 hardware topology (`/cpus`, `/psci`, `/intc` + child
+// `its@8080000`, `/timer`, `/pl011`, `/pl031`, `/apb-pclk`, active
+// `/virtio_mmio` slots, `/pcie` with `msi-map` + 10-cell `interrupt-map`,
+// `/memory`, and `/chosen`).
 // =============================================================================
 
 #include <cstdint>
@@ -16,6 +18,7 @@
 #include <vector>
 
 #include "core/status.hpp"
+#include "machine/boards/virtio_board_host.hpp"
 
 namespace prism {
 
@@ -25,6 +28,9 @@ struct ArmVirtFdtConfig {
   uint64_t dram_size = 128ULL * 1024ULL * 1024ULL;
   std::string bootargs;
   std::optional<std::pair<uint64_t, uint64_t>> initrd_range;
+  bool enable_its = true;
+  std::vector<VirtioMmioSlotDesc> virtio_mmio_slots;
+  std::optional<PcieHostDesc> pcie_host;
 };
 
 // Synthesizes a valid FDT v17 binary image for `ArmVirtBoard`.
