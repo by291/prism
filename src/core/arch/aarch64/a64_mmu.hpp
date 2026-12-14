@@ -167,6 +167,12 @@ class A64Mmu {
   bool TranslateDataBytePage(const CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
                              A64AccessType access, bool unprivileged, bool is_cache_maint,
                              bool allow_tlb_install, A64WalkResult& out) noexcept;
+  // O(1) SoftTLB fast path for aligned DRAM atomics/exclusives. Returns `true`
+  // iff every requested permission tag (`read_tag` / `write_tag`) hits the
+  // active bank, populating `host_ptr_out` (and optional `paddr_out`).
+  bool TrySoftTlbDramHostPtr(const CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
+                             bool need_read, bool need_write, uint8_t*& host_ptr_out,
+                             Addr* paddr_out = nullptr) noexcept;
   bool CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write,
                        WatchpointHit* watch_hit_out) noexcept;
   void RaiseDataFault(CpuState& cpu, const A64WalkResult& walk, Addr raw_vaddr) const noexcept;

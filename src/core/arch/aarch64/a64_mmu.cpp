@@ -854,6 +854,37 @@ void A64Mmu::ExecuteAt(const CpuState& cpu, A64SysRegBank& sysregs, Addr vaddr, 
   sysregs.SetParEl1(par);
 }
 
+bool A64Mmu::TrySoftTlbDramHostPtr(const CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
+                                   bool need_read, bool need_write, uint8_t*& host_ptr_out,
+                                   Addr* paddr_out) noexcept {
+  if (watchpoints_ != nullptr && !watchpoints_->empty()) {
+    return false;
+  }
+
+  const Addr canon_va =
+      sysregs.SctlrEl1MmuEnabled() ? CanonicalizeDataVa(vaddr, sysregs.TcrEl1()) : vaddr;
+  const Addr page_va = canon_va & ~kPageMask;
+  const TlbBank bank = SelectBank(cpu, sysregs);
+  SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_va);
+
+  if (need_read && slot.read_tag != page_va) {
+    return false;
+  }
+  if (need_write &&
+      std::atomic_ref<uint64_t>(slot.write_tag).load(std::memory_order_acquire) != page_va) {
+    return false;
+  }
+
+  const uintptr_t host_addr = static_cast<uintptr_t>(canon_va) + slot.host_addend;
+  host_ptr_out = reinterpret_cast<uint8_t*>(host_addr);
+  if (paddr_out != nullptr) {
+    const uintptr_t dram_base_host =
+        reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0U));
+    *paddr_out = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
+  }
+  return true;
+}
+
 bool A64Mmu::LoadExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, uint8_t size,
                            uint64_t& lo_out, uint64_t& hi_out, std::mutex* mmio_amo_mutex,
                            WatchpointHit* watch_hit_out) noexcept {
@@ -867,13 +898,20 @@ bool A64Mmu::LoadExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr vad
     return false;
   }
 
-  A64WalkResult walk{};
-  if (!TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::LOAD, false, false, true, walk)) {
-    RaiseDataFault(cpu, walk, vaddr);
-    return false;
+  Addr paddr = 0ULL;
+  uint8_t* dram = nullptr;
+  if (!TrySoftTlbDramHostPtr(cpu, sysregs, vaddr, /*need_read=*/true, /*need_write=*/false, dram,
+                             &paddr)) {
+    A64WalkResult walk{};
+    if (!TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::LOAD, false, false, true,
+                               walk)) {
+      RaiseDataFault(cpu, walk, vaddr);
+      return false;
+    }
+    paddr = walk.paddr;
+    dram = bus_.DramHostPtr(paddr, size);
   }
 
-  uint8_t* const dram = bus_.DramHostPtr(walk.paddr, size);
   if (dram != nullptr) {
     switch (size) {
       case 1U:
@@ -911,7 +949,7 @@ bool A64Mmu::LoadExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr vad
       lock = std::unique_lock<std::mutex>(*mmio_amo_mutex);
     }
     if (size == 16U) {
-      if (!bus_.ReadPhys(walk.paddr, 8U, lo_out) || !bus_.ReadPhys(walk.paddr + 8U, 8U, hi_out)) {
+      if (!bus_.ReadPhys(paddr, 8U, lo_out) || !bus_.ReadPhys(paddr + 8U, 8U, hi_out)) {
         const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
         cpu.trap_pending = true;
         cpu.pending_trap =
@@ -919,7 +957,7 @@ bool A64Mmu::LoadExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr vad
                             static_cast<uint32_t>(A64Fsc::SYNC_EXTERNAL), vaddr);
         return false;
       }
-    } else if (!bus_.ReadPhys(walk.paddr, size, lo_out)) {
+    } else if (!bus_.ReadPhys(paddr, size, lo_out)) {
       const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
       cpu.trap_pending = true;
       cpu.pending_trap =
@@ -930,7 +968,7 @@ bool A64Mmu::LoadExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr vad
   }
 
   cpu.reservation_valid = true;
-  cpu.reservation_paddr = walk.paddr;
+  cpu.reservation_paddr = paddr;
   cpu.reservation_value = lo_out;
   cpu.reservation_value_hi = hi_out;
   cpu.reservation_size = size;
@@ -951,15 +989,26 @@ bool A64Mmu::StoreExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr va
     return false;
   }
 
-  A64WalkResult walk{};
-  if (!TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::STORE, false, false, true, walk)) {
-    cpu.reservation_valid = false;
-    RaiseDataFault(cpu, walk, vaddr);
-    return false;
+  Addr paddr = 0ULL;
+  uint8_t* dram = nullptr;
+  // A `SoftTlb::write_tag` hit guarantees Normal DRAM, write permission, and
+  // non-code-page status (so `NotifyCodePageWrite` is unnecessary on hit).
+  const bool tlb_write_hit = TrySoftTlbDramHostPtr(cpu, sysregs, vaddr, /*need_read=*/false,
+                                                   /*need_write=*/true, dram, &paddr);
+  if (!tlb_write_hit) {
+    A64WalkResult walk{};
+    if (!TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::STORE, false, false, true,
+                               walk)) {
+      cpu.reservation_valid = false;
+      RaiseDataFault(cpu, walk, vaddr);
+      return false;
+    }
+    paddr = walk.paddr;
+    dram = bus_.DramHostPtr(paddr, size);
   }
 
-  const bool res_match = cpu.reservation_valid && (cpu.reservation_paddr == walk.paddr) &&
-                         (cpu.reservation_size == size);
+  const bool res_match =
+      cpu.reservation_valid && (cpu.reservation_paddr == paddr) && (cpu.reservation_size == size);
   const uint64_t expected_lo = cpu.reservation_value;
   const uint64_t expected_hi = cpu.reservation_value_hi;
   cpu.reservation_valid = false;
@@ -970,7 +1019,6 @@ bool A64Mmu::StoreExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr va
   }
 
   bool succeeded = false;
-  uint8_t* const dram = bus_.DramHostPtr(walk.paddr, size);
   if (dram != nullptr) {
     switch (size) {
       case 1U: {
@@ -1031,21 +1079,22 @@ bool A64Mmu::StoreExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr va
     if (size == 16U) {
       uint64_t cur_lo = 0ULL;
       uint64_t cur_hi = 0ULL;
-      if (bus_.ReadPhys(walk.paddr, 8U, cur_lo) && bus_.ReadPhys(walk.paddr + 8U, 8U, cur_hi) &&
+      if (bus_.ReadPhys(paddr, 8U, cur_lo) && bus_.ReadPhys(paddr + 8U, 8U, cur_hi) &&
           cur_lo == expected_lo && cur_hi == expected_hi) {
-        succeeded =
-            bus_.WritePhys(walk.paddr, 8U, lo_val) && bus_.WritePhys(walk.paddr + 8U, 8U, hi_val);
+        succeeded = bus_.WritePhys(paddr, 8U, lo_val) && bus_.WritePhys(paddr + 8U, 8U, hi_val);
       }
     } else {
       uint64_t cur = 0ULL;
-      if (bus_.ReadPhys(walk.paddr, size, cur) && cur == expected_lo) {
-        succeeded = bus_.WritePhys(walk.paddr, size, lo_val);
+      if (bus_.ReadPhys(paddr, size, cur) && cur == expected_lo) {
+        succeeded = bus_.WritePhys(paddr, size, lo_val);
       }
     }
   }
 
   if (succeeded) {
-    NotifyCodePageWrite(walk.paddr);
+    if (!tlb_write_hit) {
+      NotifyCodePageWrite(paddr);
+    }
     status_out = 0ULL;
   } else {
     status_out = 1ULL;
@@ -1065,6 +1114,29 @@ bool A64Mmu::AtomicLseRmw(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
     return false;
   }
 
+  // O(1) SoftTLB fast path: hitting both `read_tag` and `write_tag` guarantees
+  // Normal DRAM, R+W permissions, and non-code-page status (zero walk, zero
+  // `DramHostPtr` range check, and no SMC notification needed).
+  uint8_t* dram = nullptr;
+  if (TrySoftTlbDramHostPtr(cpu, sysregs, vaddr, /*need_read=*/true, /*need_write=*/true, dram)) {
+    switch (size) {
+      case 1U:
+        old_val_out = AtomicDramRmw<uint8_t>(dram, op, operand);
+        return true;
+      case 2U:
+        old_val_out = AtomicDramRmw<uint16_t>(dram, op, operand);
+        return true;
+      case 4U:
+        old_val_out = AtomicDramRmw<uint32_t>(dram, op, operand);
+        return true;
+      case 8U:
+        old_val_out = AtomicDramRmw<uint64_t>(dram, op, operand);
+        return true;
+      default:
+        return false;
+    }
+  }
+
   // `FEAT_LSE` RMWs require both read and write permission; Data Abort sets `WnR = 1`.
   A64WalkResult walk{};
   if (!TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::STORE, false, false, true, walk)) {
@@ -1080,7 +1152,7 @@ bool A64Mmu::AtomicLseRmw(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
     return false;
   }
 
-  uint8_t* const dram = bus_.DramHostPtr(walk.paddr, size);
+  dram = bus_.DramHostPtr(walk.paddr, size);
   if (dram != nullptr) {
     switch (size) {
       case 1U:
@@ -1151,14 +1223,22 @@ bool A64Mmu::AtomicLseCas(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
     return false;
   }
 
-  A64WalkResult walk{};
-  if (!TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::STORE, false, false, true, walk)) {
-    RaiseDataFault(cpu, walk, vaddr);
-    return false;
+  uint8_t* dram = nullptr;
+  const bool tlb_hit =
+      TrySoftTlbDramHostPtr(cpu, sysregs, vaddr, /*need_read=*/true, /*need_write=*/true, dram);
+  Addr paddr = 0ULL;
+  if (!tlb_hit) {
+    A64WalkResult walk{};
+    if (!TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::STORE, false, false, true,
+                               walk)) {
+      RaiseDataFault(cpu, walk, vaddr);
+      return false;
+    }
+    paddr = walk.paddr;
+    dram = bus_.DramHostPtr(paddr, size);
   }
 
   bool swapped = false;
-  uint8_t* const dram = bus_.DramHostPtr(walk.paddr, size);
   if (dram != nullptr) {
     switch (size) {
       case 1U:
@@ -1202,8 +1282,7 @@ bool A64Mmu::AtomicLseCas(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
       lock = std::unique_lock<std::mutex>(*mmio_amo_mutex);
     }
     if (size == 16U) {
-      if (!bus_.ReadPhys(walk.paddr, 8U, old_lo_out) ||
-          !bus_.ReadPhys(walk.paddr + 8U, 8U, old_hi_out)) {
+      if (!bus_.ReadPhys(paddr, 8U, old_lo_out) || !bus_.ReadPhys(paddr + 8U, 8U, old_hi_out)) {
         const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
         cpu.trap_pending = true;
         cpu.pending_trap =
@@ -1212,11 +1291,11 @@ bool A64Mmu::AtomicLseCas(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
         return false;
       }
       if (old_lo_out == expected_lo && old_hi_out == expected_hi) {
-        swapped = bus_.WritePhys(walk.paddr, 8U, desired_lo) &&
-                  bus_.WritePhys(walk.paddr + 8U, 8U, desired_hi);
+        swapped =
+            bus_.WritePhys(paddr, 8U, desired_lo) && bus_.WritePhys(paddr + 8U, 8U, desired_hi);
       }
     } else {
-      if (!bus_.ReadPhys(walk.paddr, size, old_lo_out)) {
+      if (!bus_.ReadPhys(paddr, size, old_lo_out)) {
         const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
         cpu.trap_pending = true;
         cpu.pending_trap =
@@ -1226,13 +1305,13 @@ bool A64Mmu::AtomicLseCas(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
       }
       const uint64_t mask = (size == 8U) ? ~uint64_t{0} : ((uint64_t{1} << (size * 8U)) - 1ULL);
       if ((old_lo_out & mask) == (expected_lo & mask)) {
-        swapped = bus_.WritePhys(walk.paddr, size, desired_lo);
+        swapped = bus_.WritePhys(paddr, size, desired_lo);
       }
     }
   }
 
-  if (swapped) {
-    NotifyCodePageWrite(walk.paddr);
+  if (swapped && !tlb_hit) {
+    NotifyCodePageWrite(paddr);
   }
   return true;
 }

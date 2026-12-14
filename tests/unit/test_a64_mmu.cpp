@@ -301,4 +301,58 @@ TEST(A64MmuTest, BlockRangeFilterKeepsUnrelated4KibTlbiExact) {
   EXPECT_FALSE(filter.MayContain(k2MBlock));
 }
 
+TEST(A64MmuTest, AtomicsAndExclusivesUseSoftTlbFastPathOnNonCodePages) {
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  A64SysRegBank sysregs(0U);
+  std::mutex amo_mu;
+  Addr smc_notified = 0ULL;
+  A64Mmu mmu(bus, tlb, [&](uint64_t pa) { smc_notified = pa; });
+
+  CpuState cpu{};
+  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  mmu.SyncActiveTlb(cpu, sysregs);
+
+  const Addr data_addr = kDramBase + 0x2000ULL;
+  ASSERT_TRUE(bus.WritePhys(data_addr, 8U, 10ULL));
+
+  // Warm the SoftTLB slot (`read_tag` + `write_tag`) via a regular `Store`.
+  ASSERT_TRUE(mmu.Store(cpu, sysregs, data_addr, prism::MemWidth::U64, 50ULL));
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, data_addr).read_tag, data_addr);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, data_addr).write_tag, data_addr);
+
+  // SoftTLB-hit `AtomicLseRmw`, `AtomicLseCas`, and `LDXR`/`STXR` must succeed
+  // with zero SMC notifications on a non-code page.
+  uint64_t old_val = 0ULL;
+  ASSERT_TRUE(mmu.AtomicLseRmw(cpu, sysregs, data_addr, 8U, A64LseOp::ADD, 7ULL, old_val, &amo_mu));
+  EXPECT_EQ(old_val, 50ULL);
+
+  uint64_t old_lo = 0ULL;
+  uint64_t old_hi = 0ULL;
+  ASSERT_TRUE(mmu.AtomicLseCas(cpu, sysregs, data_addr, 8U, 57ULL, 0ULL, 80ULL, 0ULL, old_lo,
+                               old_hi, &amo_mu));
+  EXPECT_EQ(old_lo, 57ULL);
+
+  uint64_t lo = 0ULL;
+  uint64_t hi = 0ULL;
+  uint64_t st = 1ULL;
+  ASSERT_TRUE(mmu.LoadExclusive(cpu, sysregs, data_addr, 8U, lo, hi, &amo_mu));
+  EXPECT_EQ(lo, 80ULL);
+  EXPECT_EQ(cpu.reservation_paddr, data_addr);
+  ASSERT_TRUE(mmu.StoreExclusive(cpu, sysregs, data_addr, 8U, 99ULL, 0ULL, st, &amo_mu));
+  EXPECT_EQ(st, 0ULL);
+  EXPECT_EQ(smc_notified, 0ULL);
+
+  uint64_t final_val = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(data_addr, 8U, final_val));
+  EXPECT_EQ(final_val, 99ULL);
+
+  // Marking the page as code clears `write_tag`, forcing fallback & SMC notice.
+  bus.MarkCodePage(data_addr, 0U);
+  tlb.ClearWriteTagAtomic(data_addr);
+  ASSERT_TRUE(mmu.AtomicLseRmw(cpu, sysregs, data_addr, 8U, A64LseOp::ADD, 1ULL, old_val, &amo_mu));
+  EXPECT_EQ(old_val, 99ULL);
+  EXPECT_EQ(smc_notified, data_addr);
+}
+
 }  // namespace
