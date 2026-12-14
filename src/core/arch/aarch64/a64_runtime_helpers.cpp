@@ -562,7 +562,10 @@ uint64_t HelperA64Sys(CpuState* cpu, uint64_t sys_key, uint64_t val, uint64_t in
     return 0ULL;
   }
 
-  // `IC IVAU` (`op1=3, CRn=7, CRm=5, op2=1`).
+  // `IC IVAU` (`op1=3, CRn=7, CRm=5, op2=1`): like RV64 `FENCE.I`, every store
+  // to a compiled code page already triggered per-page SMC invalidation via
+  // `BroadcastCodePageWrite`, so draining pending SMC guarantees coherence
+  // without wiping the JIT code cache.
   if (op1 == 3U && crn == 7U && crm == 5U && op2 == 1U) {
     if (el == 0U && (env->sysregs->SctlrEl1() & a64::kSctlrUci) == 0ULL) {
       cpu->trap_pending = true;
@@ -570,11 +573,9 @@ uint64_t HelperA64Sys(CpuState* cpu, uint64_t sys_key, uint64_t val, uint64_t in
       RecordTrapOrWatchExit(cpu, pc, insns);
       return 0ULL;
     }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     if (env->on_drain_smc) {
       env->on_drain_smc();
-    }
-    if (env->on_flush_vaddr_cache) {
-      env->on_flush_vaddr_cache();
     }
     cpu->exec_budget = 0;
     return 0ULL;
@@ -599,12 +600,14 @@ uint64_t HelperA64Sys(CpuState* cpu, uint64_t sys_key, uint64_t val, uint64_t in
   }
 
   // `IC IALLU` (`CRm=5`) / `IC IALLUIS` (`CRm=1`, inner-shareable SMP broadcast).
+  // All writes to marked code pages (CPU stores & DMA) already invalidate the
+  // affected physical pages in `SharedTbStore` and enqueue sibling SMC drains,
+  // so `IC IALLU*` only drains pending SMC notifications without wiping the
+  // shared JIT code cache.
   if (op1 == 0U && crn == 7U && (crm == 1U || crm == 5U) && op2 == 0U) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     if (env->on_drain_smc) {
       env->on_drain_smc();
-    }
-    if (env->on_flush_vaddr_cache) {
-      env->on_flush_vaddr_cache();
     }
     if (crm == 1U && env->on_broadcast_icache_flush) {
       env->on_broadcast_icache_flush();

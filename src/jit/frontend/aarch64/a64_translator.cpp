@@ -37,9 +37,11 @@ IrBlock BuildFetchFaultBlock(const A64HelperTable& helpers, Addr start_pc, bool 
 
   IrBlock block = builder.TakeBlock();
   OptimizeIr(block, scratch);
+#ifndef NDEBUG
   const auto vr = VerifyIr(block);
   assert(vr.ok);
   (void)vr;
+#endif
   return block;
 }
 
@@ -156,9 +158,11 @@ IrBlock A64Translator::TranslateBlock(const CpuState& cpu, const A64SysRegBank& 
 
   IrBlock block = builder.TakeBlock();
   OptimizeIr(block, opt_scratch_);
+#ifndef NDEBUG
   const auto vr = VerifyIr(block);
   assert(vr.ok);
   (void)vr;
+#endif
   return block;
 }
 

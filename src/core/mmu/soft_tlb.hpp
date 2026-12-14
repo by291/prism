@@ -129,8 +129,10 @@ class SoftTlb {
   uint64_t LoadWriteTagAtomic(uint64_t vaddr) noexcept;
 
   // Installs one or more permission tags (`kTagRead | kTagWrite | kTagExec`)
-  // into the active bank for the 4 KiB virtual page containing `vaddr`,
-  // recording its `PTE.G` global bit and superpage provenance (`level > 0`).
+  // into `bank` (or the active bank) for the 4 KiB virtual page containing
+  // `vaddr`, recording its global bit and superpage provenance.
+  void InstallTagsInBank(TlbBank bank, uint64_t vaddr, uint8_t* page_host_ptr, uint8_t tag_mask,
+                         bool is_global = false, bool is_superpage = false) noexcept;
   void InstallTags(uint64_t vaddr, uint8_t* page_host_ptr, uint8_t tag_mask, bool is_global = false,
                    bool is_superpage = false) noexcept;
 

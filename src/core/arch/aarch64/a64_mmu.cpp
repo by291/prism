@@ -102,12 +102,14 @@ void A64Mmu::SyncActiveTlb(CpuState& cpu, const A64SysRegBank& sysregs) noexcept
 
 void A64Mmu::FlushAllTlb() noexcept {
   tlb_.FlushAll();
-  has_block_tlb_entry_ = false;
+  has_block_lo_ = false;
+  has_block_hi_ = false;
 }
 
 void A64Mmu::FlushPagedTlb() noexcept {
   tlb_.FlushSv39();
-  has_block_tlb_entry_ = false;
+  has_block_lo_ = false;
+  has_block_hi_ = false;
 }
 
 void A64Mmu::FlushNonGlobalTlb() noexcept {
@@ -115,15 +117,19 @@ void A64Mmu::FlushNonGlobalTlb() noexcept {
 }
 
 bool A64Mmu::FlushVaddrTlb(Addr vaddr, const A64SysRegBank& sysregs) noexcept {
-  // If any L1/L2 block descriptor (`level < 3`) has been cached in `SoftTlb`,
-  // a single-VA `TLBI` could miss other 4 KiB slots belonging to the same
-  // superpage block; flush all paged banks conservatively.
-  if (has_block_tlb_entry_) {
+  const bool high_half = ((vaddr >> 55) & 1ULL) != 0ULL;
+
+  // If any L1/L2 block descriptor (`level < 3`) has been cached in the
+  // targeted TTBR half, a single-VA `TLBI` could miss sibling 4 KiB slots
+  // belonging to that block; upgrade conservatively to `FlushPagedTlb()`.
+  // Keeping TTBR0 (`has_block_lo_`) separate from TTBR1 (`has_block_hi_`) lets
+  // user-space `TLBI VAE1IS` stay O(1) even when Linux maps kernel RAM with
+  // 2 MiB blocks in TTBR1.
+  if (high_half ? has_block_hi_ : has_block_lo_) {
     FlushPagedTlb();
     return true;
   }
 
-  const bool high_half = ((vaddr >> 55) & 1ULL) != 0ULL;
   uint8_t page_shift = DecodeA64GranuleShift(sysregs.TcrEl1(), high_half);
   if (page_shift == 0U) {
     page_shift = 12U;
@@ -262,7 +268,11 @@ bool A64Mmu::TranslateDataBytePage(const CpuState& cpu, const A64SysRegBank& sys
       }
       if (tag_mask != 0U) {
         if (out.is_block) {
-          has_block_tlb_entry_ = true;
+          if (((out.canonical_vaddr >> 55) & 1ULL) != 0ULL) {
+            has_block_hi_ = true;
+          } else {
+            has_block_lo_ = true;
+          }
         }
         tlb_.InstallTags(out.canonical_vaddr & ~kPageMask, host_ptr, tag_mask, out.is_global,
                          out.is_block || out.page_shift > 12U);
@@ -291,12 +301,51 @@ A64FetchTranslation A64Mmu::TranslateFetch(const CpuState& cpu, const A64SysRegB
     return res;
   }
 
+  // O(1) SoftTLB execute-tag fast path: avoids a 4-level page-table walk on
+  // every TB lookup and every instruction fetch inside `TranslateBlock`.
+  const TlbBank bank = SelectBank(cpu, sysregs);
+  const Addr page_va = canon_pc & ~kPageMask;
+  const SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_pc);
+  if (slot.exec_tag == page_va) {
+    const uintptr_t host_addr = static_cast<uintptr_t>(canon_pc) + slot.host_addend;
+    const uintptr_t dram_base_host =
+        reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0U));
+    res.ok = true;
+    res.paddr = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
+    res.is_global = tlb_.IsSlotGlobal(bank, canon_pc);
+    res.is_superpage = tlb_.IsSlotSuperpage(bank, canon_pc);
+    return res;
+  }
+
   const A64WalkConfig cfg = MakeWalkConfig(cpu, sysregs, /*unprivileged=*/false);
   const A64WalkResult walk = WalkVmsa64Stage1(bus_, cfg, canon_pc, A64AccessType::FETCH);
   if (!walk.ok) {
     res.ok = false;
     res.trap = MakeA64SyncTrap(walk.ec, walk.iss, vaddr);
     return res;
+  }
+
+  // Install Normal DRAM executable pages into `SoftTlb` (keeping `exec_tag`
+  // populated even when GDB watchpoints are active, since watchpoints only
+  // suppress data `read_tag`/`write_tag`).
+  if (!walk.is_device) {
+    const Addr page_pa = walk.paddr & ~kPageMask;
+    uint8_t* const host_ptr = bus_.DramHostPtr(page_pa, kPageSize);
+    if (host_ptr != nullptr) {
+      uint8_t tag_mask = SoftTlb::kTagExec;
+      if (walk.readable && (watchpoints_ == nullptr || watchpoints_->empty())) {
+        tag_mask |= SoftTlb::kTagRead;
+      }
+      if (walk.is_block) {
+        if (((walk.canonical_vaddr >> 55) & 1ULL) != 0ULL) {
+          has_block_hi_ = true;
+        } else {
+          has_block_lo_ = true;
+        }
+      }
+      tlb_.InstallTagsInBank(bank, page_va, host_ptr, tag_mask, walk.is_global,
+                             walk.is_block || walk.page_shift > 12U);
+    }
   }
 
   res.ok = true;
@@ -308,10 +357,31 @@ A64FetchTranslation A64Mmu::TranslateFetch(const CpuState& cpu, const A64SysRegB
 
 bool A64Mmu::FetchInsn(const CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
                        uint32_t& insn_out, TrapCause& fault_out) noexcept {
+  const Addr canon_pc = a64::CanonicalizeA64Pc(vaddr, sysregs.TcrEl1());
+  if ((canon_pc & 3ULL) != 0ULL) {
+    fault_out = MakeA64SyncTrap(A64Ec::PC_ALIGN, 0U, vaddr);
+    return false;
+  }
+
+  if (sysregs.SctlrEl1MmuEnabled()) {
+    const TlbBank bank = SelectBank(cpu, sysregs);
+    const SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_pc);
+    if (slot.exec_tag == (canon_pc & ~kPageMask)) {
+      const uintptr_t host_addr = static_cast<uintptr_t>(canon_pc) + slot.host_addend;
+      std::memcpy(&insn_out, reinterpret_cast<const uint8_t*>(host_addr), 4U);
+      return true;
+    }
+  }
+
   const A64FetchTranslation tr = TranslateFetch(cpu, sysregs, vaddr);
   if (!tr.ok) {
     fault_out = tr.trap;
     return false;
+  }
+
+  if (uint8_t* const host_ptr = bus_.DramHostPtr(tr.paddr, 4U); host_ptr != nullptr) {
+    std::memcpy(&insn_out, host_ptr, 4U);
+    return true;
   }
 
   uint64_t raw = 0ULL;

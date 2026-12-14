@@ -173,11 +173,16 @@ void SoftTlb::InstallExec(uint64_t vaddr, uint8_t* page_host_ptr, bool is_global
 
 void SoftTlb::InstallTags(uint64_t vaddr, uint8_t* page_host_ptr, uint8_t tag_mask, bool is_global,
                           bool is_superpage) noexcept {
+  InstallTagsInBank(active_bank_, vaddr, page_host_ptr, tag_mask, is_global, is_superpage);
+}
+
+void SoftTlb::InstallTagsInBank(TlbBank bank, uint64_t vaddr, uint8_t* page_host_ptr,
+                                uint8_t tag_mask, bool is_global, bool is_superpage) noexcept {
   if (page_host_ptr == nullptr || tag_mask == 0U) {
     return;
   }
 
-  const size_t bank_idx = BankIndex(active_bank_);
+  const size_t bank_idx = BankIndex(bank);
   const size_t slot_idx = IndexFor(vaddr);
   const uint64_t page_vaddr = vaddr & ~kPageMask;
   // Unsigned `uintptr_t` subtraction wraps modulo 2^64 so `vaddr + addend`

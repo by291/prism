@@ -171,7 +171,11 @@ class A64Mmu {
   AddressSpace& bus_;
   SoftTlb& tlb_;
   std::function<void(uint64_t)> on_code_page_write_;
-  bool has_block_tlb_entry_ = false;
+  // Tracks whether any L1/L2 block descriptor (`level < 3`) has been cached in
+  // the TTBR0 low half (`bit 55 == 0`) or TTBR1 high half (`bit 55 == 1`) so
+  // user-space single-VA `TLBI VAE1IS` avoids flushing kernel linear-map blocks.
+  bool has_block_lo_ = false;
+  bool has_block_hi_ = false;
 
   const std::vector<Watchpoint>* watchpoints_ = nullptr;
   bool suppress_watchpoints_once_ = false;

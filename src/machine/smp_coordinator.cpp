@@ -352,18 +352,28 @@ void SmpCoordinator::BroadcastIcacheFlush(uint32_t origin_cpu_id) {
     return;
   }
 
-  (void)RunAtSafepoint([this, origin_cpu_id]() {
-    if (shared_store_ != nullptr) {
-      shared_store_->FlushAll();
+  // Every store or DMA write to a marked physical code page already invalidated
+  // `SharedTbStore` and enqueued `pending_smc_pages` on sibling CPUs. Fast-path
+  // return with zero safepoint when no sibling has pending SMC pages to drain;
+  // otherwise drain ONLY those modified pages at a safepoint without wiping the
+  // entire shared JIT code cache or code-page write-protection marks.
+  bool any_pending = false;
+  for (const auto& ctx : cpus_) {
+    if (ctx->cpu_id != origin_cpu_id && ctx->has_pending_smc.load(std::memory_order_acquire)) {
+      any_pending = true;
+      break;
     }
+  }
+  if (!any_pending) {
+    return;
+  }
+
+  (void)RunAtSafepoint([this, origin_cpu_id]() {
     for (const auto& ctx : cpus_) {
-      board_.Bus().ClearAllCodePages(ctx->cpu_id);
       if (ctx->cpu_id == origin_cpu_id) {
         continue;
       }
-      if (ctx->engine != nullptr) {
-        ctx->engine->FlushAll(*ctx);
-      }
+      DrainPendingSmc(*ctx);
     }
   });
 }
