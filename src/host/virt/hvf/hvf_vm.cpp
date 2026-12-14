@@ -63,6 +63,7 @@ void PopulateHvfGicCaps(HypervisorGicCaps& gic_caps) {
                     (hv_gic_get_spi_interrupt_range(&spi_base, &spi_count) == HV_SUCCESS);
     if (ok) {
       gic_caps.supported = true;
+      gic_caps.msi_kind = HypervisorMsiKind::GICV2M;
       gic_caps.dist_size = static_cast<uint64_t>(dist_size);
       gic_caps.dist_align = static_cast<uint64_t>(dist_align);
       gic_caps.redist_region_size = static_cast<uint64_t>(redist_region_size);
@@ -206,7 +207,7 @@ class HvfVm final : public HypervisorVm, public HvfVcpuRegistry {
     return Status::Error(ErrorCode::UNIMPLEMENTED, "HVF: hv_gic requires macOS 15.0+");
   }
 
-  Status SendMsi(uint64_t msi_addr, uint32_t intid) override {
+  Status SendMsi(uint64_t msi_addr, uint32_t intid, uint32_t /*dev_id*/) override {
     if (!has_irq_chip_) {
       return Status::Error(ErrorCode::INVALID_ARGUMENT,
                            "HVF: SendMsi called without in-kernel GIC");

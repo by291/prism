@@ -114,7 +114,15 @@ MACHINE_GENERIC_FORBIDDEN_PREFIXES = (
 
 # External C/logging headers forbidden in any `.hpp` under `src/`.
 FORBIDDEN_PUBLIC_HEADERS = frozenset(
-    {"uv.h", "libslirp.h", "slirp/libslirp.h", "glib.h", "libfdt.h"}
+    {
+        "uv.h",
+        "libslirp.h",
+        "slirp/libslirp.h",
+        "glib.h",
+        "libfdt.h",
+        "linux/kvm.h",
+        "asm/kvm.h",
+    }
 )
 FORBIDDEN_PUBLIC_PREFIXES = ("spdlog/", "AudioToolbox/", "Hypervisor/")
 

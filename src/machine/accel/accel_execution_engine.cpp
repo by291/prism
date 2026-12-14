@@ -367,6 +367,8 @@ class AccelExecutionEngine final : public ExecutionEngine {
         }
 
         case VmExitReason::DEBUG_STEP:
+        case VmExitReason::SYSTEM_SHUTDOWN:
+        case VmExitReason::SYSTEM_RESET:
           SyncStateToContext(ctx);
           ctx_dirty_ = true;
           return outcome;

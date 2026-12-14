@@ -37,7 +37,14 @@ namespace prism {
 enum class HypervisorBackendKind : uint8_t {
   NONE = 0,
   HVF = 1,  // macOS Apple Silicon Hypervisor.framework
-  KVM = 2,  // Reserved for future Linux /dev/kvm backend
+  KVM = 2,  // Linux ARM64 /dev/kvm
+};
+
+// In-kernel MSI controller architecture exposed by the host hypervisor.
+enum class HypervisorMsiKind : uint8_t {
+  NONE = 0,
+  GICV2M = 1,  // macOS Apple Silicon `hv_gic` GICv2m frame
+  ITS = 2,     // Linux ARM64 KVM `KVM_DEV_TYPE_ARM_VGIC_ITS`
 };
 
 // Canonical lowercase name for `kind`.
@@ -53,9 +60,10 @@ constexpr std::string_view HypervisorBackendName(HypervisorBackendKind kind) noe
   return "none";
 }
 
-// Host in-kernel GICv3 / GICv2m geometry and SPI range reported by the kernel.
+// Host in-kernel GICv3 / GICv2m / ITS geometry and SPI range reported by the kernel.
 struct HypervisorGicCaps {
   bool supported = false;
+  HypervisorMsiKind msi_kind = HypervisorMsiKind::NONE;
   uint64_t dist_size = 0ULL;
   uint64_t dist_align = 0ULL;
   uint64_t redist_region_size = 0ULL;
@@ -71,6 +79,7 @@ struct HypervisorGicCaps {
 struct HypervisorCapabilities {
   HypervisorBackendKind backend = HypervisorBackendKind::NONE;
   bool available = false;
+  bool in_kernel_psci = false;  // `true` on Linux ARM64 KVM (`KVM_ARM_VCPU_PSCI_0_2`)
   uint32_t max_vcpus = 0U;
   uint32_t max_ipa_bits = 0U;
   uint32_t default_ipa_bits = 0U;
@@ -82,6 +91,9 @@ struct HypervisorCapabilities {
 
 // VM creation parameters passed to `CreateHostHypervisorVm()`.
 struct HypervisorVmConfig {
+  // Requested backend (`NONE` selects the host's native default: HVF on macOS,
+  // KVM on Linux ARM64).
+  HypervisorBackendKind backend = HypervisorBackendKind::NONE;
   GuestArch arch = GuestArch::AARCH64;
   uint32_t num_cpus = 1U;
   uint32_t ipa_bits = 40U;  // Automatically clamped to host `max_ipa_bits`.
@@ -90,12 +102,13 @@ struct HypervisorVmConfig {
 
 // Physical IPA layout passed to `HypervisorVm::CreateIrqChip()`.
 struct HypervisorIrqChipConfig {
+  HypervisorMsiKind msi_kind = HypervisorMsiKind::GICV2M;
   uint64_t gicd_base = 0ULL;
   uint64_t gicr_base = 0ULL;
   uint64_t gicr_size = 0ULL;
-  uint64_t msi_base = 0ULL;
-  uint32_t msi_spi_base = 0U;
-  uint32_t msi_spi_count = 0U;
+  uint64_t msi_base = 0ULL;     // GICv2m base (HVF) or GITS base (KVM)
+  uint32_t msi_spi_base = 0U;   // Used by GICV2M; 0 for ITS
+  uint32_t msi_spi_count = 0U;  // Used by GICV2M; 0 for ITS
 };
 
 // Pure POD snapshot of AArch64 core, PSTATE, and SIMD&FP registers.
@@ -167,31 +180,39 @@ struct A64DebugConfig {
 // Coarse classification of a hardware vCPU exit back to the VMM.
 enum class VmExitReason : uint8_t {
   CANCELED = 0,          // Asynchronous kick via `KickVcpu` / `KickAllVcpus`
-  MMIO = 1,              // Unmapped IPA Data Abort (`EC = 0x24`)
+  MMIO = 1,              // Unmapped IPA Data Abort (`EC = 0x24`) or KVM MMIO/NISV exit
   HYPERCALL = 2,         // `HVC` (`EC = 0x16`) or `SMC` (`EC = 0x17`)
   SYSREG = 3,            // Trapped `MRS` / `MSR` (`EC = 0x18`)
   WFI = 4,               // Trapped `WFI` / `WFE` (`EC = 0x01`, fallback)
   DEBUG_BREAKPOINT = 5,  // Hardware breakpoint (`EC = 0x30`/`0x31`) or `BRK` (`EC = 0x3C`)
   DEBUG_STEP = 6,        // Hardware single-step (`EC = 0x32`/`0x33`)
   DEBUG_WATCHPOINT = 7,  // Hardware watchpoint (`EC = 0x34`/`0x35`)
-  UNKNOWN = 8,           // Unexpected exception syndrome
+  SYSTEM_SHUTDOWN = 8,   // In-kernel PSCI `SYSTEM_OFF` (`KVM_EXIT_SYSTEM_EVENT`)
+  SYSTEM_RESET = 9,      // In-kernel PSCI `SYSTEM_RESET` (`KVM_EXIT_SYSTEM_EVENT`)
+  UNKNOWN = 10,          // Unexpected exception syndrome or exit reason
 };
 
 // Decoded payload returned by `HypervisorVcpu::Run()`.
 struct VmExit {
   VmExitReason reason = VmExitReason::UNKNOWN;
-  uint64_t syndrome = 0ULL;          // Raw ESR_EL2
+  uint64_t syndrome = 0ULL;          // Raw ESR_EL2 or KVM exit reason
   uint64_t virtual_address = 0ULL;   // FAR_EL2
-  uint64_t physical_address = 0ULL;  // IPA (Data Abort / Watchpoint)
+  uint64_t physical_address = 0ULL;  // IPA (Data Abort / Watchpoint / MMIO)
 
   // Populated when `reason == VmExitReason::MMIO`:
+  // When `mmio_has_data == true` (Linux KVM `KVM_EXIT_MMIO`), the kernel has
+  // already decoded the faulting instruction and handles `PC += 4` / sign-ext:
+  //   - For writes, `mmio_write_data` carries the `mmio_size`-byte value.
+  //   - For reads, caller invokes `CompleteMmioRead(val)` instead of `SetGpr()`.
+  bool mmio_has_data = false;
+  uint64_t mmio_write_data = 0ULL;
   bool mmio_is_write = false;
   bool mmio_isv = false;          // True iff hardware decoded access size/reg/sign-ext
   bool mmio_sign_extend = false;  // `SSE` (`ISS[21]`)
   bool mmio_sf = false;           // `SF` (`ISS[15]`, 64-bit destination register)
   bool mmio_cm = false;           // `CM` (`ISS[8]`, cache maintenance e.g. `DC ZVA`)
   bool mmio_s1ptw = false;        // `S1PTW` (`ISS[7]`, Stage-1 table-walk fault)
-  uint8_t mmio_size = 0U;         // 1, 2, 4, or 8 bytes when `mmio_isv == true`
+  uint8_t mmio_size = 0U;         // 1, 2, 4, or 8 bytes when `mmio_isv` or `mmio_has_data`
   uint8_t mmio_reg = 31U;         // `SRT` (`0..30`, or `31` = `XZR`)
 
   // Populated when `reason == VmExitReason::HYPERCALL`:
@@ -223,6 +244,19 @@ class HypervisorVcpu {
 
   // Enters native guest execution on the owning thread until the next VM-exit.
   virtual Result<VmExit> Run() = 0;
+
+  // Completes a kernel-decoded MMIO read (`VmExit::mmio_has_data == true`).
+  // Default no-op on backends using register-based MMIO completion (HVF).
+  virtual Status CompleteMmioRead(uint64_t /*val*/) { return Status::Ok(); }
+
+  // Commits any deferred in-kernel MMIO completion (`vcpu->mmio_needed` on
+  // Linux KVM: read writeback + `PC += 4`) without re-entering guest code,
+  // ensuring subsequent register reads / GDB snapshots observe post-MMIO state.
+  virtual Status FlushPendingMmio() { return Status::Ok(); }
+
+  // Reports whether this vCPU is currently powered off / stopped inside an
+  // in-kernel PSCI hypervisor (`KVM_GET_MP_STATE == KVM_MP_STATE_STOPPED`).
+  virtual Result<bool> IsStopped() const { return false; }
 
   // Fast single-register accessors for hot MMIO, sysreg, and PC updates.
   virtual Status GetGpr(uint8_t reg, uint64_t& val_out) const = 0;
@@ -266,10 +300,18 @@ class HypervisorVm {
   virtual Status UnmapMemory(uint64_t guest_ipa, size_t size) = 0;
 
   // Configures and drives the in-kernel interrupt controller (must be called
-  // strictly before any `CreateVcpu()` call on macOS HVF).
+  // strictly before any `CreateVcpu()` call).
   virtual Status CreateIrqChip(const HypervisorIrqChipConfig& cfg) = 0;
+
+  // Finalizes in-kernel interrupt controller topology once all N vCPUs have
+  // been created on their worker threads (no-op on HVF; runs `VGIC_V3` and
+  // `VGIC_ITS` `CTRL_INIT` on Linux KVM).
+  virtual Status FinalizeIrqChip() { return Status::Ok(); }
+
   virtual Status SetSpi(uint32_t intid, bool level) = 0;
-  virtual Status SendMsi(uint64_t msi_addr, uint32_t intid) = 0;
+  // Injects a message-signaled interrupt (`dev_id` carries the PCI Requester ID
+  // for ITS `KVM_SIGNAL_MSI`; ignored by GICv2m).
+  virtual Status SendMsi(uint64_t msi_addr, uint32_t data, uint32_t dev_id = 0U) = 0;
   virtual Status ResetIrqChip() = 0;
 
   // Creates a hardware vCPU bound permanently to the CURRENT calling OS thread.
@@ -289,8 +331,10 @@ class HypervisorVm {
 
 // Probes host hardware virtualization capabilities without mutating VM state.
 HypervisorCapabilities QueryHostHypervisorCapabilities();
+HypervisorCapabilities QueryHostHypervisorCapabilities(HypervisorBackendKind backend);
 
-// Creates a hardware VM using the host's native accelerator (HVF on macOS ARM64).
+// Creates a hardware VM using the requested backend (or host native default
+// when `cfg.backend == HypervisorBackendKind::NONE`).
 Result<std::unique_ptr<HypervisorVm>> CreateHostHypervisorVm(const HypervisorVmConfig& cfg);
 
 }  // namespace prism

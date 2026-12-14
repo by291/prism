@@ -101,12 +101,19 @@ endif()
 # Host Hardware Virtualization Detection & macOS Entitlement Signing
 # -----------------------------------------------------------------------------
 
-# Enable Apple Silicon `Hypervisor.framework` (HVF) acceleration on arm64 macOS.
+# Enable Apple Silicon `Hypervisor.framework` (HVF) acceleration on arm64 macOS
+# and Linux `/dev/kvm` acceleration on arm64 Linux.
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
   set(PRISM_ENABLE_HVF ON)
   set(PRISM_HVF_ENTITLEMENTS "${CMAKE_SOURCE_DIR}/packaging/prism.entitlements")
 else()
   set(PRISM_ENABLE_HVF OFF)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+  set(PRISM_ENABLE_KVM ON)
+else()
+  set(PRISM_ENABLE_KVM OFF)
 endif()
 
 # Applies ad-hoc `com.apple.security.hypervisor` code signing on Apple Silicon
