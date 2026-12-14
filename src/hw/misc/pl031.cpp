@@ -77,9 +77,9 @@ Pl031::PendingTimerAction Pl031::BuildArmActionLocked() {
 
   if (schedule_cb_) {
     const uint64_t delta_sec = static_cast<uint64_t>(match_reg_ - now);
-    const uint64_t delay_ms = std::min(delta_sec * 1000ULL, kMaxTimerDelayMs);
+    const uint64_t delay_ms = std::min<uint64_t>(delta_sec * uint64_t{1000}, kMaxTimerDelayMs);
     act.schedule = true;
-    act.delay_ms = std::max<uint64_t>(1ULL, delay_ms);
+    act.delay_ms = std::max<uint64_t>(uint64_t{1}, delay_ms);
     act.generation = timer_generation_;
     act.schedule_cb = schedule_cb_;
     act.schedule_cancel_cb = cancel_cb_;

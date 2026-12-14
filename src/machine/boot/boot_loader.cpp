@@ -454,7 +454,8 @@ Result<Arm64BootLoadResult> LoadArm64BootImages(const Arm64BootLoadRequest& req,
     // Place DTB at a 2 MiB-aligned address within the first 512 MiB of DRAM
     // (Linux `arch/arm64/kernel/head.S` initial fixmap constraint), falling back
     // to 64 KiB alignment on small test RAM (< 4 MiB).
-    const Addr max_dtb_ceiling = std::min(dram_end, dram_base + (512ULL * 1024ULL * 1024ULL));
+    const Addr max_dtb_ceiling =
+        std::min<Addr>(dram_end, dram_base + (Addr{512} * Addr{1024} * Addr{1024}));
     const uint64_t dtb_align =
         (bus.DramSize() >= 4ULL * 1024ULL * 1024ULL) ? kDtbMegaAlign : (64ULL * 1024ULL);
     if (max_dtb_ceiling < dram_base + dtb_reserve) {
