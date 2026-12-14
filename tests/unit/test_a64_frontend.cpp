@@ -256,4 +256,39 @@ TEST(A64FrontendTest, LoadStorePairExclLseBranchesAndSystemTraps) {
   EXPECT_EQ(h.cpu.pending_trap.code >> 26, static_cast<uint64_t>(A64Ec::FP_ASIMD_ACCESS));
 }
 
+TEST(A64FrontendTest, Crc32IeeeAndCastagnoliAllWidths) {
+  A64FrontendHarness h;
+  const Addr kCode = kDramBase + 0x4000ULL;
+
+  // Verify every `FEAT_CRC32` width (`B/H/W/X`) for both IEEE 802.3 (`CRC32*`)
+  // and Castagnoli (`CRC32C*`), catching any polynomial-select flag mismatch.
+  h.cpu.gpr[0] = 0xFFFF'FFFFULL;
+  h.cpu.gpr[1] = 0x1122'3344'5566'7788ULL;
+
+  const std::vector<uint32_t> prog = {
+      0x1AC1'4002U,  // CRC32B  W2, W0, W1
+      0x1AC1'4403U,  // CRC32H  W3, W0, W1
+      0x1AC1'4804U,  // CRC32W  W4, W0, W1
+      0x9AC1'4C05U,  // CRC32X  W5, W0, X1
+      0x1AC1'5006U,  // CRC32CB W6, W0, W1
+      0x1AC1'5407U,  // CRC32CH W7, W0, W1
+      0x1AC1'5808U,  // CRC32CW W8, W0, W1
+      0x9AC1'5C09U,  // CRC32CX W9, W0, X1
+      asm64::B(0),   // End TB cleanly
+  };
+  h.WriteProgram(kCode, prog);
+  h.RunBlockAt(kCode);
+
+  EXPECT_FALSE(h.cpu.trap_pending);
+  EXPECT_EQ(h.cpu.gpr[2], prism::A64Crc32(0xFFFF'FFFFU, 0x1122'3344'5566'7788ULL, 1U, false));
+  EXPECT_EQ(h.cpu.gpr[3], prism::A64Crc32(0xFFFF'FFFFU, 0x1122'3344'5566'7788ULL, 2U, false));
+  EXPECT_EQ(h.cpu.gpr[4], prism::A64Crc32(0xFFFF'FFFFU, 0x1122'3344'5566'7788ULL, 4U, false));
+  EXPECT_EQ(h.cpu.gpr[5], prism::A64Crc32(0xFFFF'FFFFU, 0x1122'3344'5566'7788ULL, 8U, false));
+  EXPECT_EQ(h.cpu.gpr[6], prism::A64Crc32(0xFFFF'FFFFU, 0x1122'3344'5566'7788ULL, 1U, true));
+  EXPECT_EQ(h.cpu.gpr[7], prism::A64Crc32(0xFFFF'FFFFU, 0x1122'3344'5566'7788ULL, 2U, true));
+  EXPECT_EQ(h.cpu.gpr[8], prism::A64Crc32(0xFFFF'FFFFU, 0x1122'3344'5566'7788ULL, 4U, true));
+  EXPECT_EQ(h.cpu.gpr[9], prism::A64Crc32(0xFFFF'FFFFU, 0x1122'3344'5566'7788ULL, 8U, true));
+  EXPECT_NE(h.cpu.gpr[5], h.cpu.gpr[9]);
+}
+
 }  // namespace

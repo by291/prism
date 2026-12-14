@@ -444,10 +444,12 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
     case A64Opcode::CRC32CH:
     case A64Opcode::CRC32CW:
     case A64Opcode::CRC32CX: {
+      // Pack `{bytes (bits [3:0]), castagnoli (bit 4)}` to match
+      // `HelperA64Crc32` in `src/core/arch/aarch64/a64_runtime_helpers.cpp`.
       const uint8_t sz = static_cast<uint8_t>((raw >> 10) & 3U);
       const bool castagnoli = ((raw >> 12) & 1U) != 0U;
       const uint8_t bytes = static_cast<uint8_t>(1U << sz);
-      const uint64_t packed = static_cast<uint64_t>(bytes) | (castagnoli ? (1ULL << 8) : 0ULL);
+      const uint64_t packed = static_cast<uint64_t>(bytes) | (castagnoli ? (1ULL << 4) : 0ULL);
 
       const IrTemp args[4] = {
           ctx.ReadRegOrZero(insn.rn, false),
