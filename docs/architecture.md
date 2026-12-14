@@ -10,13 +10,13 @@ This document describes the module layering, machine lifecycle, host I/O integra
 
 ```mermaid
 flowchart TD
-    L4["Layer 4 (CLI): src/main.cpp -> prism (--arch riscv64|aarch64)"]
-    L3["Layer 3: machine -> prism_machine<br/>(Machine, PlatformBoard, BoardFactory, ArchCpu, CpuContext, ExecutionEngine, SmpCoordinator, HostConsole, GdbSessionController, boot/, arch/riscv/, boards/{virt,sifive_u}/)"]
-    L2["Layer 2: hw -> prism_hw<br/>(intc/, pci/, virtio/, sifive/, misc/)"]
-    L1J["Layer 1: jit -> prism_jit<br/>(ir/, frontend/riscv/, backend/{arm64,x86_64}/)"]
-    L1H["Layer 1: host -> prism_host<br/>(io/, fs/, net/, display/, audio/ + backend contracts)"]
-    L1D["Layer 1: debug -> prism_debug<br/>(Capstone disassembler, arch-neutral GDB RSP stub & arch XML)"]
-    L0["Layer 0: core -> prism_core<br/>(GuestArch & base contracts, cpu/, mmu/, arch/riscv/)"]
+    L4["Layer 4 (CLI): src/main.cpp -> prism (--arch riscv64|aarch64 --exec jit|ir-interp|hvf|kvm)"]
+    L3["Layer 3: machine -> prism_machine<br/>(Machine, PlatformBoard, BoardFactory, ArchCpu, CpuContext, ExecutionEngine, SmpCoordinator, HostConsole, GdbSessionController, accel/, boot/, arch/{riscv,aarch64}/, boards/{virt,sifive_u,arm_virt}/)"]
+    L2["Layer 2: hw -> prism_hw<br/>(intc/{clint,plic,aplic,imsic,gicv3*}, pci/, virtio/, sifive/, misc/{uart,pl011,goldfish,pl031})"]
+    L1J["Layer 1: jit -> prism_jit<br/>(ir/, frontend/{riscv,aarch64}/, backend/{arm64,x86_64}/)"]
+    L1H["Layer 1: host -> prism_host<br/>(io/, fs/, net/, display/, audio/, virt/{hvf,kvm}/)"]
+    L1D["Layer 1: debug -> prism_debug<br/>(Capstone disassembler, arch-neutral GDB RSP stub & RV64/AArch64 XML)"]
+    L0["Layer 0: core -> prism_core<br/>(GuestArch & base contracts, cpu/, mmu/ + THP DRAM, arch/{riscv,aarch64}/)"]
 
     L4 --> L3
     L4 --> L1H
@@ -49,15 +49,15 @@ Run `python3 scripts/check_include_dag.py --verbose` locally to verify architect
    - **`hw/` -> `host/` contract boundary:** `hw/` may only include `host/fs/*` and the three pure abstract contracts (`host/audio/audio_backend.hpp`, `host/display/display_backend.hpp`, `host/net/net_backend.hpp`); concrete host implementations (`host/io/*`, `user_net_backend.hpp`, `vnc_*.hpp`, `host_audio_backend.hpp`) are forbidden.
    - **`machine/` multi-arch & board isolation:** generic `machine/*.{hpp,cpp}` (excluding `board_factory.cpp`) and `machine/boot/*` never include `core/arch/*`, `jit/frontend/*`, `hw/intc/*`, `machine/arch/*`, or `machine/boards/*`; sibling `machine/arch/<arch>/` and `machine/boards/<board>/` trees never include each other.
 3. **Kahn's Topological Sort Acyclicity Gate:** Verifies both the declared policy and the live include graph are strictly acyclic.
-4. **Third-Party Header Hygiene:**
-   - **Forbidden in all `src/**/*.hpp` headers:** `uv.h`, `libslirp.h`, `slirp/libslirp.h`, `glib.h`, `libfdt.h`, and any `spdlog/*` or `AudioToolbox/*` header. C/OS/logging libraries stay strictly inside `.cpp` translation units behind pImpl or forward declarations (`namespace spdlog { class logger; }`).
+4. **Third-Party & OS Header Hygiene:**
+   - **Forbidden in all `src/**/*.hpp` headers:** `uv.h`, `libslirp.h`, `slirp/libslirp.h`, `glib.h`, `libfdt.h`, `linux/kvm.h`, `asm/kvm.h`, and any `spdlog/*`, `AudioToolbox/*`, or `Hypervisor/*` header. C/OS/logging/hypervisor libraries stay strictly inside `.cpp` translation units behind pImpl or opaque contracts.
    - **`asmjit` containment:** Forbidden outside `src/jit/backend/`; inside `src/jit/backend/`, permitted only in `.cpp` files and four internal emitter/trampoline headers (`jit/backend/jit_abi_offsets.hpp`, `jit/backend/trampoline_common.hpp`, `jit/backend/arm64/arm64_emitter.hpp`, `jit/backend/x86_64/x86_64_emitter.hpp`).
 
 ### CMake Visibility Discipline
 
 - `prism_core` exports `PUBLIC fmt::fmt` and `Threads::Threads` only (`berkeley-softfloat-riscv::softfloat` is `PRIVATE` on `prism_core`; `spdlog::spdlog` is `PRIVATE` solely on `prism_debug` and `prism_machine`).
 - `asmjit::asmjit` is linked `PRIVATE` on `prism_jit` (and explicitly only on `prism_jit_tests`).
-- `prism_host` keeps `prism_libuv`, `PkgConfig::SLIRP`, and macOS `AudioToolbox` strictly `PRIVATE`.
+- `prism_host` keeps `prism_libuv`, `PkgConfig::SLIRP`, macOS `AudioToolbox`, and macOS `Hypervisor.framework` (`PRISM_ENABLE_HVF`) strictly `PRIVATE`; Linux `/dev/kvm` (`PRISM_ENABLE_KVM`) requires no extra external libraries.
 - `prism_machine` exports a minimal `PUBLIC` link surface (`prism_core`, `prism_host`) while encapsulating `prism_jit`, `prism_hw`, `prism_debug`, `elfio::elfio`, `prism_libfdt`, and `spdlog::spdlog` privately.
 - Pure architectural `csr_change::*` flags live in `core/arch/riscv/csr.hpp` and are translated into micro-architectural SoftTLB/TB actions in `ApplyCsrChanges()` (`src/core/arch/riscv/runtime_helpers.cpp`).
 
@@ -72,8 +72,10 @@ Run `python3 scripts/check_include_dag.py --verbose` locally to verify architect
 - **`PlatformBoard` & `BoardFactory`** (`platform_board.hpp`, `board_factory.{hpp,cpp}`): Arch-neutral polymorphic hardware board contract, `(GuestArch, BoardKind)` factory routing, centralized CPU defaults (`DefaultCpuCountForBoard`), and early CLI validation (`ValidateBoardConfig` runs before creating host sockets/VNC/audio backends). Exposes `Arch()`, `CpuCount()`, `CpuIsaProfile(cpu_id)` (packed into `TbKey::flags` so heterogeneous SMP CPUs share `SharedTbStore` safely), `PrimaryAppCpuId()`, `PrimaryConsole()` (`ConsoleDevice*`), `CreateArchCpu(...)`, `SyncCpuIrqLines(...)`, board timer/lock-free WFI wake contracts (`TimerNow`, `TimerFreqHz`, `TimerIsWallClock`, `AdvanceTimerTicks`, `AdvanceTimerTo`, `CpuTimerCompare`, `HasPendingWfiIrq`), `AttachEventLoop`/`DetachEventLoop`, and `BindHostBackends(NetBackend*, DisplaySink*)`.
 - **`VirtBoard`** (`boards/virt/virt_board.{hpp,cpp}`, `boards/virt/virt_map.hpp`, `boards/virt/virt_fdt.{hpp,cpp}`): Self-contained `PlatformBoard` for QEMU `virt` (`--arch riscv64 --machine virt`). Owns `AddressSpace`, `Clint` (10 MHz), a polymorphic `PlatformIrqController` (`Plic` for `--aia none`, or `AiaController` owning dual-domain M/S `Aplic` + optional M/S `Imsic` for `--aia aplic|aplic-imsic`), `SifiveTest`, `GoldfishRtc`, `Uart16550`, `std::unique_ptr<AsyncIoPool>`, `std::unique_ptr<PciHostBridge>` (with both legacy INTx and posted MSI-X sinks), optional `VirtioMmioDevice` slots, and a unified non-owning `VirtioTransport*` registry (out-of-line `~VirtBoard()` keeps VirtIO/PCI headers out of `virt_board.hpp`).
 - **`SifiveUBoard`** (`boards/sifive_u/sifive_u_board.{hpp,cpp}`, `boards/sifive_u/sifive_u_map.hpp`, `boards/sifive_u/sifive_u_fdt.{hpp,cpp}`): Self-contained `PlatformBoard` for SiFive HiFive Unleashed / FU540-C000 (`--arch riscv64 --machine sifive_u`, `2..5` CPUs). Owns heterogeneous `e51_isa_` (`rv64imac`, M-only, `MaxSatpMode = 0`, `isa_profile = 0`) and `u54_isa_` (`Sv39` ceiling `8`, `isa_profile = 1`), 1 MHz `Clint`, 53-source asymmetric `Plic` (`HART0_M_ONLY`), `SifiveCCache`, 1.875 MiB `SifiveLimSram`, `SifivePrci`, `SifiveUart` UART0/UART1, `SifivePwm` PWM0/PWM1, `SifivePdma`, `SifiveQspi` QSPI0 (`SpiNorFlash`) & QSPI2 (`SdSpiCard` wired to `--drive`), `CadenceGem` + `SifiveGemGxl` (wired to `NetBackend` / `--net user` & `--hostfwd`), `SifiveGpio` (pin 10 reset + pin 11 poweroff with external pull-ups), and `SifiveOtp`. Pins OpenSBI `FwDynamicInfo::boot_hart = 1` and synthesizes its DTB via `BuildSifiveUFdt`.
-- **`ArchCpu` & `CpuContext`** (`arch_cpu.hpp`, `cpu_context.{hpp,cpp}`, `arch/riscv/riscv_cpu.{hpp,cpp}`): One individually heap-allocated, cache-line-aligned (`alignas(64) CpuState cpu`) `CpuContext` per guest CPU owning private `SoftTlb`, `ExecStats`, an arch plugin (`std::unique_ptr<ArchCpu>`, currently `RiscvCpu` encapsulating `CsrBank`, `Mmu`, `Translator`, `RuntimeEnv`, and RV64 GDB XML/register layout), `ExecutionEngine`, and cross-CPU `pending_smc_pages` queue. Declaration order (`tlb`, `stats`, `arch`, `engine`) guarantees reverse destruction tears down `engine` → `arch` → `tlb`.
-- **`ExecutionEngine`** (`execution_engine.{hpp,cpp}`): Arch-neutral pluggable per-CPU `JitExecutionEngine<StorePolicy>` or `IrInterpExecutionEngine` keyed by `{phys_pc, arch, priv_bank, flags, phys_page1}` and using `JitSlowPathHelpers`.
+- **`ArmVirtBoard`** (`boards/arm_virt/arm_virt_board.{hpp,cpp}`, `boards/arm_virt/arm_virt_map.hpp`, `boards/arm_virt/arm_virt_fdt.{hpp,cpp}`, `boards/arm_virt/arm_psci.{hpp,cpp}`): Self-contained `PlatformBoard` for QEMU `virt` ARM64 (`--arch aarch64 --machine virt`, `1..8` CPUs). Owns `AddressSpace` (`kDramBase = 0x4000'0000`), `ArmSystemCounter` (62.5 MHz), `Gicv3` + `Gicv3Its` (or binds to an external `HypervisorIrqController` for in-kernel HVF `hv_gic` GICv2m or KVM `VGIC_V3 + VGIC_ITS`), `Pl011` (`ttyAMA0`), `Pl031` RTC, `ArmPsciController` (PSCI 1.1 / SMCCC 1.1), and the shared `VirtioBoardHost`.
+- **`AccelExecutionEngine` & `HypervisorIrqController`** (`src/machine/accel/`, backed by `src/host/virt/{hvf,kvm}/`): Unified hardware-accelerated `ExecutionEngine` and `PlatformIrqController` bridging native macOS HVF and Linux ARM64 KVM vCPUs cleanly to `AddressSpace` MMIO, `SmpCoordinator` safepoints, in-kernel or userspace PSCI, warm reboot (`ResetVm()`), and all-stop multi-CPU GDB hardware debugging.
+- **`ArchCpu` & `CpuContext`** (`arch_cpu.hpp`, `cpu_context.{hpp,cpp}`, `arch/{riscv,aarch64}/`): One individually heap-allocated, cache-line-aligned (`alignas(64) CpuState cpu`) `CpuContext` per guest CPU owning private `SoftTlb`, `ExecStats`, an arch plugin (`RiscvCpu` or `Aarch64Cpu`), `ExecutionEngine`, and cross-CPU `pending_smc_pages` queue. Declaration order (`tlb`, `stats`, `arch`, `engine`) guarantees reverse destruction tears down `engine` → `arch` → `tlb`.
+- **`ExecutionEngine`** (`execution_engine.{hpp,cpp}`, `accel/accel_execution_engine.{hpp,cpp}`): Arch-neutral pluggable per-CPU `JitExecutionEngine<StorePolicy>`, `IrInterpExecutionEngine`, or hardware-accelerated `AccelExecutionEngine` (`HVF` / `KVM`).
 - **`SmpCoordinator`** (`smp_coordinator.{hpp,cpp}`): Arch-neutral cross-CPU SMC broadcast, unified lock-free WFI idle wakeup (`SnapshotWfiWakeMask` + `PlatformBoard::HasPendingWfiIrq`), safepoint barriers, and shutdown/reboot coordination.
 - **`HostConsole`** (`host_console.{hpp,cpp}`): Interactive POSIX raw TTY session, `Ctrl-A` escape state machine, and `libuv` signal/stdin integration.
 - **`GdbSessionController`** (`gdb_session_controller.{hpp,cpp}`) + **`MachineGdbAdapter`** (`gdb_adapter.{hpp,cpp}`): Arch-neutral multi-CPU all-stop GDB RSP session and watchpoint lifecycle delegating XML/register/memory operations to `ArchCpu`.
@@ -164,10 +166,10 @@ The build system is decomposed into a concise root `CMakeLists.txt`, `src/CMakeL
 
 | Test Executable | Test Files | Architectural Layer Scope |
 |---|---|---|
-| `prism_core_tests` | `test_core`, `test_csr_trap`, `test_fp_helpers` | Layer 0–1: CPU, CSR, PMP, Sdtrig, traps, RV64FD SoftFloat, disassembler |
-| `prism_mmu_tests` | `test_mmu_tlb` | Layer 0–2: Sv39/48/57 walker, Svnapot, Svpbmt, SoftTLB, MMIO bus routing |
-| `prism_jit_tests` | `test_ir`, `test_decoder`, `test_translators`, `test_translator_tb`, `test_reg_alloc`, `test_jit_runtime`, `test_chaining`, `test_shared_tb_store` | Layer 1: Flat SSA IR, generated decoder, instruction translators, linear-scan RegAlloc, ARM64/`x86_64` backends, TB chaining, SMP store |
-| `prism_hw_host_tests` | `test_aia`, `test_audio`, `test_devices`, `test_display`, `test_net`, `test_pci`, `test_sifive_u`, `test_virtio_fs` | Layer 1–2: AIA (`APLIC`/`IMSIC`), PCIe ECAM/MSI-X/VirtIO-PCI, platform/VirtIO-MMIO devices, SiFive FU540 peripherals, display/VNC, audio/VirtIO-snd, `AsyncIoPool`, `VirtioAsyncDispatcher`, `FuseServer`/DAX, `libslirp` |
+| `prism_core_tests` | `test_core`, `test_csr_trap`, `test_fp_helpers`, `test_a64_core` | Layer 0–1: RV64 & AArch64 CPU, CSR/sysregs, PMP, Sdtrig, traps, SoftFloat/ASIMD, disassembler |
+| `prism_mmu_tests` | `test_mmu_tlb`, `test_a64_mmu` | Layer 0–2: RV64 Sv39/48/57 & ARMv8 VMSAv8-64 walkers, SoftTLB, MMIO bus routing |
+| `prism_jit_tests` | `test_ir`, `test_decoder`, `test_translators`, `test_translator_tb`, `test_a64_frontend`, `test_reg_alloc`, `test_jit_runtime`, `test_chaining`, `test_shared_tb_store` | Layer 1: Flat SSA IR, generated RV64/A64 decoders & translators, linear-scan RegAlloc, ARM64/`x86_64` backends, TB chaining, SMP store |
+| `prism_hw_host_tests` | `test_aia`, `test_arm_hw`, `test_audio`, `test_devices`, `test_display`, `test_hvf`, `test_kvm`, `test_net`, `test_pci`, `test_sifive_u`, `test_virtio_fs` | Layer 1–2: AIA, GICv3/ITS/PL011/PL031, PCIe/VirtIO, SiFive FU540, VNC, audio, FUSE/DAX, `libslirp`, macOS HVF, Linux ARM64 KVM |
 | `prism_machine_tests` | `test_fdt_boot`, `test_gdb_stub`, `test_machine_components`, `test_machine_elf`, `test_smp` | Layer 3: Boot/FDT, GDB RSP & watchpoints, `Machine`, `VirtBoard`, `SifiveUBoard`, SMP |
 | `prism_diff_tests` | `tests/diff/test_ir_vs_jit.cpp` | Differential IR interpreter vs native JIT parity |
 
