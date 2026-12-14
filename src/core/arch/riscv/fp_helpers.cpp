@@ -305,7 +305,7 @@ void PrepareSoftFloat(uint8_t inst_rm, const CpuState* cpu) noexcept {
     // WITHOUT unchaining live direct branches or touching `SoftTlb`, and exit
     // the JIT slice so subsequent TBs resolve under `fs_state == 2 (Dirty)`.
     if (env->on_flush_spec_vaddr) {
-      env->on_flush_spec_vaddr(/*user_only=*/false);
+      env->on_flush_spec_vaddr(/*user_only=*/false, /*fp_only=*/true);
     } else if (env->on_flush_vaddr_cache) {
       env->on_flush_vaddr_cache();
     }

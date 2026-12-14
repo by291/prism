@@ -516,6 +516,19 @@ TEST(SharedTbStoreTest, LocalVaddrCacheVaHalfFilterAndSparseJumpCacheClear) {
   for (size_t i = 0; i < prism::kJumpCacheSize; ++i) {
     EXPECT_EQ(jc[i].vaddr, prism::kInvalidJumpVaddr);
   }
+
+  // 3. `ClearSpecVaddr(user_only=false, fp_only=true)` skips FP-free
+  //    `SUPERVISOR` bank while clearing `USER` bank that bound an FP TB.
+  prism::CachedTb tb_fp{};
+  tb_fp.code.entry = reinterpret_cast<void*>(0x3000);
+  tb_fp.code.uses_fp = true;
+  cache.SetActivePriv(prism::kPrivBankUser);
+  cache.BindVaddr(lo_va, tb_fp, /*is_global=*/false);
+
+  cache.ClearSpecVaddr(/*user_only=*/false, /*fp_only=*/true);
+  EXPECT_EQ(cache.LookupVaddr(lo_va), nullptr);
+  cache.SetActivePriv(prism::kPrivBankSupervisor);
+  EXPECT_EQ(cache.LookupVaddr(0xFFFF'FFC0'8000'0000ULL), &tb_hi);
 }
 
 }  // namespace

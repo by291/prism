@@ -89,11 +89,11 @@ void TbCache::FlushLowHalfNonGlobalVaddrCache() {
   }
 }
 
-void TbCache::FlushSpecVaddrCache(bool user_only) {
+void TbCache::FlushSpecVaddrCache(bool user_only, bool fp_only) {
   // Page-table mappings did not change and `ClassifyTbChain` guarantees all
   // live direct branches connect matching `TbKey::flags`, so clearing virtual
   // lookup tables alone is sufficient (zero machine-code unpatching).
-  vaddr_cache_.ClearSpecVaddr(user_only);
+  vaddr_cache_.ClearSpecVaddr(user_only, fp_only);
 }
 
 void TbCache::FlushVaddrPage(uint64_t vaddr, bool napot_active, bool asid_scoped) {

@@ -70,10 +70,19 @@ class IsaConfig {
   // the string lacks an `rv64` base (`I` or `G`) or names an unknown extension.
   static Result<IsaConfig> Parse(std::string_view isa_str);
 
-  bool Has(IsaExt ext) const noexcept;
-  void Set(IsaExt ext, bool enabled = true) noexcept;
-  void Enable(IsaExt ext) noexcept { Set(ext, true); }
-  void Disable(IsaExt ext) noexcept { Set(ext, false); }
+  constexpr bool Has(IsaExt ext) const noexcept {
+    return (ext_mask_ & (uint64_t{1} << static_cast<uint32_t>(ext))) != 0ULL;
+  }
+  constexpr void Set(IsaExt ext, bool enabled = true) noexcept {
+    const uint64_t bit = uint64_t{1} << static_cast<uint32_t>(ext);
+    if (enabled) {
+      ext_mask_ |= bit;
+    } else {
+      ext_mask_ &= ~bit;
+    }
+  }
+  constexpr void Enable(IsaExt ext) noexcept { Set(ext, true); }
+  constexpr void Disable(IsaExt ext) noexcept { Set(ext, false); }
 
   // Computes the RV64 `misa` CSR value:
   // - Bits [63:62]: `MXL = 2` (64-bit XLEN)

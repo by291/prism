@@ -32,6 +32,7 @@ class IrBuilder {
   void SetCurrentGuestPc(Addr pc, uint16_t insns_so_far);
   void SetGuestInsnCount(uint32_t count) noexcept;
   void SetPcRel(bool pcrel) noexcept { block_.pcrel = pcrel; }
+  void SetUsesFp(bool uses_fp) noexcept { block_.uses_fp = uses_fp; }
   void SetGpr0IsZero(bool gpr0_is_zero) noexcept { block_.gpr0_is_zero = gpr0_is_zero; }
 
   Addr CurrentGuestPc() const noexcept { return current_pc_; }

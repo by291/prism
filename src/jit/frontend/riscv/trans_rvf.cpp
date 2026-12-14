@@ -56,6 +56,10 @@ IrTemp EmitUnboxF32(IrBuilder& ir, IrTemp v) {
 }  // namespace
 
 TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst) {
+  // Record FP sensitivity BEFORE checking `fs_state == 0` so even an
+  // `FS == Off` trap TB marks its `LocalVaddrCache` bank as FP-dependent.
+  ctx.ir.SetUsesFp(true);
+
   // Per RISC-V Privileged Spec §3.1.6.6, every FP instruction traps when `mstatus.FS == Off`.
   if (ctx.fs_state == 0U) {
     return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION), inst.raw);

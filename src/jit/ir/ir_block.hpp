@@ -78,6 +78,9 @@ struct IrBlock {
   uint16_t temp_count = 0;        // Number of allocated `IrTemp` IDs (`0..temp_count-1`).
   bool temp_overflow = false;     // Set when `IrBuilder` exhausted `kInvalidTemp`.
   bool pcrel = false;  // True when TB is VA-page-independent (anchored on `cpu.pc_page_base`).
+  // True when the TB contains any FP instruction whose lowering depends on
+  // `mstatus.FS` / `fcsr.frm` / `CPACR_EL1.FPEN`.
+  bool uses_fp = false;
   // True for architectures where `gpr[0]` is hardwired zero (RV64 `x0`); false
   // when `gpr[0]` is a normal writable register (AArch64 `X0`).
   bool gpr0_is_zero = true;

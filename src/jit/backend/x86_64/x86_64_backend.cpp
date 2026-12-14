@@ -181,6 +181,7 @@ Result<PreparedTb> X86_64Backend::CompileToBuffer(const IrBlock& block) {
   prepared.start_pc = block.start_pc;
   prepared.guest_insns = block.guest_insn_count;
   prepared.pcrel = block.pcrel;
+  prepared.uses_fp = block.uses_fp;
 
   for (uint8_t slot = 0; slot < 2U; ++slot) {
     if (ctx.direct_slot_used[slot]) {

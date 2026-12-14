@@ -58,7 +58,7 @@ void ApplySysRegChanges(CpuState* cpu, A64RuntimeEnv* env, uint32_t change_flags
 
   if ((change_flags & a64_sysreg_change::kSpecFlagsChanged) != 0U) {
     if (env->on_flush_spec_vaddr) {
-      env->on_flush_spec_vaddr(/*user_only=*/false);
+      env->on_flush_spec_vaddr(/*user_only=*/false, /*fp_only=*/false);
     } else if (env->on_flush_vaddr_cache) {
       env->on_flush_vaddr_cache();
     }
@@ -68,7 +68,7 @@ void ApplySysRegChanges(CpuState* cpu, A64RuntimeEnv* env, uint32_t change_flags
     // `0b01 <-> 0b11` during Linux lazy FP context switch). Clear only EL0's
     // virtual lookup table without unchaining or breaking the active EL1 slice.
     if (env->on_flush_spec_vaddr) {
-      env->on_flush_spec_vaddr(/*user_only=*/true);
+      env->on_flush_spec_vaddr(/*user_only=*/true, /*fp_only=*/false);
     } else if (env->on_flush_non_global_vaddr) {
       env->on_flush_non_global_vaddr();
     }

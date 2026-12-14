@@ -184,19 +184,6 @@ Result<IsaConfig> IsaConfig::Parse(std::string_view isa_str) {
   return cfg;
 }
 
-bool IsaConfig::Has(IsaExt ext) const noexcept {
-  return (ext_mask_ & ExtBit(ext)) != 0;
-}
-
-void IsaConfig::Set(IsaExt ext, bool enabled) noexcept {
-  const uint64_t bit = ExtBit(ext);
-  if (enabled) {
-    ext_mask_ |= bit;
-  } else {
-    ext_mask_ &= ~bit;
-  }
-}
-
 uint64_t IsaConfig::MisaValue() const noexcept {
   // MXL = 2 in bits [63:62] encodes 64-bit XLEN (RV64) per RISC-V Privileged Spec §3.1.1.
   uint64_t misa = uint64_t{2} << 62;

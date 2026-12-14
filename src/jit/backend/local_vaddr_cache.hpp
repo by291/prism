@@ -56,6 +56,7 @@ class LocalVaddrCache {
       bank.superpage_filter.Clear();
       bank.has_low_half_exec = false;
       bank.has_high_half_exec = false;
+      bank.has_fp_tb = false;
       ClearJumpCache(bank);
     }
   }
@@ -135,6 +136,9 @@ class LocalVaddrCache {
     }
     if (!is_global) {
       bank.has_non_global = true;
+    }
+    if (tb.code.uses_fp) {
+      bank.has_fp_tb = true;
     }
     if (is_superpage) {
       if (superpage_shift > kPageShift) {
@@ -257,6 +261,7 @@ class LocalVaddrCache {
       bank.superpage_filter.Clear();
       bank.has_low_half_exec = false;
       bank.has_high_half_exec = false;
+      bank.has_fp_tb = false;
     }
   }
 
@@ -308,17 +313,32 @@ class LocalVaddrCache {
   }
 
   // Clears virtual lookup tables (`vaddr_slots` + `jump_cache`) for
-  // specialization-flag changes (e.g., `CPACR_EL1.FPEN` `0b01 <-> 0b11`) where
-  // page tables are unchanged and live cross-page edges stay valid (since
-  // `ClassifyTbChain` forbids chaining across differing `TbKey::flags`).
-  void ClearSpecVaddr(bool user_only) noexcept {
-    if (user_only) {
-      if (IsBankActive(kPrivBankUser)) {
-        ClearBank(kPrivBankUser, /*reset_exec_tracking=*/false);
+  // specialization-flag changes (e.g., `CPACR_EL1.FPEN` `0b01 <-> 0b11` or
+  // RV64 `mstatus.FS`/`fcsr.frm`) where page tables are unchanged and live
+  // cross-page edges stay valid (since `ClassifyTbChain` forbids chaining
+  // across differing `TbKey::flags`). When `fp_only == true`, skips banks that
+  // have not bound any FP-sensitive TB (keeping FP-free kernel/OpenSBI banks
+  // completely warm across `mstatus.FS` switches).
+  void ClearSpecVaddr(bool user_only, bool fp_only = false) noexcept {
+    auto clear_if_needed = [&](uint8_t priv_bank) noexcept {
+      PrivVaddrBank& bank = priv_banks_[priv_bank];
+      if (!IsBankActive(priv_bank)) {
+        return;
       }
+      if (fp_only && !bank.has_fp_tb) {
+        return;
+      }
+      ClearBank(priv_bank, /*reset_exec_tracking=*/false);
+      bank.has_fp_tb = false;
+    };
+
+    if (user_only) {
+      clear_if_needed(kPrivBankUser);
       return;
     }
-    ClearEntries(/*reset_exec_tracking=*/false);
+    for (uint8_t i = 0U; i < kNumPrivBanks; ++i) {
+      clear_if_needed(i);
+    }
   }
 
   // Invalidates all 3 virtual-address tables in O(1) and wipes dirty
@@ -337,6 +357,7 @@ class LocalVaddrCache {
         bank.superpage_filter.Clear();
         bank.has_low_half_exec = false;
         bank.has_high_half_exec = false;
+        bank.has_fp_tb = false;
       }
     }
   }
@@ -386,6 +407,7 @@ class LocalVaddrCache {
     bool has_non_global = false;
     bool has_low_half_exec = false;
     bool has_high_half_exec = false;
+    bool has_fp_tb = false;
   };
 
   static void MarkVaHalf(PrivVaddrBank& bank, uint64_t vaddr) noexcept {

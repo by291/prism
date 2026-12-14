@@ -353,9 +353,9 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       CpuContext& target = *raw->cpus_[c];
       target.engine->FlushLowHalfNonGlobalVaddr(target);
     };
-    hooks.on_flush_spec_vaddr = [raw = machine.get(), c](bool user_only) {
+    hooks.on_flush_spec_vaddr = [raw = machine.get(), c](bool user_only, bool fp_only) {
       CpuContext& target = *raw->cpus_[c];
-      target.engine->FlushSpecVaddr(target, user_only);
+      target.engine->FlushSpecVaddr(target, user_only, fp_only);
     };
     hooks.on_flush_vaddr_page = [raw = machine.get(), c](uint64_t vaddr, bool napot_active,
                                                          bool asid_scoped) {

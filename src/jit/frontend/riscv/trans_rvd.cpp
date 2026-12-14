@@ -41,6 +41,10 @@ constexpr uint64_t kMagMaskF64 = 0x7FFF'FFFF'FFFF'FFFFULL;
 }  // namespace
 
 TransStatus TranslateRvd(TransContext& ctx, const DecodedInst& inst) {
+  // Record FP sensitivity BEFORE checking `fs_state == 0` so even an
+  // `FS == Off` trap TB marks its `LocalVaddrCache` bank as FP-dependent.
+  ctx.ir.SetUsesFp(true);
+
   if (ctx.fs_state == 0U) {
     return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION), inst.raw);
   }

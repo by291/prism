@@ -63,6 +63,7 @@ struct CompiledTb {
   void* exit_patch_addrs[2] = {nullptr, nullptr};  // Host patch slots for direct exit chaining.
   Addr exit_targets[2] = {0, 0};  // Corresponding guest target PCs (`0` if unused).
   bool pcrel = false;             // True when TB is VA-page-independent.
+  bool uses_fp = false;           // True when TB lowering depends on FP enable/rounding state.
 };
 
 // Position-independent machine code produced by `JitBackend::CompileToBuffer`
@@ -77,6 +78,7 @@ struct PreparedTb {
   bool exit_slot_used[2] = {false, false};
   Addr exit_targets[2] = {0, 0};
   bool pcrel = false;
+  bool uses_fp = false;
 };
 
 // Target-specific JIT compiler backend interface.

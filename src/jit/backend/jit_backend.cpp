@@ -33,6 +33,7 @@ CompiledTb JitBackend::Materialize(const PreparedTb& prepared, CodeCache& cache)
   tb.start_pc = prepared.start_pc;
   tb.guest_insns = prepared.guest_insns;
   tb.pcrel = prepared.pcrel;
+  tb.uses_fp = prepared.uses_fp;
 
   for (uint8_t slot = 0U; slot < 2U; ++slot) {
     if (prepared.exit_slot_used[slot]) {

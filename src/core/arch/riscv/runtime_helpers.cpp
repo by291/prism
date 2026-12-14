@@ -206,7 +206,8 @@ bool ExecDramAtomicAmo(AmoOp op, uint8_t* dram_ptr, UInt src_val, std::memory_or
 void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* mmu, SoftTlb* tlb,
                      const std::function<void()>& on_flush_vaddr_cache,
                      const std::function<void()>& on_flush_non_global_vaddr,
-                     const std::function<void(bool user_only)>& on_flush_spec_vaddr) {
+                     const std::function<void(bool user_only, bool fp_only)>& on_flush_spec_vaddr,
+                     bool fp_only_exec_mode) {
   if (changes == csr_change::kNone) {
     return;
   }
@@ -277,7 +278,7 @@ void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* m
     }
     if ((changes & csr_change::kExecMode) != 0U) {
       if (on_flush_spec_vaddr) {
-        on_flush_spec_vaddr(/*user_only=*/false);
+        on_flush_spec_vaddr(/*user_only=*/false, fp_only_exec_mode);
       } else if (on_flush_vaddr_cache) {
         on_flush_vaddr_cache();
       }
@@ -452,8 +453,13 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
   }
 
   if (should_write) {
+    // Only `mstatus`/`sstatus` (`FS`) and FP CSRs (`fcsr`/`frm`/`fflags`)
+    // affect FP TB lowering; `{m,s}envcfg` (`CBZE`) affects `cbo.zero` TBs.
+    const bool fp_only_exec_mode =
+        (addr == csr::kMstatus || addr == csr::kSstatus || addr == csr::kFcsr ||
+         addr == csr::kFrm || addr == csr::kFflags);
     ApplyCsrChanges(write_changes, *cpu, *env->csrs, env->mmu, env->tlb, env->on_flush_vaddr_cache,
-                    env->on_flush_non_global_vaddr, env->on_flush_spec_vaddr);
+                    env->on_flush_non_global_vaddr, env->on_flush_spec_vaddr, fp_only_exec_mode);
   }
 
   return old_val;

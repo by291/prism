@@ -119,7 +119,7 @@ class IrInterpExecutionEngine final : public ExecutionEngine {
   void FlushVaddr(CpuContext& /*ctx*/) override {}
   void FlushNonGlobalVaddr(CpuContext& /*ctx*/) override {}
   void FlushLowHalfNonGlobalVaddr(CpuContext& /*ctx*/) override {}
-  void FlushSpecVaddr(CpuContext& /*ctx*/, bool /*user_only*/) override {}
+  void FlushSpecVaddr(CpuContext& /*ctx*/, bool /*user_only*/, bool /*fp_only*/) override {}
   void FlushVaddrPage(CpuContext& /*ctx*/, Addr /*vaddr*/, bool /*napot_active*/,
                       bool /*asid_scoped*/) override {}
   void SyncPriv(CpuContext& /*ctx*/, uint8_t /*priv_bank*/) override {}
@@ -254,7 +254,9 @@ class PrivateTbPolicy {
   void OnFlushVaddr() { tb_cache_.FlushVaddrCache(); }
   void OnFlushNonGlobalVaddr() { tb_cache_.FlushNonGlobalVaddrCache(); }
   void OnFlushLowHalfNonGlobalVaddr() { tb_cache_.FlushLowHalfNonGlobalVaddrCache(); }
-  void OnFlushSpecVaddr(bool user_only) { tb_cache_.FlushSpecVaddrCache(user_only); }
+  void OnFlushSpecVaddr(bool user_only, bool fp_only) {
+    tb_cache_.FlushSpecVaddrCache(user_only, fp_only);
+  }
   void OnFlushVaddrPage(Addr vaddr, bool napot_active, bool asid_scoped) {
     tb_cache_.FlushVaddrPage(vaddr, napot_active, asid_scoped);
   }
@@ -424,7 +426,9 @@ class SharedTbPolicy {
   void OnFlushVaddr() { local_vaddr_.FlushAll(); }
   void OnFlushNonGlobalVaddr() { (void)local_vaddr_.FlushNonGlobal(); }
   void OnFlushLowHalfNonGlobalVaddr() { (void)local_vaddr_.FlushLowHalfNonGlobal(); }
-  void OnFlushSpecVaddr(bool user_only) { local_vaddr_.ClearSpecVaddr(user_only); }
+  void OnFlushSpecVaddr(bool user_only, bool fp_only) {
+    local_vaddr_.ClearSpecVaddr(user_only, fp_only);
+  }
   void OnFlushVaddrPage(Addr vaddr, bool napot_active, bool asid_scoped) {
     (void)local_vaddr_.FlushPageBanks(vaddr, napot_active, asid_scoped);
   }
@@ -829,8 +833,8 @@ class JitExecutionEngine final : public ExecutionEngine {
     policy_.OnFlushLowHalfNonGlobalVaddr();
   }
 
-  void FlushSpecVaddr(CpuContext& /*ctx*/, bool user_only) override {
-    policy_.OnFlushSpecVaddr(user_only);
+  void FlushSpecVaddr(CpuContext& /*ctx*/, bool user_only, bool fp_only) override {
+    policy_.OnFlushSpecVaddr(user_only, fp_only);
   }
 
   void FlushVaddrPage(CpuContext& /*ctx*/, Addr vaddr, bool napot_active,

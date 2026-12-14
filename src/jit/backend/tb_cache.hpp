@@ -119,8 +119,8 @@ class TbCache {
 
   // Clears virtual lookup tables (`vaddr_slots` + `JumpCache`) for pure
   // specialization-flag changes (`user_only == true` clears `USER` only;
-  // `false` clears all banks) WITHOUT unchaining live direct jumps.
-  void FlushSpecVaddrCache(bool user_only);
+  // `fp_only == true` skips banks without FP-sensitive TBs) WITHOUT unchaining.
+  void FlushSpecVaddrCache(bool user_only, bool fp_only = false);
 
   // Selectively flushes only banks whose executable-page bloom filter (or
   // superpage flag) matches `vaddr` on `sfence.vma vaddr` (`rs1 != 0`).
