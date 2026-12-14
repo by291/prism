@@ -138,11 +138,14 @@ class SoftTlb {
 
   // Installs one or more permission tags (`kTagRead | kTagWrite | kTagExec`)
   // into `bank` (or the active bank) for the 4 KiB virtual page containing
-  // `vaddr`, recording its global bit and superpage provenance.
+  // `vaddr`, recording its global bit and optional superpage shift (`0` =
+  // unknown/conservative superpage when `is_superpage == true`; e.g. `21`/`30`
+  // for 2 MiB / 1 GiB blocks).
   void InstallTagsInBank(TlbBank bank, uint64_t vaddr, uint8_t* page_host_ptr, uint8_t tag_mask,
-                         bool is_global = false, bool is_superpage = false) noexcept;
+                         bool is_global = false, bool is_superpage = false,
+                         uint8_t superpage_shift = 0U) noexcept;
   void InstallTags(uint64_t vaddr, uint8_t* page_host_ptr, uint8_t tag_mask, bool is_global = false,
-                   bool is_superpage = false) noexcept;
+                   bool is_superpage = false, uint8_t superpage_shift = 0U) noexcept;
 
   // Convenience single-tag installers forwarding to `InstallTags`.
   void InstallRead(uint64_t vaddr, uint8_t* page_host_ptr, bool is_global = false,
@@ -161,6 +164,14 @@ class SoftTlb {
   bool IsSlotSuperpage(TlbBank bank, uint64_t vaddr) const noexcept {
     const size_t idx = IndexFor(vaddr);
     return (superpage_bits_[BankIndex(bank)][idx >> 6U] & (uint64_t{1} << (idx & 63U))) != 0ULL;
+  }
+  // Returns the recorded block/superpage shift (`> 12`) for a cached superpage
+  // slot, or `0` if the slot is not a superpage or its exact shift is unknown.
+  uint8_t SlotSuperpageShift(TlbBank bank, uint64_t vaddr) const noexcept {
+    if (!IsSlotSuperpage(bank, vaddr)) {
+      return 0U;
+    }
+    return superpage_shift_[BankIndex(bank)][IndexFor(vaddr)];
   }
   bool IsSlotGlobal(uint64_t vaddr) const noexcept { return IsSlotGlobal(active_bank_, vaddr); }
   bool IsSlotSuperpage(uint64_t vaddr) const noexcept {
@@ -197,6 +208,8 @@ class SoftTlb {
   alignas(32) std::array<std::array<SoftTlbEntry, kSize>, kNumBanks> banks_{};
   std::array<std::array<uint64_t, kBitmapWords>, kNumBanks> global_bits_{};
   std::array<std::array<uint64_t, kBitmapWords>, kNumBanks> superpage_bits_{};
+  // Exact block shift (`21`, `30`, etc.) valid only where `superpage_bits_` is 1.
+  std::array<std::array<uint8_t, kSize>, kNumBanks> superpage_shift_{};
   std::array<bool, kNumBanks> has_global_{false, false, false, false};
   std::array<bool, kNumBanks> has_low_half_{false, false, false, false};
   std::array<bool, kNumBanks> dirty_{true, true, true, true};

@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "core/mmu/block_range_filter.hpp"
 #include "core/types.hpp"
 #include "jit/backend/tb_types.hpp"
 
@@ -50,7 +51,7 @@ class LocalVaddrCache {
       bank.jump_cache_dirty = true;
       bank.exec_page_bloom.fill(0ULL);
       bank.has_non_global = false;
-      bank.has_superpage = false;
+      bank.superpage_filter.Clear();
       bank.has_low_half_exec = false;
       ClearJumpCache(bank);
     }
@@ -91,8 +92,9 @@ class LocalVaddrCache {
 
   // Binds `vaddr` -> `tb` in the active privilege bank's `vaddr_slots` and
   // inline `JumpCache`, recording its executable virtual page(s) in the
-  // per-bank bloom filter alongside `is_global` and `is_superpage` provenance.
-  void BindVaddr(uint64_t vaddr, CachedTb& tb, bool is_global = false, bool is_superpage = false) {
+  // per-bank bloom filter alongside `is_global` and superpage range provenance.
+  void BindVaddr(uint64_t vaddr, CachedTb& tb, bool is_global = false, bool is_superpage = false,
+                 uint8_t superpage_shift = 0U) {
     if (tb.code.entry == nullptr) {
       return;
     }
@@ -131,7 +133,11 @@ class LocalVaddrCache {
       bank.has_non_global = true;
     }
     if (is_superpage) {
-      bank.has_superpage = true;
+      if (superpage_shift > kPageShift) {
+        bank.superpage_filter.Record(vaddr, superpage_shift);
+      } else {
+        bank.superpage_filter.RecordUnknownSize();
+      }
     }
     if (((vaddr >> 55) & 1ULL) == 0ULL) {
       bank.has_low_half_exec = true;
@@ -150,11 +156,11 @@ class LocalVaddrCache {
   }
 
   // Queries whether `priv_bank` may hold (or have cross-page chained into)
-  // any executable TB overlapping `vaddr`'s 4 KiB page. Conservatively returns
-  // `true` whenever `priv_bank` bound an executable superpage (`level > 0`).
+  // any executable TB overlapping `vaddr`'s 4 KiB page, checking both the
+  // precise superpage block filter and the 4 KiB executable-page bloom filter.
   bool MayContainExecPage(uint8_t priv_bank, uint64_t vaddr) const noexcept {
     const PrivVaddrBank& bank = priv_banks_[ClampBank(priv_bank)];
-    if (bank.has_superpage) {
+    if (bank.superpage_filter.MayContain(vaddr)) {
       return true;
     }
     const uint64_t vpn = vaddr >> kPageShift;
@@ -173,7 +179,7 @@ class LocalVaddrCache {
       return MayContainExecPage(priv_bank, vaddr);
     }
     const PrivVaddrBank& bank = priv_banks_[ClampBank(priv_bank)];
-    if (bank.has_superpage) {
+    if (bank.superpage_filter.MayContain(vaddr)) {
       return true;
     }
     const uint64_t base = vaddr & ~uint64_t{0xFFFFULL};
@@ -224,7 +230,7 @@ class LocalVaddrCache {
   bool IsBankActive(uint8_t priv_bank) const noexcept {
     const PrivVaddrBank& bank = priv_banks_[ClampBank(priv_bank)];
     return bank.vaddr_count > 0U || bank.jump_cache_dirty || bank.has_non_global ||
-           bank.has_superpage;
+           bank.superpage_filter.AnyRecorded();
   }
 
   // Clears a single privilege bank's `vaddr_slots` and dirty `jump_cache`.
@@ -238,7 +244,7 @@ class LocalVaddrCache {
     if (reset_exec_tracking) {
       bank.exec_page_bloom.fill(0ULL);
       bank.has_non_global = false;
-      bank.has_superpage = false;
+      bank.superpage_filter.Clear();
       bank.has_low_half_exec = false;
     }
   }
@@ -317,7 +323,7 @@ class LocalVaddrCache {
       if (reset_exec_tracking) {
         bank.exec_page_bloom.fill(0ULL);
         bank.has_non_global = false;
-        bank.has_superpage = false;
+        bank.superpage_filter.Clear();
         bank.has_low_half_exec = false;
       }
     }
@@ -363,8 +369,8 @@ class LocalVaddrCache {
     alignas(16) std::array<JumpCacheEntry, kJumpCacheSize> jump_cache{};
     bool jump_cache_dirty = true;
     std::array<uint64_t, kBloomWords> exec_page_bloom{};
+    BlockRangeFilter superpage_filter{};
     bool has_non_global = false;
-    bool has_superpage = false;
     bool has_low_half_exec = false;
   };
 

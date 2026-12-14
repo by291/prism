@@ -109,14 +109,14 @@ void A64Mmu::SyncActiveTlb(CpuState& cpu, const A64SysRegBank& sysregs) noexcept
 
 void A64Mmu::FlushAllTlb() noexcept {
   tlb_.FlushAll();
-  has_block_lo_ = false;
-  has_block_hi_ = false;
+  block_filter_lo_.Clear();
+  block_filter_hi_.Clear();
 }
 
 void A64Mmu::FlushPagedTlb() noexcept {
   tlb_.FlushSv39();
-  has_block_lo_ = false;
-  has_block_hi_ = false;
+  block_filter_lo_.Clear();
+  block_filter_hi_.Clear();
 }
 
 void A64Mmu::FlushNonGlobalTlb() noexcept {
@@ -125,19 +125,18 @@ void A64Mmu::FlushNonGlobalTlb() noexcept {
 
 void A64Mmu::FlushTtbr0Tlb() noexcept {
   tlb_.FlushLowHalf();
-  has_block_lo_ = false;
+  block_filter_lo_.Clear();
 }
 
 bool A64Mmu::FlushVaddrTlb(Addr vaddr, const A64SysRegBank& sysregs) noexcept {
   const bool high_half = ((vaddr >> 55) & 1ULL) != 0ULL;
 
-  // If any L1/L2 block descriptor (`level < 3`) has been cached in the
-  // targeted TTBR half, a single-VA `TLBI` could miss sibling 4 KiB slots
-  // belonging to that block; upgrade conservatively to `FlushPagedTlb()`.
-  // Keeping TTBR0 (`has_block_lo_`) separate from TTBR1 (`has_block_hi_`) lets
-  // user-space `TLBI VAE1IS` stay O(1) even when Linux maps kernel RAM with
-  // 2 MiB blocks in TTBR1.
-  if (high_half ? has_block_hi_ : has_block_lo_) {
+  // Upgrade to a full paged TLB flush ONLY when `vaddr` may overlap an
+  // actually cached L1/L2 block or >4 KiB granule range in the targeted TTBR
+  // half. Unrelated 4 KiB `vmalloc`/`fixmap`/`ioremap`/user `TLBI VAE1IS`
+  // operations miss the range filter and complete in O(1) single-slot time.
+  const BlockRangeFilter& filter = high_half ? block_filter_hi_ : block_filter_lo_;
+  if (filter.MayContain(vaddr)) {
     FlushPagedTlb();
     return true;
   }
@@ -279,16 +278,18 @@ bool A64Mmu::TranslateDataBytePage(const CpuState& cpu, const A64SysRegBank& sys
         tag_mask |= SoftTlb::kTagExec;
       }
       if (tag_mask != 0U) {
-        if (out.is_block) {
+        const uint8_t eff_shift = out.EffectiveBlockShift();
+        const bool is_super = out.is_block || (eff_shift > kPageShift);
+        if (is_super) {
           if (((out.canonical_vaddr >> 55) & 1ULL) != 0ULL) {
-            has_block_hi_ = true;
+            block_filter_hi_.Record(out.canonical_vaddr, eff_shift);
           } else {
-            has_block_lo_ = true;
+            block_filter_lo_.Record(out.canonical_vaddr, eff_shift);
           }
         }
         const TlbBank target_bank = unprivileged ? TlbBank::USER : SelectBank(cpu, sysregs);
         tlb_.InstallTagsInBank(target_bank, out.canonical_vaddr & ~kPageMask, host_ptr, tag_mask,
-                               out.is_global, out.is_block || out.page_shift > 12U);
+                               out.is_global, is_super, is_super ? eff_shift : 0U);
       }
     }
   }
@@ -327,6 +328,7 @@ A64FetchTranslation A64Mmu::TranslateFetch(const CpuState& cpu, const A64SysRegB
     res.paddr = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
     res.is_global = tlb_.IsSlotGlobal(bank, canon_pc);
     res.is_superpage = tlb_.IsSlotSuperpage(bank, canon_pc);
+    res.superpage_shift = res.is_superpage ? tlb_.SlotSuperpageShift(bank, canon_pc) : 0U;
     return res;
   }
 
@@ -337,6 +339,9 @@ A64FetchTranslation A64Mmu::TranslateFetch(const CpuState& cpu, const A64SysRegB
     res.trap = MakeA64SyncTrap(walk.ec, walk.iss, vaddr);
     return res;
   }
+
+  const uint8_t eff_shift = walk.EffectiveBlockShift();
+  const bool is_super = walk.is_block || (eff_shift > kPageShift);
 
   // Install Normal DRAM executable pages into `SoftTlb` (keeping `exec_tag`
   // populated even when GDB watchpoints are active, since watchpoints only
@@ -349,22 +354,23 @@ A64FetchTranslation A64Mmu::TranslateFetch(const CpuState& cpu, const A64SysRegB
       if (walk.readable && (watchpoints_ == nullptr || watchpoints_->empty())) {
         tag_mask |= SoftTlb::kTagRead;
       }
-      if (walk.is_block) {
+      if (is_super) {
         if (((walk.canonical_vaddr >> 55) & 1ULL) != 0ULL) {
-          has_block_hi_ = true;
+          block_filter_hi_.Record(walk.canonical_vaddr, eff_shift);
         } else {
-          has_block_lo_ = true;
+          block_filter_lo_.Record(walk.canonical_vaddr, eff_shift);
         }
       }
-      tlb_.InstallTagsInBank(bank, page_va, host_ptr, tag_mask, walk.is_global,
-                             walk.is_block || walk.page_shift > 12U);
+      tlb_.InstallTagsInBank(bank, page_va, host_ptr, tag_mask, walk.is_global, is_super,
+                             is_super ? eff_shift : 0U);
     }
   }
 
   res.ok = true;
   res.paddr = walk.paddr;
   res.is_global = walk.is_global;
-  res.is_superpage = walk.is_block || (walk.page_shift > 12U);
+  res.is_superpage = is_super;
+  res.superpage_shift = is_super ? eff_shift : 0U;
   return res;
 }
 

@@ -282,7 +282,8 @@ class PrivateTbPolicy {
 
     if (CachedTb* phys_hit = tb_cache_.LookupPhys(fe.key)) {
       if (fe.fetch.allow_pcrel || phys_hit->code.start_pc == pc) {
-        tb_cache_.BindVaddr(pc, *phys_hit, fe.fetch.is_global, fe.fetch.is_superpage);
+        tb_cache_.BindVaddr(pc, *phys_hit, fe.fetch.is_global, fe.fetch.is_superpage,
+                            fe.fetch.superpage_shift);
         return phys_hit;
       }
     }
@@ -341,7 +342,7 @@ class PrivateTbPolicy {
     }
 
     return tb_cache_.Insert(fe.key, pc, compiled, kInvalidPhysPage, fe.fetch.is_global,
-                            fe.fetch.is_superpage);
+                            fe.fetch.is_superpage, fe.fetch.superpage_shift);
   }
 
   Status TryChainEdge(void* exit_slot, const CachedTb& target_tb, const EpochSnapshot& saved_epoch,
@@ -478,7 +479,8 @@ class SharedTbPolicy {
       // Fast shared hit: reuse code compiled by any CPU with zero translation
       // or codegen overhead.
       if (CachedTb* const phys_hit = shared_store_.LookupPhys(fe.key, pc, fe.fetch.allow_pcrel)) {
-        local_vaddr_.BindVaddr(pc, *phys_hit, fe.fetch.is_global, fe.fetch.is_superpage);
+        local_vaddr_.BindVaddr(pc, *phys_hit, fe.fetch.is_global, fe.fetch.is_superpage,
+                               fe.fetch.superpage_shift);
         return phys_hit;
       }
 
@@ -503,12 +505,14 @@ class SharedTbPolicy {
         if (!asm_st.IsOk()) {
           return asm_st;
         }
-        local_vaddr_.BindVaddr(pc, *emit_res.tb, fe.fetch.is_global, fe.fetch.is_superpage);
+        local_vaddr_.BindVaddr(pc, *emit_res.tb, fe.fetch.is_global, fe.fetch.is_superpage,
+                               fe.fetch.superpage_shift);
         return emit_res.tb;
       }
 
       if (emit_res.status == EmitStatus::HIT_EXISTING) {
-        local_vaddr_.BindVaddr(pc, *emit_res.tb, fe.fetch.is_global, fe.fetch.is_superpage);
+        local_vaddr_.BindVaddr(pc, *emit_res.tb, fe.fetch.is_global, fe.fetch.is_superpage,
+                               fe.fetch.superpage_shift);
         return emit_res.tb;
       }
 

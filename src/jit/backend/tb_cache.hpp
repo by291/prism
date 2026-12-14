@@ -83,11 +83,12 @@ class TbCache {
   // Returns `nullptr` if `tb.entry == nullptr`.
   CachedTb* Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
                    uint64_t phys_page1 = kInvalidPhysPage, bool is_global = false,
-                   bool is_superpage = false);
+                   bool is_superpage = false, uint8_t superpage_shift = 0U);
 
   // Binds `vaddr` -> `tb` in the active privilege bank's `vaddr_slots` and `jump_cache`.
-  void BindVaddr(uint64_t vaddr, CachedTb& tb, bool is_global = false, bool is_superpage = false) {
-    vaddr_cache_.BindVaddr(vaddr, tb, is_global, is_superpage);
+  void BindVaddr(uint64_t vaddr, CachedTb& tb, bool is_global = false, bool is_superpage = false,
+                 uint8_t superpage_shift = 0U) {
+    vaddr_cache_.BindVaddr(vaddr, tb, is_global, is_superpage, superpage_shift);
   }
 
   // Refreshes the active privilege bank's inline `JumpCache` slot for `vaddr`

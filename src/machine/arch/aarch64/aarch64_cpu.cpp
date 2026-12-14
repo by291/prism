@@ -183,6 +183,7 @@ TbFetchResult Aarch64Cpu::PrepareTbFetch(
   ready.is_straddle = false;
   ready.is_global = tr.is_global;
   ready.is_superpage = tr.is_superpage;
+  ready.superpage_shift = tr.superpage_shift;
   ready.allow_pcrel = spec.pcrel;
   return ready;
 }

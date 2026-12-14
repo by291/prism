@@ -33,6 +33,7 @@
 #include "core/arch/aarch64/a64_sysregs.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/cpu/watchpoint.hpp"
+#include "core/mmu/block_range_filter.hpp"
 #include "core/mmu/soft_tlb.hpp"
 #include "core/types.hpp"
 
@@ -59,6 +60,7 @@ struct A64FetchTranslation {
   Addr paddr = 0ULL;
   bool is_global = false;
   bool is_superpage = false;
+  uint8_t superpage_shift = 0U;  // Exact block shift (`21`, `30`, etc.), or `0` for 4 KiB.
   TrapCause trap{};
 };
 
@@ -175,11 +177,11 @@ class A64Mmu {
   AddressSpace& bus_;
   SoftTlb& tlb_;
   std::function<void(uint64_t)> on_code_page_write_;
-  // Tracks whether any L1/L2 block descriptor (`level < 3`) has been cached in
-  // the TTBR0 low half (`bit 55 == 0`) or TTBR1 high half (`bit 55 == 1`) so
-  // user-space single-VA `TLBI VAE1IS` avoids flushing kernel linear-map blocks.
-  bool has_block_lo_ = false;
-  bool has_block_hi_ = false;
+  // Per-TTBR-half block/superpage range filters (`bit[55] == 0` vs `1`) so
+  // single-VA `TLBI VAE1IS` on 4 KiB `vmalloc`/`fixmap`/user pages stays O(1)
+  // even while Linux maps kernel RAM & text with 2 MiB / 1 GiB blocks.
+  BlockRangeFilter block_filter_lo_{};
+  BlockRangeFilter block_filter_hi_{};
 
   const std::vector<Watchpoint>* watchpoints_ = nullptr;
   bool suppress_watchpoints_once_ = false;

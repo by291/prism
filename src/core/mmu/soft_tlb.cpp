@@ -226,12 +226,14 @@ void SoftTlb::InstallExec(uint64_t vaddr, uint8_t* page_host_ptr, bool is_global
 }
 
 void SoftTlb::InstallTags(uint64_t vaddr, uint8_t* page_host_ptr, uint8_t tag_mask, bool is_global,
-                          bool is_superpage) noexcept {
-  InstallTagsInBank(active_bank_, vaddr, page_host_ptr, tag_mask, is_global, is_superpage);
+                          bool is_superpage, uint8_t superpage_shift) noexcept {
+  InstallTagsInBank(active_bank_, vaddr, page_host_ptr, tag_mask, is_global, is_superpage,
+                    superpage_shift);
 }
 
 void SoftTlb::InstallTagsInBank(TlbBank bank, uint64_t vaddr, uint8_t* page_host_ptr,
-                                uint8_t tag_mask, bool is_global, bool is_superpage) noexcept {
+                                uint8_t tag_mask, bool is_global, bool is_superpage,
+                                uint8_t superpage_shift) noexcept {
   if (page_host_ptr == nullptr || tag_mask == 0U) {
     return;
   }
@@ -282,6 +284,7 @@ void SoftTlb::InstallTagsInBank(TlbBank bank, uint64_t vaddr, uint8_t* page_host
 
   if (is_superpage) {
     superpage_bits_[bank_idx][word] |= bit;
+    superpage_shift_[bank_idx][slot_idx] = superpage_shift;
   } else {
     superpage_bits_[bank_idx][word] &= ~bit;
   }

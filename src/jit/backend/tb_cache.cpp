@@ -16,7 +16,8 @@ TbCache::ChainKind TbCache::ClassifyChain(const CachedTb& from_tb, const CachedT
 }
 
 CachedTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
-                          uint64_t phys_page1, bool is_global, bool is_superpage) {
+                          uint64_t phys_page1, bool is_global, bool is_superpage,
+                          uint8_t superpage_shift) {
   // Support both unified 3-argument callers (where `key.phys_page1` is already
   // populated) and legacy 4-argument callers passing `phys_page1` separately.
   TbKey effective_key = key;
@@ -31,7 +32,7 @@ CachedTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb
     return nullptr;
   }
 
-  vaddr_cache_.BindVaddr(vaddr, *stored, is_global, is_superpage);
+  vaddr_cache_.BindVaddr(vaddr, *stored, is_global, is_superpage, superpage_shift);
   return stored;
 }
 

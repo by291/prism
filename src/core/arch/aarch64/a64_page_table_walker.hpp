@@ -60,6 +60,14 @@ struct A64WalkResult {
   bool writable = false;        // Effective data write permission at current bank.
   bool executable = false;      // Effective instruction fetch permission at current bank.
 
+  // Returns the exact architectural mapping size shift (`12` for 4 KiB L3,
+  // `21` for 2 MiB L2, `30` for 1 GiB L1, `25`/`29` for 16K/64K L2 blocks).
+  constexpr uint8_t EffectiveBlockShift() const noexcept {
+    const uint8_t stride = (page_shift > 3U) ? static_cast<uint8_t>(page_shift - 3U) : 9U;
+    const uint8_t levels_above_l3 = (level < 3U) ? static_cast<uint8_t>(3U - level) : 0U;
+    return static_cast<uint8_t>(page_shift + (levels_above_l3 * stride));
+  }
+
   // Fault diagnostics populated when `ok == false`.
   A64Fsc fsc = A64Fsc::TRANSLATION_L0;
   A64Ec ec = A64Ec::DATA_ABORT_SAME;

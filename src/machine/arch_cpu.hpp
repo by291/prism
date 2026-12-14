@@ -87,6 +87,7 @@ struct TbFetchResult {
   bool is_straddle = false;
   bool is_global = false;
   bool is_superpage = false;
+  uint8_t superpage_shift = 0U;  // Exact block shift (`21`, `30`, etc.), or `0` if 4 KiB/unknown.
   bool allow_pcrel = false;
 };
 

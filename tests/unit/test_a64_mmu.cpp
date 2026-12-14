@@ -274,4 +274,31 @@ TEST(A64MmuTest, ExclusiveMonitorAndLseAtomics) {
   EXPECT_EQ(verify_hi, 2222ULL);
 }
 
+TEST(A64MmuTest, BlockRangeFilterKeepsUnrelated4KibTlbiExact) {
+  prism::BlockRangeFilter filter;
+  EXPECT_FALSE(filter.AnyRecorded());
+  EXPECT_FALSE(filter.MayContain(0xFFFF'8000'8000'1000ULL));
+
+  // Record a 2 MiB block (`shift = 21`) and a 1 GiB block (`shift = 30`).
+  const uint64_t k2MBlock = 0xFFFF'0000'4020'0000ULL;
+  const uint64_t k1GBlock = 0xFFFF'0000'8000'0000ULL;
+  const uint64_t kUnrelated4K = 0xFFFF'8000'8000'5000ULL;
+
+  filter.Record(k2MBlock + 0x123000ULL, 21U);
+  filter.Record(k1GBlock + 0x04500000ULL, 30U);
+
+  EXPECT_TRUE(filter.AnyRecorded());
+  EXPECT_TRUE(filter.MayContain(k2MBlock));
+  EXPECT_TRUE(filter.MayContain(k2MBlock + 0x1F'F000ULL));
+  EXPECT_TRUE(filter.MayContain(k1GBlock + 0x3FFF'F000ULL));
+  EXPECT_FALSE(filter.MayContain(kUnrelated4K));
+
+  // `RecordUnknownSize()` conservatively matches every VA until `Clear()`.
+  filter.RecordUnknownSize();
+  EXPECT_TRUE(filter.MayContain(kUnrelated4K));
+  filter.Clear();
+  EXPECT_FALSE(filter.AnyRecorded());
+  EXPECT_FALSE(filter.MayContain(k2MBlock));
+}
+
 }  // namespace
