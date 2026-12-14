@@ -39,6 +39,7 @@ def _run_once(
     bios: Path | None,
     linux_dir: Path,
     arch: str = "riscv64",
+    exec_mode: str = "jit",
     stats: bool = False,
 ) -> tuple[float, str]:
     """Run one benchmark case on a fresh ephemeral ext4 disk copy."""
@@ -58,6 +59,7 @@ def _run_once(
                 disk=disk_copy,
                 smp=smp,
                 console="uart",
+                exec_mode=exec_mode,
                 net_mode="none",
                 no_reboot=True,
                 stats=stats,
@@ -71,6 +73,7 @@ def _run_once(
                 disk=disk_copy,
                 smp=smp,
                 enable_net=False,
+                accel="hvf" if exec_mode == "hvf" else None,
             )
 
         t_boot0 = time.monotonic()
@@ -126,6 +129,13 @@ def add_bench_parser(subparsers: argparse._SubParsersAction) -> None:
         choices=("riscv64", "aarch64"),
         default="riscv64",
         help="Target guest architecture: riscv64 (default) or aarch64.",
+    )
+    p.add_argument(
+        "--exec",
+        dest="exec_mode",
+        choices=("jit", "ir-interp", "hvf"),
+        default="jit",
+        help="Execution backend: jit (default), ir-interp, or hvf (compares vs. QEMU -accel hvf).",
     )
     p.add_argument(
         "--runs", type=int, default=3, help="Timed runs per case (default: 3)."
@@ -214,9 +224,12 @@ def cmd_bench(args: argparse.Namespace) -> int:
             bios=bios,
             linux_dir=linux_dir,
             arch=arch,
+            exec_mode=args.exec_mode,
             stats=True,
         )
-        print(f"=== prism --stats ({arch}, {args.stats}): {elapsed:.3f} s ===")
+        print(
+            f"=== prism --stats ({arch}, {args.exec_mode}, {args.stats}): {elapsed:.3f} s ==="
+        )
         print(stats_out.strip())
         return 0
 
@@ -229,8 +242,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
     else:
         cases = list(ALL_CASES)
 
-    other = "(skipped)" if args.prism_only else qemu_bin
-    print(f"Benchmarking ({arch}, {args.runs}-run median): prism vs. {other}")
+    other = "(skipped)" if args.prism_only else (
+        f"{qemu_bin} -accel hvf" if args.exec_mode == "hvf" else qemu_bin
+    )
+    print(f"Benchmarking ({arch}, {args.exec_mode}, {args.runs}-run median): prism vs. {other}")
     print("-" * 86)
     print(f"{'Workload':<30} | {'prism':>18} | {'QEMU':>18} | {'Ratio':>8}")
     print("-" * 86)
@@ -244,6 +259,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 bios=bios,
                 linux_dir=linux_dir,
                 arch=arch,
+                exec_mode=args.exec_mode,
             )[0]
             for _ in range(args.runs)
         ]
@@ -265,6 +281,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 bios=bios,
                 linux_dir=linux_dir,
                 arch=arch,
+                exec_mode=args.exec_mode,
             )[0]
             for _ in range(args.runs)
         ]

@@ -89,6 +89,7 @@ def build_prism_cmd(
     hostfwd: list[str] | None = None,
     shares: list[str] | None = None,
     console: str | None = None,
+    exec_mode: str | None = None,
     aia: str | None = None,
     vnc: str | None = None,
     display: str | None = None,
@@ -138,6 +139,8 @@ def build_prism_cmd(
             cmd.extend(["--share", spec])
     if stats:
         cmd.append("--stats")
+    if exec_mode and exec_mode != "jit":
+        cmd.extend(["--exec", exec_mode])
     if console:
         cmd.extend(["--console", console])
     if aia:
@@ -169,6 +172,7 @@ def build_qemu_cmd(
     smp: int = 1,
     disk: Path | None = None,
     enable_net: bool = True,
+    accel: str | None = None,
     aia: str | None = None,
     hostfwd: list[str] | None = None,
     extra_args: list[str] | None = None,
@@ -181,13 +185,24 @@ def build_qemu_cmd(
         else (DEFAULT_ARM64_CMDLINE if arch == "aarch64" else DEFAULT_CMDLINE)
     )
     if arch == "aarch64":
-        cmd = [
-            "qemu-system-aarch64",
-            "-machine",
-            f"{board},gic-version=3",
-            "-cpu",
-            "cortex-a57",
-        ]
+        if accel == "hvf":
+            cmd = [
+                "qemu-system-aarch64",
+                "-accel",
+                "hvf",
+                "-machine",
+                f"{board},gic-version=3,its=off",
+                "-cpu",
+                "host",
+            ]
+        else:
+            cmd = [
+                "qemu-system-aarch64",
+                "-machine",
+                f"{board},gic-version=3",
+                "-cpu",
+                "cortex-a57",
+            ]
     else:
         qemu_machine = (
             f"{board},aia={aia}" if board == "virt" and aia and aia != "none" else board
