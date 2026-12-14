@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 from .env import (
+    DEFAULT_ARM64_CMDLINE,
     DEFAULT_CMDLINE,
     DEFAULT_SIFIVE_U_CMDLINE,
     build_prism_cmd,
@@ -32,17 +33,23 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         ),
     )
     p.add_argument(
+        "--arch",
+        choices=("riscv64", "aarch64"),
+        default="riscv64",
+        help="Target guest architecture: riscv64 (default) or aarch64.",
+    )
+    p.add_argument(
         "-M",
         "--machine",
         choices=("virt", "sifive_u"),
         default="virt",
-        help="Target hardware board: virt (default) or sifive_u (SiFive FU540).",
+        help="Target hardware board: virt (default) or sifive_u (SiFive FU540, riscv64 only).",
     )
     p.add_argument(
         "--smp",
         type=int,
         default=None,
-        help="Number of RISC-V harts (default: 2 for sifive_u or --desktop, else 1).",
+        help="Number of guest CPUs (default: 2 for sifive_u or --desktop, else 1).",
     )
     p.add_argument(
         "--ram-mb",
@@ -54,7 +61,9 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         "--stats", action="store_true", help="Print JIT stats on exit (prism only)."
     )
     p.add_argument(
-        "--qemu", action="store_true", help="Launch in qemu-system-riscv64 instead."
+        "--qemu",
+        action="store_true",
+        help="Launch in qemu-system-{riscv64,aarch64} instead.",
     )
     p.add_argument(
         "--gdb",
@@ -170,8 +179,9 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         "--cmdline",
         default=None,
         help=(
-            f'Kernel command line (default: "{DEFAULT_CMDLINE}" on virt, '
-            f'"{DEFAULT_SIFIVE_U_CMDLINE}" on sifive_u).'
+            f'Kernel command line (default: "{DEFAULT_CMDLINE}" on riscv64 virt, '
+            f'"{DEFAULT_SIFIVE_U_CMDLINE}" on sifive_u, '
+            f'"{DEFAULT_ARM64_CMDLINE}" on aarch64 virt).'
         ),
     )
     p.add_argument(
@@ -183,12 +193,26 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    arch = args.arch
+    machine = args.machine
+    if arch == "aarch64" and machine == "sifive_u":
+        print(
+            "error: --machine sifive_u is only supported with --arch riscv64.",
+            file=sys.stderr,
+        )
+        return 1
+    if arch == "aarch64" and args.aia is not None:
+        print(
+            "error: --aia is only supported with --arch riscv64.",
+            file=sys.stderr,
+        )
+        return 1
+
     linux_dir = (
         args.linux_dir
         if args.linux_dir is not None
-        else default_linux_dir(prefer_existing=True)
+        else default_linux_dir(prefer_existing=True, arch=arch)
     )
-    machine = args.machine
     is_sifive_u = machine == "sifive_u"
     use_rootfs = args.rootfs is not None
     use_desktop = args.desktop is not None
@@ -200,7 +224,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     ram_mb = args.ram_mb if args.ram_mb is not None else (512 if use_desktop else 256)
     vnc_spec = args.vnc if args.vnc is not None else ("5900" if use_desktop else None)
     audio_spec = args.audio if args.audio is not None else ("auto" if use_desktop else None)
-    default_cmdline = DEFAULT_SIFIVE_U_CMDLINE if is_sifive_u else DEFAULT_CMDLINE
+    if arch == "aarch64":
+        default_cmdline = DEFAULT_ARM64_CMDLINE
+    else:
+        default_cmdline = DEFAULT_SIFIVE_U_CMDLINE if is_sifive_u else DEFAULT_CMDLINE
     no_disk = args.no_disk
     no_net = args.no_net
 
@@ -221,6 +248,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if need_rootfs or need_desktop or need_sifive or need_base:
             rc = run_fetch(
                 out_dir=linux_dir,
+                arch=arch,
                 rootfs=need_rootfs,
                 desktop=need_desktop,
                 sifive=need_sifive,
@@ -228,7 +256,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             if rc != 0:
                 return rc
 
-    bios = resolve_bios(args.bios, linux_dir)
+    bios = resolve_bios(args.bios, linux_dir) if arch == "riscv64" else None
     cmdline = args.cmdline if args.cmdline is not None else default_cmdline
     persist = args.persist
 
@@ -266,14 +294,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         disk_path = args.disk or (linux_dir / "disk.ext4")
 
     prism_bin = default_prism_bin()
+    qemu_bin = "qemu-system-aarch64" if arch == "aarch64" else "qemu-system-riscv64"
     if not args.qemu and not (prism_bin.is_file() and os.access(prism_bin, os.X_OK)):
         print(f"error: prism binary not found at '{prism_bin}'.", file=sys.stderr)
         print("Build it first with: cmake --build --preset default", file=sys.stderr)
         return 1
-    if args.qemu and not shutil.which("qemu-system-riscv64"):
-        print("error: qemu-system-riscv64 not found in PATH.", file=sys.stderr)
+    if args.qemu and not shutil.which(qemu_bin):
+        print(f"error: {qemu_bin} not found in PATH.", file=sys.stderr)
         return 1
-    if bios is None or not bios.is_file():
+    if arch == "riscv64" and (bios is None or not bios.is_file()):
         print(
             "error: OpenSBI firmware not found (set OPENSBI_BIOS or pass --bios).",
             file=sys.stderr,
@@ -282,11 +311,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     for label, path in (("Linux kernel Image", kernel), ("initramfs", initrd)):
         if not path.is_file():
             print(f"error: {label} not found at '{path}'.", file=sys.stderr)
-            fetch_hint = (
-                "./scripts/linux.py fetch --sifive"
-                if is_sifive_u
-                else "./scripts/linux.py fetch"
-            )
+            if arch == "aarch64":
+                fetch_hint = "./scripts/linux.py fetch --arch aarch64"
+            elif is_sifive_u:
+                fetch_hint = "./scripts/linux.py fetch --sifive"
+            else:
+                fetch_hint = "./scripts/linux.py fetch"
             print(
                 f"Run '{fetch_hint}' first (or pass --fetch / --linux-dir <dir>).",
                 file=sys.stderr,
@@ -323,6 +353,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 bios=bios,
                 kernel=kernel,
                 initrd=initrd,
+                arch=arch,
                 machine=machine,
                 cmdline=cmdline,
                 ram_mb=ram_mb,
@@ -333,13 +364,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                 hostfwd=args.hostfwd,
                 extra_args=extra,
             )
-            engine = "qemu-system-riscv64"
+            engine = qemu_bin
         else:
             cmd = build_prism_cmd(
                 prism_bin=prism_bin,
                 bios=bios,
                 kernel=kernel,
                 initrd=initrd,
+                arch=arch,
                 machine=machine,
                 cmdline=cmdline,
                 ram_mb=ram_mb,
@@ -361,7 +393,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             engine = "prism"
 
         print(
-            f"==> Booting Linux with {engine} (machine={machine}, smp={smp}, ram={ram_mb} MiB, disk={disk_mode})",
+            f"==> Booting Linux with {engine} (arch={arch}, machine={machine}, smp={smp}, ram={ram_mb} MiB, disk={disk_mode})",
             file=sys.stderr,
         )
         if use_desktop:

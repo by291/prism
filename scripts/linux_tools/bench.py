@@ -36,8 +36,9 @@ def _run_once(
     case: str,
     *,
     prism_bin: Path,
-    bios: Path,
+    bios: Path | None,
     linux_dir: Path,
+    arch: str = "riscv64",
     stats: bool = False,
 ) -> tuple[float, str]:
     """Run one benchmark case on a fresh ephemeral ext4 disk copy."""
@@ -53,6 +54,7 @@ def _run_once(
                 bios=bios,
                 kernel=linux_dir / "Image",
                 initrd=linux_dir / "initramfs.cpio.gz",
+                arch=arch,
                 disk=disk_copy,
                 smp=smp,
                 console="uart",
@@ -65,6 +67,7 @@ def _run_once(
                 bios=bios,
                 kernel=linux_dir / "Image",
                 initrd=linux_dir / "initramfs.cpio.gz",
+                arch=arch,
                 disk=disk_copy,
                 smp=smp,
                 enable_net=False,
@@ -116,7 +119,13 @@ def _run_once(
 def add_bench_parser(subparsers: argparse._SubParsersAction) -> None:
     p = subparsers.add_parser(
         "bench",
-        help="Run head-to-head Linux benchmarks (prism vs. qemu-system-riscv64).",
+        help="Run head-to-head Linux benchmarks (prism vs. QEMU).",
+    )
+    p.add_argument(
+        "--arch",
+        choices=("riscv64", "aarch64"),
+        default="riscv64",
+        help="Target guest architecture: riscv64 (default) or aarch64.",
     )
     p.add_argument(
         "--runs", type=int, default=3, help="Timed runs per case (default: 3)."
@@ -125,7 +134,7 @@ def add_bench_parser(subparsers: argparse._SubParsersAction) -> None:
         "--only", default="", help=f"Comma-separated subset of: {','.join(ALL_CASES)}."
     )
     p.add_argument(
-        "--prism-only", action="store_true", help="Skip qemu-system-riscv64 baseline."
+        "--prism-only", action="store_true", help="Skip QEMU baseline."
     )
     p.add_argument(
         "--stats",
@@ -142,39 +151,51 @@ def add_bench_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--linux-dir",
         type=Path,
-        default=default_linux_dir(prefer_existing=True),
-        help="Override Linux artifact directory.",
+        default=None,
+        help="Override Linux artifact directory (default: tmp/linux or tmp/linux-arm64).",
     )
     p.add_argument(
-        "--bios", type=Path, default=None, help="Override OpenSBI firmware binary."
+        "--bios", type=Path, default=None, help="Override OpenSBI firmware binary (riscv64 only)."
     )
     p.set_defaults(handler=cmd_bench)
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
-    bios = resolve_bios(args.bios, args.linux_dir)
+    arch = args.arch
+    linux_dir = (
+        args.linux_dir
+        if args.linux_dir is not None
+        else default_linux_dir(prefer_existing=True, arch=arch)
+    )
+    bios = resolve_bios(args.bios, linux_dir) if arch == "riscv64" else None
+    qemu_bin = "qemu-system-aarch64" if arch == "aarch64" else "qemu-system-riscv64"
     if not (args.prism_bin.is_file() and os.access(args.prism_bin, os.X_OK)):
         print(
             f"error: prism binary not found at '{args.prism_bin}'", file=sys.stderr
         )
         return 1
-    if bios is None or not bios.is_file():
+    if arch == "riscv64" and (bios is None or not bios.is_file()):
         print("error: OpenSBI BIOS not found (pass --bios)", file=sys.stderr)
         return 1
     for name in ("Image", "initramfs.cpio.gz", "disk.ext4"):
-        if not (args.linux_dir / name).is_file():
+        if not (linux_dir / name).is_file():
+            fetch_hint = (
+                "./scripts/linux.py fetch --arch aarch64"
+                if arch == "aarch64"
+                else "./scripts/linux.py fetch"
+            )
             print(
-                f"error: missing '{args.linux_dir / name}' (run ./scripts/linux.py fetch first)",
+                f"error: missing '{linux_dir / name}' (run {fetch_hint} first)",
                 file=sys.stderr,
             )
             return 1
     if (
         not args.prism_only
         and not args.stats
-        and not shutil.which("qemu-system-riscv64")
+        and not shutil.which(qemu_bin)
     ):
         print(
-            "error: qemu-system-riscv64 not found in PATH (or pass --prism-only)",
+            f"error: {qemu_bin} not found in PATH (or pass --prism-only)",
             file=sys.stderr,
         )
         return 1
@@ -191,10 +212,11 @@ def cmd_bench(args: argparse.Namespace) -> int:
             args.stats,
             prism_bin=args.prism_bin,
             bios=bios,
-            linux_dir=args.linux_dir,
+            linux_dir=linux_dir,
+            arch=arch,
             stats=True,
         )
-        print(f"=== prism --stats ({args.stats}): {elapsed:.3f} s ===")
+        print(f"=== prism --stats ({arch}, {args.stats}): {elapsed:.3f} s ===")
         print(stats_out.strip())
         return 0
 
@@ -207,8 +229,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
     else:
         cases = list(ALL_CASES)
 
-    other = "(skipped)" if args.prism_only else "qemu-system-riscv64"
-    print(f"Benchmarking ({args.runs}-run median): prism vs. {other}")
+    other = "(skipped)" if args.prism_only else qemu_bin
+    print(f"Benchmarking ({arch}, {args.runs}-run median): prism vs. {other}")
     print("-" * 86)
     print(f"{'Workload':<30} | {'prism':>18} | {'QEMU':>18} | {'Ratio':>8}")
     print("-" * 86)
@@ -220,7 +242,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 case,
                 prism_bin=args.prism_bin,
                 bios=bios,
-                linux_dir=args.linux_dir,
+                linux_dir=linux_dir,
+                arch=arch,
             )[0]
             for _ in range(args.runs)
         ]
@@ -240,7 +263,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 case,
                 prism_bin=args.prism_bin,
                 bios=bios,
-                linux_dir=args.linux_dir,
+                linux_dir=linux_dir,
+                arch=arch,
             )[0]
             for _ in range(args.runs)
         ]

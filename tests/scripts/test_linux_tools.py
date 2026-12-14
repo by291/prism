@@ -201,6 +201,26 @@ class TestFetchParsers(unittest.TestCase):
             self.assertIn("alias crypto-crc32c crc32c_generic", alias_text)
 
 
+    def test_decompress_or_copy_unpacks_efi_zboot_gzip_image(self) -> None:
+        import gzip
+        import struct
+
+        expected_image = b"ARM64\x00" * 128
+        compressed = gzip.compress(expected_image)
+        header = bytearray(0x40)
+        header[0:2] = b"MZ"
+        header[4:8] = b"zimg"
+        struct.pack_into("<II", header, 0x08, len(header), len(compressed))
+        header[0x18:0x1C] = b"gzip"
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "vmlinuz-lts"
+            dst = Path(td) / "Image"
+            src.write_bytes(bytes(header) + compressed)
+            fetch._decompress_or_copy(src, dst)
+            self.assertEqual(dst.read_bytes(), expected_image)
+
+
 class TestEnvAndCommandBuilders(unittest.TestCase):
     """Verify OpenSBI resolution and prism / QEMU command assembly."""
 
@@ -312,6 +332,51 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
         self.assertEqual(qemu_cmd[qemu_cmd.index("-machine") + 1], "sifive_u")
         self.assertNotIn("-cpu", qemu_cmd)
 
+    def test_build_prism_and_qemu_cmd_for_aarch64_virt(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LINUX_ARM64_WORKLOAD_DIR", None)
+            self.assertEqual(
+                env.default_linux_dir(arch="aarch64"),
+                env.REPO_ROOT / "tmp" / "linux-arm64",
+            )
+
+        prism_cmd = env.build_prism_cmd(
+            prism_bin=Path("/bin/prism"),
+            bios=Path("/ignored-fw.bin"),
+            kernel=Path("/arm64/Image"),
+            initrd=Path("/arm64/initramfs.cpio.gz"),
+            arch="aarch64",
+            smp=2,
+            disk=Path("/arm64/disk.ext4"),
+            net_mode="user",
+            shares=["/src:src:rw"],
+        )
+        self.assertEqual(prism_cmd[prism_cmd.index("--arch") + 1], "aarch64")
+        self.assertNotIn("--bios", prism_cmd)
+        self.assertEqual(
+            prism_cmd[prism_cmd.index("--cmdline") + 1], env.DEFAULT_ARM64_CMDLINE
+        )
+        self.assertEqual(prism_cmd[prism_cmd.index("--smp") + 1], "2")
+        self.assertEqual(prism_cmd[prism_cmd.index("--drive") + 1], "/arm64/disk.ext4")
+        self.assertEqual(prism_cmd[prism_cmd.index("--share") + 1], "/src:src:rw")
+
+        qemu_cmd = env.build_qemu_cmd(
+            bios=Path("/ignored-fw.bin"),
+            kernel=Path("/arm64/Image"),
+            initrd=Path("/arm64/initramfs.cpio.gz"),
+            arch="aarch64",
+            smp=2,
+            disk=Path("/arm64/disk.ext4"),
+            enable_net=True,
+        )
+        self.assertEqual(qemu_cmd[0], "qemu-system-aarch64")
+        self.assertEqual(qemu_cmd[qemu_cmd.index("-machine") + 1], "virt,gic-version=3")
+        self.assertEqual(qemu_cmd[qemu_cmd.index("-cpu") + 1], "cortex-a57")
+        self.assertNotIn("-bios", qemu_cmd)
+        self.assertEqual(
+            qemu_cmd[qemu_cmd.index("-append") + 1], env.DEFAULT_ARM64_CMDLINE
+        )
+
 
 class TestCliParsing(unittest.TestCase):
     """Verify subcommand CLI parsing across fetch, run, and bench."""
@@ -406,9 +471,22 @@ class TestCliParsing(unittest.TestCase):
             ["bench", "--runs", "5", "--only", "boot1,sha256", "--prism-only"]
         )
         self.assertEqual(b_args.command, "bench")
+        self.assertEqual(b_args.arch, "riscv64")
         self.assertEqual(b_args.runs, 5)
         self.assertEqual(b_args.only, "boot1,sha256")
         self.assertTrue(b_args.prism_only)
+
+        f_arm = parser.parse_args(["fetch", "--arch", "aarch64"])
+        self.assertEqual(f_arm.arch, "aarch64")
+        self.assertIsNone(f_arm.out_dir)
+
+        r_arm = parser.parse_args(["run", "--arch", "aarch64", "--smp", "2"])
+        self.assertEqual(r_arm.arch, "aarch64")
+        self.assertEqual(r_arm.smp, 2)
+
+        b_arm = parser.parse_args(["bench", "--arch", "aarch64", "--prism-only"])
+        self.assertEqual(b_arm.arch, "aarch64")
+        self.assertIsNone(b_arm.linux_dir)
 
 
 if __name__ == "__main__":

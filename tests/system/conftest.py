@@ -85,6 +85,17 @@ def resolve_linux_workload_dir() -> Optional[Path]:
     return None
 
 
+def resolve_arm64_linux_workload_dir() -> Optional[Path]:
+    """Return configured LINUX_ARM64_WORKLOAD_DIR (or tmp/linux-arm64)."""
+    raw = os.environ.get("LINUX_ARM64_WORKLOAD_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    candidate = REPO_ROOT / "tmp" / "linux-arm64"
+    if (candidate / "Image").is_file():
+        return candidate
+    return None
+
+
 def resolve_opensbi_bios(linux_dir: Optional[Path] = None) -> Optional[Path]:
     """Locate an OpenSBI fw_dynamic/fw_jump binary from OPENSBI_BIOS or standard paths."""
     raw = os.environ.get("OPENSBI_BIOS", "").strip()
@@ -425,6 +436,41 @@ def linux_artifacts() -> dict[str, Path]:
 
 
 @pytest.fixture(scope="session")
+def arm64_linux_artifacts() -> dict[str, Path]:
+    """Resolve upstream AArch64 Linux Image, BusyBox initramfs, and ext4 disk image, or skip cleanly."""
+    linux_dir = resolve_arm64_linux_workload_dir()
+    if linux_dir is None:
+        pytest.skip(
+            "LINUX_ARM64_WORKLOAD_DIR is not set and tmp/linux-arm64 does not exist "
+            "(fetch with: ./scripts/linux.py fetch --arch aarch64)."
+        )
+    if not linux_dir.is_dir():
+        pytest.fail(
+            f"LINUX_ARM64_WORKLOAD_DIR points to a non-existent directory: {linux_dir}"
+        )
+
+    kernel = linux_dir / "Image"
+    initrd = linux_dir / "initramfs.cpio.gz"
+    disk = linux_dir / "disk.ext4"
+    for label, path in (
+        ("AArch64 Linux Image", kernel),
+        ("AArch64 initramfs", initrd),
+        ("AArch64 ext4 disk", disk),
+    ):
+        if not path.is_file():
+            pytest.skip(
+                f"Missing {label} artifact at {path} "
+                "(fetch with: ./scripts/linux.py fetch --arch aarch64)"
+            )
+
+    return {
+        "kernel": kernel,
+        "initrd": initrd,
+        "disk": disk,
+    }
+
+
+@pytest.fixture(scope="session")
 def sifive_linux_artifacts() -> dict[str, Path]:
     """Resolve OpenSBI + Debian 6.12 sifive_u kernel/initramfs artifacts, or skip cleanly."""
     linux_dir = resolve_linux_workload_dir()
@@ -457,6 +503,41 @@ def sifive_linux_artifacts() -> dict[str, Path]:
 
     return {
         "bios": bios,
+        "kernel": kernel,
+        "initrd": initrd,
+        "disk": disk,
+    }
+
+
+@pytest.fixture(scope="session")
+def arm64_linux_artifacts() -> dict[str, Path]:
+    """Resolve upstream AArch64 Linux Image, BusyBox initramfs, and ext4 disk image, or skip cleanly."""
+    linux_dir = resolve_arm64_linux_workload_dir()
+    if linux_dir is None:
+        pytest.skip(
+            "LINUX_ARM64_WORKLOAD_DIR is not set and tmp/linux-arm64 does not exist "
+            "(fetch with: ./scripts/linux.py fetch --arch aarch64)."
+        )
+    if not linux_dir.is_dir():
+        pytest.fail(
+            f"LINUX_ARM64_WORKLOAD_DIR points to a non-existent directory: {linux_dir}"
+        )
+
+    kernel = linux_dir / "Image"
+    initrd = linux_dir / "initramfs.cpio.gz"
+    disk = linux_dir / "disk.ext4"
+    for label, path in (
+        ("AArch64 Linux Image", kernel),
+        ("AArch64 initramfs", initrd),
+        ("AArch64 ext4 disk", disk),
+    ):
+        if not path.is_file():
+            pytest.skip(
+                f"Missing {label} artifact at {path} "
+                "(fetch with: ./scripts/linux.py fetch --arch aarch64)"
+            )
+
+    return {
         "kernel": kernel,
         "initrd": initrd,
         "disk": disk,

@@ -26,6 +26,8 @@ from pathlib import Path
 
 from .env import (
     ASSETS_DIR,
+    DEFAULT_ARM64_CMDLINE,
+    DEFAULT_CMDLINE,
     PtyRunner,
     build_prism_cmd,
     build_qemu_cmd,
@@ -248,12 +250,22 @@ def _extract_deb(deb: Path, dest_dir: Path, scratch_dir: Path) -> None:
 
 
 def _decompress_or_copy(src: Path, dst: Path) -> None:
-    """Decompress gzip input to `dst`, or copy verbatim if uncompressed."""
-    with src.open("rb") as f:
-        is_gzip = f.read(2) == b"\x1f\x8b"
-    if is_gzip:
+    """Unpack gzip or Linux EFI zboot (`zimg`) kernel images to `dst`, or copy verbatim."""
+    raw_hdr = src.read_bytes()[:64]
+    if raw_hdr[:2] == b"\x1f\x8b":
         with gzip.open(src, "rb") as src_f, dst.open("wb") as dst_f:
             shutil.copyfileobj(src_f, dst_f)
+    elif len(raw_hdr) >= 0x20 and raw_hdr[4:8] == b"zimg":
+        payload_off, payload_size = struct.unpack_from("<II", raw_hdr, 0x08)
+        comp = raw_hdr[0x18:0x20].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        raw = src.read_bytes()
+        payload = raw[payload_off : payload_off + payload_size]
+        if comp == "gzip":
+            dst.write_bytes(gzip.decompress(payload))
+        elif comp in ("", "none"):
+            dst.write_bytes(payload)
+        else:
+            raise RuntimeError(f"unsupported Linux EFI zboot compression '{comp}' in {src}")
     else:
         shutil.copyfile(src, dst)
 
@@ -902,6 +914,8 @@ def _build_disk_ext4(
     disk_mb: int,
     host_mke2fs: str | None,
     bios: Path | None,
+    *,
+    arch: str = "riscv64",
 ) -> None:
     """Create and seed `disk.ext4` using host `mke2fs` or guest self-bootstrap."""
     print(f"==> Creating {disk_mb} MiB ext4 disk image ({out_dir / 'disk.ext4'})")
@@ -917,33 +931,36 @@ def _build_disk_ext4(
             check=True,
         )
     else:
-        resolved_bios = resolve_bios(bios, out_dir)
-        if resolved_bios is None or not resolved_bios.is_file():
+        resolved_bios = resolve_bios(bios, out_dir) if arch == "riscv64" else None
+        if arch == "riscv64" and (resolved_bios is None or not resolved_bios.is_file()):
             raise RuntimeError(
                 "neither host mke2fs nor OpenSBI BIOS found to format disk.ext4; "
                 "install e2fsprogs or pass --bios <fw_dynamic.bin>"
             )
 
+        qemu_bin = "qemu-system-aarch64" if arch == "aarch64" else "qemu-system-riscv64"
         prism_bin = default_prism_bin()
         if prism_bin.is_file() and os.access(prism_bin, os.X_OK):
             cmd = build_prism_cmd(
                 prism_bin=prism_bin,
+                arch=arch,
                 bios=resolved_bios,
                 kernel=out_dir / "Image",
                 initrd=out_dir / "initramfs.cpio.gz",
                 disk=disk_tmp,
                 net_mode=None,
             )
-            print("  -> Formatting disk.ext4 via guest Linux in prism")
-        elif shutil.which("qemu-system-riscv64"):
+            print(f"  -> Formatting disk.ext4 via guest Linux ({arch}) in prism")
+        elif shutil.which(qemu_bin):
             cmd = build_qemu_cmd(
+                arch=arch,
                 bios=resolved_bios,
                 kernel=out_dir / "Image",
                 initrd=out_dir / "initramfs.cpio.gz",
                 disk=disk_tmp,
                 enable_net=False,
             )
-            print("  -> Formatting disk.ext4 via guest Linux in qemu-system-riscv64")
+            print(f"  -> Formatting disk.ext4 via guest Linux ({arch}) in {qemu_bin}")
         else:
             raise RuntimeError(
                 "build prism or install e2fsprogs to format disk.ext4"
@@ -974,6 +991,7 @@ def _stage_and_format_alpine_image(
     apks_dir: Path,
     initramfs_root: Path,
     *,
+    arch: str = "riscv64",
     image_name: str,
     stage_subdir: str,
     overlay_dir: Path | None,
@@ -986,9 +1004,9 @@ def _stage_and_format_alpine_image(
     bios: Path | None,
 ) -> Path:
     """Download Alpine minirootfs, overlay guest configs, and build an ext4 image."""
-    releases_url = f"{mirror.rstrip('/')}/{branch}/releases/riscv64"
+    releases_url = f"{mirror.rstrip('/')}/{branch}/releases/{arch}"
     print(
-        f"==> Resolving official Alpine {branch} (riscv64) minirootfs from {releases_url}"
+        f"==> Resolving official Alpine {branch} ({arch}) minirootfs from {releases_url}"
     )
     latest_yaml = work_dir / f"latest-releases-{stage_subdir}.yaml"
     _download(f"{releases_url}/latest-releases.yaml", latest_yaml)
@@ -1054,20 +1072,19 @@ def _stage_and_format_alpine_image(
             check=True,
         )
     else:
-        resolved_bios = resolve_bios(bios, out_dir)
+        resolved_bios = resolve_bios(bios, out_dir) if arch == "riscv64" else None
         prism_bin = default_prism_bin()
-        if (
-            resolved_bios is None
-            or not resolved_bios.is_file()
-            or not (prism_bin.is_file() and os.access(prism_bin, os.X_OK))
+        if (arch == "riscv64" and (resolved_bios is None or not resolved_bios.is_file())) or not (
+            prism_bin.is_file() and os.access(prism_bin, os.X_OK)
         ):
             raise RuntimeError(
-                "host mke2fs not found and prism/OpenSBI unavailable for VirtIO-fs rootfs bootstrap"
+                "host mke2fs not found and prism/firmware unavailable for VirtIO-fs rootfs bootstrap"
             )
 
         print(f"  -> Formatting and populating {image_name} via prism + VirtIO-fs")
         cmd = build_prism_cmd(
             prism_bin=prism_bin,
+            arch=arch,
             bios=resolved_bios,
             kernel=out_dir / "Image",
             initrd=out_dir / "initramfs.cpio.gz",
@@ -1101,6 +1118,7 @@ def _build_rootfs_ext4(
     apks_dir: Path,
     initramfs_root: Path,
     *,
+    arch: str = "riscv64",
     mirror: str,
     branch: str,
     rootfs_mb: int,
@@ -1114,6 +1132,7 @@ def _build_rootfs_ext4(
         out_dir,
         apks_dir,
         initramfs_root,
+        arch=arch,
         image_name="rootfs.ext4",
         stage_subdir="rootfs_stage",
         overlay_dir=None,
@@ -1134,6 +1153,7 @@ def _build_desktop_ext4(
     apks_dir: Path,
     initramfs_root: Path,
     *,
+    arch: str = "riscv64",
     mirror: str,
     branch: str,
     desktop_mb: int,
@@ -1142,9 +1162,9 @@ def _build_desktop_ext4(
     bios: Path | None,
 ) -> None:
     """Build standalone Alpine X11/JWM graphical `desktop.ext4` via native `apk add`."""
-    resolved_bios = resolve_bios(bios, out_dir)
+    resolved_bios = resolve_bios(bios, out_dir) if arch == "riscv64" else None
     prism_bin = default_prism_bin()
-    if resolved_bios is None or not resolved_bios.is_file():
+    if arch == "riscv64" and (resolved_bios is None or not resolved_bios.is_file()):
         raise RuntimeError(
             "OpenSBI firmware not found (required to install Alpine desktop packages inside prism)"
         )
@@ -1158,6 +1178,7 @@ def _build_desktop_ext4(
         out_dir,
         apks_dir,
         initramfs_root,
+        arch=arch,
         image_name="desktop.ext4",
         stage_subdir="desktop_stage",
         overlay_dir=ASSETS_DIR / "desktop",
@@ -1171,15 +1192,17 @@ def _build_desktop_ext4(
     )
 
     # Boot the freshly staged `desktop.ext4` headless inside `prism` with
-    # user-mode NAT networking to install the native riscv64 X11 + JWM packages.
+    # user-mode NAT networking to install the native X11 + JWM packages.
     pkg_list = " ".join(DESKTOP_PACKAGES)
     print(f"==> Provisioning Alpine X11 + JWM desktop packages inside prism ({pkg_list})")
+    base_cmdline = DEFAULT_ARM64_CMDLINE if arch == "aarch64" else DEFAULT_CMDLINE
     cmd = build_prism_cmd(
         prism_bin=prism_bin,
+        arch=arch,
         bios=resolved_bios,
         kernel=out_dir / "Image",
         initrd=out_dir / "initramfs.cpio.gz",
-        cmdline="console=ttyS0 earlycon=sbi root=/dev/vda",
+        cmdline=f"{base_cmdline} root=/dev/vda",
         ram_mb=512,
         smp=4,
         disk=desktop_tmp,
@@ -1214,7 +1237,8 @@ def _build_desktop_ext4(
 
 def run_fetch(
     *,
-    out_dir: Path,
+    arch: str = "riscv64",
+    out_dir: Path | None = None,
     mirror: str = DEFAULT_MIRROR,
     branch: str = DEFAULT_BRANCH,
     debian_mirror: str = DEFAULT_DEBIAN_MIRROR,
@@ -1230,6 +1254,11 @@ def run_fetch(
     force: bool = False,
 ) -> int:
     """Execute the Linux artifact download & image assembly pipeline."""
+    if arch == "aarch64" and sifive:
+        print("error: --sifive is only supported for --arch riscv64.", file=sys.stderr)
+        return 1
+    if out_dir is None:
+        out_dir = default_linux_dir(prefer_existing=False, arch=arch)
     required_tools = ["tar", "cpio"]
     if not rebuild_initramfs:
         required_tools.append("curl")
@@ -1268,7 +1297,7 @@ def run_fetch(
     if sifive:
         debs_dir.mkdir(parents=True, exist_ok=True)
 
-    repo_url = f"{mirror.rstrip('/')}/{branch}/main/riscv64"
+    repo_url = f"{mirror.rstrip('/')}/{branch}/main/{arch}"
 
     with tempfile.TemporaryDirectory(prefix="prism-fetch-linux.") as td:
         work_dir = Path(td)
@@ -1297,13 +1326,14 @@ def run_fetch(
         else:
             host_mke2fs = find_host_mke2fs()
             if need_disk:
-                _build_disk_ext4(work_dir, out_dir, disk_mb, host_mke2fs, bios)
+                _build_disk_ext4(work_dir, out_dir, disk_mb, host_mke2fs, bios, arch=arch)
             if need_rootfs:
                 _build_rootfs_ext4(
                     work_dir,
                     out_dir,
                     apks_dir,
                     initramfs_root,
+                    arch=arch,
                     mirror=mirror,
                     branch=branch,
                     rootfs_mb=rootfs_mb,
@@ -1317,6 +1347,7 @@ def run_fetch(
                     out_dir,
                     apks_dir,
                     initramfs_root,
+                    arch=arch,
                     mirror=mirror,
                     branch=branch,
                     desktop_mb=desktop_mb,
@@ -1365,20 +1396,27 @@ def run_fetch(
             "==> Launch interactive Linux (sifive_u) with: "
             "./scripts/linux.py run --machine sifive_u --smp 3"
         )
-    print("==> Launch interactive Linux (virt) with: ./scripts/linux.py run")
+    arch_flag = " --arch aarch64" if arch == "aarch64" else ""
+    print(f"==> Launch interactive Linux (virt) with: ./scripts/linux.py run{arch_flag}")
     return 0
 
 
 def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
     p = subparsers.add_parser(
         "fetch",
-        help="Download & assemble Alpine RISC-V Linux + ext4 images (and optional Debian sifive_u kernel).",
+        help="Download & assemble Alpine Linux + ext4 images (riscv64 or aarch64).",
+    )
+    p.add_argument(
+        "--arch",
+        choices=("riscv64", "aarch64"),
+        default="riscv64",
+        help="Guest architecture: riscv64 (default) or aarch64.",
     )
     p.add_argument(
         "--out-dir",
         type=Path,
-        default=default_linux_dir(prefer_existing=False),
-        help="Output directory (default: tmp/linux).",
+        default=None,
+        help="Output directory (default: tmp/linux for riscv64, tmp/linux-arm64 for aarch64).",
     )
     p.add_argument(
         "--mirror", default=DEFAULT_MIRROR, help="Alpine mirror base URL."
@@ -1446,8 +1484,14 @@ def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def cmd_fetch(args: argparse.Namespace) -> int:
     try:
+        out_dir = (
+            args.out_dir
+            if args.out_dir is not None
+            else default_linux_dir(prefer_existing=False, arch=args.arch)
+        )
         return run_fetch(
-            out_dir=args.out_dir,
+            arch=args.arch,
+            out_dir=out_dir,
             mirror=args.mirror,
             branch=args.branch,
             debian_mirror=args.debian_mirror,

@@ -51,6 +51,8 @@ fi
 CONSOLE_DEV="ttyS0"
 if [ -c /dev/hvc0 ]; then
   CONSOLE_DEV="hvc0"
+elif [ -c /dev/ttyAMA0 ]; then
+  CONSOLE_DEV="ttyAMA0"
 elif [ -c /dev/ttySIF0 ]; then
   CONSOLE_DEV="ttySIF0"
 fi

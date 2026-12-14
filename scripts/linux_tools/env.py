@@ -17,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "linux_assets"
 DEFAULT_CMDLINE = "console=ttyS0 earlycon=sbi"
 DEFAULT_SIFIVE_U_CMDLINE = "console=ttySIF0 earlycon=sbi"
+DEFAULT_ARM64_CMDLINE = "console=ttyAMA0 earlycon=pl011,0x09000000"
 
 _SYSTEM_BIOS_CANDIDATES = (
     Path("/opt/homebrew/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin"),
@@ -31,8 +32,14 @@ def default_prism_bin() -> Path:
     return Path(env_bin) if env_bin else REPO_ROOT / "build" / "prism"
 
 
-def default_linux_dir(prefer_existing: bool = True) -> Path:
-    """Resolve Linux workload directory (`tmp/linux`, with legacy `/tmp` fallback)."""
+def default_linux_dir(prefer_existing: bool = True, *, arch: str = "riscv64") -> Path:
+    """Resolve Linux workload directory (`tmp/linux` for riscv64, `tmp/linux-arm64` for aarch64)."""
+    if arch == "aarch64":
+        env_arm = os.environ.get("LINUX_ARM64_WORKLOAD_DIR")
+        if env_arm:
+            return Path(env_arm)
+        return REPO_ROOT / "tmp" / "linux-arm64"
+
     env_dir = os.environ.get("LINUX_WORKLOAD_DIR")
     if env_dir:
         return Path(env_dir)
@@ -69,11 +76,12 @@ def resolve_bios(explicit: Path | None, linux_dir: Path) -> Path | None:
 def build_prism_cmd(
     *,
     prism_bin: Path,
-    bios: Path,
     kernel: Path,
     initrd: Path,
+    bios: Path | None = None,
+    arch: str = "riscv64",
     machine: str | None = None,
-    cmdline: str = DEFAULT_CMDLINE,
+    cmdline: str | None = None,
     ram_mb: int = 256,
     smp: int = 1,
     disk: Path | None = None,
@@ -91,19 +99,26 @@ def build_prism_cmd(
     extra_args: list[str] | None = None,
 ) -> list[str]:
     """Assemble a `prism` CLI invocation from structured launch options."""
+    effective_cmdline = (
+        cmdline
+        if cmdline is not None
+        else (DEFAULT_ARM64_CMDLINE if arch == "aarch64" else DEFAULT_CMDLINE)
+    )
     cmd = [str(prism_bin)]
+    if arch != "riscv64":
+        cmd.extend(["--arch", arch])
     if machine and machine != "virt":
         cmd.extend(["--machine", machine])
+    if bios is not None and arch == "riscv64":
+        cmd.extend(["--bios", str(bios)])
     cmd.extend(
         [
-            "--bios",
-            str(bios),
             "--kernel",
             str(kernel),
             "--initrd",
             str(initrd),
             "--cmdline",
-            cmdline,
+            effective_cmdline,
             "--ram-mb",
             str(ram_mb),
             "--smp",
@@ -144,11 +159,12 @@ def build_prism_cmd(
 
 def build_qemu_cmd(
     *,
-    bios: Path,
     kernel: Path,
     initrd: Path,
+    bios: Path | None = None,
+    arch: str = "riscv64",
     machine: str | None = None,
-    cmdline: str = DEFAULT_CMDLINE,
+    cmdline: str | None = None,
     ram_mb: int = 256,
     smp: int = 1,
     disk: Path | None = None,
@@ -157,30 +173,50 @@ def build_qemu_cmd(
     hostfwd: list[str] | None = None,
     extra_args: list[str] | None = None,
 ) -> list[str]:
-    """Assemble an equivalent `qemu-system-riscv64` machine invocation."""
+    """Assemble an equivalent `qemu-system-riscv64` or `qemu-system-aarch64` command."""
     board = machine or "virt"
-    qemu_machine = f"{board},aia={aia}" if board == "virt" and aia and aia != "none" else board
-    cmd = [
-        "qemu-system-riscv64",
-        "-machine",
-        qemu_machine,
-    ]
-    if board == "virt":
-        cmd.extend(["-cpu", "rv64"])
+    effective_cmdline = (
+        cmdline
+        if cmdline is not None
+        else (DEFAULT_ARM64_CMDLINE if arch == "aarch64" else DEFAULT_CMDLINE)
+    )
+    if arch == "aarch64":
+        cmd = [
+            "qemu-system-aarch64",
+            "-machine",
+            f"{board},gic-version=3",
+            "-cpu",
+            "cortex-a57",
+        ]
+    else:
+        qemu_machine = (
+            f"{board},aia={aia}" if board == "virt" and aia and aia != "none" else board
+        )
+        cmd = [
+            "qemu-system-riscv64",
+            "-machine",
+            qemu_machine,
+        ]
+        if board == "virt":
+            cmd.extend(["-cpu", "rv64"])
     cmd.extend(
         [
             "-m",
             f"{ram_mb}M",
             "-smp",
             str(smp),
-            "-bios",
-            str(bios),
+        ]
+    )
+    if bios is not None and arch == "riscv64":
+        cmd.extend(["-bios", str(bios)])
+    cmd.extend(
+        [
             "-kernel",
             str(kernel),
             "-initrd",
             str(initrd),
             "-append",
-            cmdline,
+            effective_cmdline,
             "-nographic",
             "-no-reboot",
         ]
