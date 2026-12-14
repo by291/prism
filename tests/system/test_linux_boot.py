@@ -969,7 +969,7 @@ def test_linux_virtio_snd_alsa_probe_playback_wav_and_warm_reboot(
     else:
         cmd.extend(["--cmdline", "console=ttyS0 earlycon=sbi"])
 
-    prompt = "prism:~# " if use_desktop else "\n# "
+    prompt = ":~# " if use_desktop else "\n# "
     with PtyConsole(cmd) as console:
         sbi_pos = console.wait_for("OpenSBI", timeout=15.0)
         linux_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi_pos)
