@@ -114,16 +114,6 @@ class IrInterpExecutionEngine final : public ExecutionEngine {
     return RunIrInterpBlock(ctx, opts_, breakpoints, /*max_insns_override=*/1U);
   }
 
-  void InvalidatePhysPage(CpuContext& /*ctx*/, Addr /*page_base*/) override {}
-  void FlushAll(CpuContext& /*ctx*/) override {}
-  void FlushVaddr(CpuContext& /*ctx*/) override {}
-  void FlushNonGlobalVaddr(CpuContext& /*ctx*/) override {}
-  void FlushLowHalfNonGlobalVaddr(CpuContext& /*ctx*/) override {}
-  void FlushSpecVaddr(CpuContext& /*ctx*/, bool /*user_only*/, bool /*fp_only*/) override {}
-  void FlushVaddrPage(CpuContext& /*ctx*/, Addr /*vaddr*/, bool /*napot_active*/,
-                      bool /*asid_scoped*/) override {}
-  void SyncPriv(CpuContext& /*ctx*/, uint8_t /*priv_bank*/) override {}
-
  private:
   ExecutionOptions opts_;
 };

@@ -524,17 +524,6 @@ class AccelExecutionEngine final : public ExecutionEngine {
     return hit_watchpoint;
   }
 
-  // JIT cache hooks are architectural no-ops under hardware virtualization.
-  void InvalidatePhysPage(CpuContext& /*ctx*/, Addr /*page_base*/) override {}
-  void FlushAll(CpuContext& /*ctx*/) override {}
-  void FlushVaddr(CpuContext& /*ctx*/) override {}
-  void FlushNonGlobalVaddr(CpuContext& /*ctx*/) override {}
-  void FlushLowHalfNonGlobalVaddr(CpuContext& /*ctx*/) override {}
-  void FlushSpecVaddr(CpuContext& /*ctx*/, bool /*user_only*/, bool /*fp_only*/) override {}
-  void FlushVaddrPage(CpuContext& /*ctx*/, Addr /*vaddr*/, bool /*napot_active*/,
-                      bool /*asid_scoped*/) override {}
-  void SyncPriv(CpuContext& /*ctx*/, uint8_t /*priv_bank*/) override {}
-
  private:
   Status ApplyDebugConfig(CpuContext& ctx, const std::unordered_set<Addr>* breakpoints,
                           bool single_step, bool include_bps, bool include_wps) {

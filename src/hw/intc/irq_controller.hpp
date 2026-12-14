@@ -35,9 +35,10 @@ class PlatformIrqController {
   // Asserts or deasserts wired external interrupt source `irq` (`1..N`).
   virtual void SetIrq(uint32_t irq, bool level) = 0;
 
-  // Lock-free per-hart M-mode (`MEIP`) and S-mode (`SEIP`) external IRQ lines.
-  virtual bool MeipPending(uint32_t hart_id) const noexcept = 0;
-  virtual bool SeipPending(uint32_t hart_id) const noexcept = 0;
+  // Lock-free per-hart M-mode (`MEIP`) and S-mode (`SEIP`) external IRQ lines
+  // (RISC-V PLIC/AIA; default `false` on non-RISC-V controllers such as GICv3).
+  virtual bool MeipPending(uint32_t /*hart_id*/) const noexcept { return false; }
+  virtual bool SeipPending(uint32_t /*hart_id*/) const noexcept { return false; }
 
   // Installs or replaces the callback invoked outside internal locks when any
   // hart transitions from idle to pending external interrupt (WFI wakeup).

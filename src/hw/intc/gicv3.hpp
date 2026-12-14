@@ -74,8 +74,6 @@ class Gicv3 final : public PlatformIrqController {
   // `PlatformIrqController` overrides (`SetIrq` takes full GIC SPI INTID `32..255`).
   Status RegisterMmio(AddressSpace& bus) override;
   void SetIrq(uint32_t spi_intid, bool level) override;
-  bool MeipPending(uint32_t /*hart_id*/) const noexcept override { return false; }
-  bool SeipPending(uint32_t /*hart_id*/) const noexcept override { return false; }
   void SetIrqWakeCallback(std::function<void()> cb) override;
   void WriteMsi(uint64_t addr, uint32_t data, uint32_t requester_id = 0U) override;
   void Reset() override;

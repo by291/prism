@@ -90,16 +90,19 @@ struct PlatformBoardConfig {
   std::function<void(uint64_t paddr)> on_dma_code_page_write;
   std::function<void()> on_irq_wake;
 
-  // Optional external interrupt controller supplied by a hardware virtualization
-  // backend (Apple Silicon `hv_gic` or Linux KVM `VGIC_V3 + VGIC_ITS` via
-  // `HypervisorIrqController`). When non-null, `ArmVirtBoard` routes peripherals
-  // and PCIe MSIs into it and emits the matching in-kernel GICv3 FDT layout
-  // (GICv2m + `in_kernel_gicr_base/size` on HVF; ITS + standard GICR on KVM).
+  // Optional external interrupt controller and in-kernel GICv3 FDT geometry
+  // supplied by a hardware virtualization backend (Apple Silicon `hv_gic`
+  // GICv2m or Linux KVM `VGIC_V3 + VGIC_ITS` via `HypervisorIrqController`).
+  // When both `external_irq_ctrl` and `in_kernel_gic` are set, `ArmVirtBoard`
+  // routes peripherals and PCIe MSIs into `external_irq_ctrl` and emits the
+  // matching in-kernel GICv3 FDT layout instead of registering userspace `Gicv3`.
+  struct InKernelGicLayout {
+    bool uses_its = false;
+    uint64_t gicr_base = 0ULL;
+    uint64_t gicr_size = 0ULL;
+  };
   PlatformIrqController* external_irq_ctrl = nullptr;
-  bool use_in_kernel_gic = false;
-  bool in_kernel_gic_uses_its = false;
-  uint64_t in_kernel_gicr_base = 0ULL;
-  uint64_t in_kernel_gicr_size = 0ULL;
+  std::optional<InKernelGicLayout> in_kernel_gic;
 };
 
 // Abstract interface implemented by every supported hardware platform board.

@@ -86,15 +86,17 @@ class ExecutionEngine {
   // Returns `true` iff a pre-access host GDB watchpoint aborted execution.
   virtual bool StepOne(CpuContext& ctx, const std::unordered_set<Addr>* breakpoints) = 0;
 
-  // Cache invalidation and dense privilege-bank (`0..2`) sync hooks (no-ops on IR).
-  virtual void InvalidatePhysPage(CpuContext& ctx, Addr page_base) = 0;
-  virtual void FlushAll(CpuContext& ctx) = 0;
-  virtual void FlushVaddr(CpuContext& ctx) = 0;
-  virtual void FlushNonGlobalVaddr(CpuContext& ctx) = 0;
-  virtual void FlushLowHalfNonGlobalVaddr(CpuContext& ctx) = 0;
-  virtual void FlushSpecVaddr(CpuContext& ctx, bool user_only, bool fp_only = false) = 0;
-  virtual void FlushVaddrPage(CpuContext& ctx, Addr vaddr, bool napot_active, bool asid_scoped) = 0;
-  virtual void SyncPriv(CpuContext& ctx, uint8_t priv_bank) = 0;
+  // Optional JIT cache invalidation and dense privilege-bank (`0..2`) sync
+  // hooks (default architectural no-ops for `ir-interp`, `hvf`, and `kvm`).
+  virtual void InvalidatePhysPage(CpuContext& /*ctx*/, Addr /*page_base*/) {}
+  virtual void FlushAll(CpuContext& /*ctx*/) {}
+  virtual void FlushVaddr(CpuContext& /*ctx*/) {}
+  virtual void FlushNonGlobalVaddr(CpuContext& /*ctx*/) {}
+  virtual void FlushLowHalfNonGlobalVaddr(CpuContext& /*ctx*/) {}
+  virtual void FlushSpecVaddr(CpuContext& /*ctx*/, bool /*user_only*/, bool /*fp_only*/ = false) {}
+  virtual void FlushVaddrPage(CpuContext& /*ctx*/, Addr /*vaddr*/, bool /*napot_active*/,
+                              bool /*asid_scoped*/) {}
+  virtual void SyncPriv(CpuContext& /*ctx*/, uint8_t /*priv_bank*/) {}
 
   // Optional lifecycle & register-sync hooks for hardware-accelerated backends
   // (`HVF` / `KVM`) whose vCPU handles are thread-affine.

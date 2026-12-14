@@ -256,10 +256,13 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   board_cfg.virtio_fs_queues = cfg.platform.virtio_fs_queues;
   board_cfg.virtio_fs_dax_mb = use_accel ? 0U : cfg.platform.virtio_fs_dax_mb;
   board_cfg.external_irq_ctrl = machine->hv_irq_ctrl_.get();
-  board_cfg.use_in_kernel_gic = use_accel;
-  board_cfg.in_kernel_gic_uses_its = use_accel && (irq_cfg.msi_kind == HypervisorMsiKind::ITS);
-  board_cfg.in_kernel_gicr_base = use_accel ? irq_cfg.gicr_base : 0ULL;
-  board_cfg.in_kernel_gicr_size = use_accel ? irq_cfg.gicr_size : 0ULL;
+  if (use_accel) {
+    board_cfg.in_kernel_gic = PlatformBoardConfig::InKernelGicLayout{
+        .uses_its = (irq_cfg.msi_kind == HypervisorMsiKind::ITS),
+        .gicr_base = irq_cfg.gicr_base,
+        .gicr_size = irq_cfg.gicr_size,
+    };
+  }
   board_cfg.uart_tx_callback = cfg.runtime.uart_tx_callback;
   board_cfg.on_poweroff = [raw = machine.get()](int exit_code) {
     if (raw->smp_ != nullptr) {

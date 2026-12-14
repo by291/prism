@@ -36,10 +36,6 @@ class HypervisorIrqController final : public PlatformIrqController {
   // Asserts or deasserts a GIC Shared Peripheral Interrupt (`spi_intid >= 32`).
   void SetIrq(uint32_t spi_intid, bool level) override;
 
-  // RISC-V external interrupt queries are unused on AArch64 platforms.
-  bool MeipPending(uint32_t /*hart_id*/) const noexcept override { return false; }
-  bool SeipPending(uint32_t /*hart_id*/) const noexcept override { return false; }
-
   // In-kernel GIC wakes guest `WFI` directly in hardware without host condvars.
   void SetIrqWakeCallback(std::function<void()> /*cb*/) override {}
 
