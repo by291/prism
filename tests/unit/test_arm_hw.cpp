@@ -5,14 +5,19 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 
 #include "core/arch/aarch64/a64_defs.hpp"
 #include "core/mmu/address_space.hpp"
 #include "hw/intc/gicv3.hpp"
+#include "hw/intc/gicv3_its.hpp"
 #include "hw/misc/pl011.hpp"
 #include "hw/misc/pl031.hpp"
+#include "hw/pci/pci_device.hpp"
+#include "hw/pci/pci_host.hpp"
 
 namespace {
 
@@ -235,6 +240,180 @@ TEST(ArmHwTest, Pl031PrimeCellIdsTimeOffsetAndAlarmScheduler) {
   rtc.Write(Pl031::kRegMr, 4U, 1'700'000'200ULL);
   rtc.Reset();
   EXPECT_EQ(cancelled_id, 42ULL);
+}
+
+TEST(ArmHwTest, Gicv3ItsCommandQueueLpiRoutingAndPciRequesterIdMsix) {
+  constexpr uint64_t kDramBase = 0x4000'0000ULL;
+  constexpr size_t kDramSize = 4ULL * 1024ULL * 1024ULL;
+  auto bus_res = AddressSpace::Create(kDramBase, kDramSize);
+  ASSERT_TRUE(bus_res.IsOk());
+  AddressSpace bus = std::move(bus_res).Value();
+
+  Gicv3 gic(2U);
+  int wake_count = 0;
+  gic.SetIrqWakeCallback([&]() { ++wake_count; });
+  ASSERT_TRUE(gic.RegisterMmio(bus).IsOk());
+
+  // 1. Verify LPI / ITS capability bits and register read/write contracts.
+  EXPECT_NE(gic.ReadGicd(0x0004ULL, 4U) & (1ULL << 17), 0ULL);                  // GICD_TYPER.LPIS
+  EXPECT_NE(gic.ReadGicr(0x0008ULL, 8U) & 1ULL, 0ULL);                          // GICR_TYPER.PLPIS
+  EXPECT_EQ(gic.ReadGits(prism::Gicv3Its::kRegPidr2, 4U), 0x3BULL);
+  EXPECT_NE(gic.ReadGits(prism::Gicv3Its::kRegCtlr, 4U) & (1ULL << 31), 0ULL);  // Quiescent
+
+  const uint64_t its_typer = gic.ReadGits(prism::Gicv3Its::kRegTyper, 8U);
+  EXPECT_EQ(its_typer & 1ULL, 1ULL);          // Physical = 1
+  EXPECT_EQ((its_typer >> 19) & 1ULL, 0ULL);  // PTA = 0 (Processor_Number)
+  EXPECT_EQ((gic.ReadGits(prism::Gicv3Its::kRegBaser0, 8U) >> 56) & 7ULL, 1ULL);  // Devices
+  EXPECT_EQ((gic.ReadGits(prism::Gicv3Its::kRegBaser0 + 8ULL, 8U) >> 56) & 7ULL, 4ULL);
+
+  // 2. Configure shared LPI `PROPBASER` (at `kDramBase + 0x10000`, 16-bit IDs -> 0x0F)
+  //    and per-CPU `PENDBASER`, verifying split 32-bit access + `PTZ` clearing.
+  constexpr uint64_t kPropBase = kDramBase + 0x0001'0000ULL;
+  constexpr uint64_t kPendBase0 = kDramBase + 0x0002'0000ULL;
+  constexpr uint64_t kPendBase1 = kDramBase + 0x0003'0000ULL;
+  constexpr uint64_t kCmdRingBase = kDramBase + 0x0004'0000ULL;
+
+  gic.WriteGicr(0x0070ULL, 4U, static_cast<uint32_t>(kPropBase | 0x0FULL));
+  gic.WriteGicr(0x0074ULL, 4U, static_cast<uint32_t>(kPropBase >> 32));
+  EXPECT_EQ(gic.ReadGicr(0x0070ULL, 8U), kPropBase | 0x0FULL);
+  gic.WriteGicr(0x0078ULL, 8U, kPendBase0 | (uint64_t{1} << 62));  // Set PTZ
+  EXPECT_EQ(gic.ReadGicr(0x0078ULL, 8U), kPendBase0);              // PTZ cleared on readback
+  gic.WriteGicr(0x0000ULL, 4U, 1ULL);                              // EnableLPIs CPU 0
+
+  gic.WriteGicr(Gicv3::kGicrStride + 0x0070ULL, 8U, kPropBase | 0x0FULL);
+  gic.WriteGicr(Gicv3::kGicrStride + 0x0078ULL, 8U, kPendBase1);
+  gic.WriteGicr(Gicv3::kGicrStride + 0x0000ULL, 4U, 1ULL);  // EnableLPIs CPU 1
+
+  auto* cpu0 = gic.CpuGicTarget(0U);
+  auto* cpu1 = gic.CpuGicTarget(1U);
+  ASSERT_TRUE(cpu0->WriteIccSysReg(kIccPmrEl1, 0xF0ULL));
+  ASSERT_TRUE(cpu0->WriteIccSysReg(kIccIgrpen1El1, 1ULL));
+  ASSERT_TRUE(cpu1->WriteIccSysReg(kIccPmrEl1, 0xF0ULL));
+  ASSERT_TRUE(cpu1->WriteIccSysReg(kIccIgrpen1El1, 1ULL));
+
+  // Enable LPI 8192 (prio 0x40) and LPI 8200 (prio 0x20) in guest DRAM `PROPBASER`.
+  uint8_t* prop_ram = bus.DramHostPtr(kPropBase, 0x10000U);
+  ASSERT_NE(prop_ram, nullptr);
+  prop_ram[0] = 0x40U | 0x01U;  // LPI 8192: enabled, prio 0x40
+  prop_ram[8] = 0x20U | 0x01U;  // LPI 8200: enabled, prio 0x20
+
+  // 3. Configure ITS command queue (`CBASER` 1 page = 4 KiB) and enqueue commands:
+  //    `MAPC(icid=0->cpu0)`, `MAPC(icid=1->cpu1)`, `MAPD(dev=0x08)`, `MAPD(dev=0x10)`,
+  //    `MAPTI(dev=0x08, ev=0 -> lpi=8192, icid=0)`, `MAPTI(dev=0x10, ev=3 -> lpi=8200, icid=1)`,
+  //    `INVALL(icid=0)`, `INVALL(icid=1)`, `SYNC`.
+  uint8_t* ring_ram = bus.DramHostPtr(kCmdRingBase, 4096U);
+  ASSERT_NE(ring_ram, nullptr);
+  uint64_t cmd_off = 0ULL;
+  auto push_cmd = [&](uint64_t dw0, uint64_t dw1, uint64_t dw2, uint64_t dw3) {
+    std::memcpy(ring_ram + cmd_off + 0U, &dw0, 8U);
+    std::memcpy(ring_ram + cmd_off + 8U, &dw1, 8U);
+    std::memcpy(ring_ram + cmd_off + 16U, &dw2, 8U);
+    std::memcpy(ring_ram + cmd_off + 24U, &dw3, 8U);
+    cmd_off += 32ULL;
+  };
+
+  gic.WriteGits(prism::Gicv3Its::kRegCbaser, 8U, kCmdRingBase | (uint64_t{1} << 63));
+  push_cmd(prism::Gicv3Its::kCmdMapc, 0ULL, (uint64_t{1} << 63) | (0ULL << 16) | 0ULL, 0ULL);
+  push_cmd(prism::Gicv3Its::kCmdMapc, 0ULL, (uint64_t{1} << 63) | (1ULL << 16) | 1ULL, 0ULL);
+  push_cmd(prism::Gicv3Its::kCmdMapd | (0x08ULL << 32), 0ULL, uint64_t{1} << 63, 0ULL);
+  push_cmd(prism::Gicv3Its::kCmdMapd | (0x10ULL << 32), 0ULL, uint64_t{1} << 63, 0ULL);
+  push_cmd(prism::Gicv3Its::kCmdMapti | (0x08ULL << 32), (8192ULL << 32) | 0ULL, 0ULL, 0ULL);
+  push_cmd(prism::Gicv3Its::kCmdMapti | (0x10ULL << 32), (8200ULL << 32) | 3ULL, 1ULL, 0ULL);
+  push_cmd(prism::Gicv3Its::kCmdInvall, 0ULL, 0ULL, 0ULL);
+  push_cmd(prism::Gicv3Its::kCmdInvall, 0ULL, 1ULL, 0ULL);
+  push_cmd(prism::Gicv3Its::kCmdSync, 0ULL, 0ULL, 0ULL);
+
+  // Queue commands while disabled -> `CWRITER` advances, then enabling `GITS_CTLR`
+  // drains the ring immediately (`CREADR == CWRITER`).
+  gic.WriteGits(prism::Gicv3Its::kRegCwriter, 8U, cmd_off);
+  EXPECT_EQ(gic.ReadGits(prism::Gicv3Its::kRegCreadr, 8U), 0ULL);
+  gic.WriteGits(prism::Gicv3Its::kRegCtlr, 4U, 1ULL);
+  EXPECT_EQ(gic.ReadGits(prism::Gicv3Its::kRegCreadr, 8U), cmd_off);
+
+  // 4. Wire `PciHostBridge` with Requester-ID-aware MSI sink -> `Gicv3::WriteMsi`.
+  class DummyMsixPci final : public prism::PciDevice {
+   public:
+    DummyMsixPci()
+        : prism::PciDevice(prism::PciDeviceId{.vendor_id = 0x1AF4U,
+                                              .device_id = 0x1041U,
+                                              .revision_id = 1U,
+                                              .class_code = 0x020000U,
+                                              .subsystem_vendor_id = 0x1AF4U,
+                                              .subsystem_id = 1U,
+                                              .interrupt_pin = 1U}) {
+      RegisterBar(0U, 0x2000ULL, /*is_64bit=*/true, /*prefetchable=*/false);
+      EnableMsix(/*num_vectors=*/4U, /*table_bar=*/0U, /*table_offset=*/0U, /*pba_bar=*/0U,
+                 /*pba_offset=*/0x1000U);
+    }
+    uint64_t BarRead(uint8_t, uint64_t off, uint8_t sz) override {
+      return (off < 0x1000U) ? ReadMsixTable(off, sz) : ReadMsixPba(off - 0x1000U, sz);
+    }
+    uint64_t BarPeek(uint8_t, uint64_t off, uint8_t sz) override { return BarRead(0U, off, sz); }
+    void BarWrite(uint8_t, uint64_t off, uint8_t sz, uint64_t val) override {
+      if (off < 0x1000U) {
+        WriteMsixTable(off, sz, val);
+      }
+    }
+    void TriggerVector(uint16_t vec) { TriggerMsix(vec); }
+  };
+
+  prism::PciHostBridge pci(
+      0x1000'0000ULL, 0x2EFF'0000ULL, 0x4'0000'0000ULL, 0x4'0000'0000ULL,
+      [&](uint32_t irq, bool lvl) { gic.SetIrq(irq, lvl); }, 35U);
+  pci.SetMsiWriteWithIdSink(
+      [&](uint64_t addr, uint32_t data, uint32_t req_id) { gic.WriteMsi(addr, data, req_id); });
+
+  auto dev1 = std::make_unique<DummyMsixPci>();
+  auto dev2 = std::make_unique<DummyMsixPci>();
+  DummyMsixPci* raw1 = dev1.get();
+  DummyMsixPci* raw2 = dev2.get();
+  ASSERT_EQ(pci.AttachDevice(std::move(dev1)).Value(), 1U);  // BDF requester_id = 0x08
+  ASSERT_EQ(pci.AttachDevice(std::move(dev2)).Value(), 2U);  // BDF requester_id = 0x10
+
+  const uint64_t translater = Gicv3::kDefaultGitsBase + prism::Gicv3Its::kTranslaterOffset;
+  // Program MSI-X table entry 0 on slot 1 (ev=0) and entry 1 on slot 2 (ev=3), enable MSI-X.
+  raw1->BarWrite(0U, 0U, 8U, translater);
+  raw1->BarWrite(0U, 8U, 4U, 0U);
+  raw1->BarWrite(0U, 12U, 4U, 0U);  // unmasked
+  raw1->ConfigWrite(0x42U, 2U, prism::PciDevice::kMsixCtrlEnable);
+
+  raw2->BarWrite(0U, 16U, 8U, translater);
+  raw2->BarWrite(0U, 24U, 4U, 3U);
+  raw2->BarWrite(0U, 28U, 4U, 0U);  // unmasked
+  raw2->ConfigWrite(0x42U, 2U, prism::PciDevice::kMsixCtrlEnable);
+
+  // Trigger Slot 1 -> LPI 8192 on CPU 0; Trigger Slot 2 -> LPI 8200 on CPU 1!
+  raw1->TriggerVector(0U);
+  EXPECT_TRUE(gic.IrqPending(0U));
+  EXPECT_FALSE(gic.IrqPending(1U));
+
+  uint64_t iar = 0ULL;
+  ASSERT_TRUE(cpu0->ReadIccSysReg(kIccIar1El1, iar));
+  EXPECT_EQ(iar, 8192ULL);
+  EXPECT_FALSE(gic.IrqPending(0U));  // Edge-cleared immediately (no Active state)
+  ASSERT_TRUE(cpu0->WriteIccSysReg(kIccEoir1El1, 8192ULL));
+
+  raw2->TriggerVector(1U);
+  EXPECT_TRUE(gic.IrqPending(1U));
+  ASSERT_TRUE(cpu1->ReadIccSysReg(kIccIar1El1, iar));
+  EXPECT_EQ(iar, 8200ULL);
+  ASSERT_TRUE(cpu1->WriteIccSysReg(kIccEoir1El1, 8200ULL));
+
+  // 5. Verify `MOVI` migrates `(dev=0x08, ev=0)` from CPU 0 -> CPU 1, and `INT` fires it!
+  push_cmd(prism::Gicv3Its::kCmdMovi | (0x08ULL << 32), 0ULL, 1ULL, 0ULL);
+  push_cmd(prism::Gicv3Its::kCmdInt | (0x08ULL << 32), 0ULL, 0ULL, 0ULL);
+  gic.WriteGits(prism::Gicv3Its::kRegCwriter, 8U, cmd_off);
+  EXPECT_FALSE(gic.IrqPending(0U));
+  EXPECT_TRUE(gic.IrqPending(1U));
+  ASSERT_TRUE(cpu1->ReadIccSysReg(kIccIar1El1, iar));
+  EXPECT_EQ(iar, 8192ULL);
+  ASSERT_TRUE(cpu1->WriteIccSysReg(kIccEoir1El1, 8192ULL));
+
+  // 6. Verify `Reset()` clears LPI enable & ITS state cleanly for warm reboot.
+  gic.Reset();
+  EXPECT_EQ(gic.ReadGicr(0x0000ULL, 4U), 0ULL);
+  EXPECT_EQ(gic.ReadGits(prism::Gicv3Its::kRegCtlr, 4U) & 1ULL, 0ULL);
+  EXPECT_GT(wake_count, 0);
 }
 
 }  // namespace

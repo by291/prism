@@ -54,6 +54,28 @@ constexpr uint16_t kIccSreEl1 = EncodeA64SysRegKey(3, 0, 12, 12, 5);
 constexpr uint16_t kIccIgrpen0El1 = EncodeA64SysRegKey(3, 0, 12, 12, 6);
 constexpr uint16_t kIccIgrpen1El1 = EncodeA64SysRegKey(3, 0, 12, 12, 7);
 
+// `GICR_PROPBASER` / `GICR_PENDBASER` bitmasks.
+constexpr uint64_t kPropbaserAddrMask = 0x000F'FFFF'FFFF'F000ULL;
+constexpr uint64_t kPendbaserPtzBit = uint64_t{1} << 62;
+
+uint64_t ReadReg64Slice(uint64_t reg, uint64_t offset, uint8_t size) noexcept {
+  if (size == 8U && (offset & 7ULL) == 0ULL) {
+    return reg;
+  }
+  const uint64_t shift = (offset & 7ULL) * 8ULL;
+  return (reg >> shift) & WidthMask(size);
+}
+
+void WriteReg64Slice(uint64_t& reg, uint64_t offset, uint8_t size, uint64_t value) noexcept {
+  if (size == 8U && (offset & 7ULL) == 0ULL) {
+    reg = value;
+    return;
+  }
+  const uint64_t shift = (offset & 7ULL) * 8ULL;
+  const uint64_t mask = WidthMask(size) << shift;
+  reg = (reg & ~mask) | ((value << shift) & mask);
+}
+
 constexpr bool TestBit(const std::array<uint32_t, 8>& words, uint32_t idx) noexcept {
   return ((words[idx >> 5] >> (idx & 31U)) & 1U) != 0U;
 }
@@ -79,12 +101,16 @@ constexpr bool IsPpiEdge(uint32_t icfgr1, uint32_t ppi_intid) noexcept {
 
 }  // namespace
 
-Gicv3::Gicv3(uint32_t num_cpus, uint64_t gicd_base, uint64_t gicr_base)
+Gicv3::Gicv3(uint32_t num_cpus, uint64_t gicd_base, uint64_t gicr_base, uint64_t gits_base)
     : num_cpus_(std::clamp(num_cpus, 1U, kMaxCpus)),
       gicd_base_(gicd_base),
       gicr_base_(gicr_base),
+      gits_base_(gits_base),
+      lpi_sink_(*this),
+      its_(gits_base != 0ULL ? std::make_unique<Gicv3Its>(num_cpus_, lpi_sink_) : nullptr),
       gicd_view_(*this),
-      gicr_view_(*this) {
+      gicr_view_(*this),
+      gits_view_(*this) {
   cpu_targets_.reserve(num_cpus_);
   for (uint32_t c = 0U; c < num_cpus_; ++c) {
     cpu_targets_.emplace_back(*this, c);
@@ -92,9 +118,21 @@ Gicv3::Gicv3(uint32_t num_cpus, uint64_t gicd_base, uint64_t gicr_base)
   Reset();
 }
 
+void Gicv3::AttachBus(AddressSpace& bus) noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  bus_ = &bus;
+}
+
 Status Gicv3::RegisterMmio(AddressSpace& bus) {
+  AttachBus(bus);
+
   if (const Status st = bus.RegisterMmio(gicd_base_, kGicdSize, &gicd_view_); !st.IsOk()) {
     return st;
+  }
+  if (its_ != nullptr) {
+    if (const Status st = bus.RegisterMmio(gits_base_, kGitsSize, &gits_view_); !st.IsOk()) {
+      return st;
+    }
   }
   return bus.RegisterMmio(gicr_base_, static_cast<uint64_t>(num_cpus_) * kGicrStride, &gicr_view_);
 }
@@ -129,6 +167,146 @@ void Gicv3::Reset() {
     irq_pending_[c].store(false, std::memory_order_release);
     wake_pending_[c].store(false, std::memory_order_release);
   }
+  if (its_ != nullptr) {
+    its_->ResetLocked();
+  }
+}
+
+void Gicv3::WriteMsi(uint64_t addr, uint32_t data, uint32_t requester_id) {
+  if (its_ == nullptr || addr != gits_base_ + Gicv3Its::kTranslaterOffset) {
+    return;
+  }
+
+  bool wake = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    wake = its_->TranslateMsiLocked(requester_id, data);
+  }
+  NotifyWake(wake);
+}
+
+bool Gicv3::LoadLpiConfigByteLocked(uint32_t cpu_id, uint32_t intid, bool& enabled_out,
+                                    uint8_t& prio_out) const noexcept {
+  if (cpu_id >= num_cpus_ || bus_ == nullptr || intid < kFirstLpi || intid >= kMaxIntidExclusive) {
+    return false;
+  }
+
+  uint64_t propbaser = cpus_[cpu_id].propbaser;
+  if (propbaser == 0ULL) {
+    propbaser = cpus_[0].propbaser;
+  }
+  const uint64_t table_base = propbaser & kPropbaserAddrMask;
+  if (table_base == 0ULL) {
+    return false;
+  }
+
+  const uint32_t id_bits =
+      std::clamp<uint32_t>(static_cast<uint32_t>(propbaser & 0x1FULL) + 1U, 14U, 16U);
+  if (intid >= (uint32_t{1} << id_bits)) {
+    return false;
+  }
+
+  const uint8_t* const cfg_ptr = bus_->DramHostPtr(table_base + (intid - kFirstLpi), 1U);
+  if (cfg_ptr == nullptr) {
+    return false;
+  }
+
+  const uint8_t raw = *cfg_ptr;
+  enabled_out = (raw & 1U) != 0U;
+  prio_out = static_cast<uint8_t>(raw & 0xFCU);
+  return true;
+}
+
+bool Gicv3::SetLpiPendingLocked(uint32_t cpu_id, uint32_t intid, bool pending) {
+  if (cpu_id >= num_cpus_ || intid < kFirstLpi || intid >= kMaxIntidExclusive) {
+    return false;
+  }
+
+  CpuGicState& cs = cpus_[cpu_id];
+  if (!pending) {
+    if (auto it = cs.lpis.find(intid); it != cs.lpis.end()) {
+      it->second.pending = false;
+      return RecomputeCpuLocked(cpu_id);
+    }
+    return false;
+  }
+
+  LpiEntry& entry = cs.lpis[intid];
+  // Refresh live LPI enable/priority from guest `PROPBASER` table so newly
+  // unmasked LPIs are observed immediately even without a redundant `INV`.
+  bool cfg_enabled = entry.enabled;
+  uint8_t cfg_prio = entry.prio;
+  if (LoadLpiConfigByteLocked(cpu_id, intid, cfg_enabled, cfg_prio)) {
+    entry.enabled = cfg_enabled;
+    entry.prio = cfg_prio;
+  }
+  entry.pending = true;
+  return RecomputeCpuLocked(cpu_id);
+}
+
+bool Gicv3::RefreshLpiConfigLocked(uint32_t cpu_id, uint32_t intid) {
+  if (cpu_id >= num_cpus_ || intid < kFirstLpi || intid >= kMaxIntidExclusive) {
+    return false;
+  }
+
+  bool cfg_enabled = false;
+  uint8_t cfg_prio = 0xA0U;
+  if (!LoadLpiConfigByteLocked(cpu_id, intid, cfg_enabled, cfg_prio)) {
+    return false;
+  }
+
+  LpiEntry& entry = cpus_[cpu_id].lpis[intid];
+  entry.enabled = cfg_enabled;
+  entry.prio = cfg_prio;
+  return RecomputeCpuLocked(cpu_id);
+}
+
+bool Gicv3::RefreshAllLpiConfigsLocked(uint32_t cpu_id) {
+  if (cpu_id >= num_cpus_) {
+    return false;
+  }
+
+  CpuGicState& cs = cpus_[cpu_id];
+  for (auto& [intid, entry] : cs.lpis) {
+    bool cfg_enabled = entry.enabled;
+    uint8_t cfg_prio = entry.prio;
+    if (LoadLpiConfigByteLocked(cpu_id, intid, cfg_enabled, cfg_prio)) {
+      entry.enabled = cfg_enabled;
+      entry.prio = cfg_prio;
+    }
+  }
+  return RecomputeCpuLocked(cpu_id);
+}
+
+bool Gicv3::DiscardLpiLocked(uint32_t cpu_id, uint32_t intid) {
+  if (cpu_id >= num_cpus_) {
+    return false;
+  }
+
+  if (cpus_[cpu_id].lpis.erase(intid) > 0U) {
+    return RecomputeCpuLocked(cpu_id);
+  }
+  return false;
+}
+
+bool Gicv3::MoveLpiLocked(uint32_t old_cpu, uint32_t new_cpu, uint32_t intid) {
+  if (old_cpu >= num_cpus_ || new_cpu >= num_cpus_ || old_cpu == new_cpu) {
+    return false;
+  }
+
+  auto& old_map = cpus_[old_cpu].lpis;
+  const auto it = old_map.find(intid);
+  if (it == old_map.end()) {
+    return false;
+  }
+
+  const LpiEntry moved = it->second;
+  old_map.erase(it);
+  cpus_[new_cpu].lpis[intid] = moved;
+
+  const bool w1 = RecomputeCpuLocked(old_cpu);
+  const bool w2 = RecomputeCpuLocked(new_cpu);
+  return w1 || w2;
 }
 
 void Gicv3::NotifyWake(bool should_wake) const {
@@ -283,6 +461,19 @@ uint32_t Gicv3::FindHighestPendingLocked(uint32_t cpu_id, uint8_t& prio_out) con
     }
   }
 
+  // 3. Scan per-CPU Physical LPIs (`>= 8192`) when `GICR_CTLR.EnableLPIs == 1`.
+  if (cs.lpis_enabled) {
+    for (const auto& [intid, entry] : cs.lpis) {
+      if (!entry.pending || !entry.enabled) {
+        continue;
+      }
+      if (entry.prio < best_prio || (entry.prio == best_prio && intid < best_id)) {
+        best_prio = entry.prio;
+        best_id = intid;
+      }
+    }
+  }
+
   prio_out = best_prio;
   return best_id;
 }
@@ -328,10 +519,12 @@ uint64_t Gicv3::ReadGicd(uint64_t offset, uint8_t size) {
   }
 
   if (offset == 0x0004ULL) {
-    // `GICD_TYPER`: ITLinesNumber = 7 (256 INTIDs), IDbits = 15 (16-bit INTIDs).
+    // `GICD_TYPER`: ITLinesNumber = 7 (256 INTIDs), LPIS = 1 (bit 17 when ITS enabled),
+    // IDbits = 15 (16-bit INTIDs supporting LPIs 8192..65535).
     constexpr uint32_t kItLines = (kNumIntids / 32U) - 1U;
     constexpr uint32_t kIdBits = 15U << 19;
-    return kItLines | kIdBits;
+    const uint32_t lpis = (its_ != nullptr) ? (1U << 17) : 0U;
+    return kItLines | lpis | kIdBits;
   }
 
   if (offset == 0x0008ULL) {
@@ -492,23 +685,29 @@ uint64_t Gicv3::ReadGicr(uint64_t offset, uint8_t size) {
   // RD_base frame (`+0x00000..+0x0FFFF`).
   if (local < 0x10000ULL) {
     if (local == 0x0000ULL) {
-      return 0ULL;  // `GICR_CTLR` (RWP = 0)
+      return cs.lpis_enabled ? 1ULL : 0ULL;  // `GICR_CTLR` (`EnableLPIs` bit 0, `RWP = 0`)
     }
     if (local == 0x0004ULL) {
       return kGicv3Iidr;
     }
-    if (local == 0x0008ULL || local == 0x000CULL) {
-      // `GICR_TYPER` (64-bit): Aff0 = cpu_id in [39:32], ProcNum in [23:8], Last in [4].
-      uint64_t typer = (static_cast<uint64_t>(cpu_id) << 32) |
-                       (static_cast<uint64_t>(cpu_id) << 8) |
-                       ((cpu_id + 1U == num_cpus_) ? (uint64_t{1} << 4) : 0ULL);
-      if (size == 8U && local == 0x0008ULL) {
-        return typer;
-      }
-      return (local == 0x0008ULL) ? (typer & 0xFFFF'FFFFULL) : (typer >> 32);
+    if (local >= 0x0008ULL && local < 0x0010ULL) {
+      // `GICR_TYPER` (64-bit): PLPIS = 1 (when ITS enabled), Last in [4],
+      // ProcNum = cpu_id in [23:8], Aff0 = cpu_id in [39:32].
+      const uint64_t typer = ((its_ != nullptr) ? 1ULL : 0ULL) |
+                             ((cpu_id + 1U == num_cpus_) ? (uint64_t{1} << 4) : 0ULL) |
+                             (static_cast<uint64_t>(cpu_id) << 8) |
+                             (static_cast<uint64_t>(cpu_id) << 32);
+      return ReadReg64Slice(typer, local, size);
     }
     if (local == 0x0014ULL) {
       return cs.processor_sleep ? (kGicrWakerProcessorSleep | kGicrWakerChildrenAsleep) : 0ULL;
+    }
+    if (local >= 0x0070ULL && local < 0x0078ULL) {
+      return ReadReg64Slice(cs.propbaser, local, size);
+    }
+    if (local >= 0x0078ULL && local < 0x0080ULL) {
+      // Clear `PTZ` (bit 62) on readback per ARM IHI 0069.
+      return ReadReg64Slice(cs.pendbaser & ~kPendbaserPtzBit, local, size);
     }
     if (local == 0xFFE8ULL) {
       return kGicv3Pidr2;
@@ -560,9 +759,24 @@ void Gicv3::WriteGicr(uint64_t offset, uint8_t size, uint64_t value) {
     CpuGicState& cs = cpus_[cpu_id];
 
     if (local < 0x10000ULL) {
-      if (local == 0x0014ULL) {
+      if (local == 0x0000ULL) {
+        cs.lpis_enabled = (value & 1ULL) != 0ULL;
+        wake = RecomputeCpuLocked(cpu_id);
+      } else if (local == 0x0014ULL) {
         cs.processor_sleep = (value & kGicrWakerProcessorSleep) != 0ULL;
         wake = RecomputeCpuLocked(cpu_id);
+      } else if (local == 0x0040ULL) {
+        wake = SetLpiPendingLocked(cpu_id, static_cast<uint32_t>(value), true);
+      } else if (local == 0x0048ULL) {
+        wake = SetLpiPendingLocked(cpu_id, static_cast<uint32_t>(value), false);
+      } else if (local >= 0x0070ULL && local < 0x0078ULL) {
+        WriteReg64Slice(cs.propbaser, local, size, value);
+      } else if (local >= 0x0078ULL && local < 0x0080ULL) {
+        WriteReg64Slice(cs.pendbaser, local, size, value);
+      } else if (local == 0x00A0ULL) {
+        wake = RefreshLpiConfigLocked(cpu_id, static_cast<uint32_t>(value));
+      } else if (local == 0x00B0ULL) {
+        wake = RefreshAllLpiConfigsLocked(cpu_id);
       }
     } else {
       const uint64_t sgi_off = local - 0x10000ULL;
@@ -596,6 +810,30 @@ void Gicv3::WriteGicr(uint64_t offset, uint8_t size, uint64_t value) {
         cs.icfgr1 = static_cast<uint32_t>(value) & 0xAAAA'AAAAU;
       }
     }
+  }
+  NotifyWake(wake);
+}
+
+// -----------------------------------------------------------------------------
+// ITS (`GITS`, 128 KiB) MMIO Read / Write
+// -----------------------------------------------------------------------------
+
+uint64_t Gicv3::ReadGits(uint64_t offset, uint8_t size) {
+  if (its_ == nullptr) {
+    return 0ULL;
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  return its_->ReadMmioLocked(offset, size);
+}
+
+void Gicv3::WriteGits(uint64_t offset, uint8_t size, uint64_t value) {
+  if (its_ == nullptr) {
+    return;
+  }
+  bool wake = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    wake = its_->WriteMmioLocked(offset, size, value, bus_);
   }
   NotifyWake(wake);
 }
@@ -662,8 +900,13 @@ bool Gicv3::ReadIcc(uint32_t cpu_id, uint16_t key, uint64_t& val_out) noexcept {
         return true;
       }
 
-      // Transition claimed INTID to Active and clear latched pending on SGI/edge.
-      if (intid < kFirstSpi) {
+      // Transition claimed INTID: LPIs (`>= 8192`) are always edge-triggered
+      // with no Active state (ARM IHI 0069 §5.1); SGI/PPI/SPI enter Active.
+      if (intid >= kFirstLpi) {
+        if (auto it = cs.lpis.find(intid); it != cs.lpis.end()) {
+          it->second.pending = false;
+        }
+      } else if (intid < kFirstSpi) {
         const uint32_t bit = uint32_t{1} << intid;
         cs.active |= bit;
         if (intid < kFirstPpi || IsPpiEdge(cs.icfgr1, intid)) {

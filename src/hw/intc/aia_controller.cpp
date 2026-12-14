@@ -91,7 +91,7 @@ void AiaController::SetIrqWakeCallback(std::function<void()> cb) {
   }
 }
 
-void AiaController::WriteMsi(uint64_t addr, uint32_t data) {
+void AiaController::WriteMsi(uint64_t addr, uint32_t data, uint32_t /*requester_id*/) {
   if (imsic_ != nullptr) {
     imsic_->WriteMsi(addr, data);
   }

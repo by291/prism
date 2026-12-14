@@ -55,7 +55,7 @@ class AiaController final : public PlatformIrqController {
   bool MeipPending(uint32_t hart_id) const noexcept override;
   bool SeipPending(uint32_t hart_id) const noexcept override;
   void SetIrqWakeCallback(std::function<void()> cb) override;
-  void WriteMsi(uint64_t addr, uint32_t data) override;
+  void WriteMsi(uint64_t addr, uint32_t data, uint32_t requester_id = 0U) override;
   ImsicCsrTarget* HartImsicTarget(uint32_t hart_id) noexcept override;
   void Reset() override;
 

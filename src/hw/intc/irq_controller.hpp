@@ -44,11 +44,14 @@ class PlatformIrqController {
   virtual void SetIrqWakeCallback(std::function<void()> cb) = 0;
 
   // Dedicated posted-MSI write sink for PCIe MSI-X (`PciHostBridge`): accepts
-  // only writes targeting valid IMSIC interrupt-file apertures and silently
-  // drops all other addresses (preventing guest-controlled lock re-entrancy).
-  virtual void WriteMsi(uint64_t addr, uint32_t data) {
+  // only writes targeting valid IMSIC interrupt-file or GICv3 ITS `GITS_TRANSLATER`
+  // apertures and silently drops all other addresses (preventing guest-controlled
+  // lock re-entrancy). `requester_id` carries the 16-bit PCI BDF (`slot << 3`)
+  // used as the GICv3 ITS DeviceID (ignored by RISC-V IMSIC).
+  virtual void WriteMsi(uint64_t addr, uint32_t data, uint32_t requester_id = 0U) {
     (void)addr;
     (void)data;
+    (void)requester_id;
   }
 
   // Returns the per-hart IMSIC CSR bridge (`ImsicCsrTarget*`) when IMSIC is

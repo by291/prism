@@ -29,12 +29,15 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "core/arch/aarch64/a64_gic_interface.hpp"
 #include "core/mmio_device.hpp"
 #include "core/types.hpp"
+#include "hw/intc/gicv3_its.hpp"
 #include "hw/intc/irq_controller.hpp"
 
 namespace prism {
@@ -43,12 +46,16 @@ class Gicv3 final : public PlatformIrqController {
  public:
   static constexpr uint64_t kDefaultGicdBase = 0x0800'0000ULL;
   static constexpr uint64_t kGicdSize = 0x0001'0000ULL;    // 64 KiB
+  static constexpr uint64_t kDefaultGitsBase = Gicv3Its::kDefaultBase;
+  static constexpr uint64_t kGitsSize = Gicv3Its::kSize;   // 128 KiB
   static constexpr uint64_t kDefaultGicrBase = 0x080A'0000ULL;
   static constexpr uint64_t kGicrStride = 0x0002'0000ULL;  // 128 KiB per CPU (RD + SGI frames)
 
   static constexpr uint32_t kNumIntids = 256U;             // 0..15 SGI, 16..31 PPI, 32..255 SPI
   static constexpr uint32_t kFirstPpi = 16U;
   static constexpr uint32_t kFirstSpi = 32U;
+  static constexpr uint32_t kFirstLpi = Gicv3Its::kFirstLpi;
+  static constexpr uint32_t kMaxIntidExclusive = Gicv3Its::kMaxIntidExclusive;
   static constexpr uint32_t kSpuriousIntid = 1023U;
   static constexpr uint32_t kPpiVtimer = 27U;
   static constexpr uint32_t kPpiPtimerNs = 30U;
@@ -58,7 +65,7 @@ class Gicv3 final : public PlatformIrqController {
   using TimerPollFn = std::function<void(bool& vtimer_pending, bool& ptimer_pending)>;
 
   explicit Gicv3(uint32_t num_cpus, uint64_t gicd_base = kDefaultGicdBase,
-                 uint64_t gicr_base = kDefaultGicrBase);
+                 uint64_t gicr_base = kDefaultGicrBase, uint64_t gits_base = kDefaultGitsBase);
   ~Gicv3() override = default;
 
   Gicv3(const Gicv3&) = delete;
@@ -70,7 +77,12 @@ class Gicv3 final : public PlatformIrqController {
   bool MeipPending(uint32_t /*hart_id*/) const noexcept override { return false; }
   bool SeipPending(uint32_t /*hart_id*/) const noexcept override { return false; }
   void SetIrqWakeCallback(std::function<void()> cb) override;
+  void WriteMsi(uint64_t addr, uint32_t data, uint32_t requester_id = 0U) override;
   void Reset() override;
+
+  // Attaches `bus` for lock-free guest DRAM reads (`GICR_PROPBASER`, ITS queue).
+  // Invoked automatically by `RegisterMmio(bus)`.
+  void AttachBus(AddressSpace& bus) noexcept;
 
   // AArch64-specific per-CPU PPI, timer refresh, wake, and `ICC_*_EL1` hooks.
   void SetPpi(uint32_t cpu_id, uint32_t ppi_intid, bool level);
@@ -93,6 +105,8 @@ class Gicv3 final : public PlatformIrqController {
   void WriteGicd(uint64_t offset, uint8_t size, uint64_t value);
   uint64_t ReadGicr(uint64_t offset, uint8_t size);
   void WriteGicr(uint64_t offset, uint8_t size, uint64_t value);
+  uint64_t ReadGits(uint64_t offset, uint8_t size);
+  void WriteGits(uint64_t offset, uint8_t size, uint64_t value);
 
  private:
   // Thin MMIO `Device` views forwarding to `Gicv3` without extra locks.
@@ -124,6 +138,43 @@ class Gicv3 final : public PlatformIrqController {
     Gicv3& parent_;
   };
 
+  class GitsView final : public Device {
+   public:
+    explicit GitsView(Gicv3& parent) : parent_(parent) {}
+    uint64_t Read(uint64_t offset, uint8_t size) override { return parent_.ReadGits(offset, size); }
+    uint64_t Peek(uint64_t offset, uint8_t size) override { return parent_.ReadGits(offset, size); }
+    void Write(uint64_t offset, uint8_t size, uint64_t value) override {
+      parent_.WriteGits(offset, size, value);
+    }
+    void Reset() override {}
+
+   private:
+    Gicv3& parent_;
+  };
+
+  class LpiSinkAdapter final : public Gicv3LpiSink {
+   public:
+    explicit LpiSinkAdapter(Gicv3& parent) : parent_(parent) {}
+    bool SetLpiPendingLocked(uint32_t cpu_id, uint32_t intid, bool pending) override {
+      return parent_.SetLpiPendingLocked(cpu_id, intid, pending);
+    }
+    bool RefreshLpiConfigLocked(uint32_t cpu_id, uint32_t intid) override {
+      return parent_.RefreshLpiConfigLocked(cpu_id, intid);
+    }
+    bool RefreshAllLpiConfigsLocked(uint32_t cpu_id) override {
+      return parent_.RefreshAllLpiConfigsLocked(cpu_id);
+    }
+    bool DiscardLpiLocked(uint32_t cpu_id, uint32_t intid) override {
+      return parent_.DiscardLpiLocked(cpu_id, intid);
+    }
+    bool MoveLpiLocked(uint32_t old_cpu, uint32_t new_cpu, uint32_t intid) override {
+      return parent_.MoveLpiLocked(old_cpu, new_cpu, intid);
+    }
+
+   private:
+    Gicv3& parent_;
+  };
+
   class CpuTarget final : public A64GicSysRegTarget {
    public:
     CpuTarget(Gicv3& parent, uint32_t cpu_id) : parent_(parent), cpu_id_(cpu_id) {}
@@ -139,9 +190,19 @@ class Gicv3 final : public PlatformIrqController {
     uint32_t cpu_id_;
   };
 
+  struct LpiEntry {
+    bool pending = false;
+    bool enabled = false;
+    uint8_t prio = 0xA0U;
+  };
+
   struct CpuGicState {
     // GICR RD_base state.
     bool processor_sleep = true;
+    bool lpis_enabled = false;
+    uint64_t propbaser = 0ULL;
+    uint64_t pendbaser = 0ULL;
+    std::unordered_map<uint32_t, LpiEntry> lpis;
 
     // GICR SGI_base state (INTIDs `0..31`).
     uint32_t igroup = 0xFFFF'FFFFU;
@@ -171,6 +232,15 @@ class Gicv3 final : public PlatformIrqController {
   bool ReadIcc(uint32_t cpu_id, uint16_t key, uint64_t& val_out) noexcept;
   bool WriteIcc(uint32_t cpu_id, uint16_t key, uint64_t val) noexcept;
 
+  // Lock-held LPI helpers invoked by `Gicv3Its` and `GICR_*LPIR` registers.
+  bool LoadLpiConfigByteLocked(uint32_t cpu_id, uint32_t intid, bool& enabled_out,
+                               uint8_t& prio_out) const noexcept;
+  bool SetLpiPendingLocked(uint32_t cpu_id, uint32_t intid, bool pending);
+  bool RefreshLpiConfigLocked(uint32_t cpu_id, uint32_t intid);
+  bool RefreshAllLpiConfigsLocked(uint32_t cpu_id);
+  bool DiscardLpiLocked(uint32_t cpu_id, uint32_t intid);
+  bool MoveLpiLocked(uint32_t old_cpu, uint32_t new_cpu, uint32_t intid);
+
   void RefreshCpuTimersUnlocked(uint32_t cpu_id);
   void UpdatePpiLocked(uint32_t cpu_id, uint32_t ppi_intid, bool level);
   uint32_t FindHighestPendingLocked(uint32_t cpu_id, uint8_t& prio_out) const noexcept;
@@ -181,6 +251,8 @@ class Gicv3 final : public PlatformIrqController {
   uint32_t num_cpus_ = 1U;
   uint64_t gicd_base_ = kDefaultGicdBase;
   uint64_t gicr_base_ = kDefaultGicrBase;
+  uint64_t gits_base_ = kDefaultGitsBase;
+  const AddressSpace* bus_ = nullptr;
 
   mutable std::mutex mu_;
 
@@ -201,8 +273,11 @@ class Gicv3 final : public PlatformIrqController {
   std::array<TimerPollFn, kMaxCpus> timer_polls_{};
 
   std::function<void()> irq_wake_cb_;
+  LpiSinkAdapter lpi_sink_;
+  std::unique_ptr<Gicv3Its> its_;
   GicdView gicd_view_;
   GicrView gicr_view_;
+  GitsView gits_view_;
   std::vector<CpuTarget> cpu_targets_;
 };
 

@@ -121,6 +121,10 @@ PciHostBridge::~PciHostBridge() {
   slots_[0].reset();
 }
 
+void PciHostBridge::SetMsiWriteWithIdSink(MsiWriteWithIdSink sink) {
+  msi_write_with_id_sink_ = std::move(sink);
+}
+
 Result<uint8_t> PciHostBridge::AttachDevice(std::unique_ptr<PciDevice> dev) {
   if (dev == nullptr) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT, "PciHostBridge: device must not be null");
@@ -132,11 +136,18 @@ Result<uint8_t> PciHostBridge::AttachDevice(std::unique_ptr<PciDevice> dev) {
     }
 
     const uint8_t pin = dev->InterruptPin();
+    const uint32_t requester_id = static_cast<uint32_t>(slot) << 3U;
     dev->BindHostCallbacks([this]() { RebuildActiveBarsLocked(); },
                            [this, slot, pin](bool raw_asserted, bool intx_disabled) {
                              UpdateSlotIntx(slot, pin, raw_asserted, intx_disabled);
                            },
-                           msi_write_sink_);
+                           [this, requester_id](uint64_t addr, uint32_t data) {
+                             if (msi_write_with_id_sink_) {
+                               msi_write_with_id_sink_(addr, data, requester_id);
+                             } else if (msi_write_sink_) {
+                               msi_write_sink_(addr, data);
+                             }
+                           });
 
     slots_[slot] = std::move(dev);
     return slot;

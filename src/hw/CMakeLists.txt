@@ -16,6 +16,7 @@ add_library(prism_hw STATIC
   intc/aplic.cpp
   intc/clint.cpp
   intc/gicv3.cpp
+  intc/gicv3_its.cpp
   intc/imsic.cpp
   intc/plic.cpp
 

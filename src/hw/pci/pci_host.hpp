@@ -55,12 +55,20 @@ class PciHostBridge final {
   static constexpr uint16_t kRootBridgeDeviceId = 0x0008U;
   static constexpr uint32_t kRootBridgeClassCode = 0x060000U;  // Host Bridge.
 
+  using MsiWriteWithIdSink =
+      std::function<void(uint64_t addr, uint32_t data, uint32_t requester_id)>;
+
   PciHostBridge(uint64_t mmio32_base, uint64_t mmio32_size, uint64_t mmio64_base,
                 uint64_t mmio64_size, std::function<void(uint32_t irq, bool level)> irq_sink,
                 uint32_t irq_base = kDefaultIrqBase,
                 std::function<void(uint64_t addr, uint32_t data)> msi_write_sink = {},
                 uint64_t ecam_size = kDefaultEcamSize);
   ~PciHostBridge();
+
+  // Installs a Requester-ID-aware MSI-X sink (passing 16-bit Bus 0 BDF
+  // `slot << 3`, required by ARM GICv3 ITS `GITS_TRANSLATER`). Must be called
+  // during board assembly before guest execution begins.
+  void SetMsiWriteWithIdSink(MsiWriteWithIdSink sink);
 
   PciHostBridge(const PciHostBridge&) = delete;
   PciHostBridge& operator=(const PciHostBridge&) = delete;
@@ -151,6 +159,7 @@ class PciHostBridge final {
   uint32_t irq_base_ = kDefaultIrqBase;
   std::function<void(uint32_t irq, bool level)> irq_sink_;
   std::function<void(uint64_t addr, uint32_t data)> msi_write_sink_;
+  MsiWriteWithIdSink msi_write_with_id_sink_;
 
   EcamView ecam_view_;
   MmioWindowView mmio32_view_;
