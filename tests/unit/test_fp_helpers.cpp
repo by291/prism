@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/test_fp_helpers.cpp — SoftFloat-3 RV64F/D C-ABI Helper Tests
+// tests/unit/test_fp_helpers.cpp — Pure-C++20 SoftFP & RV64F/D Helper Tests
 // =============================================================================
 //
 // Directly exercises all 5 RV64F/D C-ABI runtime helpers (`HelperFpArith`,
@@ -17,12 +17,14 @@
 #include <gtest/gtest.h>
 
 #include <bit>
+#include <cmath>
 #include <cstdint>
 
 #include "core/arch/riscv/csr.hpp"
 #include "core/arch/riscv/isa_config.hpp"
 #include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/cpu/cpu_state.hpp"
+#include "core/cpu/softfp.hpp"
 
 namespace {
 
@@ -449,6 +451,276 @@ TEST(FpHelpersTest, HardFloatFastPathMatchesSoftFloatAndFallsBackOnEdges) {
   EXPECT_EQ(csrs.FsState(), 2U);
   EXPECT_EQ(vaddr_flushes, 1U);
   EXPECT_EQ(cpu_fs.exec_budget, 0);
+}
+
+TEST(FpHelpersTest, AfterRoundingVsBeforeRoundingTininess) {
+  constexpr uint32_t kFlagUf = 0x02U;
+
+  // 1. `f64 -> f32` IEEE 754-2008 §7.5 boundary witnesses around `min_normal_f32 = 2^-126`:
+  //   - `x_not_tiny = (2^24 - 0.5) * 2^-150`: unbounded 24-bit RNE rounds up to `2^-126`
+  //     (not tiny after rounding -> `NX` only on RISC-V, `UF | NX` on ARMv8).
+  //   - `x_tiny = (2^24 - 0.75) * 2^-150` (`0x380F'FFFF'E800'0000`): unbounded 24-bit RNE rounds
+  //     DOWN below `2^-126` (tiny!), while subnormal 23-bit RNE (`+0.625` ULP) rounds UP to
+  //     `2^-126` (`UF | NX` on both RISC-V and ARMv8).
+  constexpr uint64_t kF64NotTinyAfterRound = 0x380F'FFFF'F000'0000ULL;
+  constexpr uint64_t kF64TinyAfterRound = 0x380F'FFFF'E800'0000ULL;
+  constexpr uint32_t kMinNormalF32 = 0x0080'0000U;
+
+  {
+    CpuState cpu{};
+    const uint64_t r1 =
+        prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::S_D), true, kRmRne),
+                           kF64NotTinyAfterRound, 0ULL, 0ULL);
+    EXPECT_EQ(r1, kBoxPrefix | kMinNormalF32);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNx);
+
+    cpu.fcsr = 0U;
+    const uint64_t r2 =
+        prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::S_D), true, kRmRne),
+                           kF64TinyAfterRound, 0ULL, 0ULL);
+    EXPECT_EQ(r2, kBoxPrefix | kMinNormalF32);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagUf | kFlagNx);
+  }
+
+  {
+    // Confirm the shared core differentiates `BEFORE_ROUNDING` vs `AFTER_ROUNDING`.
+    prism::softfp::Policy before_policy{};
+    before_policy.tininess = prism::softfp::TininessMode::BEFORE_ROUNDING;
+    uint32_t flags = 0U;
+    EXPECT_EQ(prism::softfp::F64ToF32(kF64NotTinyAfterRound, before_policy, flags), kMinNormalF32);
+    EXPECT_EQ(flags, prism::softfp::flag::kUnderflow | prism::softfp::flag::kInexact);
+  }
+
+  // 2. `f64` `FMADD.D` boundary witnesses around `min_normal_f64 = 2^-1022`:
+  //   - `max_subnormal_f64 + 0.75 * 2^-1074 = (2^53 - 0.5) * 2^-1075` -> `min_normal`, `NX` only.
+  //   - `max_subnormal_f64 + 0.625 * 2^-1074 = (2^53 - 0.75) * 2^-1075` -> `min_normal`, `UF | NX`.
+  constexpr uint64_t kMinSubnormalF64 = 0x0000'0000'0000'0001ULL;
+  constexpr uint64_t kMaxSubnormalF64 = 0x000F'FFFF'FFFF'FFFFULL;
+  constexpr uint64_t kMinNormalF64 = 0x0010'0000'0000'0000ULL;
+
+  {
+    CpuState cpu{};
+    const uint64_t r_not_tiny =
+        prism::HelperFpFma(&cpu, PackFpArg(static_cast<uint8_t>(FpFmaOp::MADD), true, kRmRne),
+                           kMinSubnormalF64, BitsF64(0.75), kMaxSubnormalF64);
+    EXPECT_EQ(r_not_tiny, kMinNormalF64);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNx);
+
+    cpu.fcsr = 0U;
+    const uint64_t r_tiny =
+        prism::HelperFpFma(&cpu, PackFpArg(static_cast<uint8_t>(FpFmaOp::MADD), true, kRmRne),
+                           kMinSubnormalF64, BitsF64(0.625), kMaxSubnormalF64);
+    EXPECT_EQ(r_tiny, kMinNormalF64);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagUf | kFlagNx);
+  }
+}
+
+TEST(FpHelpersTest, FmaEdgeCasesAndCancellation) {
+  // Per RISC-V Spec §11.6, `0 * Inf + qNaN` must raise `NV` and produce canonical qNaN.
+  {
+    CpuState cpu{};
+    const uint64_t res =
+        prism::HelperFpFma(&cpu, PackFpArg(static_cast<uint8_t>(FpFmaOp::MADD), true, kRmRne),
+                           BitsF64(0.0), 0x7FF0'0000'0000'0000ULL, kCanonNanF64);
+    EXPECT_EQ(res, kCanonNanF64);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNv);
+  }
+
+  // Exact cancellation `3.0 * 5.0 - 15.0` yields `+0.0` in `RNE` and `-0.0` in `RDN`.
+  {
+    CpuState cpu{};
+    EXPECT_EQ(prism::HelperFpFma(&cpu, PackFpArg(static_cast<uint8_t>(FpFmaOp::MSUB), true, kRmRne),
+                                 BitsF64(3.0), BitsF64(5.0), BitsF64(15.0)),
+              BitsF64(0.0));
+    EXPECT_EQ(prism::HelperFpFma(&cpu, PackFpArg(static_cast<uint8_t>(FpFmaOp::MSUB), true, kRmRdn),
+                                 BitsF64(3.0), BitsF64(5.0), BitsF64(15.0)),
+              BitsF64(-0.0));
+    EXPECT_EQ(cpu.fcsr & 0x1FU, 0U);
+  }
+
+  // `0.0 * 2.0 + (-0.0)` yields `+0.0` under `RNE` and `-0.0` under `RDN`.
+  {
+    CpuState cpu{};
+    EXPECT_EQ(prism::HelperFpFma(&cpu, PackFpArg(static_cast<uint8_t>(FpFmaOp::MADD), true, kRmRne),
+                                 BitsF64(0.0), BitsF64(2.0), BitsF64(-0.0)),
+              BitsF64(0.0));
+    EXPECT_EQ(prism::HelperFpFma(&cpu, PackFpArg(static_cast<uint8_t>(FpFmaOp::MADD), true, kRmRdn),
+                                 BitsF64(0.0), BitsF64(2.0), BitsF64(-0.0)),
+              BitsF64(-0.0));
+  }
+}
+
+TEST(FpHelpersTest, FcvtBoundaryValuesAndUnsignedNegativeRounding) {
+  // Negative fraction rounding to `0` into unsigned is in-range -> `NX` only (NOT `NV`).
+  {
+    CpuState cpu{};
+    EXPECT_EQ(prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::WU_D), true, kRmRne),
+                                 BitsF64(-0.4), 0ULL, 0ULL),
+              0ULL);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNx);
+
+    cpu.fcsr = 0U;
+    EXPECT_EQ(prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::LU_D), true, kRmRtz),
+                                 BitsF64(-0.99), 0ULL, 0ULL),
+              0ULL);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNx);
+  }
+
+  // Negative fraction rounding to `-1` into unsigned is out-of-range -> `NV` only (NOT `NX`).
+  {
+    CpuState cpu{};
+    EXPECT_EQ(prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::WU_D), true, kRmRne),
+                                 BitsF64(-0.6), 0ULL, 0ULL),
+              0ULL);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNv);
+  }
+
+  // `-2^31 - 0.5`: `RNE` ties-to-even to `INT32_MIN` (`NX`), `RMM` ties-away to overflow (`NV`).
+  {
+    CpuState cpu{};
+    EXPECT_EQ(prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::W_D), true, kRmRne),
+                                 BitsF64(-2147483648.5), 0ULL, 0ULL),
+              0xFFFF'FFFF'8000'0000ULL);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNx);
+
+    cpu.fcsr = 0U;
+    EXPECT_EQ(prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::W_D), true, kRmRmm),
+                                 BitsF64(-2147483648.5), 0ULL, 0ULL),
+              0xFFFF'FFFF'8000'0000ULL);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNv);
+  }
+
+  // Exact 64-bit integer boundaries (`-2^63`, `+2^63`, `2^64 - 1024`) and int->float rounding.
+  {
+    CpuState cpu{};
+    EXPECT_EQ(prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::L_D), true, kRmRne),
+                                 BitsF64(-0x1p63), 0ULL, 0ULL),
+              0x8000'0000'0000'0000ULL);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, 0U);
+
+    EXPECT_EQ(prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::L_D), true, kRmRne),
+                                 BitsF64(0x1p63), 0ULL, 0ULL),
+              0x7FFF'FFFF'FFFF'FFFFULL);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNv);
+
+    cpu.fcsr = 0U;
+    EXPECT_EQ(prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::LU_D), true, kRmRne),
+                                 BitsF64(18446744073709549568.0), 0ULL, 0ULL),
+              18446744073709549568ULL);
+    EXPECT_EQ(cpu.fcsr & 0x1FU, 0U);
+
+    // `UINT64_MAX -> f64` rounds to `2^64` under `RNE` and `2^64 - 2048` under `RTZ`.
+    cpu.fcsr = 0U;
+    EXPECT_EQ(prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::D_LU), true, kRmRne),
+                                 UINT64_MAX, 0ULL, 0ULL),
+              BitsF64(0x1p64));
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNx);
+
+    cpu.fcsr = 0U;
+    EXPECT_EQ(prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::D_LU), true, kRmRtz),
+                                 UINT64_MAX, 0ULL, 0ULL),
+              BitsF64(18446744073709549568.0));
+    EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNx);
+  }
+}
+
+TEST(FpHelpersTest, SoftFpMatchesHostHardwareFpuAcrossCorpus) {
+  // Differential verification of `prism::softfp` (`RNE`, `AFTER_ROUNDING`,
+  // `default_nan = true`) against host IEEE 754-2008 hardware operations across
+  // normal, subnormal, zero, infinite, and extreme exponent bit patterns.
+  constexpr uint32_t kF32Corpus[] = {
+      0x0000'0000U,  // +0.0
+      0x8000'0000U,  // -0.0
+      0x0000'0001U,  // +min subnormal
+      0x8000'0001U,  // -min subnormal
+      0x007F'FFFFU,  // +max subnormal
+      0x0080'0000U,  // +min normal
+      0x3F80'0000U,  // 1.0
+      0xBF80'0000U,  // -1.0
+      0x3F80'0001U,  // 1.0 + 1 ULP
+      0x3F7F'FFFFU,  // 1.0 - 0.5 ULP
+      0x4049'0FDBU,  // pi
+      0xC2F6'E979U,  // -123.456
+      0x7F7F'FFFFU,  // +max finite
+      0xFF7F'FFFFU,  // -max finite
+      0x7F80'0000U,  // +Inf
+      0xFF80'0000U,  // -Inf
+  };
+
+  constexpr uint64_t kF64Corpus[] = {
+      0x0000'0000'0000'0000ULL,  // +0.0
+      0x8000'0000'0000'0000ULL,  // -0.0
+      0x0000'0000'0000'0001ULL,  // +min subnormal
+      0x8000'0000'0000'0001ULL,  // -min subnormal
+      0x000F'FFFF'FFFF'FFFFULL,  // +max subnormal
+      0x0010'0000'0000'0000ULL,  // +min normal
+      0x3FF0'0000'0000'0000ULL,  // 1.0
+      0xBFF0'0000'0000'0000ULL,  // -1.0
+      0x3FF0'0000'0000'0001ULL,  // 1.0 + 1 ULP
+      0x3FEF'FFFF'FFFF'FFFFULL,  // 1.0 - 0.5 ULP
+      0x4009'21FB'5444'2D18ULL,  // pi
+      0xC05E'DD2F'1A9F'BE77ULL,  // -123.456
+      0x7FEF'FFFF'FFFF'FFFFULL,  // +max finite
+      0xFFEF'FFFF'FFFF'FFFFULL,  // -max finite
+      0x7FF0'0000'0000'0000ULL,  // +Inf
+      0xFFF0'0000'0000'0000ULL,  // -Inf
+  };
+
+  prism::softfp::Policy policy{};
+  policy.round_mode = prism::softfp::RoundMode::TIE_EVEN;
+  policy.tininess = prism::softfp::TininessMode::AFTER_ROUNDING;
+  policy.default_nan = true;
+
+  auto expect_f32_eq = [](uint32_t got, float host_val) {
+    if (std::isnan(host_val)) {
+      EXPECT_EQ(got, 0x7FC0'0000U);
+    } else {
+      EXPECT_EQ(got, std::bit_cast<uint32_t>(host_val));
+    }
+  };
+  auto expect_f64_eq = [](uint64_t got, double host_val) {
+    if (std::isnan(host_val)) {
+      EXPECT_EQ(got, 0x7FF8'0000'0000'0000ULL);
+    } else {
+      EXPECT_EQ(got, std::bit_cast<uint64_t>(host_val));
+    }
+  };
+
+  for (const uint32_t a : kF32Corpus) {
+    const float fa = std::bit_cast<float>(a);
+    uint32_t flags = 0U;
+    expect_f32_eq(prism::softfp::F32Sqrt(a, policy, flags), std::sqrt(fa));
+    expect_f64_eq(prism::softfp::F32ToF64(a, policy, flags), static_cast<double>(fa));
+
+    for (const uint32_t b : kF32Corpus) {
+      const float fb = std::bit_cast<float>(b);
+      flags = 0U;
+      expect_f32_eq(prism::softfp::F32Add(a, b, policy, flags), fa + fb);
+      expect_f32_eq(prism::softfp::F32Sub(a, b, policy, flags), fa - fb);
+      expect_f32_eq(prism::softfp::F32Mul(a, b, policy, flags), fa * fb);
+      expect_f32_eq(prism::softfp::F32Div(a, b, policy, flags), fa / fb);
+      expect_f32_eq(prism::softfp::F32Fma(a, b, 0x3F80'0001U, policy, flags),
+                    std::fma(fa, fb, std::bit_cast<float>(0x3F80'0001U)));
+    }
+  }
+
+  for (const uint64_t a : kF64Corpus) {
+    const double da = std::bit_cast<double>(a);
+    uint32_t flags = 0U;
+    expect_f64_eq(prism::softfp::F64Sqrt(a, policy, flags), std::sqrt(da));
+    expect_f32_eq(prism::softfp::F64ToF32(a, policy, flags), static_cast<float>(da));
+
+    for (const uint64_t b : kF64Corpus) {
+      const double db = std::bit_cast<double>(b);
+      flags = 0U;
+      expect_f64_eq(prism::softfp::F64Add(a, b, policy, flags), da + db);
+      expect_f64_eq(prism::softfp::F64Sub(a, b, policy, flags), da - db);
+      expect_f64_eq(prism::softfp::F64Mul(a, b, policy, flags), da * db);
+      expect_f64_eq(prism::softfp::F64Div(a, b, policy, flags), da / db);
+      expect_f64_eq(prism::softfp::F64Fma(a, b, 0x3FF0'0000'0000'0001ULL, policy, flags),
+                    std::fma(da, db, std::bit_cast<double>(0x3FF0'0000'0000'0001ULL)));
+    }
+  }
 }
 
 }  // namespace
