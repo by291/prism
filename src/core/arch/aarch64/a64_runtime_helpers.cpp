@@ -42,6 +42,13 @@ void ApplySysRegChanges(CpuState* cpu, A64RuntimeEnv* env, uint32_t change_flags
     if (env->on_flush_non_global_vaddr) {
       env->on_flush_non_global_vaddr();
     }
+  } else if ((change_flags & a64_sysreg_change::kTlbFlushTtbr0) != 0U) {
+    env->mmu->FlushTtbr0Tlb();
+    if (env->on_flush_low_half_vaddr) {
+      env->on_flush_low_half_vaddr();
+    } else if (env->on_flush_non_global_vaddr) {
+      env->on_flush_non_global_vaddr();
+    }
   }
 
   if ((change_flags & a64_sysreg_change::kTlbBankSwitch) != 0U) {
@@ -50,10 +57,21 @@ void ApplySysRegChanges(CpuState* cpu, A64RuntimeEnv* env, uint32_t change_flags
   }
 
   if ((change_flags & a64_sysreg_change::kSpecFlagsChanged) != 0U) {
-    if (env->on_flush_vaddr_cache) {
+    if (env->on_flush_spec_vaddr) {
+      env->on_flush_spec_vaddr(/*user_only=*/false);
+    } else if (env->on_flush_vaddr_cache) {
       env->on_flush_vaddr_cache();
     }
     cpu->exec_budget = 0;
+  } else if ((change_flags & a64_sysreg_change::kSpecFlagsChangedUser) != 0U) {
+    // Only EL0 specialization flags changed (e.g., `CPACR_EL1.FPEN` toggling
+    // `0b01 <-> 0b11` during Linux lazy FP context switch). Clear only EL0's
+    // virtual lookup table without unchaining or breaking the active EL1 slice.
+    if (env->on_flush_spec_vaddr) {
+      env->on_flush_spec_vaddr(/*user_only=*/true);
+    } else if (env->on_flush_non_global_vaddr) {
+      env->on_flush_non_global_vaddr();
+    }
   }
 
   if ((change_flags & (a64_sysreg_change::kTimerChanged | a64_sysreg_change::kIrqStateChanged)) !=

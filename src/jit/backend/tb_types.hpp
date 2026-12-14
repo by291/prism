@@ -164,6 +164,7 @@ struct CachedTb {
 
   bool IsInvalidated() const noexcept { return invalidated.load(std::memory_order_acquire); }
   void MarkInvalidated() noexcept { invalidated.store(true, std::memory_order_release); }
+  const TbKey& Key() const noexcept { return key_; }
 
  private:
   friend class PhysTbIndex;
@@ -180,6 +181,22 @@ struct CachedTb {
 inline TbChainKind ClassifyTbChain(const CachedTb& from_tb, const CachedTb& to_tb) noexcept {
   if (from_tb.IsInvalidated() || to_tb.IsInvalidated() || from_tb.code.entry == nullptr ||
       to_tb.code.entry == nullptr) {
+    return TbChainKind::DISALLOWED;
+  }
+
+  // Never direct-chain across distinct architectures, privilege banks, or TB
+  // architectural specialization flags (`TbKey::flags`, e.g. `CPACR_EL1.FPEN` /
+  // `mstatus.FS`). Mask out RV64's bit-1 `0x...FFE` straddle geometry bit so a
+  // normal TB may still chain to/from a straddle TB (classified as `CROSS_PAGE`
+  // below). Enforcing this invariant guarantees pure specialization-flag changes
+  // (where page tables are unchanged) only need to clear virtual lookup tables
+  // (`LocalVaddrCache` / `JumpCache`) without unchaining live direct branches.
+  if (from_tb.Key().arch != to_tb.Key().arch || from_tb.Key().priv_bank != to_tb.Key().priv_bank) {
+    return TbChainKind::DISALLOWED;
+  }
+  const uint32_t spec_mask =
+      (from_tb.Key().arch == GuestArch::RISCV64) ? ~uint32_t{1U << 1} : ~uint32_t{0U};
+  if ((from_tb.Key().flags & spec_mask) != (to_tb.Key().flags & spec_mask)) {
     return TbChainKind::DISALLOWED;
   }
 

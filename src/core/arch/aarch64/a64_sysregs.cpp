@@ -593,34 +593,79 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
     case a64_sysreg::kCpacrEl1: {
       const uint64_t old_val = cpacr_el1_;
       cpacr_el1_ = val & a64::kCpacrFpenMask;
-      const uint32_t flags = (((old_val ^ cpacr_el1_) & a64::kCpacrFpenMask) != 0ULL)
-                                 ? a64_sysreg_change::kSpecFlagsChanged
-                                 : a64_sysreg_change::kNone;
+
+      // Distinguish EL1 vs. EL0 FP-enable transitions: Linux lazy FP context
+      // switches toggle `CPACR_EL1.FPEN` between `0b01` and `0b11`, leaving
+      // EL1 `fp_enabled` unchanged (`true -> true`). Returning
+      // `kSpecFlagsChangedUser` avoids wiping kernel `LocalVaddrCache` or
+      // forcing an EL1 slice exit on every process switch.
+      const bool el1_fp_changed =
+          a64::IsFpAsimdEnabled(old_val, /*el=*/1U) != a64::IsFpAsimdEnabled(cpacr_el1_, /*el=*/1U);
+      const bool el0_fp_changed =
+          a64::IsFpAsimdEnabled(old_val, /*el=*/0U) != a64::IsFpAsimdEnabled(cpacr_el1_, /*el=*/0U);
+      uint32_t flags = a64_sysreg_change::kNone;
+      if (el1_fp_changed) {
+        flags = a64_sysreg_change::kSpecFlagsChanged;
+      } else if (el0_fp_changed) {
+        flags = a64_sysreg_change::kSpecFlagsChangedUser;
+      }
       return A64SysRegWriteResult{true, flags};
     }
 
     case a64_sysreg::kTtbr0El1: {
       const bool changed = (ttbr0_el1_ != val);
       ttbr0_el1_ = val;
+      // Writing `TTBR0_EL1` only modifies the low VA half (`bit[55] == 0`);
+      // high-half `TTBR1_EL1` kernel translations stay valid even under KPTI.
       return A64SysRegWriteResult{
-          true, changed ? a64_sysreg_change::kTlbFlushNonGlobal : a64_sysreg_change::kNone};
+          true, changed ? a64_sysreg_change::kTlbFlushTtbr0 : a64_sysreg_change::kNone};
     }
 
     case a64_sysreg::kTtbr1El1: {
-      const bool changed = (ttbr1_el1_ != val);
+      const uint64_t old_val = ttbr1_el1_;
       ttbr1_el1_ = val;
-      return A64SysRegWriteResult{
-          true, changed ? a64_sysreg_change::kTlbFlushAll : a64_sysreg_change::kNone};
+      const uint64_t diff = old_val ^ ttbr1_el1_;
+      if (diff == 0ULL) {
+        return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
+      }
+
+      // Bits `[47:0]` carry `BADDR` and `CnP`; bits `[63:48]` carry `ASID`.
+      // Linux `cpu_do_switch_mm` mirrors the incoming process ASID into
+      // `TTBR1_EL1[63:48]` on EVERY context switch while leaving `BADDR`
+      // unchanged. When `TCR_EL1.A1 == 0` (active ASID comes from `TTBR0_EL1`),
+      // an ASID-only write to `TTBR1_EL1` changes zero translations; when
+      // `TCR_EL1.A1 == 1`, it only invalidates non-global entries.
+      constexpr uint64_t kTtbrBaddrCnpMask = 0x0000'FFFF'FFFF'FFFFULL;
+      if ((diff & kTtbrBaddrCnpMask) != 0ULL) {
+        return A64SysRegWriteResult{true, a64_sysreg_change::kTlbFlushAll};
+      }
+      const bool a1_selects_ttbr1 = ((tcr_el1_ >> 22) & 1ULL) != 0ULL;
+      return A64SysRegWriteResult{true, a1_selects_ttbr1 ? a64_sysreg_change::kTlbFlushNonGlobal
+                                                         : a64_sysreg_change::kNone};
     }
 
     case a64_sysreg::kTcrEl1: {
       const uint64_t old_val = tcr_el1_;
       tcr_el1_ = val;
+      const uint64_t diff = old_val ^ tcr_el1_;
       uint32_t flags = a64_sysreg_change::kNone;
-      if (old_val != tcr_el1_) {
-        flags |= a64_sysreg_change::kTlbFlushAll;
+      if (diff != 0ULL) {
+        // Fields that exclusively govern `TTBR0_EL1` (low VA half, `bit[55] == 0`):
+        // `T0SZ[5:0]`, `EPD0[7]`, `IRGN0[9:8]`, `ORGN0[11:10]`, `SH0[13:12]`,
+        // `TG0[15:14]`, `TBI0[37]`, `HPD0[41]`, `TBID0[51]`, `E0PD0[55]`.
+        // Linux toggles `TCR_EL1.EPD0` on every `TTBR0_EL1` / `SW_TTBR0_PAN`
+        // switch; scoping low-half-only updates to `kTlbFlushTtbr0` keeps all
+        // high-half `TTBR1_EL1` kernel SoftTLB entries and cross-page TB chains
+        // completely intact.
+        constexpr uint64_t kTcrTtbr0OnlyMask =
+            0x0000'0000'0000'FFBFULL | (1ULL << 37) | (1ULL << 41) | (1ULL << 51) | (1ULL << 55);
+        if ((diff & ~kTcrTtbr0OnlyMask) != 0ULL) {
+          flags |= a64_sysreg_change::kTlbFlushAll;
+        } else {
+          flags |= a64_sysreg_change::kTlbFlushTtbr0;
+        }
       }
-      if (((old_val ^ tcr_el1_) & kTcrFetchTbiMask) != 0ULL) {
+      if ((diff & kTcrFetchTbiMask) != 0ULL) {
         flags |= a64_sysreg_change::kSpecFlagsChanged;
       }
       return A64SysRegWriteResult{true, flags};

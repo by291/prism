@@ -76,6 +76,10 @@ class A64Mmu {
   void FlushAllTlb() noexcept;
   void FlushPagedTlb() noexcept;
   void FlushNonGlobalTlb() noexcept;
+  // Invalidates only low-half (`TTBR0_EL1`, `bit[55] == 0`) non-global SoftTLB
+  // entries and resets low-half block tracking, preserving high-half `TTBR1_EL1`
+  // kernel entries even under KPTI.
+  void FlushTtbr0Tlb() noexcept;
   // Invalidates `vaddr` across active granule (`1 / 4 / 16` 4 KiB slots),
   // upgrading to `FlushPagedTlb()` if any L1/L2 block descriptor was cached.
   // Returns `true` when `page_shift > 12` (16K/64K granule) or full flush occurred.

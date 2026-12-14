@@ -111,6 +111,16 @@ class TbCache {
   // preserving global Linux kernel (`PTE.G == 1`) and OpenSBI (`MACHINE`) chains.
   void FlushNonGlobalVaddrCache();
 
+  // Flushes only low-half (`TTBR0_EL1`, `bit[55] == 0`) non-global banks and
+  // unchains only those flushed banks, preserving high-half `TTBR1_EL1` kernel
+  // lookup tables and direct jumps even under KPTI.
+  void FlushLowHalfNonGlobalVaddrCache();
+
+  // Clears virtual lookup tables (`vaddr_slots` + `JumpCache`) for pure
+  // specialization-flag changes (`user_only == true` clears `USER` only;
+  // `false` clears all banks) WITHOUT unchaining live direct jumps.
+  void FlushSpecVaddrCache(bool user_only);
+
   // Selectively flushes only banks whose executable-page bloom filter (or
   // superpage flag) matches `vaddr` on `sfence.vma vaddr` (`rs1 != 0`).
   // Skips a global-only `SUPERVISOR` bank when `asid_scoped` (`rs2 != 0`) is true.

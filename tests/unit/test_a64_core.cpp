@@ -516,4 +516,77 @@ TEST(A64CoreTest, RuntimeHelpersMrsMsrSysDcZvaPsciAndLse) {
   EXPECT_TRUE(tlb_bcast_called);
 }
 
+TEST(A64CoreTest, ScopedCpacrFpenAndTtbr0FlushFlagsAndLowHalfSoftTlb) {
+  CpuState cpu{};
+  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  A64SysRegBank sysregs{0U};
+
+  // 1. `CPACR_EL1.FPEN` transitioning `0b00 -> 0b01` changes EL1 FP enable,
+  //    so it must return `kSpecFlagsChanged`.
+  const auto r1 = sysregs.Write(sys::kCpacrEl1, cpu, 1ULL << a64::kCpacrFpenShift);
+  ASSERT_TRUE(r1.ok);
+  EXPECT_EQ(r1.change_flags, prism::a64_sysreg_change::kSpecFlagsChanged);
+
+  // 2. Linux lazy FP context switches toggle `0b01 <-> 0b11`, leaving EL1 FP
+  //    enabled (`true -> true`) and changing only EL0; must return
+  //    `kSpecFlagsChangedUser` (preserving EL1 kernel cache & direct chains).
+  const auto r2 = sysregs.Write(sys::kCpacrEl1, cpu, 3ULL << a64::kCpacrFpenShift);
+  ASSERT_TRUE(r2.ok);
+  EXPECT_EQ(r2.change_flags, prism::a64_sysreg_change::kSpecFlagsChangedUser);
+
+  const auto r3 = sysregs.Write(sys::kCpacrEl1, cpu, 1ULL << a64::kCpacrFpenShift);
+  ASSERT_TRUE(r3.ok);
+  EXPECT_EQ(r3.change_flags, prism::a64_sysreg_change::kSpecFlagsChangedUser);
+
+  // 3. Writing a new `TTBR0_EL1` or toggling `TCR_EL1.EPD0` (bit 7) returns
+  //    `kTlbFlushTtbr0` (low-half scoped), whereas changing a `TTBR1` field
+  //    such as `TCR_EL1.T1SZ` (bits [21:16]) returns `kTlbFlushAll`.
+  const auto r4 = sysregs.Write(sys::kTtbr0El1, cpu, 0x4000'1000ULL);
+  ASSERT_TRUE(r4.ok);
+  EXPECT_EQ(r4.change_flags, prism::a64_sysreg_change::kTlbFlushTtbr0);
+
+  const auto r5 = sysregs.Write(sys::kTcrEl1, cpu, 1ULL << 7);  // Toggle `EPD0`.
+  ASSERT_TRUE(r5.ok);
+  EXPECT_EQ(r5.change_flags, prism::a64_sysreg_change::kTlbFlushTtbr0);
+
+  const auto r6 = sysregs.Write(sys::kTcrEl1, cpu, (1ULL << 7) | (16ULL << 16));  // Change `T1SZ`.
+  ASSERT_TRUE(r6.ok);
+  EXPECT_EQ(r6.change_flags, prism::a64_sysreg_change::kTlbFlushAll);
+
+  // 3b. Writing `TTBR1_EL1` with a new `BADDR` returns `kTlbFlushAll`, but an
+  //     ASID-only update (`[63:48]`, as done by Linux `cpu_do_switch_mm`) is a
+  //     no-op when `TCR_EL1.A1 == 0` and `kTlbFlushNonGlobal` when `A1 == 1`.
+  const auto t1_init = sysregs.Write(sys::kTtbr1El1, cpu, 0x0001'0000'4000'2000ULL);
+  ASSERT_TRUE(t1_init.ok);
+  EXPECT_EQ(t1_init.change_flags, prism::a64_sysreg_change::kTlbFlushAll);
+
+  const auto t1_asid_a0 = sysregs.Write(sys::kTtbr1El1, cpu, 0x0002'0000'4000'2000ULL);
+  ASSERT_TRUE(t1_asid_a0.ok);
+  EXPECT_EQ(t1_asid_a0.change_flags, prism::a64_sysreg_change::kNone);
+
+  ASSERT_TRUE(sysregs.Write(sys::kTcrEl1, cpu, (1ULL << 22) | (16ULL << 16)).ok);  // `A1 = 1`.
+  const auto t1_asid_a1 = sysregs.Write(sys::kTtbr1El1, cpu, 0x0003'0000'4000'2000ULL);
+  ASSERT_TRUE(t1_asid_a1.ok);
+  EXPECT_EQ(t1_asid_a1.change_flags, prism::a64_sysreg_change::kTlbFlushNonGlobal);
+
+  // 4. `SoftTlb::FlushLowHalf()` clears low-half slots in `USER` and
+  //    `SUPERVISOR` while preserving high-half (`TTBR1_EL1`) entries even when
+  //    marked non-global (`is_global == false`, as under KPTI).
+  prism::SoftTlb tlb;
+  uint8_t dummy_page[4096]{};
+  const uint64_t kLowVa = 0x0000'0000'0040'1000ULL;
+  const uint64_t kHighVa = 0xFFFF'8000'8000'2000ULL;
+  tlb.InstallTagsInBank(prism::TlbBank::USER, kLowVa, dummy_page, prism::SoftTlb::kTagRead,
+                        /*is_global=*/false);
+  tlb.InstallTagsInBank(prism::TlbBank::SUPERVISOR, kLowVa, dummy_page, prism::SoftTlb::kTagRead,
+                        /*is_global=*/false);
+  tlb.InstallTagsInBank(prism::TlbBank::SUPERVISOR, kHighVa, dummy_page, prism::SoftTlb::kTagRead,
+                        /*is_global=*/false);
+
+  tlb.FlushLowHalf();
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, kLowVa).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, kLowVa).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, kHighVa).read_tag, kHighVa);
+}
+
 }  // namespace

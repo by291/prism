@@ -123,6 +123,11 @@ void A64Mmu::FlushNonGlobalTlb() noexcept {
   tlb_.FlushNonGlobalSv39();
 }
 
+void A64Mmu::FlushTtbr0Tlb() noexcept {
+  tlb_.FlushLowHalf();
+  has_block_lo_ = false;
+}
+
 bool A64Mmu::FlushVaddrTlb(Addr vaddr, const A64SysRegBank& sysregs) noexcept {
   const bool high_half = ((vaddr >> 55) & 1ULL) != 0ULL;
 

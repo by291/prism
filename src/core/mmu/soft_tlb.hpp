@@ -108,6 +108,14 @@ class SoftTlb {
   // Invalidates only non-global entries across all three paged banks.
   void FlushNonGlobalSv39() noexcept;
 
+  // Invalidates all entries belonging to the low virtual address half
+  // (`bit[55] == 0`, AArch64 `TTBR0_EL1`) across a single bank or all three
+  // paged banks. Preserves all high-half `TTBR1_EL1` kernel entries even when
+  // KPTI maps kernel pages with `nG == 1`, and returns in O(1) for banks that
+  // have not installed any low-half entry.
+  void FlushLowHalfBank(TlbBank bank) noexcept;
+  void FlushLowHalf() noexcept;
+
   // Invalidates every entry across all 4 banks.
   void FlushAll() noexcept;
 
@@ -190,6 +198,7 @@ class SoftTlb {
   std::array<std::array<uint64_t, kBitmapWords>, kNumBanks> global_bits_{};
   std::array<std::array<uint64_t, kBitmapWords>, kNumBanks> superpage_bits_{};
   std::array<bool, kNumBanks> has_global_{false, false, false, false};
+  std::array<bool, kNumBanks> has_low_half_{false, false, false, false};
   std::array<bool, kNumBanks> dirty_{true, true, true, true};
   TlbBank active_bank_ = TlbBank::MACHINE;
 };

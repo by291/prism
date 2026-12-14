@@ -34,6 +34,7 @@ void SoftTlb::FlushBank(TlbBank bank) noexcept {
   global_bits_[bank_idx].fill(0ULL);
   superpage_bits_[bank_idx].fill(0ULL);
   has_global_[bank_idx] = false;
+  has_low_half_[bank_idx] = false;
   dirty_[bank_idx] = false;
 }
 
@@ -73,6 +74,59 @@ void SoftTlb::FlushNonGlobalBank(TlbBank bank) noexcept {
     }
   }
   std::atomic_thread_fence(std::memory_order_release);
+}
+
+void SoftTlb::FlushLowHalfBank(TlbBank bank) noexcept {
+  const size_t bank_idx = BankIndex(bank);
+  if (!dirty_[bank_idx] || !has_low_half_[bank_idx]) {
+    return;
+  }
+
+  // `TlbBank::USER` exclusively holds EL0/U-mode low-half mappings, so flushing
+  // all low-half entries in `USER` is identical to `FlushBank(USER)`.
+  if (bank == TlbBank::USER) {
+    FlushBank(bank);
+    return;
+  }
+
+  auto& slots = banks_[bank_idx];
+  auto& gbits = global_bits_[bank_idx];
+  auto& spbits = superpage_bits_[bank_idx];
+  bool cleared_any = false;
+
+  for (size_t i = 0U; i < kSize; ++i) {
+    SoftTlbEntry& entry = slots[i];
+    std::atomic_ref<uint64_t> write_tag_atom(entry.write_tag);
+    const uint64_t wtag = write_tag_atom.load(std::memory_order_relaxed);
+    const uint64_t active_tag = (entry.read_tag != kInvalidTlbTag)
+                                    ? entry.read_tag
+                                    : ((wtag != kInvalidTlbTag) ? wtag : entry.exec_tag);
+
+    // Clear every cached virtual page in the low half (`bit[55] == 0`, AArch64
+    // `TTBR0_EL1`), including global early-boot idmap pages, while preserving
+    // all high-half `TTBR1_EL1` kernel entries even when KPTI marks them `nG=1`.
+    if (active_tag != kInvalidTlbTag && ((active_tag >> 55) & 1ULL) == 0ULL) {
+      entry.read_tag = kInvalidTlbTag;
+      write_tag_atom.store(kInvalidTlbTag, std::memory_order_relaxed);
+      entry.exec_tag = kInvalidTlbTag;
+      entry.host_addend = 0;
+      const uint64_t mask = ~(uint64_t{1} << (i & 63U));
+      gbits[i >> 6U] &= mask;
+      spbits[i >> 6U] &= mask;
+      cleared_any = true;
+    }
+  }
+
+  if (cleared_any) {
+    std::atomic_thread_fence(std::memory_order_release);
+  }
+  has_low_half_[bank_idx] = false;
+}
+
+void SoftTlb::FlushLowHalf() noexcept {
+  FlushLowHalfBank(TlbBank::USER);
+  FlushLowHalfBank(TlbBank::SUPERVISOR);
+  FlushLowHalfBank(TlbBank::SUPERVISOR_SUM);
 }
 
 void SoftTlb::FlushSv39() noexcept {
@@ -221,6 +275,9 @@ void SoftTlb::InstallTagsInBank(TlbBank bank, uint64_t vaddr, uint8_t* page_host
     has_global_[bank_idx] = true;
   } else {
     global_bits_[bank_idx][word] &= ~bit;
+  }
+  if (((page_vaddr >> 55) & 1ULL) == 0ULL) {
+    has_low_half_[bank_idx] = true;
   }
 
   if (is_superpage) {

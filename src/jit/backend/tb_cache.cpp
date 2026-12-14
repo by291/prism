@@ -78,6 +78,23 @@ void TbCache::FlushNonGlobalVaddrCache() {
   }
 }
 
+void TbCache::FlushLowHalfNonGlobalVaddrCache() {
+  const uint8_t flushed_mask = vaddr_cache_.FlushLowHalfNonGlobal();
+  if ((flushed_mask & (1U << kPrivBankUser)) != 0U) {
+    phys_index_.UnchainCrossPagePriv(kPrivBankUser, backend_, code_cache_);
+  }
+  if ((flushed_mask & (1U << kPrivBankSupervisor)) != 0U) {
+    phys_index_.UnchainCrossPagePriv(kPrivBankSupervisor, backend_, code_cache_);
+  }
+}
+
+void TbCache::FlushSpecVaddrCache(bool user_only) {
+  // Page-table mappings did not change and `ClassifyTbChain` guarantees all
+  // live direct branches connect matching `TbKey::flags`, so clearing virtual
+  // lookup tables alone is sufficient (zero machine-code unpatching).
+  vaddr_cache_.ClearSpecVaddr(user_only);
+}
+
 void TbCache::FlushVaddrPage(uint64_t vaddr, bool napot_active, bool asid_scoped) {
   const uint8_t flushed_mask = vaddr_cache_.FlushPageBanks(vaddr, napot_active, asid_scoped);
   if ((flushed_mask & (1U << kPrivBankUser)) != 0U) {

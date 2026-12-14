@@ -457,9 +457,14 @@ inline constexpr uint32_t kNone = 0U;
 inline constexpr uint32_t kTlbFlushAll = 1U << 0;        // Flush all paged SoftTLB entries.
 inline constexpr uint32_t kTlbFlushNonGlobal = 1U << 1;  // Flush non-global SoftTLB entries.
 inline constexpr uint32_t kTlbBankSwitch = 1U << 2;      // Re-sync active SoftTLB bank & `tlb_ptr`.
-inline constexpr uint32_t kSpecFlagsChanged = 1U << 3;   // Flush `LocalVaddrCache` & exit slice.
-inline constexpr uint32_t kTimerChanged = 1U << 4;       // Re-evaluate timer interrupt state.
-inline constexpr uint32_t kIrqStateChanged = 1U << 5;    // Exit slice promptly to evaluate IRQs.
+inline constexpr uint32_t kSpecFlagsChanged =
+    1U << 3;  // Clear all spec-sensitive vaddr lookups & exit slice.
+inline constexpr uint32_t kTimerChanged = 1U << 4;     // Re-evaluate timer interrupt state.
+inline constexpr uint32_t kIrqStateChanged = 1U << 5;  // Exit slice promptly to evaluate IRQs.
+inline constexpr uint32_t kTlbFlushTtbr0 =
+    1U << 6;  // Flush low-half (`TTBR0_EL1`) non-global entries only.
+inline constexpr uint32_t kSpecFlagsChangedUser =
+    1U << 7;  // Clear EL0 (`kPrivBankUser`) vaddr lookups only.
 
 }  // namespace a64_sysreg_change
 

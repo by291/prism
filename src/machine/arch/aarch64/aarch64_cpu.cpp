@@ -120,6 +120,8 @@ void Aarch64Cpu::BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks)
   env_.stop_requested = hooks.stop_requested;
   env_.on_flush_vaddr_cache = hooks.on_flush_vaddr_cache;
   env_.on_flush_non_global_vaddr = hooks.on_flush_non_global_vaddr;
+  env_.on_flush_low_half_vaddr = hooks.on_flush_low_half_vaddr;
+  env_.on_flush_spec_vaddr = hooks.on_flush_spec_vaddr;
   env_.on_flush_vaddr_page = hooks.on_flush_vaddr_page;
   env_.on_priv_change = hooks.on_priv_change;
   env_.on_code_page_write = hooks.on_code_page_write;

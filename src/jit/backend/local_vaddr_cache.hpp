@@ -51,6 +51,7 @@ class LocalVaddrCache {
       bank.exec_page_bloom.fill(0ULL);
       bank.has_non_global = false;
       bank.has_superpage = false;
+      bank.has_low_half_exec = false;
       ClearJumpCache(bank);
     }
   }
@@ -132,6 +133,9 @@ class LocalVaddrCache {
     if (is_superpage) {
       bank.has_superpage = true;
     }
+    if (((vaddr >> 55) & 1ULL) == 0ULL) {
+      bank.has_low_half_exec = true;
+    }
   }
 
   // Refreshes the active privilege bank's inline `JumpCache` entry for `vaddr`.
@@ -209,6 +213,12 @@ class LocalVaddrCache {
     return priv_banks_[ClampBank(priv_bank)].has_non_global;
   }
 
+  // Returns `true` if `priv_bank` bound any low-half (`bit[55] == 0`) TB
+  // since its last full bank clear/unchain.
+  bool HasLowHalfExec(uint8_t priv_bank) const noexcept {
+    return priv_banks_[ClampBank(priv_bank)].has_low_half_exec;
+  }
+
   // Returns `true` if `priv_bank` currently has any bound vaddr/jump entries
   // or tracked executable pages.
   bool IsBankActive(uint8_t priv_bank) const noexcept {
@@ -229,6 +239,7 @@ class LocalVaddrCache {
       bank.exec_page_bloom.fill(0ULL);
       bank.has_non_global = false;
       bank.has_superpage = false;
+      bank.has_low_half_exec = false;
     }
   }
 
@@ -258,6 +269,41 @@ class LocalVaddrCache {
     return flushed;
   }
 
+  // Flushes low-half (`TTBR0_EL1`, `bit[55] == 0`) banks: always clears
+  // `kPrivBankUser`, and clears `kPrivBankSupervisor` ONLY if it bound any
+  // low-half TB (e.g. early-boot identity map). Keeps high-half `TTBR1_EL1`
+  // kernel entries warm even under KPTI.
+  // Returns a bitmask of flushed banks (`1 << priv_bank`).
+  uint8_t FlushLowHalfNonGlobal() noexcept {
+    uint8_t flushed_mask = 0U;
+    if (IsBankActive(kPrivBankUser)) {
+      ClearBank(kPrivBankUser, /*reset_exec_tracking=*/true);
+      flushed_mask |= static_cast<uint8_t>(1U << kPrivBankUser);
+    }
+    if (HasLowHalfExec(kPrivBankSupervisor)) {
+      ClearBank(kPrivBankSupervisor, /*reset_exec_tracking=*/true);
+      flushed_mask |= static_cast<uint8_t>(1U << kPrivBankSupervisor);
+    }
+    if (flushed_mask != 0U) {
+      ++vaddr_flush_count_;
+    }
+    return flushed_mask;
+  }
+
+  // Clears virtual lookup tables (`vaddr_slots` + `jump_cache`) for
+  // specialization-flag changes (e.g., `CPACR_EL1.FPEN` `0b01 <-> 0b11`) where
+  // page tables are unchanged and live cross-page edges stay valid (since
+  // `ClassifyTbChain` forbids chaining across differing `TbKey::flags`).
+  void ClearSpecVaddr(bool user_only) noexcept {
+    if (user_only) {
+      if (IsBankActive(kPrivBankUser)) {
+        ClearBank(kPrivBankUser, /*reset_exec_tracking=*/false);
+      }
+      return;
+    }
+    ClearEntries(/*reset_exec_tracking=*/false);
+  }
+
   // Invalidates all 3 virtual-address tables in O(1) and wipes dirty
   // `JumpCache`s WITHOUT incrementing `vaddr_flush_count_`. Pass
   // `reset_exec_tracking = false` when cross-page direct jumps remain live in
@@ -272,6 +318,7 @@ class LocalVaddrCache {
         bank.exec_page_bloom.fill(0ULL);
         bank.has_non_global = false;
         bank.has_superpage = false;
+        bank.has_low_half_exec = false;
       }
     }
   }
@@ -318,6 +365,7 @@ class LocalVaddrCache {
     std::array<uint64_t, kBloomWords> exec_page_bloom{};
     bool has_non_global = false;
     bool has_superpage = false;
+    bool has_low_half_exec = false;
   };
 
   static void MarkExecPage(PrivVaddrBank& bank, uint64_t vaddr) noexcept {

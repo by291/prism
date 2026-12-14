@@ -87,6 +87,8 @@ class ExecutionEngine {
   virtual void FlushAll(CpuContext& ctx) = 0;
   virtual void FlushVaddr(CpuContext& ctx) = 0;
   virtual void FlushNonGlobalVaddr(CpuContext& ctx) = 0;
+  virtual void FlushLowHalfNonGlobalVaddr(CpuContext& ctx) = 0;
+  virtual void FlushSpecVaddr(CpuContext& ctx, bool user_only) = 0;
   virtual void FlushVaddrPage(CpuContext& ctx, Addr vaddr, bool napot_active, bool asid_scoped) = 0;
   virtual void SyncPriv(CpuContext& ctx, uint8_t priv_bank) = 0;
 };
