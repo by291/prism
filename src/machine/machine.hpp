@@ -135,7 +135,7 @@ struct MachineConfig {
     bool enable_stdin = true;
     uint64_t insns_per_tick = 1;
     size_t shared_code_cache_bytes =
-        0;  // 0 selects `SharedTbStore::kDefaultCapacityBytes` (64 MiB).
+        0;  // 0 selects `SharedTbStore::kDefaultCapacityBytes` (128 MiB).
     std::function<void(uint8_t)> uart_tx_callback;
   } runtime;
 };

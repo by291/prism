@@ -92,7 +92,7 @@ class ExecutionEngine {
 };
 
 // Creates a machine-wide thread-safe `SharedTbStore` (used when `--smp > 1`).
-// `capacity_bytes == 0` selects `SharedTbStore::kDefaultCapacityBytes` (`64 MiB`).
+// `capacity_bytes == 0` selects `SharedTbStore::kDefaultCapacityBytes` (`128 MiB`).
 Result<std::unique_ptr<SharedTbStore>> CreateSharedTbStore(size_t capacity_bytes, AddressSpace& bus,
                                                            const JitSlowPathHelpers& helpers,
                                                            bool enable_inline_stats = false);

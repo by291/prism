@@ -6,9 +6,9 @@
 //
 // Manages a contiguous dual-view executable code buffer (`JitMemory`) for
 // compiled Translation Blocks (TBs):
-//   - Default capacity is 64 MiB, guaranteeing every direct branch between two
-//     TBs inside the cache fits in ARM64's +-128 MiB `B` and x86_64's +-2 GiB
-//     `jmp rel32` instruction ranges.
+//   - Default capacity is 128 MiB, guaranteeing every direct branch between two
+//     4-byte-aligned TBs inside the cache fits in ARM64's +-128 MiB `B` and
+//     x86_64's +-2 GiB `jmp rel32` instruction ranges.
 //   - `Emit` and `PatchBytes` translate executable addresses through
 //     `JitMemory::WritableBase()` / `ToWritable()`, bracket writes inside
 //     `JitMemory::WriteScope`, and flush instruction caches on the executable
@@ -45,7 +45,7 @@ class CodeCache {
     JitMemory::WriteScope scope_;
   };
 
-  static constexpr size_t kDefaultCapacityBytes = 64ULL * 1024ULL * 1024ULL;
+  static constexpr size_t kDefaultCapacityBytes = 128ULL * 1024ULL * 1024ULL;
 
   static Result<CodeCache> Create(size_t capacity_bytes = kDefaultCapacityBytes);
 
