@@ -210,7 +210,7 @@ TEST(A64CoreTest, ExceptionDeliveryEretSpBankingSpanAndAsyncIrqEsrPreservation) 
   EXPECT_EQ(cpu.pstate & a64::kPstateDaifMask, a64::kPstateDaifMask);
   EXPECT_EQ(cpu.pstate & a64::kPstatePan, 0ULL);  // SPAN=1 preserved old PAN=0.
   EXPECT_EQ(cpu.gpr[31], 0xFFFF'0000'1000'0000ULL);
-  EXPECT_EQ(sysregs.SpEl0Shadow(), 0x0000'7FFF'FFFF'0000ULL);
+  EXPECT_EQ(cpu.sp_el0, 0x0000'7FFF'FFFF'0000ULL);
   EXPECT_EQ(sysregs.ElrEl1(), 0x0000'0000'0040'0100ULL);
   EXPECT_EQ(sysregs.SpsrEl1(), a64::kPstateEl0 | a64::kPstateN | a64::kPstateC);
   EXPECT_EQ(sysregs.EsrEl1(), prism::PackA64Esr(A64Ec::SVC_A64, 0x12U));

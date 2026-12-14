@@ -84,10 +84,7 @@ class A64SysRegBank {
   uint64_t ElrEl1() const noexcept { return elr_el1_; }
   uint64_t SpsrEl1() const noexcept { return spsr_el1_; }
   uint64_t ParEl1() const noexcept { return par_el1_; }
-  uint64_t SpEl0Shadow() const noexcept { return sp_el0_; }
   uint64_t SpEl1Shadow() const noexcept { return sp_el1_; }
-  uint64_t TpidrEl0() const noexcept { return tpidr_el0_; }
-  uint64_t TpidrEl1() const noexcept { return tpidr_el1_; }
   uint64_t MpidrEl1() const noexcept { return 0x8000'0000ULL | static_cast<uint64_t>(cpu_id_); }
   uint64_t CntvCtlEl0() const noexcept { return cntv_ctl_el0_; }
   uint64_t CntvCvalEl0() const noexcept { return cntv_cval_el0_; }
@@ -98,11 +95,8 @@ class A64SysRegBank {
   void SetElrEl1(uint64_t val) noexcept { elr_el1_ = val; }
   void SetSpsrEl1(uint64_t val) noexcept { spsr_el1_ = val; }
   void SetParEl1(uint64_t val) noexcept { par_el1_ = val; }
-  void SetSpEl0Shadow(uint64_t val) noexcept { sp_el0_ = val; }
   void SetSpEl1Shadow(uint64_t val) noexcept { sp_el1_ = val; }
   void SetVbarEl1(uint64_t val) noexcept { vbar_el1_ = val; }
-  void SetTpidrEl0(uint64_t val) noexcept { tpidr_el0_ = val; }
-  void SetTpidrEl1(uint64_t val) noexcept { tpidr_el1_ = val; }
   void SetSctlrEl1ForTest(uint64_t val) noexcept { sctlr_el1_ = val | a64::kSctlrEl1Res1; }
   void SetTcrEl1ForTest(uint64_t val) noexcept { tcr_el1_ = val; }
   void SetTtbr0El1ForTest(uint64_t val) noexcept { ttbr0_el1_ = val; }
@@ -142,13 +136,10 @@ class A64SysRegBank {
   uint64_t afsr0_el1_ = 0ULL;
   uint64_t afsr1_el1_ = 0ULL;
   uint64_t contextidr_el1_ = 0ULL;
-  uint64_t tpidr_el1_ = 0ULL;
-  uint64_t tpidr_el0_ = 0ULL;
-  uint64_t tpidrro_el0_ = 0ULL;
   uint64_t csselr_el1_ = 0ULL;
 
-  // Shadow stack pointers synchronized with `CpuState::gpr[31]`.
-  uint64_t sp_el0_ = 0ULL;
+  // Shadow `SP_EL1` synchronized with `CpuState::gpr[31]` (`sp_el0`, `tpidr_el0`,
+  // `tpidr_el1`, and `tpidrro_el0` live directly inside `CpuState` for inline JIT).
   uint64_t sp_el1_ = 0ULL;
 
   // Debug / OS lock / PMU registers.

@@ -93,6 +93,8 @@ constexpr bool IrOpPreservesX86_64Flags(IrOp op) noexcept {
     case IrOp::WRITE_VREG_HI:
     case IrOp::READ_NZCV:
     case IrOp::WRITE_NZCV:
+    case IrOp::READ_CPU_U64:
+    case IrOp::WRITE_CPU_U64:
     case IrOp::READ_PC_PAGE_BASE:
     case IrOp::SEXT8:
     case IrOp::SEXT16:
@@ -590,6 +592,21 @@ void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
     case IrOp::WRITE_NZCV: {
       const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
       ctx.Check(a.mov(x86::qword_ptr(x86::r12, kNzcvOffset), s), "mov write_nzcv");
+      return;
+    }
+
+    case IrOp::READ_CPU_U64: {
+      const int32_t off = CpuFieldOffset(static_cast<CpuFieldId>(inst.subop));
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      ctx.Check(a.mov(d, x86::qword_ptr(x86::r12, off)), "mov read_cpu_u64");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::WRITE_CPU_U64: {
+      const int32_t off = CpuFieldOffset(static_cast<CpuFieldId>(inst.subop));
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      ctx.Check(a.mov(x86::qword_ptr(x86::r12, off), s), "mov write_cpu_u64");
       return;
     }
 
@@ -1606,6 +1623,8 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::WRITE_VREG_HI:
     case IrOp::READ_NZCV:
     case IrOp::WRITE_NZCV:
+    case IrOp::READ_CPU_U64:
+    case IrOp::WRITE_CPU_U64:
     case IrOp::READ_PC_PAGE_BASE:
       EmitStateAndMoveInst(ctx, inst);
       return;

@@ -328,6 +328,8 @@ constexpr bool IrOpPreservesArm64Nzcv(IrOp op) noexcept {
     case IrOp::WRITE_VREG_HI:
     case IrOp::READ_NZCV:
     case IrOp::WRITE_NZCV:
+    case IrOp::READ_CPU_U64:
+    case IrOp::WRITE_CPU_U64:
     case IrOp::READ_PC_PAGE_BASE:
     case IrOp::ADD:
     case IrOp::SUB:
@@ -557,6 +559,21 @@ void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
     case IrOp::WRITE_NZCV: {
       const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
       ctx.Check(a.str(s, asmjit::a64::ptr(asmjit::a64::x19, kNzcvOffset)), "str nzcv");
+      return;
+    }
+
+    case IrOp::READ_CPU_U64: {
+      const int32_t off = CpuFieldOffset(static_cast<CpuFieldId>(inst.subop));
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.ldr(d, asmjit::a64::ptr(asmjit::a64::x19, off)), "ldr cpu_u64");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::WRITE_CPU_U64: {
+      const int32_t off = CpuFieldOffset(static_cast<CpuFieldId>(inst.subop));
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      ctx.Check(a.str(s, asmjit::a64::ptr(asmjit::a64::x19, off)), "str cpu_u64");
       return;
     }
 
@@ -1418,6 +1435,8 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::WRITE_VREG_HI:
     case IrOp::READ_NZCV:
     case IrOp::WRITE_NZCV:
+    case IrOp::READ_CPU_U64:
+    case IrOp::WRITE_CPU_U64:
     case IrOp::READ_PC_PAGE_BASE:
       EmitStateAndMoveInst(ctx, inst);
       return;

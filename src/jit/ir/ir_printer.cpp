@@ -4,6 +4,8 @@
 
 #include "jit/ir/ir_printer.hpp"
 
+#include "core/cpu/cpu_state.hpp"
+
 #include <fmt/format.h>
 
 #include <cstddef>
@@ -80,6 +82,17 @@ std::string PrintIr(const IrBlock& block) {
 
       case IrOp::WRITE_NZCV:
         out += fmt::format("write_nzcv {}\n", FormatTemp(inst.src1));
+        break;
+
+      case IrOp::READ_CPU_U64:
+        out += fmt::format("{} = read_cpu_u64 {}\n", FormatTemp(inst.dst),
+                           CpuFieldName(static_cast<CpuFieldId>(inst.subop)));
+        break;
+
+      case IrOp::WRITE_CPU_U64:
+        out +=
+            fmt::format("write_cpu_u64 {}, {}\n", CpuFieldName(static_cast<CpuFieldId>(inst.subop)),
+                        FormatTemp(inst.src1));
         break;
 
       case IrOp::READ_PC_PAGE_BASE:

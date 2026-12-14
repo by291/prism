@@ -88,6 +88,54 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         cpu.nzcv = temps[inst.src1];
         break;
 
+      case IrOp::READ_CPU_U64: {
+        switch (static_cast<CpuFieldId>(inst.subop)) {
+          case CpuFieldId::PSTATE:
+            temps[inst.dst] = cpu.pstate;
+            break;
+          case CpuFieldId::TPIDR_EL0:
+            temps[inst.dst] = cpu.tpidr_el0;
+            break;
+          case CpuFieldId::TPIDR_EL1:
+            temps[inst.dst] = cpu.tpidr_el1;
+            break;
+          case CpuFieldId::TPIDRRO_EL0:
+            temps[inst.dst] = cpu.tpidrro_el0;
+            break;
+          case CpuFieldId::SP_EL0:
+            temps[inst.dst] = cpu.sp_el0;
+            break;
+          default:
+            temps[inst.dst] = 0ULL;
+            break;
+        }
+        break;
+      }
+
+      case IrOp::WRITE_CPU_U64: {
+        const uint64_t val = temps[inst.src1];
+        switch (static_cast<CpuFieldId>(inst.subop)) {
+          case CpuFieldId::PSTATE:
+            cpu.pstate = val;
+            break;
+          case CpuFieldId::TPIDR_EL0:
+            cpu.tpidr_el0 = val;
+            break;
+          case CpuFieldId::TPIDR_EL1:
+            cpu.tpidr_el1 = val;
+            break;
+          case CpuFieldId::TPIDRRO_EL0:
+            cpu.tpidrro_el0 = val;
+            break;
+          case CpuFieldId::SP_EL0:
+            cpu.sp_el0 = val;
+            break;
+          default:
+            break;
+        }
+        break;
+      }
+
       case IrOp::READ_PC_PAGE_BASE:
         temps[inst.dst] = cpu.pc_page_base;
         break;

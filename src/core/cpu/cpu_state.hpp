@@ -125,7 +125,65 @@ struct CpuState {
   uint32_t fpcr = 0;                  // AArch64 floating-point control register
   uint32_t fpsr = 0;                  // AArch64 floating-point status register
   uint64_t reservation_value_hi = 0;  // High 64 bits for 128-bit AArch64 `LDXP`/`STXP` exclusives
+
+  // Hot AArch64 thread-ID and shadow stack pointer registers stored directly in
+  // `CpuState` as the single source of truth so JIT `READ_CPU_U64`/`WRITE_CPU_U64`
+  // lowers `MRS`/`MSR` on `TPIDR_EL0`/`TPIDR_EL1`/`TPIDRRO_EL0`/`SP_EL0` to a
+  // single `[x19, #off]` load/store with zero C-ABI helper calls.
+  uint64_t tpidr_el0 = 0;    // AArch64 `TPIDR_EL0` (user TLS base)
+  uint64_t tpidr_el1 = 0;    // AArch64 `TPIDR_EL1` (Linux per-CPU offset)
+  uint64_t tpidrro_el0 = 0;  // AArch64 `TPIDRRO_EL0` (EL0 read-only TLS)
+  uint64_t sp_el0 = 0;       // AArch64 shadow `SP_EL0` (Linux `current` task pointer in EL1)
 };
+
+// Typed identifier for 64-bit `CpuState` fields accessible inline via
+// `IrOp::READ_CPU_U64` and `IrOp::WRITE_CPU_U64` (`IrInst::subop`).
+enum class CpuFieldId : uint8_t {
+  PSTATE = 0,       // `CpuState::pstate`
+  TPIDR_EL0 = 1,    // `CpuState::tpidr_el0`
+  TPIDR_EL1 = 2,    // `CpuState::tpidr_el1`
+  TPIDRRO_EL0 = 3,  // `CpuState::tpidrro_el0`
+  SP_EL0 = 4,       // `CpuState::sp_el0`
+  COUNT = 5,
+};
+
+// Returns the validated byte offset of a `CpuFieldId` inside `CpuState`.
+constexpr int32_t CpuFieldOffset(CpuFieldId id) noexcept {
+  switch (id) {
+    case CpuFieldId::PSTATE:
+      return static_cast<int32_t>(offsetof(CpuState, pstate));
+    case CpuFieldId::TPIDR_EL0:
+      return static_cast<int32_t>(offsetof(CpuState, tpidr_el0));
+    case CpuFieldId::TPIDR_EL1:
+      return static_cast<int32_t>(offsetof(CpuState, tpidr_el1));
+    case CpuFieldId::TPIDRRO_EL0:
+      return static_cast<int32_t>(offsetof(CpuState, tpidrro_el0));
+    case CpuFieldId::SP_EL0:
+      return static_cast<int32_t>(offsetof(CpuState, sp_el0));
+    case CpuFieldId::COUNT:
+      return 0;
+  }
+  return 0;
+}
+
+// Human-readable name for `IrPrinter` diagnostics.
+constexpr const char* CpuFieldName(CpuFieldId id) noexcept {
+  switch (id) {
+    case CpuFieldId::PSTATE:
+      return "pstate";
+    case CpuFieldId::TPIDR_EL0:
+      return "tpidr_el0";
+    case CpuFieldId::TPIDR_EL1:
+      return "tpidr_el1";
+    case CpuFieldId::TPIDRRO_EL0:
+      return "tpidrro_el0";
+    case CpuFieldId::SP_EL0:
+      return "sp_el0";
+    case CpuFieldId::COUNT:
+      return "invalid";
+  }
+  return "invalid";
+}
 
 static_assert(std::is_standard_layout_v<CpuState>,
               "CpuState must remain standard-layout for JIT offsetof addressing");
@@ -138,7 +196,10 @@ static_assert(offsetof(CpuState, fpr) % 8 == 0 && offsetof(CpuState, fcsr) % 4 =
 static_assert(offsetof(CpuState, vreg_hi) % 8 == 0 && offsetof(CpuState, pstate) % 8 == 0 &&
                   offsetof(CpuState, nzcv) % 8 == 0 && offsetof(CpuState, fpcr) % 4 == 0 &&
                   offsetof(CpuState, fpsr) % 4 == 0 &&
-                  offsetof(CpuState, reservation_value_hi) % 8 == 0,
+                  offsetof(CpuState, reservation_value_hi) % 8 == 0 &&
+                  offsetof(CpuState, tpidr_el0) % 8 == 0 &&
+                  offsetof(CpuState, tpidr_el1) % 8 == 0 &&
+                  offsetof(CpuState, tpidrro_el0) % 8 == 0 && offsetof(CpuState, sp_el0) % 8 == 0,
               "AArch64 CpuState fields must remain naturally aligned for JIT addressing");
 static_assert(sizeof(CpuState) <= 4096,
               "CpuState must fit within 4 KiB for single-instruction ARM64 [x19, #off]");

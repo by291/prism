@@ -20,6 +20,8 @@
 
 #include "jit/ir/ir_verifier.hpp"
 
+#include "core/cpu/cpu_state.hpp"
+
 #include <fmt/format.h>
 
 #include <array>
@@ -123,6 +125,14 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
         if (inst.subop != 0U) {
           return Fail(
               err, fmt::format("inst[{}]: invalid {} subop {}", i, IrOpName(inst.op), inst.subop));
+        }
+        break;
+
+      case IrOp::READ_CPU_U64:
+      case IrOp::WRITE_CPU_U64:
+        if (inst.subop >= static_cast<uint8_t>(CpuFieldId::COUNT)) {
+          return Fail(err, fmt::format("inst[{}]: invalid {} CpuFieldId {}", i, IrOpName(inst.op),
+                                       inst.subop));
         }
         break;
 

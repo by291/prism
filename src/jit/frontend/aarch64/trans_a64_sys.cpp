@@ -139,7 +139,78 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
     }
 
     case A64Opcode::MRS: {
+      namespace sys = a64_sysreg;
       const uint16_t key = static_cast<uint16_t>((raw >> 5) & 0xFFFFU);
+
+      // Fast-path inline IR for high-frequency AArch64 system registers that
+      // live directly inside `CpuState` (eliminating C-ABI helper calls,
+      // `CLOBBER_ALL` register flushes, and `A64SysRegBank::Read` dispatch).
+      switch (key) {
+        case sys::kTpidrEl0:
+          ctx.WriteRegOrZero(insn.rd, b.EmitReadCpuU64(CpuFieldId::TPIDR_EL0), /*is_64=*/true);
+          return A64TransStatus::CONTINUE;
+        case sys::kTpidrroEl0:
+          ctx.WriteRegOrZero(insn.rd, b.EmitReadCpuU64(CpuFieldId::TPIDRRO_EL0), /*is_64=*/true);
+          return A64TransStatus::CONTINUE;
+        case sys::kNzcv:
+          ctx.WriteRegOrZero(insn.rd, b.EmitReadNzcv(), /*is_64=*/true);
+          return A64TransStatus::CONTINUE;
+        case sys::kTpidrEl1:
+          if (ctx.spec.el >= 1U) {
+            ctx.WriteRegOrZero(insn.rd, b.EmitReadCpuU64(CpuFieldId::TPIDR_EL1), /*is_64=*/true);
+            return A64TransStatus::CONTINUE;
+          }
+          break;
+        case sys::kSpEl0:
+          if (ctx.spec.el >= 1U) {
+            // ARM64 Linux `get_current()` executes `MRS Xn, SP_EL0` in almost
+            // every kernel function. Branchlessly select shadow `cpu.sp_el0`
+            // when `PSTATE.SP == 1` (EL1h) or live `gpr[31]` when `SP == 0`
+            // (EL1t) so `SPSel` does not need to enter `A64TbSpecFlags`.
+            const IrTemp spsel = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(CpuFieldId::PSTATE),
+                                           b.EmitConst(a64::kPstateSpSel));
+            const IrTemp from_shadow =
+                b.EmitAlu(IrOp::CZERO_EQZ, b.EmitReadCpuU64(CpuFieldId::SP_EL0), spsel);
+            const IrTemp from_gpr = b.EmitAlu(IrOp::CZERO_NEZ, b.EmitReadGpr(31U), spsel);
+            ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::OR, from_shadow, from_gpr), /*is_64=*/true);
+            return A64TransStatus::CONTINUE;
+          }
+          break;
+        case sys::kCurrentEl:
+          if (ctx.spec.el >= 1U) {
+            ctx.WriteRegOrZero(insn.rd, b.EmitConst(static_cast<uint64_t>(ctx.spec.el) << 2),
+                               /*is_64=*/true);
+            return A64TransStatus::CONTINUE;
+          }
+          break;
+        case sys::kDaif:
+          if (ctx.spec.el >= 1U) {
+            const IrTemp daif = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(CpuFieldId::PSTATE),
+                                          b.EmitConst(a64::kPstateDaifMask));
+            ctx.WriteRegOrZero(insn.rd, daif, /*is_64=*/true);
+            return A64TransStatus::CONTINUE;
+          }
+          break;
+        case sys::kPan:
+          if (ctx.spec.el >= 1U) {
+            const IrTemp pan = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(CpuFieldId::PSTATE),
+                                         b.EmitConst(a64::kPstatePan));
+            ctx.WriteRegOrZero(insn.rd, pan, /*is_64=*/true);
+            return A64TransStatus::CONTINUE;
+          }
+          break;
+        case sys::kSpSel:
+          if (ctx.spec.el >= 1U) {
+            const IrTemp spsel = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(CpuFieldId::PSTATE),
+                                           b.EmitConst(a64::kPstateSpSel));
+            ctx.WriteRegOrZero(insn.rd, spsel, /*is_64=*/true);
+            return A64TransStatus::CONTINUE;
+          }
+          break;
+        default:
+          break;
+      }
+
       const uint64_t rd_and_insns =
           static_cast<uint64_t>(insn.rd) | (static_cast<uint64_t>(ctx.insns_so_far) << 16);
       const IrTemp args[4] = {
@@ -154,8 +225,35 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
     }
 
     case A64Opcode::MSR_REG: {
+      namespace sys = a64_sysreg;
       const uint16_t key = static_cast<uint16_t>((raw >> 5) & 0xFFFFU);
       const IrTemp val = ctx.ReadRegOrZero(insn.rd, /*is_64=*/true);
+
+      // Fast-path inline IR writes for side-effect-free `CpuState` sysregs
+      // (preserving `sp_known_aligned` and continuing the active TB).
+      switch (key) {
+        case sys::kTpidrEl0:
+          b.EmitWriteCpuU64(CpuFieldId::TPIDR_EL0, val);
+          return A64TransStatus::CONTINUE;
+        case sys::kNzcv:
+          b.EmitWriteNzcv(b.EmitAlu(IrOp::AND, val, b.EmitConst(a64::kPstateNzcvMask)));
+          return A64TransStatus::CONTINUE;
+        case sys::kTpidrEl1:
+          if (ctx.spec.el >= 1U) {
+            b.EmitWriteCpuU64(CpuFieldId::TPIDR_EL1, val);
+            return A64TransStatus::CONTINUE;
+          }
+          break;
+        case sys::kTpidrroEl0:
+          if (ctx.spec.el >= 1U) {
+            b.EmitWriteCpuU64(CpuFieldId::TPIDRRO_EL0, val);
+            return A64TransStatus::CONTINUE;
+          }
+          break;
+        default:
+          break;
+      }
+
       const IrTemp args[4] = {
           b.EmitConst(key),
           val,
@@ -172,6 +270,17 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const uint64_t op1 = (raw >> 16) & 7ULL;
       const uint64_t crm = (raw >> 8) & 15ULL;
       const uint64_t op2 = (raw >> 5) & 7ULL;
+
+      // `MSR DAIFSet, #imm` (`op1=3, op2=6`) at EL1 only masks interrupt bits
+      // (`PSTATE[9:6] |= imm`), never unmasks pending IRQs, and never needs to
+      // exit the Translation Block.
+      if (ctx.spec.el >= 1U && op1 == 3U && op2 == 6U) {
+        const IrTemp updated = b.EmitAlu(IrOp::OR, b.EmitReadCpuU64(CpuFieldId::PSTATE),
+                                         b.EmitConst((crm & 0xFULL) << 6));
+        b.EmitWriteCpuU64(CpuFieldId::PSTATE, updated);
+        return A64TransStatus::CONTINUE;
+      }
+
       const uint64_t packed = (op1 << 8) | (crm << 4) | op2;
       const IrTemp args[4] = {
           b.EmitConst(packed),

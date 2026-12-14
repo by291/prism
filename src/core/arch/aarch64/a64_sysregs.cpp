@@ -76,12 +76,8 @@ void A64SysRegBank::Reset() noexcept {
   afsr0_el1_ = 0ULL;
   afsr1_el1_ = 0ULL;
   contextidr_el1_ = 0ULL;
-  tpidr_el1_ = 0ULL;
-  tpidr_el0_ = 0ULL;
-  tpidrro_el0_ = 0ULL;
   csselr_el1_ = 0ULL;
 
-  sp_el0_ = 0ULL;
   sp_el1_ = 0ULL;
 
   mdscr_el1_ = 0ULL;
@@ -116,9 +112,9 @@ void A64SysRegBank::SwapSpForTransition(CpuState& cpu, uint8_t old_el, bool old_
   // into `cpu.gpr[31]` so JIT always accesses active SP at `[x19, #31*8]`.
   if (old_uses_sp1) {
     sp_el1_ = cpu.gpr[31];
-    cpu.gpr[31] = sp_el0_;
+    cpu.gpr[31] = cpu.sp_el0;
   } else {
-    sp_el0_ = cpu.gpr[31];
+    cpu.sp_el0 = cpu.gpr[31];
     cpu.gpr[31] = sp_el1_;
   }
 }
@@ -349,13 +345,13 @@ bool A64SysRegBank::Read(uint16_t key, const CpuState& cpu, uint64_t& val_out) c
       val_out = contextidr_el1_;
       return true;
     case a64_sysreg::kTpidrEl1:
-      val_out = tpidr_el1_;
+      val_out = cpu.tpidr_el1;
       return true;
     case a64_sysreg::kTpidrEl0:
-      val_out = tpidr_el0_;
+      val_out = cpu.tpidr_el0;
       return true;
     case a64_sysreg::kTpidrroEl0:
-      val_out = tpidrro_el0_;
+      val_out = cpu.tpidrro_el0;
       return true;
 
     // -------------------------------------------------------------------------
@@ -369,7 +365,7 @@ bool A64SysRegBank::Read(uint16_t key, const CpuState& cpu, uint64_t& val_out) c
       return true;
     case a64_sysreg::kSpEl0:
       // If currently executing on `SP_EL0`, live value resides in `cpu.gpr[31]`.
-      val_out = a64::UsesSpElx(cpu.pstate) ? sp_el0_ : cpu.gpr[31];
+      val_out = a64::UsesSpElx(cpu.pstate) ? cpu.sp_el0 : cpu.gpr[31];
       return true;
     case a64_sysreg::kSpSel:
       val_out = cpu.pstate & a64::kPstateSpSel;
@@ -711,18 +707,18 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     case a64_sysreg::kTpidrEl1:
-      tpidr_el1_ = val;
+      cpu.tpidr_el1 = val;
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     case a64_sysreg::kTpidrEl0:
-      tpidr_el0_ = val;
+      cpu.tpidr_el0 = val;
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     case a64_sysreg::kTpidrroEl0:
       if (el == 0U) {
         return A64SysRegWriteResult{false, a64_sysreg_change::kNone};
       }
-      tpidrro_el0_ = val;
+      cpu.tpidrro_el0 = val;
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     case a64_sysreg::kSpsrEl1:
@@ -735,7 +731,7 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
 
     case a64_sysreg::kSpEl0:
       if (a64::UsesSpElx(cpu.pstate)) {
-        sp_el0_ = val;
+        cpu.sp_el0 = val;
       } else {
         cpu.gpr[31] = val;
       }

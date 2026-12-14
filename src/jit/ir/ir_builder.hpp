@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <initializer_list>
 
+#include "core/cpu/cpu_state.hpp"
 #include "core/types.hpp"
 #include "jit/ir/ir_block.hpp"
 #include "jit/ir/ir_op.hpp"
@@ -53,6 +54,8 @@ class IrBuilder {
   void EmitWriteVregHi(RegIdx reg, IrTemp val);
   IrTemp EmitReadNzcv();
   void EmitWriteNzcv(IrTemp val);
+  IrTemp EmitReadCpuU64(CpuFieldId field);
+  void EmitWriteCpuU64(CpuFieldId field, IrTemp val);
   IrTemp EmitReadPcPageBase();
 
   // Integer ALU and 32-bit extension ops (`src2` ignored for unary ops).

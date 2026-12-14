@@ -444,6 +444,10 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
   // Single-slot cache bank (`subop == 0`) for hot AArch64 `CpuState::nzcv`
   // forwarding and intra-TB dead-flag elimination.
   RegCacheBank nzcv_bank{IrOp::WRITE_NZCV, /*skip_reg0=*/false};
+  // Multi-field cache bank indexed by `CpuFieldId` (`pstate`, `tpidr*`, `sp_el0`)
+  // so repeated inline `MRS`/`MSR` (e.g. Linux `get_current()` / `per_cpu`) CSE
+  // and forward within straight-line TB segments.
+  RegCacheBank cpu_field_bank{IrOp::WRITE_CPU_U64, /*skip_reg0=*/false};
 
   // `cpu.pc_page_base` is constant across a TB; CSE repeated reads within each
   // straight-line segment so `AUIPC`/`JAL`/traps share one `[x19, #off]` load.
@@ -460,6 +464,7 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
     fpr_bank.FlushDirty(s.out_insts);
     vreg_hi_bank.FlushDirty(s.out_insts);
     nzcv_bank.FlushDirty(s.out_insts);
+    cpu_field_bank.FlushDirty(s.out_insts);
   };
 
   auto invalidate_all = [&]() noexcept {
@@ -467,6 +472,7 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
     fpr_bank.Invalidate();
     vreg_hi_bank.Invalidate();
     nzcv_bank.Invalidate();
+    cpu_field_bank.Invalidate();
     cached_pc_page_base = kInvalidTemp;
   };
 
@@ -514,6 +520,14 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
         nzcv_bank.HandleWrite(inst);
         break;
 
+      case IrOp::READ_CPU_U64:
+        cpu_field_bank.HandleRead(inst, s.out_insts);
+        break;
+
+      case IrOp::WRITE_CPU_U64:
+        cpu_field_bank.HandleWrite(inst);
+        break;
+
       case IrOp::READ_PC_PAGE_BASE:
         if (cached_pc_page_base != kInvalidTemp) {
           MakeUnaryInst(inst, IrOp::MOV, cached_pc_page_base);
@@ -540,6 +554,7 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
           fpr_bank.Invalidate();
           vreg_hi_bank.Invalidate();
           nzcv_bank.Invalidate();
+          cpu_field_bank.Invalidate();
         }
         break;
 

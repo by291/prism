@@ -782,7 +782,7 @@ TEST(ArmVirtMachineTest, Aarch64GdbSysregsActiveSpAndMmuOffWatchpoints) {
   write_u64(prism::Aarch64Cpu::kGdbRegSysBase + 10U, 0xAAAA'0000ULL);  // sp_el0
   write_u64(prism::Aarch64Cpu::kGdbRegSysBase + 11U, 0xBBBB'0000ULL);  // sp_el1
   EXPECT_EQ(ctx.cpu.gpr[31], 0xBBBB'0000ULL);
-  EXPECT_EQ(raw->SysRegs().SpEl0Shadow(), 0xAAAA'0000ULL);
+  EXPECT_EQ(ctx.cpu.sp_el0, 0xAAAA'0000ULL);
   EXPECT_EQ(read_u64(prism::Aarch64Cpu::kGdbRegSysBase + 10U), 0xAAAA'0000ULL);
   EXPECT_EQ(read_u64(prism::Aarch64Cpu::kGdbRegSysBase + 11U), 0xBBBB'0000ULL);
 

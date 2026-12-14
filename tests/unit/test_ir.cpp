@@ -1400,7 +1400,7 @@ TEST(IrTest, OpTableSemanticFlagCountsAndExtensionPredicates) {
   using prism::IrOp;
 
   constexpr size_t kOpCount = static_cast<size_t>(IrOp::COUNT);
-  EXPECT_EQ(kOpCount, 84U);
+  EXPECT_EQ(kOpCount, 86U);
 
   size_t shift_count = 0;
   size_t zext32_count = 0;

@@ -388,7 +388,7 @@ TEST(A64BareMetalTest, Aarch64CpuGdbContractCpsrBankingAndDebugMemory) {
 
   // Verify writing 32-bit `CPSR` (reg 33) swaps `SP_EL1` <-> `SP_EL0` cleanly.
   ctx.cpu.gpr[31] = 0xAAAA'BBBB'0000'0000ULL;
-  raw->SysRegs().SetSpEl0Shadow(0x1111'2222'0000'0000ULL);
+  ctx.cpu.sp_el0 = 0x1111'2222'0000'0000ULL;
   std::vector<uint8_t> cpsr_el0 = {0x00, 0x00, 0x00, 0x60};  // EL0t + Z=1, C=1
   ASSERT_TRUE(raw->WriteGdbReg(ctx, 33U, cpsr_el0));
   EXPECT_EQ(a64::CurrentEl(ctx.cpu.pstate), 0U);

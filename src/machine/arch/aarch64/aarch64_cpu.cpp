@@ -521,16 +521,16 @@ bool Aarch64Cpu::ReadGdbReg(const CpuContext& ctx, uint32_t regnum,
         val = sysregs_.FarEl1();
         break;
       case 10U:  // sp_el0 (active in `gpr[31]` when EL0 or EL1t)
-        val = uses_sp_el1 ? sysregs_.SpEl0Shadow() : ctx.cpu.gpr[31];
+        val = uses_sp_el1 ? ctx.cpu.sp_el0 : ctx.cpu.gpr[31];
         break;
       case 11U:  // sp_el1 (active in `gpr[31]` when EL1h)
         val = uses_sp_el1 ? ctx.cpu.gpr[31] : sysregs_.SpEl1Shadow();
         break;
       case 12U:  // tpidr_el0
-        val = sysregs_.TpidrEl0();
+        val = ctx.cpu.tpidr_el0;
         break;
       case 13U:  // tpidr_el1
-        val = sysregs_.TpidrEl1();
+        val = ctx.cpu.tpidr_el1;
         break;
       case 14U:  // mpidr_el1
         val = sysregs_.MpidrEl1();
@@ -635,7 +635,7 @@ bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const u
         return true;
       case 10U:  // sp_el0
         if (uses_sp_el1) {
-          sysregs_.SetSpEl0Shadow(val);
+          ctx.cpu.sp_el0 = val;
         } else {
           ctx.cpu.gpr[31] = val;
         }
@@ -648,10 +648,10 @@ bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const u
         }
         return true;
       case 12U:  // tpidr_el0
-        sysregs_.SetTpidrEl0(val);
+        ctx.cpu.tpidr_el0 = val;
         return true;
       case 13U:  // tpidr_el1
-        sysregs_.SetTpidrEl1(val);
+        ctx.cpu.tpidr_el1 = val;
         return true;
       default:
         // Read-only / MMU-structural sysregs are ignored safely rather than

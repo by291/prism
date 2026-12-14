@@ -38,6 +38,8 @@ PRISM_IR_OP(READ_VREG_HI, "read_vreg_hi", 0, IrOpDstKind::REQUIRED, ir_op_flag::
 PRISM_IR_OP(WRITE_VREG_HI, "write_vreg_hi", 1, IrOpDstKind::NONE, ir_op_flag::kSideEffect)
 PRISM_IR_OP(READ_NZCV, "read_nzcv", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone)
 PRISM_IR_OP(WRITE_NZCV, "write_nzcv", 1, IrOpDstKind::NONE, ir_op_flag::kSideEffect)
+PRISM_IR_OP(READ_CPU_U64, "read_cpu_u64", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone)
+PRISM_IR_OP(WRITE_CPU_U64, "write_cpu_u64", 1, IrOpDstKind::NONE, ir_op_flag::kSideEffect)
 PRISM_IR_OP(READ_PC_PAGE_BASE, "read_pc_page_base", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone)
 
 // -----------------------------------------------------------------------------
