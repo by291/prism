@@ -11,7 +11,9 @@
 
 #include "core/cpu/softfp.hpp"
 
+#include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -584,20 +586,45 @@ Bits FpDiv(Bits a, Bits b, const Policy& policy, uint32_t& flags) noexcept {
     --exp;
   }
 
-  // Exact binary restoring division producing `kFracBits + 3` quotient bits
-  // plus exact sticky remainder bit 0.
+  // Compute exact `(kFracBits + 3)`-bit quotient `q = floor((ma * 2^(P+2)) / mb)`
+  // and non-zero remainder sticky bit in O(1).
   uint64_t q = 0ULL;
-  uint64_t rem = ma;
-  for (unsigned i = 0U; i <= T::kFracBits + 2U; ++i) {
-    q <<= 1;
-    if (rem >= mb) {
-      rem -= mb;
-      q |= 1ULL;
+  bool rem_nonzero = false;
+
+  if constexpr (sizeof(Bits) == 4U) {
+    // `f32`: `ma < 2^25`, so `ma << 25 < 2^50` fits cleanly in a single 64-bit `UDIV`.
+    const uint64_t num = ma << (T::kFracBits + 2U);
+    q = num / mb;
+    rem_nonzero = (num - (q * mb)) != 0ULL;
+  } else {
+    // `f64`: pure-integer 2-step reciprocal division (`27 + 27 = 54` quotient bits)
+    // using a single 64-bit `UDIV` for a 31-bit reciprocal underestimate `r0 < 2^83 / mb`.
+    // Because `r0 * mb < 2^83` and `r0 * mb > 2^83 * (1 - 2^-30)`, each step's
+    // remainder stays strictly in `(0, 2 * mb)` with zero underflow and at most
+    // one final correction step against `mb`.
+    const uint64_t d32 = (mb >> 21) + 1ULL;
+    const uint64_t r0 = (uint64_t{1} << 62) / d32;
+
+    // Step 1: top 27 quotient bits (`q1 <= floor((ma * 2^27) / mb)`).
+    const U128 p1 = Mul64To128(ma, r0);
+    const uint64_t q1 = (p1.hi << 8) | (p1.lo >> 56);
+    const U128 rem1 = Sub128(Shl128(U128{0ULL, ma}, 27U), Mul64To128(q1, mb));
+
+    // Step 2: low 27 quotient bits (`q2 <= floor((rem1 * 2^27) / mb)`).
+    const U128 p2 = Mul64To128(rem1.lo, r0);
+    const uint64_t q2 = (p2.hi << 8) | (p2.lo >> 56);
+    U128 rem2 = Sub128(Shl128(U128{0ULL, rem1.lo}, 27U), Mul64To128(q2, mb));
+
+    q = (q1 << 27) + q2;
+    while (rem2.hi != 0ULL || rem2.lo >= mb) {
+      rem2 = Sub128(rem2, U128{0ULL, mb});
+      ++q;
     }
-    rem <<= 1;
+    rem_nonzero = (rem2.hi != 0ULL || rem2.lo != 0ULL);
   }
-  q = (q << 1) | ((rem != 0ULL) ? 1ULL : 0ULL);
-  return RoundPackFp<Bits>(sign, exp, q, policy.round_mode, policy, flags);
+
+  const uint64_t sig = (q << 1) | (rem_nonzero ? 1ULL : 0ULL);
+  return RoundPackFp<Bits>(sign, exp, sig, policy.round_mode, policy, flags);
 }
 
 template <typename Bits>
@@ -632,19 +659,65 @@ Bits FpSqrt(Bits a, const Policy& policy, uint32_t& flags) noexcept {
   }
   const int32_t exp = ea / 2;
 
-  // Digit-by-digit binary integer square root producing `kFracBits + 3` bits
-  // plus exact sticky remainder bit 0.
-  const U128 rad = Shl128(U128{0ULL, ma}, T::kFracBits + 4U);
+  // Compute exact `root = floor(sqrt(ma * 2^(P+4)))` (`P + 3` bits, MSB at `P + 2`)
+  // and exact remainder `rem = rad - root^2` in O(1), seeded from host `sqrt`
+  // and mathematically verified in exact integer arithmetic (independent of host
+  // FPU rounding mode).
   uint64_t root = 0ULL;
-  for (int i = static_cast<int>(T::kFracBits + 2U); i >= 0; --i) {
-    const uint64_t cand = root | (uint64_t{1} << static_cast<unsigned>(i));
-    const U128 sq = Mul64To128(cand, cand);
-    if (Ge128(rad, sq)) {
-      root = cand;
+  bool rem_nonzero = false;
+
+  if constexpr (sizeof(Bits) == 4U) {
+    // `f32`: `rad = ma << 27 < 2^52` is exact in `double`; `sqrt` is accurate
+    // to 53 bits while `root` only needs 26 bits.
+    const uint64_t rad = ma << (T::kFracBits + 4U);
+    root = static_cast<uint64_t>(std::sqrt(static_cast<double>(rad)));
+    while ((root + 1ULL) * (root + 1ULL) <= rad) {
+      ++root;
     }
+    while (root * root > rad) {
+      --root;
+    }
+    rem_nonzero = (rad - (root * root)) != 0ULL;
+  } else {
+    // `f64`: `ma < 2^54` (with bit 0 == 0 whenever `ma >= 2^53`) is exact in
+    // `double`. Scaling `sqrt(ma)` by `2^28` gives a 53-bit seed within a few
+    // ULPs of the 55-bit integer root `floor(sqrt(ma * 2^56))`.
+    constexpr uint64_t kMinRoot = uint64_t{1} << 54;
+    constexpr uint64_t kMaxRoot = (uint64_t{1} << 55) - 1ULL;
+    const U128 rad = Shl128(U128{0ULL, ma}, T::kFracBits + 4U);
+
+    const double est = std::sqrt(static_cast<double>(ma)) * 268435456.0;  // * 2^28
+    root = std::clamp(static_cast<uint64_t>(est), kMinRoot, kMaxRoot);
+
+    // One exact Newton step brings `root` within +/-1, followed by exact U128
+    // boundary verification (`root^2 <= rad < (root + 1)^2`).
+    U128 sq = Mul64To128(root, root);
+    if (Ge128(rad, sq)) {
+      const U128 diff = Sub128(rad, sq);
+      const uint64_t denom = (root << 1) | 1ULL;
+      if (diff.hi == 0ULL && diff.lo >= denom) {
+        root = std::min(kMaxRoot, root + (diff.lo / denom));
+      }
+    } else {
+      const U128 diff = Sub128(sq, rad);
+      const uint64_t denom = root << 1;
+      if (diff.hi == 0ULL) {
+        const uint64_t step = (diff.lo + denom - 1ULL) / denom;
+        root = (root > kMinRoot + step) ? (root - step) : kMinRoot;
+      }
+    }
+
+    while (root < kMaxRoot && Ge128(rad, Mul64To128(root + 1ULL, root + 1ULL))) {
+      ++root;
+    }
+    while (!Ge128(rad, Mul64To128(root, root))) {
+      --root;
+    }
+    const U128 rem = Sub128(rad, Mul64To128(root, root));
+    rem_nonzero = (rem.hi != 0ULL || rem.lo != 0ULL);
   }
-  const U128 rem = Sub128(rad, Mul64To128(root, root));
-  const uint64_t sig = (root << 1) | ((rem.hi != 0ULL || rem.lo != 0ULL) ? 1ULL : 0ULL);
+
+  const uint64_t sig = (root << 1) | (rem_nonzero ? 1ULL : 0ULL);
   return RoundPackFp<Bits>(false, exp, sig, policy.round_mode, policy, flags);
 }
 
