@@ -9,9 +9,21 @@
 # =============================================================================
 
 set(PRISM_HOST_EXTRA_LIBS)
+set(PRISM_HOST_EXTRA_SOURCES)
+set(PRISM_HOST_EXTRA_DEFS)
 if(APPLE)
   find_library(PRISM_AUDIOTOOLBOX_FRAMEWORK AudioToolbox REQUIRED)
   list(APPEND PRISM_HOST_EXTRA_LIBS ${PRISM_AUDIOTOOLBOX_FRAMEWORK})
+endif()
+
+if(PRISM_ENABLE_HVF)
+  find_library(PRISM_HYPERVISOR_FRAMEWORK Hypervisor REQUIRED)
+  list(APPEND PRISM_HOST_EXTRA_LIBS ${PRISM_HYPERVISOR_FRAMEWORK})
+  list(APPEND PRISM_HOST_EXTRA_SOURCES
+    virt/hvf/hvf_vm.cpp
+    virt/hvf/hvf_vcpu.cpp
+  )
+  list(APPEND PRISM_HOST_EXTRA_DEFS PRISM_ENABLE_HVF=1)
 endif()
 
 add_library(prism_host STATIC
@@ -40,8 +52,14 @@ add_library(prism_host STATIC
   audio/audio_config.cpp
   audio/host_audio_backend.cpp
 
-  # Platform-neutral host hypervisor contracts and factory dispatch.
+  # Platform-neutral host hypervisor contracts and optional native backend.
   virt/hypervisor.cpp
+  ${PRISM_HOST_EXTRA_SOURCES}
+)
+
+target_compile_definitions(prism_host
+  PRIVATE
+    ${PRISM_HOST_EXTRA_DEFS}
 )
 
 target_link_libraries(prism_host

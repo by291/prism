@@ -84,15 +84,17 @@ prism_add_unit_test_target(prism_jit_tests
 )
 
 # Layer 1/2 host backend & emulated hardware tests: AIA, PCIe/MSI-X, VirtIO,
-# SiFive FU540 peripherals, FUSE/DAX, libslirp networking, VNC display, audio.
+# SiFive FU540 peripherals, FUSE/DAX, libslirp networking, VNC display, audio, HVF.
 prism_add_unit_test_target(prism_hw_host_tests
   NO_STRICT_ALIASING
+  SIGN_HYPERVISOR
   SOURCES
     unit/test_aia.cpp
     unit/test_arm_hw.cpp
     unit/test_audio.cpp
     unit/test_devices.cpp
     unit/test_display.cpp
+    unit/test_hvf.cpp
     unit/test_net.cpp
     unit/test_pci.cpp
     unit/test_sifive_u.cpp
