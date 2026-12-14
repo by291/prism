@@ -15,9 +15,11 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 
+#include "core/status.hpp"
 #include "host/virt/hypervisor.hpp"
 #include "machine/execution_engine.hpp"
 
@@ -26,8 +28,9 @@ namespace prism {
 class AddressSpace;
 
 // Abort-safe N-thread startup barrier ensuring all hardware vCPUs are created
-// and have their `MPIDR_EL1` affinity configured before any vCPU enters guest
-// execution or initial GDB pause (required by Apple Silicon `hv_gic`).
+// and initialized before finalizing the in-kernel interrupt controller (KVM
+// `VGIC_V3`/`VGIC_ITS` `CTRL_INIT`) and entering guest execution or initial
+// GDB pause.
 class AccelStartupBarrier final {
  public:
   explicit AccelStartupBarrier(uint32_t expected_threads = 1U) noexcept
@@ -37,8 +40,9 @@ class AccelStartupBarrier final {
   void Reset(uint32_t expected_threads) noexcept;
 
   // Blocks until all `expected_` threads arrive or `Abort()` is signaled.
-  // Returns `true` iff all threads arrived without error.
-  bool ArriveAndWait() noexcept;
+  // The final arriving thread executes optional `on_all_arrived` once before
+  // releasing all waiting threads and propagating its `Status` to every caller.
+  Status ArriveAndWait(const std::function<Status()>& on_all_arrived = {});
 
   // Aborts the barrier so sibling threads wake immediately on vCPU creation error.
   void Abort() noexcept;
@@ -48,7 +52,9 @@ class AccelStartupBarrier final {
   std::condition_variable cv_;
   uint32_t expected_ = 1U;
   uint32_t arrived_ = 0U;
+  bool completed_ = false;
   bool aborted_ = false;
+  Status finalize_status_ = Status::Ok();
 };
 
 // Creates a hardware-accelerated per-CPU `ExecutionEngine` bound to `vm`.

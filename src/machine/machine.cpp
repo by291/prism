@@ -187,16 +187,17 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
 
   // 2d. Optionally initialize the host hardware hypervisor VM and in-kernel GIC
   //     strictly BEFORE assembling the board so `ArmVirtBoard` binds its
-  //     peripherals to `HypervisorIrqController` and emits the GICv2m FDT.
-  const bool use_hvf = (cfg.platform.exec_mode == MachineConfig::ExecMode::HVF);
-  if (use_hvf) {
-    auto irq_cfg_res = BuildHypervisorIrqChipConfig(cfg.platform.arch, cfg.platform.board_kind);
-    if (!irq_cfg_res.IsOk()) {
-      return irq_cfg_res.GetStatus();
-    }
-    const HypervisorIrqChipConfig irq_cfg = irq_cfg_res.Value();
-
+  //     peripherals to `HypervisorIrqController` and emits the backend-matched
+  //     GICv3 FDT layout (GICv2m on HVF; ITS on Linux KVM).
+  const bool use_accel = (cfg.platform.exec_mode == MachineConfig::ExecMode::HVF ||
+                          cfg.platform.exec_mode == MachineConfig::ExecMode::KVM);
+  HypervisorIrqChipConfig irq_cfg{};
+  if (use_accel) {
+    const HypervisorBackendKind requested_backend =
+        (cfg.platform.exec_mode == MachineConfig::ExecMode::KVM) ? HypervisorBackendKind::KVM
+                                                                 : HypervisorBackendKind::HVF;
     auto vm_res = CreateHostHypervisorVm(HypervisorVmConfig{
+        .backend = requested_backend,
         .arch = cfg.platform.arch,
         .num_cpus = cfg.platform.num_cpus,
         .ipa_bits = 40U,
@@ -206,6 +207,14 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       return vm_res.GetStatus();
     }
     machine->hv_vm_ = std::move(vm_res).Value();
+
+    auto irq_cfg_res =
+        BuildHypervisorIrqChipConfig(cfg.platform.arch, cfg.platform.board_kind,
+                                     machine->hv_vm_->Capabilities(), cfg.platform.num_cpus);
+    if (!irq_cfg_res.IsOk()) {
+      return irq_cfg_res.GetStatus();
+    }
+    irq_cfg = irq_cfg_res.Value();
 
     if (const Status ipa_st =
             ValidateHypervisorIpaBounds(cfg.platform.arch, cfg.platform.board_kind,
@@ -245,9 +254,12 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   board_cfg.audio_sink = machine->audio_backend_.get();
   board_cfg.shares = cfg.platform.shares;
   board_cfg.virtio_fs_queues = cfg.platform.virtio_fs_queues;
-  board_cfg.virtio_fs_dax_mb = use_hvf ? 0U : cfg.platform.virtio_fs_dax_mb;
+  board_cfg.virtio_fs_dax_mb = use_accel ? 0U : cfg.platform.virtio_fs_dax_mb;
   board_cfg.external_irq_ctrl = machine->hv_irq_ctrl_.get();
-  board_cfg.use_in_kernel_gic = use_hvf;
+  board_cfg.use_in_kernel_gic = use_accel;
+  board_cfg.in_kernel_gic_uses_its = use_accel && (irq_cfg.msi_kind == HypervisorMsiKind::ITS);
+  board_cfg.in_kernel_gicr_base = use_accel ? irq_cfg.gicr_base : 0ULL;
+  board_cfg.in_kernel_gicr_size = use_accel ? irq_cfg.gicr_size : 0ULL;
   board_cfg.uart_tx_callback = cfg.runtime.uart_tx_callback;
   board_cfg.on_poweroff = [raw = machine.get()](int exit_code) {
     if (raw->smp_ != nullptr) {
@@ -377,6 +389,20 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   exec_cbs.request_shared_flush = [raw = machine.get()](CpuContext&) {
     raw->smp_->RequestSharedFlush();
   };
+  exec_cbs.on_poweroff = [raw = machine.get()](int exit_code) {
+    if (raw->smp_ != nullptr) {
+      raw->smp_->RequestStop(exit_code);
+    }
+  };
+  exec_cbs.on_reset = [raw = machine.get()]() {
+    if (raw->smp_ != nullptr) {
+      if (raw->cfg_.platform.no_reboot) {
+        raw->smp_->RequestStop(0);
+      } else {
+        raw->smp_->RequestReboot();
+      }
+    }
+  };
 
   for (uint32_t c = 0U; c < cfg.platform.num_cpus; ++c) {
     CpuContext& ctx = *machine->cpus_[c];
@@ -393,7 +419,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
         return eng_res.GetStatus();
       }
       ctx.engine = std::move(eng_res).Value();
-    } else if (cfg.platform.exec_mode == MachineConfig::ExecMode::HVF) {
+    } else if (use_accel) {
       ctx.engine = CreateAccelExecutionEngine(*machine->hv_vm_, machine->board_->Bus(),
                                               machine->accel_startup_barrier_, cpu_exec_opts,
                                               exec_cbs, !cfg.debug.gdb_listen.empty());
@@ -641,15 +667,16 @@ bool Machine::SyncAfterSlice(CpuContext& ctx, uint64_t max_expected_delta, int& 
 void Machine::PrintStatsSummary() const {
   if (hv_vm_ != nullptr) {
     fmt::print(stderr,
-               "\n--- prism stats (hvf) ---\n"
+               "\n--- prism stats ({}) ---\n"
                "wall_sec={:.6f}\n"
                "vm_exits={}\n"
                "mmio_exits={}\n"
                "hypercall_exits={}\n"
                "sysreg_exits={}\n"
                "canceled_exits={}\n",
-               wall_seconds_, stats_.vm_exits, stats_.mmio_exits, stats_.hypercall_exits,
-               stats_.sysreg_exits, stats_.canceled_exits);
+               HypervisorBackendName(hv_vm_->Backend()), wall_seconds_, stats_.vm_exits,
+               stats_.mmio_exits, stats_.hypercall_exits, stats_.sysreg_exits,
+               stats_.canceled_exits);
     return;
   }
 
@@ -747,6 +774,7 @@ Status Machine::RunCpuLoop(CpuContext& ctx, bool is_primary, bool enter_initial_
   }
 
   const bool is_hw_accel = ctx.engine->IsHardwareAccelerated();
+  const bool in_kernel_psci = (hv_vm_ != nullptr && hv_vm_->Capabilities().in_kernel_psci);
 
   // In HVF mode, initial `--gdb` entry pause runs right after all N vCPUs have
   // been created and passed `AccelStartupBarrier`, parking secondary CPUs via
@@ -796,9 +824,12 @@ Status Machine::RunCpuLoop(CpuContext& ctx, bool is_primary, bool enter_initial_
     smp_->CheckSafepoint();
     smp_->DrainPendingSmc(ctx);
 
-    // Secondary CPUs started in powered-off state (e.g., ARM64 PSCI) park
-    // safepoint-safely until `PSCI CPU_ON` posts a start request.
-    if (ctx.arch->IsPoweredOff()) {
+    // Secondary CPUs started in powered-off state under userspace PSCI (JIT,
+    // IR, HVF) park safepoint-safely on `wake_cv_` until `PSCI CPU_ON` posts a
+    // start request. Under in-kernel PSCI (Linux KVM), secondary vCPUs enter
+    // `RunSlice() -> KVM_RUN` directly and sleep inside the kernel in
+    // `KVM_MP_STATE_STOPPED` until CPU 0 issues `PSCI CPU_ON` or a host kick.
+    if (!in_kernel_psci && ctx.arch->IsPoweredOff()) {
       if (ctx.arch->ConsumePendingPowerOn(ctx)) {
         smp_->FlushAllCpuJit(ctx);
         ctx.engine->OnCpuPoweredOn(ctx);
@@ -820,7 +851,8 @@ Status Machine::RunCpuLoop(CpuContext& ctx, bool is_primary, bool enter_initial_
       (void)DeliverPendingIrq(ctx);
     }
 
-    if (gdb_ != nullptr && active_bps != nullptr && active_bps->contains(ctx.cpu.pc)) {
+    if (gdb_ != nullptr && active_bps != nullptr && !ctx.arch->IsPoweredOff() &&
+        active_bps->contains(ctx.cpu.pc)) {
       if (const auto bp_reason = gdb_->BreakpointStopReason(ctx.cpu.pc); bp_reason.has_value()) {
         gdb_->EnterStop(ctx.cpu_id, *bp_reason);
         continue;

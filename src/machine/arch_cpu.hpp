@@ -152,6 +152,10 @@ class ArchCpu {
   // Cold boot, warm reboot, secondary CPU power state (PSCI), and TLB/watchpoint lifecycle.
   virtual void ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool is_warm_reboot) = 0;
   virtual bool IsPoweredOff() const noexcept { return false; }
+  // Mirrors live power-off state from an in-kernel PSCI hypervisor (e.g., KVM
+  // `KVM_GET_MP_STATE == KVM_MP_STATE_STOPPED`) so GDB displays `(OFF)` and
+  // refuses to step offline secondary CPUs.
+  virtual void SetPoweredOff(bool /*powered_off*/) noexcept {}
   virtual bool HasPendingPowerOn() const noexcept { return false; }
   virtual bool ConsumePendingPowerOn(CpuContext& /*ctx*/) { return false; }
   virtual void FlushAllTlb(CpuContext& ctx) = 0;

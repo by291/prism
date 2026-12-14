@@ -43,9 +43,12 @@ class HypervisorIrqController final : public PlatformIrqController {
   // In-kernel GIC wakes guest `WFI` directly in hardware without host condvars.
   void SetIrqWakeCallback(std::function<void()> /*cb*/) override {}
 
-  // Injects a GICv2m message-signaled SPI (`addr == msi_base + 0x40`,
-  // `data` inside `[msi_spi_base, msi_spi_base + msi_spi_count)`), silently
-  // ignoring uninitialized or out-of-range PCIe MSI-X table entries.
+  // Injects a PCIe MSI-X interrupt via the configured in-kernel MSI controller:
+  //   - `GICV2M` (HVF): `addr == msi_base + 0x0040` (`GICM_SET_SPI_NSR`) with
+  //     `data` inside `[msi_spi_base, msi_spi_base + msi_spi_count)`.
+  //   - `ITS` (KVM): `addr == msi_base + 0x10040` (`GITS_TRANSLATER`) with PCI
+  //     `requester_id` forwarded as the ITS `DeviceID`.
+  // Silently ignores unprogrammed or out-of-range PCIe MSI-X table entries.
   void WriteMsi(uint64_t addr, uint32_t data, uint32_t requester_id = 0U) override;
 
   // Resets the in-kernel GIC distributor and redistributor state.
@@ -53,6 +56,7 @@ class HypervisorIrqController final : public PlatformIrqController {
 
  private:
   static constexpr uint64_t kGicmSetSpiNsrOffset = 0x0040ULL;
+  static constexpr uint64_t kGitsTranslaterOffset = 0x1'0040ULL;
 
   HypervisorVm& vm_;
   HypervisorIrqChipConfig cfg_{};

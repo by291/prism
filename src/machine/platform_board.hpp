@@ -91,11 +91,15 @@ struct PlatformBoardConfig {
   std::function<void()> on_irq_wake;
 
   // Optional external interrupt controller supplied by a hardware virtualization
-  // backend (e.g., Apple Silicon `hv_gic` via `HypervisorIrqController`). When
-  // non-null, `ArmVirtBoard` routes peripherals and PCIe MSIs into it and emits
-  // the in-kernel GICv3 + GICv2m FDT layout instead of registering userspace `Gicv3`.
+  // backend (Apple Silicon `hv_gic` or Linux KVM `VGIC_V3 + VGIC_ITS` via
+  // `HypervisorIrqController`). When non-null, `ArmVirtBoard` routes peripherals
+  // and PCIe MSIs into it and emits the matching in-kernel GICv3 FDT layout
+  // (GICv2m + `in_kernel_gicr_base/size` on HVF; ITS + standard GICR on KVM).
   PlatformIrqController* external_irq_ctrl = nullptr;
   bool use_in_kernel_gic = false;
+  bool in_kernel_gic_uses_its = false;
+  uint64_t in_kernel_gicr_base = 0ULL;
+  uint64_t in_kernel_gicr_size = 0ULL;
 };
 
 // Abstract interface implemented by every supported hardware platform board.

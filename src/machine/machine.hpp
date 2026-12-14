@@ -68,6 +68,7 @@ struct MachineConfig {
     JIT,
     IR_INTERP,
     HVF,
+    KVM,
   };
 
   enum class ConsoleMode {

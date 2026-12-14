@@ -167,6 +167,9 @@ class ArmVirtBoard final : public PlatformBoard {
   // reverse destruction drains all VirtIO workers before `gic_` / `bus_` drop.
   PlatformIrqController* external_irq_ctrl_ = nullptr;
   bool use_in_kernel_gic_ = false;
+  bool in_kernel_gic_uses_its_ = false;
+  uint64_t in_kernel_gicr_base_ = 0ULL;
+  uint64_t in_kernel_gicr_size_ = 0ULL;
   mutable Gicv3 gic_;
   Pl031 rtc_;
   Pl011 uart_;

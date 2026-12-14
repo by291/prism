@@ -98,6 +98,7 @@ class AccelExecutionEngine final : public ExecutionEngine {
         gdb_enabled_(gdb_enabled) {}
 
   bool IsHardwareAccelerated() const noexcept override { return true; }
+  void MarkContextDirty() noexcept override { ctx_dirty_ = true; }
 
   Status OnThreadStart(CpuContext& ctx) override {
     auto vcpu_res = vm_.CreateVcpu(ctx.cpu_id);
@@ -117,15 +118,26 @@ class AccelExecutionEngine final : public ExecutionEngine {
       return reset_st;
     }
 
-    // Mirror Apple Silicon's hardware boot state (`SCTLR_EL1`, `CPACR_EL1`,
-    // `MPIDR_EL1`) into `CpuContext` so an initial `--gdb` entry pause observes
-    // authentic hardware register values.
+    // Mirror the hardware vCPU's boot state (`SCTLR_EL1`, `CPACR_EL1`,
+    // `MPIDR_EL1`, and live in-kernel PSCI power state) into `CpuContext` so
+    // an initial `--gdb` entry pause observes authentic hardware values.
+    // Leave `ctx_dirty_ = false` so normal boot does not redundantly push
+    // registers back into KVM/HVF unless GDB explicitly mutates them.
     SyncStateToContext(ctx);
+    ctx_dirty_ = false;
 
-    if (startup_barrier_ != nullptr && !startup_barrier_->ArriveAndWait()) {
-      vcpu_.reset();
-      return Status::Error(ErrorCode::IO_ERROR,
-                           "HVF: sibling vCPU initialization failed during startup barrier");
+    if (startup_barrier_ != nullptr) {
+      const Status barrier_st =
+          startup_barrier_->ArriveAndWait([this]() { return vm_.FinalizeIrqChip(); });
+      if (!barrier_st.IsOk()) {
+        vcpu_.reset();
+        return barrier_st;
+      }
+    } else {
+      if (const Status fin_st = vm_.FinalizeIrqChip(); !fin_st.IsOk()) {
+        vcpu_.reset();
+        return fin_st;
+      }
     }
 
     return Status::Ok();
@@ -133,6 +145,7 @@ class AccelExecutionEngine final : public ExecutionEngine {
 
   void OnThreadStop(CpuContext& ctx) override {
     if (vcpu_ != nullptr) {
+      (void)vcpu_->FlushPendingMmio();
       SyncStateToContext(ctx);
       vcpu_.reset();
     }
@@ -144,6 +157,7 @@ class AccelExecutionEngine final : public ExecutionEngine {
     }
     (void)vcpu_->ResetToBoot(ctx.cpu.pc, ctx.cpu.gpr[0]);
     SyncStateToContext(ctx);
+    ctx_dirty_ = false;
   }
 
   void SyncStateToContext(CpuContext& ctx) override {
@@ -207,6 +221,17 @@ class AccelExecutionEngine final : public ExecutionEngine {
     bank.SetCntvCvalEl0(sys.cntv_cval_el0);
     bank.SetCntpCtlEl0(sys.cntp_ctl_el0);
     bank.SetCntpCvalEl0(sys.cntp_cval_el0);
+
+    // For in-kernel PSCI backends (Linux ARM64 KVM), reflect the live kernel
+    // `MP_STATE` (`STOPPED` vs `RUNNABLE`) into `ArchCpu::SetPoweredOff()` so
+    // GDB reports accurate `(OFF)` thread labels, refuses to step offline
+    // secondary CPUs, and seamlessly steps them once `PSCI CPU_ON` wakes them.
+    if (vm_.Capabilities().in_kernel_psci) {
+      const auto stopped_res = vcpu_->IsStopped();
+      if (stopped_res.IsOk()) {
+        ctx.arch->SetPoweredOff(stopped_res.Value());
+      }
+    }
   }
 
   void SyncStateFromContext(CpuContext& ctx) override {
@@ -270,9 +295,11 @@ class AccelExecutionEngine final : public ExecutionEngine {
                            "AccelExecutionEngine::RunSlice called before OnThreadStart");
     }
 
-    // Always synchronize `CpuContext -> vcpu_` on slice entry so any GDB edits
-    // or boot/PSCI updates propagate before entering `hv_vcpu_run()`.
-    if (ctx_dirty_ || gdb_enabled_) {
+    // Synchronize `CpuContext -> vcpu_` strictly when GDB (or another host
+    // mutator) marked the context dirty via `MarkContextDirty()`. Avoid
+    // unconditionally pushing stale `CpuContext` state back into an in-kernel
+    // PSCI backend (which could clobber a secondary vCPU woken by `PSCI CPU_ON`).
+    if (ctx_dirty_) {
       SyncStateFromContext(ctx);
       ctx_dirty_ = false;
     }
@@ -294,8 +321,8 @@ class AccelExecutionEngine final : public ExecutionEngine {
 
       auto exit_res = vcpu_->Run();
       if (!exit_res.IsOk()) {
+        (void)vcpu_->FlushPendingMmio();
         SyncStateToContext(ctx);
-        ctx_dirty_ = true;
         return exit_res.GetStatus();
       }
 
@@ -306,14 +333,13 @@ class AccelExecutionEngine final : public ExecutionEngine {
         case VmExitReason::CANCELED:
           ++ctx.stats.canceled_exits;
           SyncStateToContext(ctx);
-          ctx_dirty_ = true;
           return outcome;
 
         case VmExitReason::MMIO: {
           ++ctx.stats.mmio_exits;
           if (const Status mmio_st = HandleMmioExit(ctx, exit); !mmio_st.IsOk()) {
+            (void)vcpu_->FlushPendingMmio();
             SyncStateToContext(ctx);
-            ctx_dirty_ = true;
             return mmio_st;
           }
           break;
@@ -323,12 +349,10 @@ class AccelExecutionEngine final : public ExecutionEngine {
           ++ctx.stats.hypercall_exits;
           if (const Status hc_st = HandleHypercallExit(ctx, exit); !hc_st.IsOk()) {
             SyncStateToContext(ctx);
-            ctx_dirty_ = true;
             return hc_st;
           }
           if (ctx.arch->IsPoweredOff() || (callbacks_.should_stop && callbacks_.should_stop())) {
             SyncStateToContext(ctx);
-            ctx_dirty_ = true;
             return outcome;
           }
           break;
@@ -338,7 +362,6 @@ class AccelExecutionEngine final : public ExecutionEngine {
           ++ctx.stats.sysreg_exits;
           if (const Status sr_st = HandleSysregExit(ctx, exit); !sr_st.IsOk()) {
             SyncStateToContext(ctx);
-            ctx_dirty_ = true;
             return sr_st;
           }
           break;
@@ -347,7 +370,6 @@ class AccelExecutionEngine final : public ExecutionEngine {
         case VmExitReason::WFI:
           if (const Status pc_st = vcpu_->AdvancePc(4ULL); !pc_st.IsOk()) {
             SyncStateToContext(ctx);
-            ctx_dirty_ = true;
             return pc_st;
           }
           break;
@@ -355,40 +377,52 @@ class AccelExecutionEngine final : public ExecutionEngine {
         case VmExitReason::DEBUG_BREAKPOINT:
           outcome.hit_breakpoint = true;
           SyncStateToContext(ctx);
-          ctx_dirty_ = true;
           return outcome;
 
         case VmExitReason::DEBUG_WATCHPOINT: {
           RecordWatchpointHit(ctx, exit);
           outcome.hit_watchpoint = true;
           SyncStateToContext(ctx);
-          ctx_dirty_ = true;
           return outcome;
         }
 
         case VmExitReason::DEBUG_STEP:
-        case VmExitReason::SYSTEM_SHUTDOWN:
-        case VmExitReason::SYSTEM_RESET:
           SyncStateToContext(ctx);
-          ctx_dirty_ = true;
+          return outcome;
+
+        case VmExitReason::SYSTEM_SHUTDOWN:
+          ++ctx.stats.hypercall_exits;
+          if (callbacks_.on_poweroff) {
+            callbacks_.on_poweroff(0);
+          }
+          SyncStateToContext(ctx);
+          return outcome;
+
+        case VmExitReason::SYSTEM_RESET:
+          ++ctx.stats.hypercall_exits;
+          if (callbacks_.on_reset) {
+            callbacks_.on_reset();
+          }
+          SyncStateToContext(ctx);
           return outcome;
 
         case VmExitReason::UNKNOWN: {
           uint64_t pc = 0ULL;
           (void)vcpu_->GetPc(pc);
           SyncStateToContext(ctx);
-          ctx_dirty_ = true;
           return Status::Errorf(ErrorCode::INTERNAL_ERROR,
-                                "HVF: unhandled VM-exit exception on CPU {} at PC=0x{:016x} "
-                                "(ESR=0x{:016x}, FAR=0x{:016x}, IPA=0x{:016x})",
-                                ctx.cpu_id, pc, exit.syndrome, exit.virtual_address,
-                                exit.physical_address);
+                                "{}: unhandled VM-exit exception on CPU {} at PC=0x{:016x} "
+                                "(ESR/exit=0x{:016x}, FAR=0x{:016x}, IPA=0x{:016x})",
+                                HypervisorBackendName(vm_.Backend()), ctx.cpu_id, pc, exit.syndrome,
+                                exit.virtual_address, exit.physical_address);
         }
       }
     }
 
+    // Commit any deferred in-kernel MMIO completion (`vcpu->mmio_needed` on KVM)
+    // before syncing architectural state to `CpuContext` on safepoint / stop exit.
+    (void)vcpu_->FlushPendingMmio();
     SyncStateToContext(ctx);
-    ctx_dirty_ = true;
     return outcome;
   }
 
@@ -397,8 +431,10 @@ class AccelExecutionEngine final : public ExecutionEngine {
       return false;
     }
 
-    SyncStateFromContext(ctx);
-    ctx_dirty_ = true;
+    if (ctx_dirty_) {
+      SyncStateFromContext(ctx);
+      ctx_dirty_ = false;
+    }
 
     const bool suppress_wps = ctx.arch->IsSuppressWatchpointsOnce();
     // Temporarily disable hardware breakpoints during `StepOne` so stepping
@@ -440,11 +476,13 @@ class AccelExecutionEngine final : public ExecutionEngine {
         break;
       }
 
-      // Emulating a trapped MMIO, hypercall, sysreg, or WFI instruction retires
-      // that single instruction; finish `StepOne` immediately.
+      // Emulating a trapped MMIO, hypercall, sysreg, WFI, or system event
+      // retires that single instruction; flush any deferred KVM MMIO commit and
+      // finish `StepOne` immediately.
       if (exit.reason == VmExitReason::MMIO) {
         ++ctx.stats.mmio_exits;
         (void)HandleMmioExit(ctx, exit);
+        (void)vcpu_->FlushPendingMmio();
         break;
       }
       if (exit.reason == VmExitReason::HYPERCALL) {
@@ -461,11 +499,25 @@ class AccelExecutionEngine final : public ExecutionEngine {
         (void)vcpu_->AdvancePc(4ULL);
         break;
       }
+      if (exit.reason == VmExitReason::SYSTEM_SHUTDOWN) {
+        ++ctx.stats.hypercall_exits;
+        if (callbacks_.on_poweroff) {
+          callbacks_.on_poweroff(0);
+        }
+        break;
+      }
+      if (exit.reason == VmExitReason::SYSTEM_RESET) {
+        ++ctx.stats.hypercall_exits;
+        if (callbacks_.on_reset) {
+          callbacks_.on_reset();
+        }
+        break;
+      }
       break;
     }
 
-    // Always clear hardware single-step (`MDSCR_EL1.SS` + `CPSR.SS`) before
-    // syncing state back to `CpuContext` so GDB sees clean PSTATE.
+    // Always clear hardware single-step before syncing state back to
+    // `CpuContext` so GDB sees clean PSTATE.
     (void)ApplyDebugConfig(ctx, breakpoints, /*single_step=*/false, /*include_bps=*/true,
                            /*include_wps=*/true);
     SyncStateToContext(ctx);
@@ -531,9 +583,35 @@ class AccelExecutionEngine final : public ExecutionEngine {
   Status HandleMmioExit(CpuContext& ctx, const VmExit& exit) {
     if (exit.mmio_s1ptw) {
       return Status::Errorf(ErrorCode::INTERNAL_ERROR,
-                            "HVF: Stage-1 page-table walk fault into unmapped IPA 0x{:016x} on "
+                            "{}: Stage-1 page-table walk fault into unmapped IPA 0x{:016x} on "
                             "CPU {}",
-                            exit.physical_address, ctx.cpu_id);
+                            HypervisorBackendName(vm_.Backend()), exit.physical_address,
+                            ctx.cpu_id);
+    }
+
+    // Kernel-decoded payload-buffered MMIO path (Linux KVM `KVM_EXIT_MMIO`):
+    // the kernel manages `PC += 4`, sign extension, and GPR writeback natively.
+    if (exit.mmio_has_data) {
+      const uint8_t size = exit.mmio_size;
+      if (exit.mmio_is_write) {
+        if (!bus_.WritePhys(exit.physical_address, size, exit.mmio_write_data) &&
+            opts_.trace_trap && opts_.logger != nullptr) {
+          opts_.logger->debug("[{}] unmapped MMIO write ipa=0x{:x} size={} val=0x{:x}",
+                              HypervisorBackendName(vm_.Backend()), exit.physical_address, size,
+                              exit.mmio_write_data);
+        }
+        return Status::Ok();
+      }
+
+      uint64_t val = 0ULL;
+      if (!bus_.ReadPhys(exit.physical_address, size, val)) {
+        val = 0ULL;
+        if (opts_.trace_trap && opts_.logger != nullptr) {
+          opts_.logger->debug("[{}] unmapped MMIO read ipa=0x{:x} size={}",
+                              HypervisorBackendName(vm_.Backend()), exit.physical_address, size);
+        }
+      }
+      return vcpu_->CompleteMmioRead(val);
     }
 
     if (exit.mmio_isv) {
@@ -548,16 +626,17 @@ class AccelExecutionEngine final : public ExecutionEngine {
         }
         if (!bus_.WritePhys(exit.physical_address, size, val) && opts_.trace_trap &&
             opts_.logger != nullptr) {
-          opts_.logger->debug("[hvf] unmapped MMIO write ipa=0x{:x} size={} val=0x{:x}",
-                              exit.physical_address, size, val);
+          opts_.logger->debug("[{}] unmapped MMIO write ipa=0x{:x} size={} val=0x{:x}",
+                              HypervisorBackendName(vm_.Backend()), exit.physical_address, size,
+                              val);
         }
       } else {
         uint64_t val = 0ULL;
         if (!bus_.ReadPhys(exit.physical_address, size, val)) {
           val = 0ULL;
           if (opts_.trace_trap && opts_.logger != nullptr) {
-            opts_.logger->debug("[hvf] unmapped MMIO read ipa=0x{:x} size={}",
-                                exit.physical_address, size);
+            opts_.logger->debug("[{}] unmapped MMIO read ipa=0x{:x} size={}",
+                                HypervisorBackendName(vm_.Backend()), exit.physical_address, size);
           }
         }
         if (reg < 31U) {
@@ -769,18 +848,36 @@ void AccelStartupBarrier::Reset(uint32_t expected_threads) noexcept {
   std::lock_guard<std::mutex> lock(mu_);
   expected_ = expected_threads;
   arrived_ = 0U;
+  completed_ = false;
   aborted_ = false;
+  finalize_status_ = Status::Ok();
 }
 
-bool AccelStartupBarrier::ArriveAndWait() noexcept {
+Status AccelStartupBarrier::ArriveAndWait(const std::function<Status()>& on_all_arrived) {
   std::unique_lock<std::mutex> lock(mu_);
-  ++arrived_;
-  if (arrived_ >= expected_ || aborted_) {
-    cv_.notify_all();
-    return !aborted_;
+  if (aborted_) {
+    return Status::Error(ErrorCode::IO_ERROR,
+                         "AccelStartupBarrier: sibling vCPU initialization failed");
   }
-  cv_.wait(lock, [this]() { return arrived_ >= expected_ || aborted_; });
-  return !aborted_;
+
+  ++arrived_;
+  if (arrived_ >= expected_) {
+    // Execute the single post-arrival finalizer (e.g., KVM `VGIC_V3`/`VGIC_ITS`
+    // `CTRL_INIT`) on the last arriving thread while siblings remain blocked.
+    if (on_all_arrived) {
+      finalize_status_ = on_all_arrived();
+    }
+    completed_ = true;
+    cv_.notify_all();
+    return finalize_status_;
+  }
+
+  cv_.wait(lock, [this]() { return completed_ || aborted_; });
+  if (aborted_) {
+    return Status::Error(ErrorCode::IO_ERROR,
+                         "AccelStartupBarrier: sibling vCPU initialization failed");
+  }
+  return finalize_status_;
 }
 
 void AccelStartupBarrier::Abort() noexcept {

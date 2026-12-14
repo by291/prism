@@ -13,6 +13,7 @@
 
 #include "machine/arch_cpu.hpp"
 #include "machine/cpu_context.hpp"
+#include "machine/execution_engine.hpp"
 
 namespace prism {
 
@@ -102,7 +103,11 @@ bool MachineGdbAdapter::WriteReg(uint32_t cpu_id, uint32_t regnum, std::span<con
   if (ctx == nullptr || ctx->arch == nullptr) {
     return false;
   }
-  return ctx->arch->WriteGdbReg(*ctx, regnum, data);
+  const bool ok = ctx->arch->WriteGdbReg(*ctx, regnum, data);
+  if (ok && ctx->engine != nullptr) {
+    ctx->engine->MarkContextDirty();
+  }
+  return ok;
 }
 
 bool MachineGdbAdapter::ReadMemory(uint32_t cpu_id, Addr vaddr, size_t len,

@@ -59,6 +59,10 @@ struct ExecutionCallbacks {
   std::function<void(CpuContext&, Addr)> mark_code_page;
   std::function<void(CpuContext&)> clear_all_code_pages;
   std::function<void(CpuContext&)> request_shared_flush;
+  // Optional system power-control callbacks invoked by hardware backends whose
+  // PSCI runs in-kernel (e.g., Linux ARM64 KVM `KVM_EXIT_SYSTEM_EVENT`).
+  std::function<void(int)> on_poweroff;
+  std::function<void()> on_reset;
 };
 
 // Summary returned after executing one slice on a CPU.
@@ -93,11 +97,14 @@ class ExecutionEngine {
   virtual void SyncPriv(CpuContext& ctx, uint8_t priv_bank) = 0;
 
   // Optional lifecycle & register-sync hooks for hardware-accelerated backends
-  // (`HVF` / future `KVM`) whose vCPU handles are thread-affine.
+  // (`HVF` / `KVM`) whose vCPU handles are thread-affine.
   virtual Status OnThreadStart(CpuContext& /*ctx*/) { return Status::Ok(); }
   virtual void OnThreadStop(CpuContext& /*ctx*/) {}
   virtual void SyncStateToContext(CpuContext& /*ctx*/) {}
   virtual void SyncStateFromContext(CpuContext& /*ctx*/) {}
+  // Marks `CpuContext` registers dirty (e.g., after a GDB `WriteReg`) so the
+  // next `RunSlice()` / `StepOne()` flushes userspace edits into the hardware vCPU.
+  virtual void MarkContextDirty() noexcept {}
   virtual void OnCpuPoweredOn(CpuContext& /*ctx*/) {}
   virtual bool IsHardwareAccelerated() const noexcept { return false; }
 };

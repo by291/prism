@@ -129,6 +129,9 @@ ArmVirtBoard::ArmVirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg)
       counter_(arm_virt_map::kTimerFreqHz),
       external_irq_ctrl_(cfg.external_irq_ctrl),
       use_in_kernel_gic_(cfg.use_in_kernel_gic && cfg.external_irq_ctrl != nullptr),
+      in_kernel_gic_uses_its_(cfg.in_kernel_gic_uses_its),
+      in_kernel_gicr_base_(cfg.in_kernel_gicr_base),
+      in_kernel_gicr_size_(cfg.in_kernel_gicr_size),
       gic_(cfg.num_cpus, arm_virt_map::kGicdBase, arm_virt_map::kGicrBase, arm_virt_map::kGitsBase),
       rtc_((external_irq_ctrl_ != nullptr) ? *external_irq_ctrl_
                                            : static_cast<PlatformIrqController&>(gic_),
@@ -257,10 +260,23 @@ Status ArmVirtBoard::LoadConfiguredBootImages() {
     fdt_cfg.bootargs = effective_cmdline;
     fdt_cfg.initrd_range = initrd_range;
     if (use_in_kernel_gic_) {
-      fdt_cfg.enable_its = false;
-      fdt_cfg.msi_mode = ArmMsiMode::GICV2M;
-      fdt_cfg.gicr_base = arm_virt_map::kHvfGicrBase;
-      fdt_cfg.gicr_size = arm_virt_map::kHvfGicrSize;
+      if (in_kernel_gic_uses_its_) {
+        // Linux ARM64 KVM in-kernel `VGIC_V3 + VGIC_ITS` uses the standard QEMU
+        // `virt` GICv3 Distributor/ITS/Redistributor layout.
+        fdt_cfg.enable_its = true;
+        fdt_cfg.msi_mode = ArmMsiMode::ITS;
+        fdt_cfg.gicr_base =
+            (in_kernel_gicr_base_ != 0ULL) ? in_kernel_gicr_base_ : arm_virt_map::kGicrBase;
+        fdt_cfg.gicr_size = in_kernel_gicr_size_;
+      } else {
+        // Apple Silicon HVF `hv_gic` uses a 32 MiB GICR aperture and GICv2m MSI.
+        fdt_cfg.enable_its = false;
+        fdt_cfg.msi_mode = ArmMsiMode::GICV2M;
+        fdt_cfg.gicr_base =
+            (in_kernel_gicr_base_ != 0ULL) ? in_kernel_gicr_base_ : arm_virt_map::kHvfGicrBase;
+        fdt_cfg.gicr_size =
+            (in_kernel_gicr_size_ != 0ULL) ? in_kernel_gicr_size_ : arm_virt_map::kHvfGicrSize;
+      }
       fdt_cfg.cpu_compatible = "arm,armv8";
     } else {
       fdt_cfg.enable_its = true;

@@ -33,9 +33,12 @@ Status ValidateBoardConfig(const MachineConfig& cfg);
 // Instantiates the concrete `PlatformBoard` selected by `(cfg.arch, cfg.kind)`.
 Result<std::unique_ptr<PlatformBoard>> CreateBoard(const PlatformBoardConfig& cfg);
 
-// Builds the board-specific in-kernel GIC layout (`GICD`, `GICR`, GICv2m MSI)
-// without leaking concrete board address maps into arch-neutral `machine.cpp`.
-Result<HypervisorIrqChipConfig> BuildHypervisorIrqChipConfig(GuestArch arch, BoardKind kind);
+// Builds the board-specific in-kernel GIC layout (`GICD`, `GICR`, and either
+// GICv2m on HVF or GICv3 ITS on Linux KVM) from `caps` and `num_cpus` without
+// leaking concrete board address maps into arch-neutral `machine.cpp`.
+Result<HypervisorIrqChipConfig> BuildHypervisorIrqChipConfig(GuestArch arch, BoardKind kind,
+                                                             const HypervisorCapabilities& caps,
+                                                             uint32_t num_cpus);
 
 // Validates that the board's DRAM and high-memory PCIe MMIO64 apertures fit
 // strictly within the host hypervisor's configured `ipa_bits` address space.

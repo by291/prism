@@ -130,6 +130,9 @@ class Aarch64Cpu final : public ArchCpu {
   bool IsPoweredOff() const noexcept override {
     return powered_off_.load(std::memory_order_acquire);
   }
+  void SetPoweredOff(bool powered_off) noexcept override {
+    powered_off_.store(powered_off, std::memory_order_release);
+  }
   bool HasPendingPowerOn() const noexcept override {
     return pending_power_on_.load(std::memory_order_acquire);
   }

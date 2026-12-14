@@ -63,9 +63,9 @@ int main(int argc, char** argv) {
   smp_opt->default_val(1U)->check(CLI::Range(1U, prism::Machine::kMaxCpus));
   app.add_option("--isa", cfg.platform.isa_str, "Guest ISA / CPU profile string")
       ->default_val(std::string(prism::kDefaultRiscv64Isa));
-  app.add_option("--exec", exec_mode, "Execution mode: jit, ir-interp, or hvf")
+  app.add_option("--exec", exec_mode, "Execution mode: jit, ir-interp, hvf, or kvm")
       ->default_val("jit")
-      ->check(CLI::IsMember({"jit", "ir-interp", "hvf"}));
+      ->check(CLI::IsMember({"jit", "ir-interp", "hvf", "kvm"}));
   auto* virtio_transport_opt =
       app.add_option("--virtio-transport", virtio_transport,
                      "VirtIO transport bus: pci (default, QEMU virt) or mmio");
@@ -162,10 +162,11 @@ int main(int argc, char** argv) {
 
   if (exec_mode == "ir-interp") {
     cfg.platform.exec_mode = prism::MachineConfig::ExecMode::IR_INTERP;
-  } else if (exec_mode == "hvf") {
-    cfg.platform.exec_mode = prism::MachineConfig::ExecMode::HVF;
+  } else if (exec_mode == "hvf" || exec_mode == "kvm") {
+    cfg.platform.exec_mode = (exec_mode == "kvm") ? prism::MachineConfig::ExecMode::KVM
+                                                  : prism::MachineConfig::ExecMode::HVF;
     if (!cfg.platform.virtio_fs_dax_explicit) {
-      // Standard DMA VirtIO-fs works natively under HVF; disable BAR4 DAX by default.
+      // Standard DMA VirtIO-fs works natively under HVF/KVM; disable BAR4 DAX by default.
       cfg.platform.virtio_fs_dax_mb = 0U;
     }
   } else {

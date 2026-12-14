@@ -23,13 +23,26 @@ void HypervisorIrqController::SetIrq(uint32_t spi_intid, bool level) {
   (void)vm_.SetSpi(spi_intid, level);
 }
 
-void HypervisorIrqController::WriteMsi(uint64_t addr, uint32_t data, uint32_t /*requester_id*/) {
-  if (cfg_.msi_base == 0ULL || cfg_.msi_spi_count == 0U) {
+void HypervisorIrqController::WriteMsi(uint64_t addr, uint32_t data, uint32_t requester_id) {
+  if (cfg_.msi_base == 0ULL) {
     return;
   }
 
   // Per `PlatformIrqController::WriteMsi`, unprogrammed or out-of-range PCIe
   // MSI-X table writes are silently ignored rather than faulting the hypervisor.
+  if (cfg_.msi_kind == HypervisorMsiKind::ITS) {
+    const uint64_t expected_addr = cfg_.msi_base + kGitsTranslaterOffset;
+    if (addr != expected_addr) {
+      return;
+    }
+    (void)vm_.SendMsi(addr, data, requester_id);
+    return;
+  }
+
+  if (cfg_.msi_kind != HypervisorMsiKind::GICV2M || cfg_.msi_spi_count == 0U) {
+    return;
+  }
+
   const uint64_t expected_addr = cfg_.msi_base + kGicmSetSpiNsrOffset;
   if (addr != expected_addr) {
     return;
@@ -38,7 +51,7 @@ void HypervisorIrqController::WriteMsi(uint64_t addr, uint32_t data, uint32_t /*
     return;
   }
 
-  (void)vm_.SendMsi(addr, data);
+  (void)vm_.SendMsi(addr, data, 0U);
 }
 
 void HypervisorIrqController::Reset() {

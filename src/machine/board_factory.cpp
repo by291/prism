@@ -29,26 +29,34 @@ uint32_t DefaultCpuCountForBoard(GuestArch arch, BoardKind kind) noexcept {
 }
 
 Status ValidateBoardConfig(const MachineConfig& cfg) {
-  if (cfg.platform.exec_mode == MachineConfig::ExecMode::HVF) {
+  const bool is_hw_accel = (cfg.platform.exec_mode == MachineConfig::ExecMode::HVF ||
+                            cfg.platform.exec_mode == MachineConfig::ExecMode::KVM);
+  if (is_hw_accel) {
+    const std::string_view exec_name =
+        (cfg.platform.exec_mode == MachineConfig::ExecMode::KVM) ? "kvm" : "hvf";
     if (cfg.platform.arch != GuestArch::AARCH64 || cfg.platform.board_kind != BoardKind::VIRT) {
-      return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                           "--exec hvf is only supported with --arch aarch64 --machine virt");
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "--exec {} is only supported with --arch aarch64 --machine virt",
+                            exec_name);
     }
     if (cfg.runtime.enable_htif) {
-      return Status::Error(ErrorCode::INVALID_ARGUMENT, "--exec hvf does not support --htif");
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "--exec {} does not support --htif",
+                            exec_name);
     }
     if (cfg.debug.dump_ir || cfg.debug.dump_asm) {
-      return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                           "--exec hvf does not support --dump-ir or --dump-asm");
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "--exec {} does not support --dump-ir or --dump-asm", exec_name);
     }
     if (cfg.runtime.max_insns > 0ULL) {
-      return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                           "--exec hvf does not support --max-insns instruction budgets");
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "--exec {} does not support --max-insns instruction budgets",
+                            exec_name);
     }
     if (cfg.platform.virtio_fs_dax_explicit && cfg.platform.virtio_fs_dax_mb > 0U) {
-      return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                           "--exec hvf does not support --virtio-fs-dax-mb > 0 yet (omit or pass "
-                           "--virtio-fs-dax-mb 0 to use standard DMA VirtIO-fs)");
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "--exec {} does not support --virtio-fs-dax-mb > 0 yet (omit or pass "
+                            "--virtio-fs-dax-mb 0 to use standard DMA VirtIO-fs)",
+                            exec_name);
     }
   }
 
@@ -199,14 +207,31 @@ Result<std::unique_ptr<PlatformBoard>> CreateBoard(const PlatformBoardConfig& cf
                         static_cast<int>(cfg.kind));
 }
 
-Result<HypervisorIrqChipConfig> BuildHypervisorIrqChipConfig(GuestArch arch, BoardKind kind) {
+Result<HypervisorIrqChipConfig> BuildHypervisorIrqChipConfig(GuestArch arch, BoardKind kind,
+                                                             const HypervisorCapabilities& caps,
+                                                             uint32_t num_cpus) {
   if (arch != GuestArch::AARCH64 || kind != BoardKind::VIRT) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "Hardware virtualization (--exec hvf) is only supported for --arch "
+                         "Hardware virtualization (--exec hvf/kvm) is only supported for --arch "
                          "aarch64 --machine virt");
   }
 
+  if (caps.in_kernel_gic.msi_kind == HypervisorMsiKind::ITS) {
+    // Linux ARM64 KVM (`VGIC_V3 + VGIC_ITS`) matches the standard QEMU `virt`
+    // GICD / GITS / GICR physical address layout.
+    return HypervisorIrqChipConfig{
+        .msi_kind = HypervisorMsiKind::ITS,
+        .gicd_base = arm_virt_map::kGicdBase,
+        .gicr_base = arm_virt_map::kGicrBase,
+        .gicr_size = static_cast<uint64_t>(num_cpus) * arm_virt_map::kGicrStride,
+        .msi_base = arm_virt_map::kGitsBase,
+        .msi_spi_base = 0U,
+        .msi_spi_count = 0U,
+    };
+  }
+
   return HypervisorIrqChipConfig{
+      .msi_kind = HypervisorMsiKind::GICV2M,
       .gicd_base = arm_virt_map::kGicdBase,
       .gicr_base = arm_virt_map::kHvfGicrBase,
       .gicr_size = arm_virt_map::kHvfGicrSize,
@@ -220,7 +245,7 @@ Status ValidateHypervisorIpaBounds(GuestArch arch, BoardKind kind, size_t ram_mb
                                    uint32_t ipa_bits) {
   if (arch != GuestArch::AARCH64 || kind != BoardKind::VIRT) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "Hardware virtualization (--exec hvf) is only supported for --arch "
+                         "Hardware virtualization (--exec hvf/kvm) is only supported for --arch "
                          "aarch64 --machine virt");
   }
 
@@ -230,8 +255,8 @@ Status ValidateHypervisorIpaBounds(GuestArch arch, BoardKind kind, size_t ram_mb
       arm_virt_map::ComputePcieMmio64Base(arm_virt_map::kDramBase, dram_bytes);
   if (mmio64_base > ipa_limit || arm_virt_map::kPcieMmio64Size > ipa_limit - mmio64_base) {
     return Status::Errorf(ErrorCode::OUT_OF_RANGE,
-                          "HVF: --ram-mb {} pushes PCIe MMIO64 end (0x{:x}) past host {}-bit IPA "
-                          "limit (0x{:x})",
+                          "Hypervisor: --ram-mb {} pushes PCIe MMIO64 end (0x{:x}) past host "
+                          "{}-bit IPA limit (0x{:x})",
                           ram_mb, mmio64_base + arm_virt_map::kPcieMmio64Size, ipa_bits, ipa_limit);
   }
 
