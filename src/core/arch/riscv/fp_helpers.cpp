@@ -62,6 +62,7 @@ struct FpTraits<float> {
   static constexpr Bits kFracMask = 0x007F'FFFFU;
   static constexpr Bits kQuietBit = 0x0040'0000U;
   static constexpr Bits kAbsMask = 0x7FFF'FFFFU;
+  static constexpr Bits kMinNormal = 0x0080'0000U;
   static constexpr Bits kCanonNan = 0x7FC0'0000U;
   static constexpr unsigned kExpShift = 23U;
   static constexpr Bits kExpAllOnes = 0xFFU;
@@ -125,6 +126,7 @@ struct FpTraits<double> {
   static constexpr Bits kFracMask = 0x000F'FFFF'FFFF'FFFFULL;
   static constexpr Bits kQuietBit = 0x0008'0000'0000'0000ULL;
   static constexpr Bits kAbsMask = 0x7FFF'FFFF'FFFF'FFFFULL;
+  static constexpr Bits kMinNormal = 0x0010'0000'0000'0000ULL;
   static constexpr Bits kCanonNan = 0x7FF8'0000'0000'0000ULL;
   static constexpr unsigned kExpShift = 52U;
   static constexpr Bits kExpAllOnes = 0x7FFULL;
@@ -183,6 +185,16 @@ constexpr bool IsNormal(typename FpTraits<T>::Bits bits) noexcept {
   return exp != 0U && exp != FpTraits<T>::kExpMask;
 }
 
+// Returns true iff `res` is finite and strictly greater in magnitude than
+// `min_normal`. Excludes `±min_normal` itself so exact-boundary underflows
+// rounding up from the subnormal range always fall back to SoftFP for exact
+// IEEE 754-2008 §7.5 `UF` detection.
+template <typename T>
+constexpr bool IsStrictlyAboveMinNormal(typename FpTraits<T>::Bits bits) noexcept {
+  const auto abs_bits = bits & FpTraits<T>::kAbsMask;
+  return abs_bits > FpTraits<T>::kMinNormal && abs_bits < FpTraits<T>::kExpMask;
+}
+
 template <typename T>
 constexpr bool IsNotNan(typename FpTraits<T>::Bits bits) noexcept {
   return (bits & FpTraits<T>::kAbsMask) <= FpTraits<T>::kExpMask;
@@ -238,8 +250,8 @@ bool TryHardFloatArith(FpArithOp op, typename FpTraits<T>::Bits ua, typename FpT
       const T fa = std::bit_cast<T>(ua);
       const T fb = std::bit_cast<T>(ub);
       const Bits res = std::bit_cast<Bits>((op == FpArithOp::MUL) ? (fa * fb) : (fa / fb));
-      if (!IsNormal<T>(res)) {
-        return false;  // Overflow or subnormal/zero -> SoftFP checks `OF`/`UF`.
+      if (!IsStrictlyAboveMinNormal<T>(res)) {
+        return false;  // Overflow, subnormal, zero, or `±min_normal` -> SoftFP checks `OF`/`UF`.
       }
       out = res;
       return true;
@@ -545,7 +557,7 @@ inline uint64_t EvalFpFmaFast(CpuState* cpu, FpFmaOp op, uint8_t rm, uint64_t a1
   if (CanUseHardFloat(rm, cpu) && IsNormal<T>(ua) && IsNormal<T>(ub) && IsFinite<T>(uc)) {
     const Bits res = std::bit_cast<Bits>(
         Traits::HostFma(std::bit_cast<T>(ua), std::bit_cast<T>(ub), std::bit_cast<T>(uc)));
-    if (IsNormal<T>(res)) {
+    if (IsStrictlyAboveMinNormal<T>(res)) {
       MarkFsDirtyAndFlushVaddr(cpu);
       return Traits::Box(res);
     }

@@ -15,6 +15,8 @@
 
 #include "core/arch/aarch64/a64_fp_helpers.hpp"
 
+#include <bit>
+#include <cmath>
 #include <cstdint>
 
 #include "core/arch/aarch64/a64_defs.hpp"
@@ -22,6 +24,93 @@
 
 namespace prism {
 namespace {
+
+// Host hardware FPU traits for zero-frame AArch64 hardfloat fast paths when
+// `FPCR.RMode == RN (0)`, `FPCR.FZ == 0`, and `FPSR.IXC == 1` (sticky-set).
+template <typename FloatT>
+struct A64HardFloatTraits;
+
+template <>
+struct A64HardFloatTraits<float> {
+  using Bits = uint32_t;
+  static constexpr Bits kSignBit = 0x8000'0000U;
+  static constexpr Bits kExpMask = 0x7F80'0000U;
+  static constexpr Bits kAbsMask = 0x7FFF'FFFFU;
+  static constexpr Bits kMinNormal = 0x0080'0000U;
+
+  static inline float HostSqrt(float v) noexcept {
+#if defined(__aarch64__)
+    float res;
+    __asm__("fsqrt %s0, %s1" : "=w"(res) : "w"(v));
+    return res;
+#else
+    return std::sqrt(v);
+#endif
+  }
+
+  static inline float HostFma(float a, float b, float c) noexcept {
+#if defined(__aarch64__)
+    float res;
+    __asm__("fmadd %s0, %s1, %s2, %s3" : "=w"(res) : "w"(a), "w"(b), "w"(c));
+    return res;
+#else
+    return std::fma(a, b, c);
+#endif
+  }
+};
+
+template <>
+struct A64HardFloatTraits<double> {
+  using Bits = uint64_t;
+  static constexpr Bits kSignBit = 0x8000'0000'0000'0000ULL;
+  static constexpr Bits kExpMask = 0x7FF0'0000'0000'0000ULL;
+  static constexpr Bits kAbsMask = 0x7FFF'FFFF'FFFF'FFFFULL;
+  static constexpr Bits kMinNormal = 0x0010'0000'0000'0000ULL;
+
+  static inline double HostSqrt(double v) noexcept {
+#if defined(__aarch64__)
+    double res;
+    __asm__("fsqrt %d0, %d1" : "=w"(res) : "w"(v));
+    return res;
+#else
+    return std::sqrt(v);
+#endif
+  }
+
+  static inline double HostFma(double a, double b, double c) noexcept {
+#if defined(__aarch64__)
+    double res;
+    __asm__("fmadd %d0, %d1, %d2, %d3" : "=w"(res) : "w"(a), "w"(b), "w"(c));
+    return res;
+#else
+    return std::fma(a, b, c);
+#endif
+  }
+};
+
+constexpr bool CanUseA64HardFloat(const A64FpState& st) noexcept {
+  return st.RoundMode() == A64FpRoundMode::TIE_EVEN && !st.FlushToZero() &&
+         (st.fpsr & a64::kFpsrIxc) != 0U;
+}
+
+template <typename T>
+constexpr bool IsFiniteBits(typename A64HardFloatTraits<T>::Bits bits) noexcept {
+  return (bits & A64HardFloatTraits<T>::kExpMask) != A64HardFloatTraits<T>::kExpMask;
+}
+
+template <typename T>
+constexpr bool IsNormalBits(typename A64HardFloatTraits<T>::Bits bits) noexcept {
+  const auto exp = bits & A64HardFloatTraits<T>::kExpMask;
+  return exp != 0U && exp != A64HardFloatTraits<T>::kExpMask;
+}
+
+// Excludes `±min_normal` itself so ARMv8 before-rounding underflows rounding
+// up to `±min_normal` always fall back to `prism::softfp` and raise `UFC`.
+template <typename T>
+constexpr bool IsStrictlyAboveMinNormal(typename A64HardFloatTraits<T>::Bits bits) noexcept {
+  const auto abs_bits = bits & A64HardFloatTraits<T>::kAbsMask;
+  return abs_bits > A64HardFloatTraits<T>::kMinNormal && abs_bits < A64HardFloatTraits<T>::kExpMask;
+}
 
 constexpr softfp::RoundMode ToSoftFpRm(A64FpRoundMode rm) noexcept {
   switch (rm) {
@@ -132,6 +221,12 @@ uint64_t A64CompareNzcv(Bits a, Bits b, bool signaling, A64FpState& st) noexcept
 // -----------------------------------------------------------------------------
 
 uint32_t A64F32Add(uint32_t a, uint32_t b, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && IsFiniteBits<float>(a) && IsFiniteBits<float>(b)) {
+    const uint32_t res = std::bit_cast<uint32_t>(std::bit_cast<float>(a) + std::bit_cast<float>(b));
+    if (IsFiniteBits<float>(res)) {
+      return res;
+    }
+  }
   uint32_t flags = 0U;
   const uint32_t res = softfp::F32Add(a, b, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -139,6 +234,12 @@ uint32_t A64F32Add(uint32_t a, uint32_t b, A64FpState& st) noexcept {
 }
 
 uint32_t A64F32Sub(uint32_t a, uint32_t b, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && IsFiniteBits<float>(a) && IsFiniteBits<float>(b)) {
+    const uint32_t res = std::bit_cast<uint32_t>(std::bit_cast<float>(a) - std::bit_cast<float>(b));
+    if (IsFiniteBits<float>(res)) {
+      return res;
+    }
+  }
   uint32_t flags = 0U;
   const uint32_t res = softfp::F32Sub(a, b, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -146,6 +247,12 @@ uint32_t A64F32Sub(uint32_t a, uint32_t b, A64FpState& st) noexcept {
 }
 
 uint32_t A64F32Mul(uint32_t a, uint32_t b, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && IsNormalBits<float>(a) && IsNormalBits<float>(b)) {
+    const uint32_t res = std::bit_cast<uint32_t>(std::bit_cast<float>(a) * std::bit_cast<float>(b));
+    if (IsStrictlyAboveMinNormal<float>(res)) {
+      return res;
+    }
+  }
   uint32_t flags = 0U;
   const uint32_t res = softfp::F32Mul(a, b, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -153,6 +260,12 @@ uint32_t A64F32Mul(uint32_t a, uint32_t b, A64FpState& st) noexcept {
 }
 
 uint32_t A64F32Mulx(uint32_t a, uint32_t b, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && IsNormalBits<float>(a) && IsNormalBits<float>(b)) {
+    const uint32_t res = std::bit_cast<uint32_t>(std::bit_cast<float>(a) * std::bit_cast<float>(b));
+    if (IsStrictlyAboveMinNormal<float>(res)) {
+      return res;
+    }
+  }
   uint32_t flags = 0U;
   const uint32_t res = softfp::F32Mulx(a, b, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -160,6 +273,12 @@ uint32_t A64F32Mulx(uint32_t a, uint32_t b, A64FpState& st) noexcept {
 }
 
 uint32_t A64F32Div(uint32_t a, uint32_t b, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && IsNormalBits<float>(a) && IsNormalBits<float>(b)) {
+    const uint32_t res = std::bit_cast<uint32_t>(std::bit_cast<float>(a) / std::bit_cast<float>(b));
+    if (IsStrictlyAboveMinNormal<float>(res)) {
+      return res;
+    }
+  }
   uint32_t flags = 0U;
   const uint32_t res = softfp::F32Div(a, b, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -167,6 +286,10 @@ uint32_t A64F32Div(uint32_t a, uint32_t b, A64FpState& st) noexcept {
 }
 
 uint32_t A64F32Sqrt(uint32_t a, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && (a & A64HardFloatTraits<float>::kSignBit) == 0U &&
+      IsNormalBits<float>(a)) {
+    return std::bit_cast<uint32_t>(A64HardFloatTraits<float>::HostSqrt(std::bit_cast<float>(a)));
+  }
   uint32_t flags = 0U;
   const uint32_t res = softfp::F32Sqrt(a, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -174,6 +297,14 @@ uint32_t A64F32Sqrt(uint32_t a, A64FpState& st) noexcept {
 }
 
 uint32_t A64F32Fma(uint32_t a, uint32_t b, uint32_t c, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && IsNormalBits<float>(a) && IsNormalBits<float>(b) &&
+      IsFiniteBits<float>(c)) {
+    const uint32_t res = std::bit_cast<uint32_t>(A64HardFloatTraits<float>::HostFma(
+        std::bit_cast<float>(a), std::bit_cast<float>(b), std::bit_cast<float>(c)));
+    if (IsStrictlyAboveMinNormal<float>(res)) {
+      return res;
+    }
+  }
   uint32_t flags = 0U;
   const uint32_t res = softfp::F32Fma(a, b, c, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -251,6 +382,13 @@ uint32_t A64F32Rsqrts(uint32_t a, uint32_t b, A64FpState& st) noexcept {
 // -----------------------------------------------------------------------------
 
 uint64_t A64F64Add(uint64_t a, uint64_t b, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && IsFiniteBits<double>(a) && IsFiniteBits<double>(b)) {
+    const uint64_t res =
+        std::bit_cast<uint64_t>(std::bit_cast<double>(a) + std::bit_cast<double>(b));
+    if (IsFiniteBits<double>(res)) {
+      return res;
+    }
+  }
   uint32_t flags = 0U;
   const uint64_t res = softfp::F64Add(a, b, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -258,6 +396,13 @@ uint64_t A64F64Add(uint64_t a, uint64_t b, A64FpState& st) noexcept {
 }
 
 uint64_t A64F64Sub(uint64_t a, uint64_t b, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && IsFiniteBits<double>(a) && IsFiniteBits<double>(b)) {
+    const uint64_t res =
+        std::bit_cast<uint64_t>(std::bit_cast<double>(a) - std::bit_cast<double>(b));
+    if (IsFiniteBits<double>(res)) {
+      return res;
+    }
+  }
   uint32_t flags = 0U;
   const uint64_t res = softfp::F64Sub(a, b, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -265,6 +410,13 @@ uint64_t A64F64Sub(uint64_t a, uint64_t b, A64FpState& st) noexcept {
 }
 
 uint64_t A64F64Mul(uint64_t a, uint64_t b, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && IsNormalBits<double>(a) && IsNormalBits<double>(b)) {
+    const uint64_t res =
+        std::bit_cast<uint64_t>(std::bit_cast<double>(a) * std::bit_cast<double>(b));
+    if (IsStrictlyAboveMinNormal<double>(res)) {
+      return res;
+    }
+  }
   uint32_t flags = 0U;
   const uint64_t res = softfp::F64Mul(a, b, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -272,6 +424,13 @@ uint64_t A64F64Mul(uint64_t a, uint64_t b, A64FpState& st) noexcept {
 }
 
 uint64_t A64F64Mulx(uint64_t a, uint64_t b, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && IsNormalBits<double>(a) && IsNormalBits<double>(b)) {
+    const uint64_t res =
+        std::bit_cast<uint64_t>(std::bit_cast<double>(a) * std::bit_cast<double>(b));
+    if (IsStrictlyAboveMinNormal<double>(res)) {
+      return res;
+    }
+  }
   uint32_t flags = 0U;
   const uint64_t res = softfp::F64Mulx(a, b, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -279,6 +438,13 @@ uint64_t A64F64Mulx(uint64_t a, uint64_t b, A64FpState& st) noexcept {
 }
 
 uint64_t A64F64Div(uint64_t a, uint64_t b, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && IsNormalBits<double>(a) && IsNormalBits<double>(b)) {
+    const uint64_t res =
+        std::bit_cast<uint64_t>(std::bit_cast<double>(a) / std::bit_cast<double>(b));
+    if (IsStrictlyAboveMinNormal<double>(res)) {
+      return res;
+    }
+  }
   uint32_t flags = 0U;
   const uint64_t res = softfp::F64Div(a, b, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -286,6 +452,10 @@ uint64_t A64F64Div(uint64_t a, uint64_t b, A64FpState& st) noexcept {
 }
 
 uint64_t A64F64Sqrt(uint64_t a, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && (a & A64HardFloatTraits<double>::kSignBit) == 0U &&
+      IsNormalBits<double>(a)) {
+    return std::bit_cast<uint64_t>(A64HardFloatTraits<double>::HostSqrt(std::bit_cast<double>(a)));
+  }
   uint32_t flags = 0U;
   const uint64_t res = softfp::F64Sqrt(a, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);
@@ -293,6 +463,14 @@ uint64_t A64F64Sqrt(uint64_t a, A64FpState& st) noexcept {
 }
 
 uint64_t A64F64Fma(uint64_t a, uint64_t b, uint64_t c, A64FpState& st) noexcept {
+  if (CanUseA64HardFloat(st) && IsNormalBits<double>(a) && IsNormalBits<double>(b) &&
+      IsFiniteBits<double>(c)) {
+    const uint64_t res = std::bit_cast<uint64_t>(A64HardFloatTraits<double>::HostFma(
+        std::bit_cast<double>(a), std::bit_cast<double>(b), std::bit_cast<double>(c)));
+    if (IsStrictlyAboveMinNormal<double>(res)) {
+      return res;
+    }
+  }
   uint32_t flags = 0U;
   const uint64_t res = softfp::F64Fma(a, b, c, MakeA64Policy(st), flags);
   CommitA64Flags(flags, st);

@@ -513,6 +513,24 @@ TEST(FpHelpersTest, AfterRoundingVsBeforeRoundingTininess) {
     EXPECT_EQ(r_tiny, kMinNormalF64);
     EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagUf | kFlagNx);
   }
+
+  // 3. Normal-input `FMUL.D` rounding up to `min_normal` while still tiny `AFTER_ROUNDING`:
+  //    `a = 2^-511 * (1 + 5*2^-29)`, `b = 2^-511 * (1 - 5*2^-29)` -> exact product
+  //    `2^-1022 * (1 - 1.5625 * 2^-54)` rounds up to `min_normal` in `f64`, yet rounds below
+  //    `min_normal` in unbounded 53-bit RNE. Even when `fcsr` already has `NX=1` (hardfloat
+  //    fast-path eligible), the `IsStrictlyAboveMinNormal` guard must fall back and raise `UF`.
+  {
+    constexpr uint64_t kNormalA = 0x2000'0000'0280'0000ULL;
+    constexpr uint64_t kNormalB = 0x1FFF'FFFF'FB00'0000ULL;
+
+    CpuState cpu_hf{};
+    cpu_hf.fcsr = kFlagNx;
+    const uint64_t r_hf =
+        prism::HelperFpArith(&cpu_hf, PackFpArg(static_cast<uint8_t>(FpArithOp::MUL), true, kRmRne),
+                             kNormalA, kNormalB, 0ULL);
+    EXPECT_EQ(r_hf, kMinNormalF64);
+    EXPECT_EQ(cpu_hf.fcsr & 0x1FU, kFlagUf | kFlagNx);
+  }
 }
 
 TEST(FpHelpersTest, FmaEdgeCasesAndCancellation) {
@@ -719,6 +737,42 @@ TEST(FpHelpersTest, SoftFpMatchesHostHardwareFpuAcrossCorpus) {
       expect_f64_eq(prism::softfp::F64Div(a, b, policy, flags), da / db);
       expect_f64_eq(prism::softfp::F64Fma(a, b, 0x3FF0'0000'0000'0001ULL, policy, flags),
                     std::fma(da, db, std::bit_cast<double>(0x3FF0'0000'0000'0001ULL)));
+    }
+  }
+
+  // Randomized 1,000-case differential stress on O(1) `F{32,64}Div` and `F{32,64}Sqrt`
+  // covering arbitrary mantissas, subnormals, exact squares, and near-halfway ties.
+  uint64_t rng = 0x9E37'79B9'7F4A'7C15ULL;
+  auto next_u64 = [&]() {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return rng;
+  };
+  for (int i = 0; i < 1000; ++i) {
+    const uint64_t r1 = next_u64();
+    const uint64_t r2 = next_u64();
+    const uint32_t fa_bits = static_cast<uint32_t>(r1);
+    const uint32_t fb_bits = static_cast<uint32_t>(r2);
+    const uint32_t fa_pos = fa_bits & 0x7FFF'FFFFU;
+    const uint64_t da_pos = r1 & 0x7FFF'FFFF'FFFF'FFFFULL;
+
+    uint32_t flags = 0U;
+    if (!prism::softfp::IsNan(fa_bits) && !prism::softfp::IsNan(fb_bits)) {
+      expect_f32_eq(prism::softfp::F32Div(fa_bits, fb_bits, policy, flags),
+                    std::bit_cast<float>(fa_bits) / std::bit_cast<float>(fb_bits));
+    }
+    if (!prism::softfp::IsNan(fa_pos)) {
+      expect_f32_eq(prism::softfp::F32Sqrt(fa_pos, policy, flags),
+                    std::sqrt(std::bit_cast<float>(fa_pos)));
+    }
+    if (!prism::softfp::IsNan(r1) && !prism::softfp::IsNan(r2)) {
+      expect_f64_eq(prism::softfp::F64Div(r1, r2, policy, flags),
+                    std::bit_cast<double>(r1) / std::bit_cast<double>(r2));
+    }
+    if (!prism::softfp::IsNan(da_pos)) {
+      expect_f64_eq(prism::softfp::F64Sqrt(da_pos, policy, flags),
+                    std::sqrt(std::bit_cast<double>(da_pos)));
     }
   }
 }

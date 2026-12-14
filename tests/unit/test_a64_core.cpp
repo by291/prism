@@ -334,6 +334,71 @@ TEST(A64CoreTest, SoftFpArithmeticFmaNanPropagationFzRoundingAndConversions) {
   EXPECT_EQ(prism::A64F32ToInt(qnan, true, true, 0U, prism::A64FpRoundMode::ZERO, st), 0ULL);
 }
 
+TEST(A64CoreTest, HardFloatFastPathMatchesSoftFpAndPreservesMinNormalUnderflow) {
+  auto f32 = [](float v) { return std::bit_cast<uint32_t>(v); };
+  auto f64 = [](double v) { return std::bit_cast<uint64_t>(v); };
+
+  // Compare `IXC == 1` (hardfloat fast path) against `IXC == 0` (pure SoftFP)
+  // across normal f32/f64 arithmetic and edge fallbacks (`OFC`, `UFC`, `DZC`, `IOC`).
+  {
+    prism::A64FpState sf{};
+    prism::A64FpState hf{};
+    hf.fpsr = a64::kFpsrIxc;
+
+    EXPECT_EQ(prism::A64F64Add(f64(1.25), f64(-0.75), hf),
+              prism::A64F64Add(f64(1.25), f64(-0.75), sf));
+    EXPECT_EQ(prism::A64F64Sub(f64(3.5), f64(1.25), hf), prism::A64F64Sub(f64(3.5), f64(1.25), sf));
+    EXPECT_EQ(prism::A64F64Mul(f64(1.3333333333333333), f64(2.718281828459045), hf),
+              prism::A64F64Mul(f64(1.3333333333333333), f64(2.718281828459045), sf));
+    EXPECT_EQ(prism::A64F64Div(f64(1.0), f64(3.0), hf), prism::A64F64Div(f64(1.0), f64(3.0), sf));
+    EXPECT_EQ(prism::A64F64Sqrt(f64(2.0), hf), prism::A64F64Sqrt(f64(2.0), sf));
+    EXPECT_EQ(prism::A64F64Fma(f64(1.5), f64(2.25), f64(-0.125), hf),
+              prism::A64F64Fma(f64(1.5), f64(2.25), f64(-0.125), sf));
+    EXPECT_EQ(prism::A64F32Div(f32(1.0f), f32(3.0f), hf),
+              prism::A64F32Div(f32(1.0f), f32(3.0f), sf));
+    EXPECT_EQ(prism::A64F32Sqrt(f32(3.0f), hf), prism::A64F32Sqrt(f32(3.0f), sf));
+    EXPECT_EQ(prism::A64F32Fma(f32(1.5f), f32(2.25f), f32(-0.125f), hf),
+              prism::A64F32Fma(f32(1.5f), f32(2.25f), f32(-0.125f), sf));
+    EXPECT_EQ(hf.fpsr, a64::kFpsrIxc);
+  }
+
+  // Exact `res == min_normal` underflow witness under ARMv8 BEFORE_ROUNDING:
+  // `(2^53 - 2) * 2^-1074 * (0.5 * (1 + 2^-52))` has exact magnitude `< min_normal_f64`
+  // yet rounds UP under RNE to `min_normal_f64`. Even with `FPSR.IXC == 1`, the
+  // hardfloat guard must fall back to SoftFP and raise `FPSR.UFC`.
+  {
+    constexpr uint64_t kA = 0x001F'FFFF'FFFF'FFFEULL;  // (2^53 - 2) * 2^-1074 (normal)
+    constexpr uint64_t kB = 0x3FE0'0000'0000'0001ULL;  // 0.5 * (1 + 2^-52) (normal)
+    constexpr uint64_t kMinNormalF64 = 0x0010'0000'0000'0000ULL;
+
+    prism::A64FpState hf{};
+    hf.fpsr = a64::kFpsrIxc;
+    EXPECT_EQ(prism::A64F64Mul(kA, kB, hf), kMinNormalF64);
+    EXPECT_NE(hf.fpsr & a64::kFpsrUfc, 0U);
+  }
+
+  // Overflow, div-by-zero, invalid, and `FZ == 1` still raise exact flags when `IXC == 1`.
+  {
+    prism::A64FpState hf{};
+    hf.fpsr = a64::kFpsrIxc;
+    (void)prism::A64F64Mul(0x7FEF'FFFF'FFFF'FFFFULL, f64(2.0), hf);
+    EXPECT_NE(hf.fpsr & a64::kFpsrOfc, 0U);
+
+    hf.fpsr = a64::kFpsrIxc;
+    (void)prism::A64F64Div(f64(1.0), f64(0.0), hf);
+    EXPECT_NE(hf.fpsr & a64::kFpsrDzc, 0U);
+
+    hf.fpsr = a64::kFpsrIxc;
+    (void)prism::A64F64Sqrt(f64(-2.0), hf);
+    EXPECT_NE(hf.fpsr & a64::kFpsrIoc, 0U);
+
+    hf.fpcr = a64::kFpcrFz;
+    hf.fpsr = a64::kFpsrIxc;
+    EXPECT_EQ(prism::A64F32Add(0x0000'0001U, f32(0.0f), hf), f32(0.0f));
+    EXPECT_NE(hf.fpsr & a64::kFpsrIdc, 0U);
+  }
+}
+
 TEST(A64CoreTest, Crc32IeeeAndCastagnoliStandardCheckValues) {
   // Standard ASCII "123456789" check values:
   //   IEEE 802.3 CRC32  = 0xCBF43926
