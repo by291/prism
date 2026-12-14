@@ -345,6 +345,13 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
     if (resume.action == GdbAction::STEP) {
       const uint32_t target_id = (resume.target_cpu < cpus_.size()) ? resume.target_cpu : cur_cpu;
       CpuContext& target = *cpus_[target_id];
+      if (target.arch->IsPoweredOff()) {
+        // Never advance a powered-off secondary CPU (e.g., ARM64 before `PSCI CPU_ON`).
+        cur_cpu = target_id;
+        reason = GdbStopReason::TRAP;
+        watch_addr = 0ULL;
+        continue;
+      }
       const bool stepping_reported_watch = is_at_reported_watch(target_id);
       reported_bp_cpus[target_id] = false;
       reported_watch_pc[target_id].reset();

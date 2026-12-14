@@ -353,32 +353,98 @@ void Aarch64Cpu::SetSuppressWatchpointsOnce(bool suppress) noexcept {
 }
 
 std::unordered_map<std::string, std::string> Aarch64Cpu::BuildGdbTargetXmlMap() const {
-  // Baseline AArch64 GDB Target XML covering core (`X0..X30`, `SP`, `PC`, 32-bit `CPSR`)
-  // and FPU/NEON (`V0..V31`, `FPSR`, `FPCR`). Expanded with full sysregs in Project 4.
-  std::string xml =
+  // Full AArch64 GDB Target XML covering core (`X0..X30`, `SP`, `PC`, 32-bit
+  // `CPSR`), FPU/NEON (`V0..V31` using standard `aarch64v` union types, `FPSR`,
+  // `FPCR`), and included `aarch64-sysregs.xml` (EL1/EL0 debugging sysregs).
+  std::string target_xml =
       "<?xml version=\"1.0\"?>\n"
       "<!DOCTYPE target SYSTEM \"gdb-target.dtd\">\n"
       "<target version=\"1.0\">\n"
       "  <architecture>aarch64</architecture>\n"
       "  <feature name=\"org.gnu.gdb.aarch64.core\">\n";
   for (uint32_t i = 0; i <= 30U; ++i) {
-    xml += fmt::format("    <reg name=\"x{}\" bitsize=\"64\" regnum=\"{}\"/>\n", i, i);
+    target_xml += fmt::format("    <reg name=\"x{}\" bitsize=\"64\" regnum=\"{}\"/>\n", i, i);
   }
-  xml +=
+  target_xml +=
       "    <reg name=\"sp\" bitsize=\"64\" type=\"data_ptr\" regnum=\"31\"/>\n"
       "    <reg name=\"pc\" bitsize=\"64\" type=\"code_ptr\" regnum=\"32\"/>\n"
       "    <reg name=\"cpsr\" bitsize=\"32\" regnum=\"33\"/>\n"
       "  </feature>\n"
-      "  <feature name=\"org.gnu.gdb.aarch64.fpu\">\n";
+      "  <feature name=\"org.gnu.gdb.aarch64.fpu\">\n"
+      "    <vector id=\"v2d\" type=\"ieee_double\" count=\"2\"/>\n"
+      "    <vector id=\"v2u\" type=\"uint64\" count=\"2\"/>\n"
+      "    <vector id=\"v2i\" type=\"int64\" count=\"2\"/>\n"
+      "    <vector id=\"v4f\" type=\"ieee_single\" count=\"4\"/>\n"
+      "    <vector id=\"v4u\" type=\"uint32\" count=\"4\"/>\n"
+      "    <vector id=\"v4i\" type=\"int32\" count=\"4\"/>\n"
+      "    <vector id=\"v8u\" type=\"uint16\" count=\"8\"/>\n"
+      "    <vector id=\"v8i\" type=\"int16\" count=\"8\"/>\n"
+      "    <vector id=\"v16u\" type=\"uint8\" count=\"16\"/>\n"
+      "    <vector id=\"v16i\" type=\"int8\" count=\"16\"/>\n"
+      "    <vector id=\"v1u\" type=\"uint128\" count=\"1\"/>\n"
+      "    <vector id=\"v1i\" type=\"int128\" count=\"1\"/>\n"
+      "    <union id=\"vnd\">\n"
+      "      <field name=\"f\" type=\"v2d\"/>\n"
+      "      <field name=\"u\" type=\"v2u\"/>\n"
+      "      <field name=\"s\" type=\"v2i\"/>\n"
+      "    </union>\n"
+      "    <union id=\"vns\">\n"
+      "      <field name=\"f\" type=\"v4f\"/>\n"
+      "      <field name=\"u\" type=\"v4u\"/>\n"
+      "      <field name=\"s\" type=\"v4i\"/>\n"
+      "    </union>\n"
+      "    <union id=\"vnh\">\n"
+      "      <field name=\"u\" type=\"v8u\"/>\n"
+      "      <field name=\"s\" type=\"v8i\"/>\n"
+      "    </union>\n"
+      "    <union id=\"vnb\">\n"
+      "      <field name=\"u\" type=\"v16u\"/>\n"
+      "      <field name=\"s\" type=\"v16i\"/>\n"
+      "    </union>\n"
+      "    <union id=\"vnq\">\n"
+      "      <field name=\"u\" type=\"v1u\"/>\n"
+      "      <field name=\"s\" type=\"v1i\"/>\n"
+      "    </union>\n"
+      "    <union id=\"aarch64v\">\n"
+      "      <field name=\"d\" type=\"vnd\"/>\n"
+      "      <field name=\"s\" type=\"vns\"/>\n"
+      "      <field name=\"h\" type=\"vnh\"/>\n"
+      "      <field name=\"b\" type=\"vnb\"/>\n"
+      "      <field name=\"q\" type=\"vnq\"/>\n"
+      "    </union>\n";
   for (uint32_t i = 0; i < 32U; ++i) {
-    xml += fmt::format("    <reg name=\"v{}\" bitsize=\"128\" regnum=\"{}\"/>\n", i, kGdbRegV0 + i);
+    target_xml +=
+        fmt::format("    <reg name=\"v{}\" bitsize=\"128\" type=\"aarch64v\" regnum=\"{}\"/>\n", i,
+                    kGdbRegV0 + i);
   }
-  xml +=
+  target_xml +=
       "    <reg name=\"fpsr\" bitsize=\"32\" regnum=\"66\"/>\n"
       "    <reg name=\"fpcr\" bitsize=\"32\" regnum=\"67\"/>\n"
       "  </feature>\n"
+      "  <xi:include href=\"aarch64-sysregs.xml\"/>\n"
       "</target>\n";
-  return {{"target.xml", std::move(xml)}};
+
+  static constexpr std::array<std::string_view, kGdbRegSysCount> kSysRegNames = {
+      "sctlr_el1", "ttbr0_el1",  "ttbr1_el1",    "tcr_el1",       "mair_el1",
+      "vbar_el1",  "elr_el1",    "spsr_el1",     "esr_el1",       "far_el1",
+      "sp_el0",    "sp_el1",     "tpidr_el0",    "tpidr_el1",     "mpidr_el1",
+      "currentel", "cntvct_el0", "cntv_ctl_el0", "cntv_cval_el0",
+  };
+  std::string sysregs_xml =
+      "<?xml version=\"1.0\"?>\n"
+      "<!DOCTYPE feature SYSTEM \"gdb-target.dtd\">\n"
+      "<feature name=\"org.prism.aarch64.sysregs\">\n";
+  for (uint32_t i = 0U; i < kSysRegNames.size(); ++i) {
+    sysregs_xml +=
+        fmt::format("  <reg name=\"{}\" bitsize=\"64\" group=\"system\" regnum=\"{}\"/>\n",
+                    kSysRegNames[i], kGdbRegSysBase + i);
+  }
+  sysregs_xml += "</feature>\n";
+
+  return {
+      {"target.xml", std::move(target_xml)},
+      {"aarch64-sysregs.xml", std::move(sysregs_xml)},
+  };
 }
 
 bool Aarch64Cpu::ReadGdbReg(const CpuContext& ctx, uint32_t regnum,
@@ -410,6 +476,73 @@ bool Aarch64Cpu::ReadGdbReg(const CpuContext& ctx, uint32_t regnum,
   }
   if (regnum == kGdbRegFpcr) {
     StoreLe32(ctx.cpu.fpcr, out);
+    return true;
+  }
+  if (regnum >= kGdbRegSysBase && regnum < kGdbRegSysBase + kGdbRegSysCount) {
+    const bool uses_sp_el1 = a64::UsesSpElx(ctx.cpu.pstate);
+    uint64_t val = 0ULL;
+    switch (regnum - kGdbRegSysBase) {
+      case 0U:  // sctlr_el1
+        val = sysregs_.SctlrEl1();
+        break;
+      case 1U:  // ttbr0_el1
+        val = sysregs_.Ttbr0El1();
+        break;
+      case 2U:  // ttbr1_el1
+        val = sysregs_.Ttbr1El1();
+        break;
+      case 3U:  // tcr_el1
+        val = sysregs_.TcrEl1();
+        break;
+      case 4U:  // mair_el1
+        val = sysregs_.MairEl1();
+        break;
+      case 5U:  // vbar_el1
+        val = sysregs_.VbarEl1();
+        break;
+      case 6U:  // elr_el1
+        val = sysregs_.ElrEl1();
+        break;
+      case 7U:  // spsr_el1
+        val = sysregs_.SpsrEl1();
+        break;
+      case 8U:  // esr_el1
+        val = sysregs_.EsrEl1();
+        break;
+      case 9U:  // far_el1
+        val = sysregs_.FarEl1();
+        break;
+      case 10U:  // sp_el0 (active in `gpr[31]` when EL0 or EL1t)
+        val = uses_sp_el1 ? sysregs_.SpEl0Shadow() : ctx.cpu.gpr[31];
+        break;
+      case 11U:  // sp_el1 (active in `gpr[31]` when EL1h)
+        val = uses_sp_el1 ? ctx.cpu.gpr[31] : sysregs_.SpEl1Shadow();
+        break;
+      case 12U:  // tpidr_el0
+        val = sysregs_.TpidrEl0();
+        break;
+      case 13U:  // tpidr_el1
+        val = sysregs_.TpidrEl1();
+        break;
+      case 14U:  // mpidr_el1
+        val = sysregs_.MpidrEl1();
+        break;
+      case 15U:  // currentel
+        val = static_cast<uint64_t>(a64::CurrentEl(ctx.cpu.pstate)) << 2;
+        break;
+      case 16U:  // cntvct_el0
+        val = sysregs_.CounterNow();
+        break;
+      case 17U:  // cntv_ctl_el0
+        val = sysregs_.CntvCtlEl0();
+        break;
+      case 18U:  // cntv_cval_el0
+        val = sysregs_.CntvCvalEl0();
+        break;
+      default:
+        return false;
+    }
+    StoreLe64(val, out);
     return true;
   }
   return false;
@@ -476,6 +609,48 @@ bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const u
     ctx.cpu.fpcr = LoadLe32(data);
     return true;
   }
+  if (regnum >= kGdbRegSysBase && regnum < kGdbRegSysBase + kGdbRegSysCount) {
+    if (data.size() != 8U) {
+      return false;
+    }
+    const uint64_t val = LoadLe64(data);
+    const bool uses_sp_el1 = a64::UsesSpElx(ctx.cpu.pstate);
+    switch (regnum - kGdbRegSysBase) {
+      case 5U:  // vbar_el1
+        sysregs_.SetVbarEl1(val);
+        return true;
+      case 6U:  // elr_el1
+        sysregs_.SetElrEl1(val);
+        return true;
+      case 7U:  // spsr_el1
+        sysregs_.SetSpsrEl1(val);
+        return true;
+      case 10U:  // sp_el0
+        if (uses_sp_el1) {
+          sysregs_.SetSpEl0Shadow(val);
+        } else {
+          ctx.cpu.gpr[31] = val;
+        }
+        return true;
+      case 11U:  // sp_el1
+        if (uses_sp_el1) {
+          ctx.cpu.gpr[31] = val;
+        } else {
+          sysregs_.SetSpEl1Shadow(val);
+        }
+        return true;
+      case 12U:  // tpidr_el0
+        sysregs_.SetTpidrEl0(val);
+        return true;
+      case 13U:  // tpidr_el1
+        sysregs_.SetTpidrEl1(val);
+        return true;
+      default:
+        // Read-only / MMU-structural sysregs are ignored safely rather than
+        // returning an RSP error on bulk register restore.
+        return true;
+    }
+  }
   return false;
 }
 
@@ -491,6 +666,9 @@ bool Aarch64Cpu::DebugWriteMemory(const CpuContext& ctx, Addr vaddr,
 }
 
 std::string Aarch64Cpu::FormatThreadExtraInfo(const CpuContext& ctx) const {
+  if (IsPoweredOff()) {
+    return fmt::format("CPU {} (OFF)", ctx.cpu_id);
+  }
   return fmt::format("CPU {} (EL{})", ctx.cpu_id, a64::CurrentEl(ctx.cpu.pstate));
 }
 

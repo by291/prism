@@ -222,7 +222,8 @@ bool A64Mmu::TranslateDataBytePage(const CpuState& cpu, const A64SysRegBank& sys
     out.writable = true;
     out.executable = true;
 
-    if (allow_tlb_install && host_ptr != nullptr && !unprivileged) {
+    if (allow_tlb_install && host_ptr != nullptr && !unprivileged &&
+        (watchpoints_ == nullptr || watchpoints_->empty())) {
       uint8_t mask = SoftTlb::kTagRead;
       if (!bus_.IsCodePage(vaddr)) {
         mask |= SoftTlb::kTagWrite;

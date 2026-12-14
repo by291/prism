@@ -39,11 +39,13 @@
 #include "core/arch/aarch64/a64_defs.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/types.hpp"
+#include "machine/arch/aarch64/aarch64_cpu.hpp"
 #include "machine/board_factory.hpp"
 #include "machine/boards/arm_virt/arm_virt_board.hpp"
 #include "machine/boards/arm_virt/arm_virt_fdt.hpp"
 #include "machine/boards/arm_virt/arm_virt_map.hpp"
 #include "machine/boot/boot_loader.hpp"
+#include "machine/cpu_context.hpp"
 #include "machine/machine.hpp"
 #include "tests/a64_asm_gen.hpp"
 
@@ -726,6 +728,99 @@ TEST(ArmVirtMachineTest, PsciSystemResetWarmRebootAndNoRebootIrInterp) {
 
 TEST(ArmVirtMachineTest, PsciSystemResetWarmRebootAndNoRebootJit) {
   RunWarmRebootChecks(MachineConfig::ExecMode::JIT, "reboot_jit");
+}
+
+// -----------------------------------------------------------------------------
+// 6. AArch64 GDB Sysreg XML, Active/Shadow SP, Powered-Off Info & MMU-OFF Watchpoints
+// -----------------------------------------------------------------------------
+
+TEST(ArmVirtMachineTest, Aarch64GdbSysregsActiveSpAndMmuOffWatchpoints) {
+  auto bus_res = AddressSpace::Create(vmap::kDramBase, 2ULL * 1024ULL * 1024ULL);
+  ASSERT_TRUE(bus_res.IsOk());
+  AddressSpace bus = std::move(bus_res).Value();
+
+  prism::CpuContext ctx(1U);
+  auto cpu = std::make_unique<prism::Aarch64Cpu>(bus, ctx.tlb, 1U, std::function<void(uint64_t)>{},
+                                                 /*smp_mode=*/true, []() { return 0x1234ULL; });
+  prism::Aarch64Cpu* raw = cpu.get();
+  ctx.arch = std::move(cpu);
+
+  prism::CpuBootParams boot{};
+  boot.entry_pc = vmap::kDramBase + 0x1000ULL;
+  boot.secondary_start_off = true;
+  ctx.ResetToBoot(boot, /*is_warm_reboot=*/false);
+
+  // 1. Powered-off secondary CPU reports `(OFF)` in `info threads`.
+  EXPECT_TRUE(raw->IsPoweredOff());
+  EXPECT_EQ(raw->FormatThreadExtraInfo(ctx), "CPU 1 (OFF)");
+
+  // 2. Target XML includes both `target.xml` (`aarch64v` + `xi:include`) and `aarch64-sysregs.xml`.
+  const auto xml = raw->BuildGdbTargetXmlMap();
+  ASSERT_TRUE(xml.contains("target.xml"));
+  ASSERT_TRUE(xml.contains("aarch64-sysregs.xml"));
+  EXPECT_NE(xml.at("target.xml").find("type=\"aarch64v\""), std::string::npos);
+  EXPECT_NE(xml.at("target.xml").find("aarch64-sysregs.xml"), std::string::npos);
+  EXPECT_NE(xml.at("aarch64-sysregs.xml").find("sctlr_el1"), std::string::npos);
+  EXPECT_NE(xml.at("aarch64-sysregs.xml").find("cntvct_el0"), std::string::npos);
+
+  // 3. Active vs shadow `sp_el0`/`sp_el1` and privilege-free sysreg read in EL0t.
+  auto read_u64 = [&](uint32_t regnum) -> uint64_t {
+    std::vector<uint8_t> bytes;
+    EXPECT_TRUE(raw->ReadGdbReg(ctx, regnum, bytes));
+    EXPECT_EQ(bytes.size(), 8U);
+    uint64_t v = 0ULL;
+    std::memcpy(&v, bytes.data(), 8U);
+    return v;
+  };
+  auto write_u64 = [&](uint32_t regnum, uint64_t v) {
+    std::array<uint8_t, 8> bytes{};
+    std::memcpy(bytes.data(), &v, 8U);
+    EXPECT_TRUE(raw->WriteGdbReg(ctx, regnum, bytes));
+  };
+
+  // In EL1h (`SPSel = 1`): `sp_el1` (reg 79) routes to `gpr[31]`, `sp_el0` (reg 78) to shadow.
+  write_u64(prism::Aarch64Cpu::kGdbRegSysBase + 10U, 0xAAAA'0000ULL);  // sp_el0
+  write_u64(prism::Aarch64Cpu::kGdbRegSysBase + 11U, 0xBBBB'0000ULL);  // sp_el1
+  EXPECT_EQ(ctx.cpu.gpr[31], 0xBBBB'0000ULL);
+  EXPECT_EQ(raw->SysRegs().SpEl0Shadow(), 0xAAAA'0000ULL);
+  EXPECT_EQ(read_u64(prism::Aarch64Cpu::kGdbRegSysBase + 10U), 0xAAAA'0000ULL);
+  EXPECT_EQ(read_u64(prism::Aarch64Cpu::kGdbRegSysBase + 11U), 0xBBBB'0000ULL);
+
+  // Switch `cpsr` to EL0t -> `gpr[31]` swaps to `0xAAAA'0000`, and reading EL1
+  // sysregs (`mpidr_el1`, `sctlr_el1`, `cntvct_el0`, `currentel`) still succeeds!
+  std::array<uint8_t, 4> cpsr_el0{0U, 0U, 0U, 0U};
+  ASSERT_TRUE(raw->WriteGdbReg(ctx, prism::Aarch64Cpu::kGdbRegCpsr, cpsr_el0));
+  EXPECT_EQ(ctx.cpu.gpr[31], 0xAAAA'0000ULL);
+  EXPECT_EQ(read_u64(prism::Aarch64Cpu::kGdbRegSysBase + 10U), 0xAAAA'0000ULL);
+  EXPECT_EQ(read_u64(prism::Aarch64Cpu::kGdbRegSysBase + 11U), 0xBBBB'0000ULL);
+  EXPECT_EQ(read_u64(prism::Aarch64Cpu::kGdbRegSysBase + 14U), 0x8000'0001ULL);  // mpidr_el1
+  EXPECT_EQ(read_u64(prism::Aarch64Cpu::kGdbRegSysBase + 15U), 0ULL);            // currentel=EL0
+  EXPECT_EQ(read_u64(prism::Aarch64Cpu::kGdbRegSysBase + 16U), 0x1234ULL);       // cntvct_el0
+
+  // 4. MMU-OFF (`SCTLR_EL1.M == 0`) watchpoint regression: installing a watchpoint
+  //    must prevent `SoftTlb` caching on the watched page so accesses never bypass it.
+  const Addr watch_va = vmap::kDramBase + 0x2000ULL;
+  const std::vector<prism::Watchpoint> wps = {
+      prism::Watchpoint{.addr = watch_va, .len = 8U, .type = prism::WatchpointType::WRITE},
+  };
+  raw->SetGdbWatchpoints(&wps);
+  ctx.tlb.FlushAll();
+
+  uint64_t val = 0ULL;
+  EXPECT_TRUE(raw->MmuDev().Load(ctx.cpu, raw->SysRegs(), watch_va, prism::MemWidth::U64, val));
+  // Verify the page was NOT installed into `SoftTlb` while watchpoints are active.
+  const size_t tlb_idx = (watch_va >> prism::kPageShift) & prism::SoftTlb::kIndexMask;
+  EXPECT_NE(ctx.tlb.Data()[tlb_idx].read_tag, watch_va & ~prism::kPageMask);
+
+  // Store to `watch_va` must hit the write watchpoint without raising a guest trap!
+  prism::WatchpointHit hit{};
+  EXPECT_FALSE(raw->MmuDev().Store(ctx.cpu, raw->SysRegs(), watch_va, prism::MemWidth::U64,
+                                   0xDEADBEEFULL, /*unprivileged=*/false, /*require_aligned=*/false,
+                                   &hit));
+  EXPECT_FALSE(ctx.cpu.trap_pending);
+  EXPECT_EQ(hit.type, prism::WatchpointType::WRITE);
+  EXPECT_EQ(hit.addr, watch_va);
+  raw->SetGdbWatchpoints(nullptr);
 }
 
 }  // namespace
