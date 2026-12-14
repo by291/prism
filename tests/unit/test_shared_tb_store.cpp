@@ -477,4 +477,45 @@ TEST(SharedTbStoreTest, GuestArchSeparatesTbKeysAtIdenticalPhysPcAndPrivBank) {
   EXPECT_EQ(fx.store->LookupPhys(arm_key, pc0, /*allow_pcrel=*/false), arm_res.tb);
 }
 
+TEST(SharedTbStoreTest, LocalVaddrCacheVaHalfFilterAndSparseJumpCacheClear) {
+  prism::LocalVaddrCache cache;
+  prism::CachedTb tb_hi{};
+  tb_hi.code.entry = reinterpret_cast<void*>(0x1000);
+  prism::CachedTb tb_lo{};
+  tb_lo.code.entry = reinterpret_cast<void*>(0x2000);
+
+  // 1. Bind many high-half kernel pages in `SUPERVISOR` so its bloom filter
+  //    gets densely populated, then verify a low-half user `FlushPageBanks`
+  //    NEVER falsely flushes `SUPERVISOR` (VA-half gate eliminates false hits).
+  cache.SetActivePriv(prism::kPrivBankSupervisor);
+  for (uint64_t i = 0; i < 64U; ++i) {
+    const uint64_t hi_va = 0xFFFF'FFC0'8000'0000ULL + (i << 12);
+    cache.BindVaddr(hi_va, tb_hi, /*is_global=*/true);
+  }
+  cache.SetActivePriv(prism::kPrivBankUser);
+  const uint64_t lo_va = 0x0000'0000'0001'0000ULL;
+  cache.BindVaddr(lo_va, tb_lo, /*is_global=*/false);
+
+  const uint8_t mask = cache.FlushPageBanks(lo_va, /*napot_active=*/false, /*asid_scoped=*/false);
+  EXPECT_EQ(mask, static_cast<uint8_t>(1U << prism::kPrivBankUser));
+  EXPECT_EQ(cache.LookupVaddr(lo_va), nullptr);
+  EXPECT_EQ(cache.JumpCacheData(prism::kPrivBankUser)[prism::JumpCacheIndex(lo_va)].vaddr,
+            prism::kInvalidJumpVaddr);
+
+  // `SUPERVISOR` remains completely intact.
+  cache.SetActivePriv(prism::kPrivBankSupervisor);
+  EXPECT_EQ(cache.LookupVaddr(0xFFFF'FFC0'8000'0000ULL), &tb_hi);
+
+  // 2. Verify overflow (> 128 distinct slots) still clears every JumpCache slot.
+  cache.SetActivePriv(prism::kPrivBankUser);
+  for (uint64_t i = 0; i < 200U; ++i) {
+    cache.BindVaddr(0x0000'0000'0010'0000ULL + i * 4ULL, tb_lo, /*is_global=*/false);
+  }
+  cache.ClearBank(prism::kPrivBankUser, /*reset_exec_tracking=*/true);
+  const auto* jc = cache.JumpCacheData(prism::kPrivBankUser);
+  for (size_t i = 0; i < prism::kJumpCacheSize; ++i) {
+    EXPECT_EQ(jc[i].vaddr, prism::kInvalidJumpVaddr);
+  }
+}
+
 }  // namespace

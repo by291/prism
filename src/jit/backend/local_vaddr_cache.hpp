@@ -42,17 +42,20 @@ class LocalVaddrCache {
   static constexpr size_t kBloomWords = 64;
   static constexpr size_t kBloomBits = kBloomWords * 64U;
   static constexpr size_t kBloomMask = kBloomBits - 1U;
+  static constexpr size_t kMaxSparseJumpClears = 128;
+  static constexpr uint16_t kJumpCacheDirtyFull = 0xFFFFU;
 
   LocalVaddrCache() {
     for (PrivVaddrBank& bank : priv_banks_) {
       bank.vaddr_slots.resize(kInitialVaddrSlots);
       bank.vaddr_gen = 1ULL;
       bank.vaddr_count = 0U;
-      bank.jump_cache_dirty = true;
+      bank.dirty_jump_count = kJumpCacheDirtyFull;
       bank.exec_page_bloom.fill(0ULL);
       bank.has_non_global = false;
       bank.superpage_filter.Clear();
       bank.has_low_half_exec = false;
+      bank.has_high_half_exec = false;
       ClearJumpCache(bank);
     }
   }
@@ -122,12 +125,13 @@ class LocalVaddrCache {
       idx = (idx + 1U) & mask;
     }
 
-    bank.jump_cache[prism::JumpCacheIndex(vaddr)] = JumpCacheEntry{vaddr, tb.code.entry};
-    bank.jump_cache_dirty = true;
+    WriteJumpCache(bank, vaddr, tb.code.entry);
 
     MarkExecPage(bank, vaddr);
+    MarkVaHalf(bank, vaddr);
     if (tb.phys_page1 != kInvalidPhysPage) {
       MarkExecPage(bank, vaddr + kPageSize);
+      MarkVaHalf(bank, vaddr + kPageSize);
     }
     if (!is_global) {
       bank.has_non_global = true;
@@ -139,9 +143,6 @@ class LocalVaddrCache {
         bank.superpage_filter.RecordUnknownSize();
       }
     }
-    if (((vaddr >> 55) & 1ULL) == 0ULL) {
-      bank.has_low_half_exec = true;
-    }
   }
 
   // Refreshes the active privilege bank's inline `JumpCache` entry for `vaddr`.
@@ -151,15 +152,20 @@ class LocalVaddrCache {
     }
 
     PrivVaddrBank& bank = priv_banks_[active_priv_idx_];
-    bank.jump_cache[prism::JumpCacheIndex(vaddr)] = JumpCacheEntry{vaddr, tb.code.entry};
-    bank.jump_cache_dirty = true;
+    WriteJumpCache(bank, vaddr, tb.code.entry);
   }
 
   // Queries whether `priv_bank` may hold (or have cross-page chained into)
-  // any executable TB overlapping `vaddr`'s 4 KiB page, checking both the
-  // precise superpage block filter and the 4 KiB executable-page bloom filter.
+  // any executable TB overlapping `vaddr`'s 4 KiB page. Checks the VA half
+  // (`bit[55]`) first to eliminate cross-half bloom false positives (e.g.
+  // user-space `sfence.vma vaddr` never spuriously flushes high-half kernel
+  // `kPrivBankSupervisor`), then checks the superpage filter and 4 KiB bloom.
   bool MayContainExecPage(uint8_t priv_bank, uint64_t vaddr) const noexcept {
     const PrivVaddrBank& bank = priv_banks_[ClampBank(priv_bank)];
+    const bool high_half = ((vaddr >> 55) & 1ULL) != 0ULL;
+    if (high_half ? !bank.has_high_half_exec : !bank.has_low_half_exec) {
+      return false;
+    }
     if (bank.superpage_filter.MayContain(vaddr)) {
       return true;
     }
@@ -179,6 +185,10 @@ class LocalVaddrCache {
       return MayContainExecPage(priv_bank, vaddr);
     }
     const PrivVaddrBank& bank = priv_banks_[ClampBank(priv_bank)];
+    const bool high_half = ((vaddr >> 55) & 1ULL) != 0ULL;
+    if (high_half ? !bank.has_high_half_exec : !bank.has_low_half_exec) {
+      return false;
+    }
     if (bank.superpage_filter.MayContain(vaddr)) {
       return true;
     }
@@ -229,12 +239,12 @@ class LocalVaddrCache {
   // or tracked executable pages.
   bool IsBankActive(uint8_t priv_bank) const noexcept {
     const PrivVaddrBank& bank = priv_banks_[ClampBank(priv_bank)];
-    return bank.vaddr_count > 0U || bank.jump_cache_dirty || bank.has_non_global ||
+    return bank.vaddr_count > 0U || bank.dirty_jump_count > 0U || bank.has_non_global ||
            bank.superpage_filter.AnyRecorded();
   }
 
   // Clears a single privilege bank's `vaddr_slots` and dirty `jump_cache`.
-  // Only resets `exec_page_bloom`, `has_non_global`, and `has_superpage` when
+  // Only resets `exec_page_bloom`, `has_non_global`, and `superpage_filter` when
   // `reset_exec_tracking == true` (i.e. when any cross-page edges for `priv_bank`
   // have also been unchained).
   void ClearBank(uint8_t priv_bank, bool reset_exec_tracking = true) noexcept {
@@ -246,6 +256,7 @@ class LocalVaddrCache {
       bank.has_non_global = false;
       bank.superpage_filter.Clear();
       bank.has_low_half_exec = false;
+      bank.has_high_half_exec = false;
     }
   }
 
@@ -325,6 +336,7 @@ class LocalVaddrCache {
         bank.has_non_global = false;
         bank.superpage_filter.Clear();
         bank.has_low_half_exec = false;
+        bank.has_high_half_exec = false;
       }
     }
   }
@@ -367,12 +379,35 @@ class LocalVaddrCache {
     uint64_t vaddr_gen = 1;
     size_t vaddr_count = 0;
     alignas(16) std::array<JumpCacheEntry, kJumpCacheSize> jump_cache{};
-    bool jump_cache_dirty = true;
+    std::array<uint16_t, kMaxSparseJumpClears> dirty_jump_indices{};
+    uint16_t dirty_jump_count = kJumpCacheDirtyFull;
     std::array<uint64_t, kBloomWords> exec_page_bloom{};
     BlockRangeFilter superpage_filter{};
     bool has_non_global = false;
     bool has_low_half_exec = false;
+    bool has_high_half_exec = false;
   };
+
+  static void MarkVaHalf(PrivVaddrBank& bank, uint64_t vaddr) noexcept {
+    if (((vaddr >> 55) & 1ULL) == 0ULL) {
+      bank.has_low_half_exec = true;
+    } else {
+      bank.has_high_half_exec = true;
+    }
+  }
+
+  static void WriteJumpCache(PrivVaddrBank& bank, uint64_t vaddr, void* entry) noexcept {
+    const size_t jc_idx = prism::JumpCacheIndex(vaddr);
+    const bool was_empty = (bank.jump_cache[jc_idx].vaddr == kInvalidJumpVaddr);
+    bank.jump_cache[jc_idx] = JumpCacheEntry{vaddr, entry};
+    if (was_empty && bank.dirty_jump_count != kJumpCacheDirtyFull) {
+      if (bank.dirty_jump_count < kMaxSparseJumpClears) {
+        bank.dirty_jump_indices[bank.dirty_jump_count++] = static_cast<uint16_t>(jc_idx);
+      } else {
+        bank.dirty_jump_count = kJumpCacheDirtyFull;
+      }
+    }
+  }
 
   static void MarkExecPage(PrivVaddrBank& bank, uint64_t vaddr) noexcept {
     const uint64_t vpn = vaddr >> kPageShift;
@@ -387,11 +422,20 @@ class LocalVaddrCache {
   }
 
   static void ClearJumpCache(PrivVaddrBank& bank) noexcept {
-    if (!bank.jump_cache_dirty) {
+    if (bank.dirty_jump_count == 0U) {
       return;
     }
-    bank.jump_cache.fill(JumpCacheEntry{kInvalidJumpVaddr, nullptr});
-    bank.jump_cache_dirty = false;
+    // Sparse clear when <= 128 distinct slots were populated (typical for
+    // short-lived user processes such as `/bin/true`), avoiding a 32 KiB
+    // memset on every `sfence.vma` / context switch.
+    if (bank.dirty_jump_count != kJumpCacheDirtyFull) {
+      for (uint16_t i = 0U; i < bank.dirty_jump_count; ++i) {
+        bank.jump_cache[bank.dirty_jump_indices[i]] = JumpCacheEntry{kInvalidJumpVaddr, nullptr};
+      }
+    } else {
+      bank.jump_cache.fill(JumpCacheEntry{kInvalidJumpVaddr, nullptr});
+    }
+    bank.dirty_jump_count = 0U;
   }
 
   static void InvalidateVaddrSlots(PrivVaddrBank& bank) noexcept {
