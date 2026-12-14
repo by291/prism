@@ -14,6 +14,13 @@
 namespace prism {
 namespace {
 
+Addr CanonicalizeDataVa(Addr vaddr, uint64_t tcr_el1) noexcept {
+  const bool high_half = ((vaddr >> 55) & 1ULL) != 0ULL;
+  const bool tbi_en =
+      high_half ? ((tcr_el1 & a64::kTcrTbi1) != 0ULL) : ((tcr_el1 & a64::kTcrTbi0) != 0ULL);
+  return tbi_en ? a64::StripTbiTag(vaddr) : vaddr;
+}
+
 uint64_t LoadLeBytes(const uint8_t* buf, size_t n) noexcept {
   uint64_t val = 0ULL;
   for (size_t i = 0; i < n; ++i) {
@@ -248,11 +255,11 @@ bool A64Mmu::TranslateDataBytePage(const CpuState& cpu, const A64SysRegBank& sys
 
   // Strictly enforce `SoftTlb` eligibility rules:
   //   1. Never install `MAIR_EL1` Device memory or non-DRAM pages into `SoftTlb`.
-  //   2. Never install unprivileged (`LDTR`/`STTR`) walks into the EL1 bank.
+  //   2. Route unprivileged (`LDTR`/`STTR`) walks into `TlbBank::USER` (exact
+  //      EL0 permission semantics) instead of the active EL1 bank.
   //   3. Always install the canonical untagged VA (`out.canonical_vaddr`) so
   //      `TLBI VAE1` always hits the exact installed tag.
-  if (allow_tlb_install && !unprivileged && !out.is_device &&
-      (watchpoints_ == nullptr || watchpoints_->empty())) {
+  if (allow_tlb_install && !out.is_device && (watchpoints_ == nullptr || watchpoints_->empty())) {
     const Addr page_pa = out.paddr & ~kPageMask;
     uint8_t* const host_ptr = bus_.DramHostPtr(page_pa, kPageSize);
     if (host_ptr != nullptr) {
@@ -274,8 +281,9 @@ bool A64Mmu::TranslateDataBytePage(const CpuState& cpu, const A64SysRegBank& sys
             has_block_lo_ = true;
           }
         }
-        tlb_.InstallTags(out.canonical_vaddr & ~kPageMask, host_ptr, tag_mask, out.is_global,
-                         out.is_block || out.page_shift > 12U);
+        const TlbBank target_bank = unprivileged ? TlbBank::USER : SelectBank(cpu, sysregs);
+        tlb_.InstallTagsInBank(target_bank, out.canonical_vaddr & ~kPageMask, host_ptr, tag_mask,
+                               out.is_global, out.is_block || out.page_shift > 12U);
       }
     }
   }
@@ -413,15 +421,37 @@ bool A64Mmu::Load(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemWi
 
   const bool crosses_page = ((vaddr & kPageMask) + bytes) > kPageSize;
   if (!crosses_page) {
+    // O(1) SoftTLB fast path for `LDTR` (`TlbBank::USER`), `LDAR`, and slow-path
+    // DRAM loads when MMU is enabled and no GDB watchpoints are active.
+    if (sysregs.SctlrEl1MmuEnabled() && (watchpoints_ == nullptr || watchpoints_->empty())) {
+      const TlbBank bank = unprivileged ? TlbBank::USER : SelectBank(cpu, sysregs);
+      const Addr canon_va = CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
+      const SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_va);
+      if (slot.read_tag == (canon_va & ~kPageMask)) {
+        const uintptr_t host_addr = static_cast<uintptr_t>(canon_va) + slot.host_addend;
+        uint64_t raw = 0ULL;
+        std::memcpy(&raw, reinterpret_cast<const uint8_t*>(host_addr), bytes);
+        val_out = NormalizeLoadValue(width, raw);
+        return true;
+      }
+    }
+
     A64WalkResult walk{};
     if (!TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::LOAD, unprivileged, false,
-                               /*allow_tlb_install=*/!unprivileged, walk)) {
+                               /*allow_tlb_install=*/true, walk)) {
       RaiseDataFault(cpu, walk, vaddr);
       return false;
     }
     if (unaligned && walk.is_device) {
       RaiseAlignmentFault(cpu, vaddr, /*is_write=*/false);
       return false;
+    }
+
+    if (uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, bytes); host_ptr != nullptr) {
+      uint64_t raw = 0ULL;
+      std::memcpy(&raw, host_ptr, bytes);
+      val_out = NormalizeLoadValue(width, raw);
+      return true;
     }
 
     uint64_t raw = 0ULL;
@@ -509,15 +539,36 @@ bool A64Mmu::Store(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemW
 
   const bool crosses_page = ((vaddr & kPageMask) + bytes) > kPageSize;
   if (!crosses_page) {
+    // O(1) SoftTLB fast path for `STTR` (`TlbBank::USER`, e.g. Linux
+    // `copy_to_user`) and `STLR`. `write_tag` is never installed on Device or
+    // marked code pages, so a hit is guaranteed safe for direct DRAM store.
+    if (sysregs.SctlrEl1MmuEnabled() && (watchpoints_ == nullptr || watchpoints_->empty())) {
+      const TlbBank bank = unprivileged ? TlbBank::USER : SelectBank(cpu, sysregs);
+      const Addr canon_va = CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
+      SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_va);
+      if (std::atomic_ref<uint64_t>(slot.write_tag).load(std::memory_order_relaxed) ==
+          (canon_va & ~kPageMask)) {
+        const uintptr_t host_addr = static_cast<uintptr_t>(canon_va) + slot.host_addend;
+        std::memcpy(reinterpret_cast<uint8_t*>(host_addr), &val, bytes);
+        return true;
+      }
+    }
+
     A64WalkResult walk{};
     if (!TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::STORE, unprivileged, false,
-                               /*allow_tlb_install=*/!unprivileged, walk)) {
+                               /*allow_tlb_install=*/true, walk)) {
       RaiseDataFault(cpu, walk, vaddr);
       return false;
     }
     if (unaligned && walk.is_device) {
       RaiseAlignmentFault(cpu, vaddr, /*is_write=*/true);
       return false;
+    }
+
+    if (uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, bytes); host_ptr != nullptr) {
+      std::memcpy(host_ptr, &val, bytes);
+      NotifyCodePageWrite(walk.paddr);
+      return true;
     }
 
     if (!bus_.WritePhys(walk.paddr, bytes, val)) {
@@ -599,6 +650,20 @@ bool A64Mmu::LoadBytes(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, 
     return false;
   }
 
+  // Single-page SoftTLB fast path for 128-bit `LDR Q` / `LD1` vector loads.
+  const bool single_page = ((vaddr & kPageMask) + len) <= kPageSize;
+  if (single_page && sysregs.SctlrEl1MmuEnabled() &&
+      (watchpoints_ == nullptr || watchpoints_->empty())) {
+    const TlbBank bank = SelectBank(cpu, sysregs);
+    const Addr canon_va = CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
+    const SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_va);
+    if (slot.read_tag == (canon_va & ~kPageMask)) {
+      const uintptr_t host_addr = static_cast<uintptr_t>(canon_va) + slot.host_addend;
+      std::memcpy(dst, reinterpret_cast<const uint8_t*>(host_addr), len);
+      return true;
+    }
+  }
+
   size_t done = 0U;
   while (done < len) {
     const Addr cur_va = vaddr + done;
@@ -613,6 +678,11 @@ bool A64Mmu::LoadBytes(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, 
     if (unaligned && walk.is_device) {
       RaiseAlignmentFault(cpu, vaddr, /*is_write=*/false);
       return false;
+    }
+    if (uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, chunk); host_ptr != nullptr) {
+      std::memcpy(dst + done, host_ptr, chunk);
+      done += chunk;
+      continue;
     }
     for (size_t i = 0; i < chunk; ++i) {
       uint64_t b = 0ULL;
@@ -644,6 +714,21 @@ bool A64Mmu::StoreBytes(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
   if (unaligned && (require_aligned || sysregs.SctlrEl1AlignCheck())) {
     RaiseAlignmentFault(cpu, vaddr, /*is_write=*/true);
     return false;
+  }
+
+  // Single-page SoftTLB fast path for 128-bit `STR Q` / `ST1` vector stores.
+  const bool single_page = ((vaddr & kPageMask) + len) <= kPageSize;
+  if (single_page && sysregs.SctlrEl1MmuEnabled() &&
+      (watchpoints_ == nullptr || watchpoints_->empty())) {
+    const TlbBank bank = SelectBank(cpu, sysregs);
+    const Addr canon_va = CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
+    SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_va);
+    if (std::atomic_ref<uint64_t>(slot.write_tag).load(std::memory_order_relaxed) ==
+        (canon_va & ~kPageMask)) {
+      const uintptr_t host_addr = static_cast<uintptr_t>(canon_va) + slot.host_addend;
+      std::memcpy(reinterpret_cast<uint8_t*>(host_addr), src, len);
+      return true;
+    }
   }
 
   // Two-pass translation ensures every touched page passes permission &
