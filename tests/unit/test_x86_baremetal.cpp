@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -40,6 +41,7 @@
 #include <elfio/elfio.hpp>
 
 #include "common/x86_asm.hpp"
+#include "core/arch/x86_64/x86_apic_interface.hpp"
 #include "core/arch/x86_64/x86_defs.hpp"
 #include "core/io_port_device.hpp"
 #include "core/mmu/address_space.hpp"
@@ -837,6 +839,204 @@ TEST(X86BareMetalTest, X86CpuGdbContractAndSipiReset) {
   std::vector<uint8_t> readback;
   ASSERT_TRUE(raw->DebugReadMemory(ctx, 0x2000ULL, payload.size(), readback));
   EXPECT_EQ(readback, payload);
+}
+
+// Lightweight stub `X86ApicTarget` for verifying `HLT`, `IF`, NMI, IRQ, timer
+// deadline, and triple-fault wake semantics in `X86Cpu`.
+class StubApicTarget final : public prism::X86ApicTarget {
+ public:
+  uint8_t ReadTpr() const noexcept override { return tpr; }
+  void WriteTpr(uint8_t v) noexcept override { tpr = v; }
+  uint64_t ReadApicBase() const noexcept override { return apic_base; }
+  void WriteApicBase(uint64_t v) noexcept override { apic_base = v; }
+  uint64_t ReadTscDeadline() const noexcept override { return tsc_deadline; }
+  void WriteTscDeadline(uint64_t v) noexcept override { tsc_deadline = v; }
+
+  bool AcknowledgePendingVector(uint8_t& vector_out) noexcept override {
+    if (!has_irq) {
+      return false;
+    }
+    vector_out = irq_vector;
+    has_irq = false;
+    return true;
+  }
+
+  bool HasPendingInterrupt(bool if_enabled) const noexcept override {
+    return if_enabled && has_irq;
+  }
+
+  bool HasPendingNmi() const noexcept override { return has_nmi; }
+  void ConsumePendingNmi() noexcept override { has_nmi = false; }
+  uint64_t TimerDeadline() const noexcept override { return timer_deadline; }
+
+  uint8_t tpr = 0U;
+  uint64_t apic_base = prism::X86SysRegBank::kDefaultApicBase | prism::X86SysRegBank::kApicBaseBsp;
+  uint64_t tsc_deadline = 0ULL;
+  uint64_t timer_deadline = std::numeric_limits<uint64_t>::max();
+  uint8_t irq_vector = 0x40U;
+  bool has_irq = false;
+  bool has_nmi = false;
+};
+
+TEST(X86BareMetalTest, HltWakeIrqTripleFaultAndAtomicSipi) {
+  constexpr Addr kCodePc = 0x1000ULL;
+  constexpr Addr kHandlerPc = 0x2000ULL;
+  constexpr Addr kIdtBase = 0x3000ULL;
+  constexpr Addr kGdtBase = 0x3800ULL;
+  constexpr Addr kStackTop = 0x4FF0ULL;
+  constexpr uint64_t kTimerDeadline = 1234ULL;
+
+  AddressSpace bus(kDramBase, kDramSize);
+  // Populate Ring-0 64-bit code/data descriptors in GDT for IDT64 delivery.
+  WriteU64Phys(bus, kGdtBase + 0x08ULL, MakeSegDesc64(0x9BU, 0xA0U));
+  WriteU64Phys(bus, kGdtBase + 0x10ULL, MakeSegDesc64(0x93U, 0xC0U));
+
+  StubApicTarget apic;
+  apic.timer_deadline = kTimerDeadline;
+
+  CpuContext ctx(0U);
+  auto cpu = std::make_unique<X86Cpu>(bus, ctx.tlb, /*cpu_id=*/0U, /*io_ports=*/nullptr,
+                                      /*on_code_page_write=*/nullptr, /*smp_mode=*/false,
+                                      /*tsc_source=*/nullptr, &apic);
+  X86Cpu* raw = cpu.get();
+  ctx.arch = std::move(cpu);
+  ctx.engine = prism::CreateIrInterpExecutionEngine(ExecutionOptions{});
+
+  CpuRuntimeHooks hooks{};
+  hooks.bus = &bus;
+  raw->BindRuntimeHooks(ctx, hooks);
+
+  // Set up minimal IDT64 entries for NMI (2) and external IRQ (0x40).
+  WriteIdtGate64(bus, kIdtBase, static_cast<uint8_t>(prism::X86Exception::NMI), kHandlerPc, 0x08U,
+                 0x8EU);
+  WriteIdtGate64(bus, kIdtBase, 0x40U, kHandlerPc, 0x08U, 0x8EU);
+
+  // 1. `CLI; HLT` (`IF == 0`): maskable IRQ and timer must NOT wake; NMI MUST wake
+  //    and `DeliverPendingIrq` must clear `hlt_requested`.
+  {
+    X86Asm a;
+    a.Cli().Hlt();
+    WriteBytesPhys(bus, kCodePc, a.Bytes());
+
+    CpuBootParams boot{};
+    boot.entry_pc = kCodePc;
+    boot.arch_boot_args[2] = kGdtBase;
+    ctx.ResetToBoot(boot, /*is_warm_reboot=*/false);
+    ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)] = kStackTop;
+    raw->SysRegs().SetIdtr(prism::X86DescTable{kIdtBase, 0x07FFU});
+
+    ASSERT_TRUE(ctx.engine->RunSlice(ctx, 16U, nullptr).IsOk());
+    EXPECT_TRUE(raw->IsWfiRequested());
+    EXPECT_FALSE(raw->Env().hlt_if_enabled);
+
+    apic.has_irq = true;
+    EXPECT_FALSE(raw->HasWfiWakeEvent());
+    uint64_t snap_deadline = 0ULL;
+    EXPECT_EQ(raw->SnapshotWfiWakeMask(snap_deadline), 0ULL);
+    EXPECT_EQ(snap_deadline, std::numeric_limits<uint64_t>::max());
+    EXPECT_FALSE(raw->DeliverPendingIrq(ctx, false, nullptr));
+    EXPECT_TRUE(raw->IsWfiRequested());
+
+    apic.has_nmi = true;
+    EXPECT_TRUE(raw->HasWfiWakeEvent());
+    EXPECT_TRUE(raw->DeliverPendingIrq(ctx, false, nullptr));
+    EXPECT_FALSE(raw->IsWfiRequested());
+    EXPECT_FALSE(apic.has_nmi);
+    EXPECT_EQ(ctx.cpu.pc, kHandlerPc);
+  }
+
+  // 2. `STI; HLT` (`IF == 1`): maskable IRQ and timer wake cleanly, and
+  //    `DeliverPendingIrq` clears `hlt_requested` when consuming the sole IRQ.
+  {
+    X86Asm a;
+    a.Sti().Hlt();
+    WriteBytesPhys(bus, kCodePc, a.Bytes());
+
+    CpuBootParams boot{};
+    boot.entry_pc = kCodePc;
+    boot.arch_boot_args[2] = kGdtBase;
+    ctx.ResetToBoot(boot, /*is_warm_reboot=*/false);
+    ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)] = kStackTop;
+    raw->SysRegs().SetIdtr(prism::X86DescTable{kIdtBase, 0x07FFU});
+
+    // Execute `STI` and `HLT` (note `STI` ends the slice in `HelperX86CliSti`).
+    ASSERT_TRUE(ctx.engine->RunSlice(ctx, 16U, nullptr).IsOk());
+    ASSERT_TRUE(ctx.engine->RunSlice(ctx, 16U, nullptr).IsOk());
+    EXPECT_TRUE(raw->IsWfiRequested());
+    EXPECT_TRUE(raw->Env().hlt_if_enabled);
+
+    uint64_t snap_deadline = 0ULL;
+    EXPECT_EQ(raw->SnapshotWfiWakeMask(snap_deadline), 1ULL);
+    EXPECT_EQ(snap_deadline, kTimerDeadline);
+
+    apic.has_irq = true;
+    EXPECT_TRUE(raw->HasWfiWakeEvent());
+    EXPECT_TRUE(raw->DeliverPendingIrq(ctx, false, nullptr));
+    EXPECT_FALSE(raw->IsWfiRequested());
+    EXPECT_FALSE(apic.has_irq);
+    EXPECT_EQ(ctx.cpu.pc, kHandlerPc);
+  }
+
+  // 3. Triple fault keeps the vCPU in shutdown even with NMI, IRQ, and a past
+  //    timer deadline armed; `ResetToBoot` clears shutdown.
+  {
+    CpuBootParams boot{};
+    boot.entry_pc = kCodePc;
+    ctx.ResetToBoot(boot, /*is_warm_reboot=*/false);
+    raw->SysRegs().SetIdtr(prism::X86DescTable{0ULL, 0U});
+    prism::X86Rflags(ctx.cpu) |= prism::kX86RflagsIf;
+
+    raw->DeliverPendingTrap(ctx, prism::MakeX86Exception(prism::X86Exception::UD), false, nullptr);
+    EXPECT_TRUE(raw->IsTripleFaulted());
+    EXPECT_TRUE(raw->IsWfiRequested());
+
+    apic.has_nmi = true;
+    apic.has_irq = true;
+    apic.timer_deadline = 10ULL;
+    EXPECT_FALSE(raw->HasWfiWakeEvent());
+    EXPECT_FALSE(raw->DeliverPendingIrq(ctx, false, nullptr));
+    uint64_t snap_deadline = 0ULL;
+    EXPECT_EQ(raw->SnapshotWfiWakeMask(snap_deadline), 0ULL);
+    EXPECT_EQ(snap_deadline, std::numeric_limits<uint64_t>::max());
+    uint64_t next_deadline = 0ULL;
+    EXPECT_FALSE(raw->ComputeNextTimerDeadline(100ULL, 5ULL, true, next_deadline));
+    EXPECT_EQ(next_deadline, std::numeric_limits<uint64_t>::max());
+
+    ctx.ResetToBoot(boot, /*is_warm_reboot=*/false);
+    EXPECT_FALSE(raw->IsTripleFaulted());
+    EXPECT_FALSE(raw->IsWfiRequested());
+  }
+
+  // 4. Atomic `power_state_` SIPI transitions reject duplicate/running SIPIs
+  //    and preserve the winning vector without TOCTOU tearing.
+  {
+    CpuContext ap_ctx(1U);
+    auto ap_cpu = std::make_unique<X86Cpu>(bus, ap_ctx.tlb, /*cpu_id=*/1U);
+    X86Cpu* ap = ap_cpu.get();
+    ap_ctx.arch = std::move(ap_cpu);
+
+    CpuBootParams ap_boot{};
+    ap_boot.entry_pc = kCodePc;
+    ap_boot.secondary_start_off = true;
+    ap_ctx.ResetToBoot(ap_boot, /*is_warm_reboot=*/false);
+    EXPECT_TRUE(ap->IsPoweredOff());
+    EXPECT_FALSE(ap->HasPendingPowerOn());
+
+    EXPECT_TRUE(ap->RequestSipi(0x0AU));
+    EXPECT_TRUE(ap->IsPoweredOff());
+    EXPECT_TRUE(ap->HasPendingPowerOn());
+    // Duplicate SIPI while pending must fail rather than overwriting the vector.
+    EXPECT_FALSE(ap->RequestSipi(0x0BU));
+
+    EXPECT_TRUE(ap->ConsumePendingPowerOn(ap_ctx));
+    EXPECT_FALSE(ap->IsPoweredOff());
+    EXPECT_FALSE(ap->HasPendingPowerOn());
+    EXPECT_EQ(ap->SysRegs().Seg(prism::X86Seg::CS).selector, 0x0A00U);
+    EXPECT_EQ(ap->SysRegs().Seg(prism::X86Seg::CS).base, 0xA000ULL);
+    // Second consume and SIPI while running must both fail cleanly.
+    EXPECT_FALSE(ap->ConsumePendingPowerOn(ap_ctx));
+    EXPECT_FALSE(ap->RequestSipi(0x0CU));
+  }
 }
 
 }  // namespace

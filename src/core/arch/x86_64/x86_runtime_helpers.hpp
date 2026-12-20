@@ -134,6 +134,9 @@ struct X86RuntimeEnv {
   const std::atomic<bool>* stop_requested = nullptr;
 
   bool hlt_requested = false;
+  // Latched `RFLAGS.IF` snapshot captured by `HelperX86Hlt` so `CLI; HLT`
+  // ignores maskable interrupts and timers while still waking on NMI/reset.
+  bool hlt_if_enabled = true;
   WatchpointHit gdb_watch_info{};
 
   // Optional deterministic guest TSC callback used by `RDTSC`/`RDTSCP` (falls

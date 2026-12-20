@@ -1192,6 +1192,7 @@ uint64_t HelperX86Hlt(CpuState* cpu, uint64_t next_rip, uint64_t pc, uint64_t in
     return 0ULL;
   }
   env->hlt_requested = true;
+  env->hlt_if_enabled = (X86Rflags(*cpu) & kX86RflagsIf) != 0ULL;
   cpu->pc = next_rip;
   cpu->next_pc = next_rip;
   cpu->exec_budget = 0;

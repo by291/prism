@@ -107,13 +107,13 @@ X86Cpu::X86Cpu(AddressSpace& bus, SoftTlb& tlb, uint32_t cpu_id, IoPortSpace* io
 }
 
 bool X86Cpu::RequestSipi(uint8_t vector) noexcept {
-  if (!powered_off_.load(std::memory_order_acquire) ||
-      pending_sipi_.load(std::memory_order_acquire)) {
-    return false;
-  }
-  pending_sipi_vector_.store(vector, std::memory_order_release);
-  pending_sipi_.store(true, std::memory_order_release);
-  return true;
+  // Atomically transition `kPowerOff -> (kPowerSipiPending | vector)` so a
+  // concurrent `ConsumePendingPowerOn` or duplicate `RequestSipi` cannot tear
+  // the vector or leave a stale pending SIPI behind.
+  uint32_t expected = kPowerOff;
+  const uint32_t desired = kPowerSipiPending | static_cast<uint32_t>(vector);
+  return power_state_.compare_exchange_strong(expected, desired, std::memory_order_acq_rel,
+                                              std::memory_order_acquire);
 }
 
 uint8_t X86Cpu::ActivePrivBank(const CpuState& /*cpu*/) const noexcept {
@@ -299,8 +299,11 @@ void X86Cpu::DeliverPendingTrap(CpuContext& ctx, const TrapCause& trap, bool tra
   mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
 
   if (!delivered) {
-    // Triple fault halts vCPU execution cleanly until reset.
+    // Triple fault enters shutdown state until reset; distinct from `HLT` so
+    // pending IRQs, NMIs, and timers cannot wake the halted vCPU.
+    triple_faulted_ = true;
     env_.hlt_requested = true;
+    env_.hlt_if_enabled = false;
     if (trace_trap && logger != nullptr) {
       logger->warn("[cpu{}] x86_64 triple fault at pc=0x{:x} vec={} err=0x{:x}", ctx.cpu_id, old_pc,
                    UnpackX86TrapVector(trap.code), UnpackX86TrapErrorCode(trap.code));
@@ -327,12 +330,17 @@ void X86Cpu::DeliverPendingTrap(CpuContext& ctx, const TrapCause& trap, bool tra
 }
 
 bool X86Cpu::DeliverPendingIrq(CpuContext& ctx, bool trace_irq, spdlog::logger* logger) {
-  if (apic_target_ == nullptr) {
+  if (triple_faulted_ || apic_target_ == nullptr) {
     return false;
   }
 
   if (apic_target_->HasPendingNmi()) {
     apic_target_->ConsumePendingNmi();
+    // Clear `hlt_requested` before delivery so consuming the sole pending NMI
+    // wakes the vCPU rather than re-entering `HLT` sleep in the run loop (while
+    // still letting a triple fault during delivery re-arm shutdown).
+    env_.hlt_requested = false;
+    env_.hlt_if_enabled = true;
     const TrapCause nmi = TrapCause::RawInterrupt(
         PackX86TrapCode(static_cast<uint8_t>(X86Exception::NMI), false, 0U));
     const Addr old_pc = ctx.cpu.pc;
@@ -353,6 +361,8 @@ bool X86Cpu::DeliverPendingIrq(CpuContext& ctx, bool trace_irq, spdlog::logger* 
     return false;
   }
 
+  env_.hlt_requested = false;
+  env_.hlt_if_enabled = true;
   const TrapCause irq = TrapCause::RawInterrupt(PackX86TrapCode(vector, false, 0U));
   const Addr old_pc = ctx.cpu.pc;
   DeliverPendingTrap(ctx, irq, trace_irq, logger);
@@ -364,21 +374,28 @@ bool X86Cpu::DeliverPendingIrq(CpuContext& ctx, bool trace_irq, spdlog::logger* 
 }
 
 bool X86Cpu::HasWfiWakeEvent() const noexcept {
-  if (apic_target_ == nullptr) {
+  if (triple_faulted_ || apic_target_ == nullptr) {
     return false;
   }
-  return apic_target_->HasPendingNmi() || apic_target_->HasPendingInterrupt(/*if_enabled=*/true);
+  return apic_target_->HasPendingNmi() || apic_target_->HasPendingInterrupt(env_.hlt_if_enabled);
 }
 
 uint64_t X86Cpu::SnapshotWfiWakeMask(uint64_t& cpu_timer_deadline_out) const noexcept {
-  cpu_timer_deadline_out = (apic_target_ != nullptr) ? apic_target_->TimerDeadline()
-                                                     : std::numeric_limits<uint64_t>::max();
-  return (apic_target_ != nullptr) ? 1ULL : 0ULL;
+  if (triple_faulted_ || apic_target_ == nullptr || !env_.hlt_if_enabled) {
+    cpu_timer_deadline_out = std::numeric_limits<uint64_t>::max();
+    return 0ULL;
+  }
+  cpu_timer_deadline_out = apic_target_->TimerDeadline();
+  return 1ULL;
 }
 
 bool X86Cpu::ComputeNextTimerDeadline(uint64_t timer_now, uint64_t board_timer_cmp,
                                       bool board_timer_cmp_valid,
                                       uint64_t& next_deadline_out) const noexcept {
+  if (triple_faulted_) {
+    next_deadline_out = std::numeric_limits<uint64_t>::max();
+    return false;
+  }
   uint64_t earliest = (apic_target_ != nullptr) ? apic_target_->TimerDeadline()
                                                 : std::numeric_limits<uint64_t>::max();
   if (board_timer_cmp_valid && board_timer_cmp < earliest) {
@@ -402,11 +419,11 @@ void X86Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*is_w
 
   sysregs_.SetCpuId(ctx.cpu_id);
   mmu_.FlushAllTlb();
-  pending_sipi_.store(false, std::memory_order_release);
-  pending_sipi_vector_.store(0U, std::memory_order_release);
   const bool start_powered_off = boot.secondary_start_off && (ctx.cpu_id != 0U);
-  powered_off_.store(start_powered_off, std::memory_order_release);
+  power_state_.store(start_powered_off ? kPowerOff : kPowerRunning, std::memory_order_release);
+  triple_faulted_ = false;
   env_.hlt_requested = false;
+  env_.hlt_if_enabled = true;
   env_.gdb_watch_info = {};
 
   std::memset(ctx.cpu.gpr, 0, sizeof(ctx.cpu.gpr));
@@ -433,16 +450,26 @@ void X86Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*is_w
 }
 
 bool X86Cpu::ConsumePendingPowerOn(CpuContext& ctx) {
-  if (!pending_sipi_.exchange(false, std::memory_order_acq_rel)) {
+  uint32_t state = power_state_.load(std::memory_order_acquire);
+  if ((state & kPowerSipiPending) == 0U) {
+    return false;
+  }
+  // Atomically consume `(kPowerSipiPending | vector) -> kPowerRunning` while
+  // reading `vector` from the observed word so no concurrent `RequestSipi` can
+  // tear the vector or leave a stale pending flag.
+  if (!power_state_.compare_exchange_strong(state, kPowerRunning, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
     return false;
   }
 
-  const uint8_t vector = pending_sipi_vector_.load(std::memory_order_acquire);
+  const uint8_t vector = static_cast<uint8_t>(state & kPowerSipiVectorMask);
   const uint16_t cs_selector = static_cast<uint16_t>(static_cast<uint16_t>(vector) << 8);
 
   sysregs_.SetCpuId(ctx.cpu_id);
   mmu_.FlushAllTlb();
+  triple_faulted_ = false;
   env_.hlt_requested = false;
+  env_.hlt_if_enabled = true;
   env_.gdb_watch_info = {};
 
   std::memset(ctx.cpu.gpr, 0, sizeof(ctx.cpu.gpr));
@@ -454,7 +481,6 @@ bool X86Cpu::ConsumePendingPowerOn(CpuContext& ctx) {
   ctx.cpu.tlb_ptr = ctx.tlb.Data();
   ctx.cpu.machine_ptr = &env_;
   mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
-  powered_off_.store(false, std::memory_order_release);
   if (ctx.engine != nullptr) {
     ctx.engine->SyncPriv(ctx, ActivePrivBank(ctx.cpu));
   }

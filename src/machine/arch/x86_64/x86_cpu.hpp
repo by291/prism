@@ -74,6 +74,7 @@ class X86Cpu final : public ArchCpu {
   // `WAIT_FOR_SIPI` (`secondary_start_off == true`). `ConsumePendingPowerOn`
   // resets the AP into 16-bit Real Mode at `CS = vector << 8, IP = 0`.
   bool RequestSipi(uint8_t vector) noexcept;
+  bool IsTripleFaulted() const noexcept { return triple_faulted_; }
 
   // `ArchCpu` overrides.
   GuestArch Arch() const noexcept override { return GuestArch::X86_64; }
@@ -114,13 +115,13 @@ class X86Cpu final : public ArchCpu {
 
   void ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool is_warm_reboot) override;
   bool IsPoweredOff() const noexcept override {
-    return powered_off_.load(std::memory_order_acquire);
+    return power_state_.load(std::memory_order_acquire) != kPowerRunning;
   }
   void SetPoweredOff(bool powered_off) noexcept override {
-    powered_off_.store(powered_off, std::memory_order_release);
+    power_state_.store(powered_off ? kPowerOff : kPowerRunning, std::memory_order_release);
   }
   bool HasPendingPowerOn() const noexcept override {
-    return pending_sipi_.load(std::memory_order_acquire);
+    return (power_state_.load(std::memory_order_acquire) & kPowerSipiPending) != 0U;
   }
   bool ConsumePendingPowerOn(CpuContext& ctx) override;
   void FlushAllTlb(CpuContext& ctx) override;
@@ -152,10 +153,17 @@ class X86Cpu final : public ArchCpu {
   X86Mmu mmu_;
   X86ApicTarget* apic_target_ = nullptr;
 
-  // AP `WAIT_FOR_SIPI` power state & lock-free SIPI vector handoff slot.
-  std::atomic<bool> powered_off_{false};
-  std::atomic<bool> pending_sipi_{false};
-  std::atomic<uint8_t> pending_sipi_vector_{0U};
+  // Packed AP `WAIT_FOR_SIPI` power state & atomic SIPI vector handoff:
+  //   - `kPowerRunning` (0x000): online / executing
+  //   - `kPowerOff` (0x100): parked in `WAIT_FOR_SIPI`
+  //   - `kPowerSipiPending | vector` (0x200 | [7:0]): SIPI pending with vector
+  static constexpr uint32_t kPowerRunning = 0x000U;
+  static constexpr uint32_t kPowerOff = 0x100U;
+  static constexpr uint32_t kPowerSipiPending = 0x200U;
+  static constexpr uint32_t kPowerSipiVectorMask = 0xFFU;
+
+  std::atomic<uint32_t> power_state_{kPowerRunning};
+  bool triple_faulted_ = false;
 
   const std::vector<Watchpoint>* gdb_watchpoints_ = nullptr;
   bool suppress_watchpoints_once_ = false;
