@@ -13,10 +13,12 @@ from pathlib import Path
 
 from .env import (
     PtyRunner,
+    SUPPORTED_ARCHES,
     build_prism_cmd,
     build_qemu_cmd,
     default_linux_dir,
     default_prism_bin,
+    get_arch_profile,
     resolve_bios,
 )
 
@@ -49,6 +51,7 @@ def _run_once(
         smp = 3 if case == "boot3" else 1
 
         # Match hardware surface across both engines: UART console, no VirtIO-net.
+        profile = get_arch_profile(arch)
         if engine == "prism":
             cmd = build_prism_cmd(
                 prism_bin=prism_bin,
@@ -56,6 +59,7 @@ def _run_once(
                 kernel=linux_dir / "Image",
                 initrd=linux_dir / "initramfs.cpio.gz",
                 arch=arch,
+                machine=profile.default_machine,
                 disk=disk_copy,
                 smp=smp,
                 console="uart",
@@ -70,6 +74,7 @@ def _run_once(
                 kernel=linux_dir / "Image",
                 initrd=linux_dir / "initramfs.cpio.gz",
                 arch=arch,
+                machine=profile.default_machine,
                 disk=disk_copy,
                 smp=smp,
                 enable_net=False,
@@ -126,9 +131,9 @@ def add_bench_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     p.add_argument(
         "--arch",
-        choices=("riscv64", "aarch64"),
+        choices=SUPPORTED_ARCHES,
         default="riscv64",
-        help="Target guest architecture: riscv64 (default) or aarch64.",
+        help="Target guest architecture: riscv64 (default), aarch64, or x86_64.",
     )
     p.add_argument(
         "--exec",
@@ -162,7 +167,7 @@ def add_bench_parser(subparsers: argparse._SubParsersAction) -> None:
         "--linux-dir",
         type=Path,
         default=None,
-        help="Override Linux artifact directory (default: tmp/linux or tmp/linux-arm64).",
+        help="Override Linux artifact directory (default: tmp/linux, tmp/linux-arm64, or tmp/linux-x86_64).",
     )
     p.add_argument(
         "--bios", type=Path, default=None, help="Override OpenSBI firmware binary (riscv64 only)."
@@ -172,28 +177,26 @@ def add_bench_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def cmd_bench(args: argparse.Namespace) -> int:
     arch = args.arch
+    profile = get_arch_profile(arch)
     linux_dir = (
         args.linux_dir
         if args.linux_dir is not None
         else default_linux_dir(prefer_existing=True, arch=arch)
     )
-    bios = resolve_bios(args.bios, linux_dir) if arch == "riscv64" else None
-    qemu_bin = "qemu-system-aarch64" if arch == "aarch64" else "qemu-system-riscv64"
+    bios = resolve_bios(args.bios, linux_dir) if profile.needs_bios else None
+    qemu_bin = profile.qemu_bin
     if not (args.prism_bin.is_file() and os.access(args.prism_bin, os.X_OK)):
         print(
             f"error: prism binary not found at '{args.prism_bin}'", file=sys.stderr
         )
         return 1
-    if arch == "riscv64" and (bios is None or not bios.is_file()):
+    if profile.needs_bios and (bios is None or not bios.is_file()):
         print("error: OpenSBI BIOS not found (pass --bios)", file=sys.stderr)
         return 1
     for name in ("Image", "initramfs.cpio.gz", "disk.ext4"):
         if not (linux_dir / name).is_file():
-            fetch_hint = (
-                "./scripts/linux.py fetch --arch aarch64"
-                if arch == "aarch64"
-                else "./scripts/linux.py fetch"
-            )
+            arch_flag = f" --arch {arch}" if arch != "riscv64" else ""
+            fetch_hint = f"./scripts/linux.py fetch{arch_flag}"
             print(
                 f"error: missing '{linux_dir / name}' (run {fetch_hint} first)",
                 file=sys.stderr,

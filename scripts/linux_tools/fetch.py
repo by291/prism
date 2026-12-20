@@ -1,8 +1,9 @@
 """Download & assemble upstream Alpine/Debian Linux + BusyBox + ext4 images.
 
-The default pipeline targets QEMU `virt` (`riscv64` or `aarch64`) using Alpine
-Linux (`linux-lts`, `alpine-minirootfs`, and `apk` for `--rootfs`/`--desktop`)
-with hardware-driven `modalias` + BusyBox `modprobe` module coldplug.
+The default pipeline targets QEMU `virt` (`riscv64`/`aarch64`) or `q35`
+(`x86_64`) using Alpine Linux (`linux-lts`, `alpine-minirootfs`, and `apk` for
+`--rootfs`/`--desktop`) with hardware-driven `modalias` + BusyBox `modprobe`
+module coldplug.
 
 Pass `--sifive` (on `riscv64`) to additionally assemble `Image-sifive` and
 `initramfs-sifive.cpio.gz` from Debian Trixie's `linux-image-6.12.*-riscv64`
@@ -25,7 +26,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .env import ASSETS_DIR, default_linux_dir
+from .env import ASSETS_DIR, SUPPORTED_ARCHES, default_linux_dir, get_arch_profile
 from .images import (
     DESKTOP_PACKAGES,
     build_desktop_ext4,
@@ -450,7 +451,8 @@ def _assemble_alpine_kernel_and_initramfs(
         raise RuntimeError(
             f"failed to extract boot/vmlinuz-lts from {apks['linux-lts']}"
         )
-    # Alpine ships `vmlinuz-lts` as gzipped `Image.gz` or EFI zboot `zimg`.
+    # Alpine ships `vmlinuz-lts` as gzipped `Image.gz`, EFI zboot `zimg`,
+    # or x86_64 bzImage (MZ PE stub without `zimg`, copied verbatim).
     _decompress_or_copy(vmlinuz, out_dir / "Image")
 
     modules_dir = locate_modules_version_dir(kernel_stage)
@@ -526,7 +528,8 @@ def run_fetch(
     force: bool = False,
 ) -> int:
     """Execute the Linux artifact download & image assembly pipeline."""
-    if arch == "aarch64" and sifive:
+    profile = get_arch_profile(arch)
+    if arch != "riscv64" and sifive:
         print("error: --sifive is only supported for --arch riscv64.", file=sys.stderr)
         return 1
     if out_dir is None:
@@ -663,41 +666,45 @@ def run_fetch(
         p = out_dir / name
         if p.is_file():
             print(f"  {p} ({p.stat().st_size / (1024 * 1024):.1f} MiB)")
+    arch_flag = f" --arch {arch}" if arch != "riscv64" else ""
     if (out_dir / "desktop.ext4").is_file():
         print(
             "==> Launch graphical Alpine X11/JWM desktop with: "
-            "./scripts/linux.py run --desktop --vnc 5900,password=prism"
+            f"./scripts/linux.py run{arch_flag} --desktop --vnc 5900,password=prism"
         )
     if (out_dir / "rootfs.ext4").is_file():
         print(
-            "==> Launch persistent Alpine rootfs with: ./scripts/linux.py run --rootfs"
+            "==> Launch persistent Alpine rootfs with: "
+            f"./scripts/linux.py run{arch_flag} --rootfs"
         )
     if (out_dir / "Image-sifive").is_file():
         print(
             "==> Launch interactive Linux (sifive_u) with: "
             "./scripts/linux.py run --machine sifive_u --smp 3"
         )
-    arch_flag = " --arch aarch64" if arch == "aarch64" else ""
-    print(f"==> Launch interactive Linux (virt) with: ./scripts/linux.py run{arch_flag}")
+    print(
+        f"==> Launch interactive Linux ({profile.default_machine}) with: "
+        f"./scripts/linux.py run{arch_flag}"
+    )
     return 0
 
 
 def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
     p = subparsers.add_parser(
         "fetch",
-        help="Download & assemble Alpine Linux + ext4 images (riscv64 or aarch64).",
+        help="Download & assemble Alpine Linux + ext4 images (riscv64, aarch64, or x86_64).",
     )
     p.add_argument(
         "--arch",
-        choices=("riscv64", "aarch64"),
+        choices=SUPPORTED_ARCHES,
         default="riscv64",
-        help="Guest architecture: riscv64 (default) or aarch64.",
+        help="Guest architecture: riscv64 (default), aarch64, or x86_64.",
     )
     p.add_argument(
         "--out-dir",
         type=Path,
         default=None,
-        help="Output directory (default: tmp/linux for riscv64, tmp/linux-arm64 for aarch64).",
+        help="Output directory (default: tmp/linux, tmp/linux-arm64, or tmp/linux-x86_64).",
     )
     p.add_argument(
         "--mirror", default=DEFAULT_MIRROR, help="Alpine mirror base URL."

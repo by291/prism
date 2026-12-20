@@ -15,12 +15,13 @@ import shutil
 import struct
 from pathlib import Path
 
-# Root feature modules for `virt` resolved automatically via `modules.dep`,
-# `modules.softdep`, `modules.alias`, and `modules.builtin` (built-in drivers
-# are skipped cleanly).
+# Root feature modules for `virt` and `q35` resolved automatically via
+# `modules.dep`, `modules.softdep`, `modules.alias`, and `modules.builtin`
+# (absent or built-in drivers are skipped cleanly).
 ROOT_KERNEL_MODULES = (
     "ext4",
     "crc32c",
+    "crc32c_intel",
     "af_packet",
     "virtio_mmio",
     "virtio_pci",
@@ -31,6 +32,8 @@ ROOT_KERNEL_MODULES = (
     "virtiofs",
     "virtio_gpu",
     "evdev",
+    "hid",
+    "hid_generic",
     "virtio_input",
     "virtio_snd",
 )

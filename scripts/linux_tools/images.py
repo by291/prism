@@ -14,12 +14,11 @@ from pathlib import Path
 
 from .env import (
     ASSETS_DIR,
-    DEFAULT_ARM64_CMDLINE,
-    DEFAULT_CMDLINE,
     PtyRunner,
     build_prism_cmd,
     build_qemu_cmd,
     default_prism_bin,
+    get_arch_profile,
     resolve_bios,
 )
 
@@ -88,19 +87,21 @@ def build_disk_ext4(
             check=True,
         )
     else:
-        resolved_bios = resolve_bios(bios, out_dir) if arch == "riscv64" else None
-        if arch == "riscv64" and (resolved_bios is None or not resolved_bios.is_file()):
+        profile = get_arch_profile(arch)
+        resolved_bios = resolve_bios(bios, out_dir) if profile.needs_bios else None
+        if profile.needs_bios and (resolved_bios is None or not resolved_bios.is_file()):
             raise RuntimeError(
                 "neither host mke2fs nor OpenSBI BIOS found to format disk.ext4; "
                 "install e2fsprogs or pass --bios <fw_dynamic.bin>"
             )
 
-        qemu_bin = "qemu-system-aarch64" if arch == "aarch64" else "qemu-system-riscv64"
+        qemu_bin = profile.qemu_bin
         prism_bin = default_prism_bin()
         if prism_bin.is_file() and os.access(prism_bin, os.X_OK):
             cmd = build_prism_cmd(
                 prism_bin=prism_bin,
                 arch=arch,
+                machine=profile.default_machine,
                 bios=resolved_bios,
                 kernel=out_dir / "Image",
                 initrd=out_dir / "initramfs.cpio.gz",
@@ -111,6 +112,7 @@ def build_disk_ext4(
         elif shutil.which(qemu_bin):
             cmd = build_qemu_cmd(
                 arch=arch,
+                machine=profile.default_machine,
                 bios=resolved_bios,
                 kernel=out_dir / "Image",
                 initrd=out_dir / "initramfs.cpio.gz",
@@ -211,10 +213,11 @@ def _stage_and_format_alpine_image(
             check=True,
         )
     else:
-        resolved_bios = resolve_bios(bios, out_dir) if arch == "riscv64" else None
+        profile = get_arch_profile(arch)
+        resolved_bios = resolve_bios(bios, out_dir) if profile.needs_bios else None
         prism_bin = default_prism_bin()
         if (
-            arch == "riscv64" and (resolved_bios is None or not resolved_bios.is_file())
+            profile.needs_bios and (resolved_bios is None or not resolved_bios.is_file())
         ) or not (prism_bin.is_file() and os.access(prism_bin, os.X_OK)):
             raise RuntimeError(
                 "host mke2fs not found and prism/firmware unavailable for VirtIO-fs rootfs bootstrap"
@@ -224,6 +227,7 @@ def _stage_and_format_alpine_image(
         cmd = build_prism_cmd(
             prism_bin=prism_bin,
             arch=arch,
+            machine=profile.default_machine,
             bios=resolved_bios,
             kernel=out_dir / "Image",
             initrd=out_dir / "initramfs.cpio.gz",
@@ -298,9 +302,10 @@ def build_desktop_ext4(
     bios: Path | None,
 ) -> None:
     """Build standalone Alpine X11/JWM graphical `desktop.ext4` via native `apk add`."""
-    resolved_bios = resolve_bios(bios, out_dir) if arch == "riscv64" else None
+    profile = get_arch_profile(arch)
+    resolved_bios = resolve_bios(bios, out_dir) if profile.needs_bios else None
     prism_bin = default_prism_bin()
-    if arch == "riscv64" and (resolved_bios is None or not resolved_bios.is_file()):
+    if profile.needs_bios and (resolved_bios is None or not resolved_bios.is_file()):
         raise RuntimeError(
             "OpenSBI firmware not found (required to install Alpine desktop packages inside prism)"
         )
@@ -330,14 +335,14 @@ def build_desktop_ext4(
     # user-mode NAT networking to install the native X11 + JWM packages.
     pkg_list = " ".join(DESKTOP_PACKAGES)
     print(f"==> Provisioning Alpine X11 + JWM desktop packages inside prism ({pkg_list})")
-    base_cmdline = DEFAULT_ARM64_CMDLINE if arch == "aarch64" else DEFAULT_CMDLINE
     cmd = build_prism_cmd(
         prism_bin=prism_bin,
         arch=arch,
+        machine=profile.default_machine,
         bios=resolved_bios,
         kernel=out_dir / "Image",
         initrd=out_dir / "initramfs.cpio.gz",
-        cmdline=f"{base_cmdline} root=/dev/vda",
+        cmdline=f"{profile.default_cmdline} root=/dev/vda",
         ram_mb=512,
         smp=4,
         disk=desktop_tmp,

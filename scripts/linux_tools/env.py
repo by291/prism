@@ -7,17 +7,103 @@ import pty
 import select
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from typing import Self
 
+__all__ = (
+    "ARCH_PROFILES",
+    "ASSETS_DIR",
+    "ArchProfile",
+    "DEFAULT_ARM64_CMDLINE",
+    "DEFAULT_CMDLINE",
+    "DEFAULT_SIFIVE_U_CMDLINE",
+    "DEFAULT_X86_64_CMDLINE",
+    "PtyRunner",
+    "REPO_ROOT",
+    "SUPPORTED_ARCHES",
+    "SUPPORTED_MACHINES",
+    "build_prism_cmd",
+    "build_qemu_cmd",
+    "default_linux_dir",
+    "default_prism_bin",
+    "get_arch_profile",
+    "resolve_bios",
+)
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "linux_assets"
 DEFAULT_CMDLINE = "console=ttyS0 earlycon=sbi"
 DEFAULT_SIFIVE_U_CMDLINE = "console=ttySIF0 earlycon=sbi"
 DEFAULT_ARM64_CMDLINE = "console=ttyAMA0 earlycon=pl011,0x09000000"
+DEFAULT_X86_64_CMDLINE = "console=ttyS0 earlycon=uart,io,0x3f8"
+
+
+@dataclass(frozen=True)
+class ArchProfile:
+    """Declarative per-architecture launch and workload defaults."""
+
+    default_machine: str
+    supported_machines: tuple[str, ...]
+    default_cmdline: str
+    env_dir_var: str
+    default_dir_name: str
+    qemu_bin: str
+    needs_bios: bool
+
+
+# Single registry for all supported guest ISAs so adding another architecture
+# requires one entry here instead of branching across CLI modules.
+ARCH_PROFILES: dict[str, ArchProfile] = {
+    "riscv64": ArchProfile(
+        default_machine="virt",
+        supported_machines=("virt", "sifive_u"),
+        default_cmdline=DEFAULT_CMDLINE,
+        env_dir_var="LINUX_WORKLOAD_DIR",
+        default_dir_name="linux",
+        qemu_bin="qemu-system-riscv64",
+        needs_bios=True,
+    ),
+    "aarch64": ArchProfile(
+        default_machine="virt",
+        supported_machines=("virt",),
+        default_cmdline=DEFAULT_ARM64_CMDLINE,
+        env_dir_var="LINUX_ARM64_WORKLOAD_DIR",
+        default_dir_name="linux-arm64",
+        qemu_bin="qemu-system-aarch64",
+        needs_bios=False,
+    ),
+    "x86_64": ArchProfile(
+        default_machine="q35",
+        supported_machines=("q35",),
+        default_cmdline=DEFAULT_X86_64_CMDLINE,
+        env_dir_var="LINUX_X86_64_WORKLOAD_DIR",
+        default_dir_name="linux-x86_64",
+        qemu_bin="qemu-system-x86_64",
+        needs_bios=False,
+    ),
+}
+
+SUPPORTED_ARCHES: tuple[str, ...] = tuple(ARCH_PROFILES.keys())
+SUPPORTED_MACHINES: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        machine
+        for profile in ARCH_PROFILES.values()
+        for machine in profile.supported_machines
+    )
+)
+
+
+def get_arch_profile(arch: str) -> ArchProfile:
+    """Return the declarative profile for `arch`, raising `ValueError` if unknown."""
+    profile = ARCH_PROFILES.get(arch)
+    if profile is None:
+        supported = ", ".join(SUPPORTED_ARCHES)
+        raise ValueError(f"unsupported arch '{arch}' (expected one of: {supported})")
+    return profile
 
 _SYSTEM_BIOS_CANDIDATES = (
     Path("/opt/homebrew/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin"),
@@ -33,23 +119,18 @@ def default_prism_bin() -> Path:
 
 
 def default_linux_dir(prefer_existing: bool = True, *, arch: str = "riscv64") -> Path:
-    """Resolve Linux workload directory (`tmp/linux` for riscv64, `tmp/linux-arm64` for aarch64)."""
-    if arch == "aarch64":
-        env_arm = os.environ.get("LINUX_ARM64_WORKLOAD_DIR")
-        if env_arm:
-            return Path(env_arm)
-        return REPO_ROOT / "tmp" / "linux-arm64"
-
-    env_dir = os.environ.get("LINUX_WORKLOAD_DIR")
+    """Resolve Linux workload directory (`tmp/linux`, `tmp/linux-arm64`, `tmp/linux-x86_64`)."""
+    profile = get_arch_profile(arch)
+    env_dir = os.environ.get(profile.env_dir_var)
     if env_dir:
         return Path(env_dir)
 
-    primary = REPO_ROOT / "tmp" / "linux"
-    if not prefer_existing or (primary / "Image").is_file():
-        return primary
-
-    legacy = Path("/tmp/prism-workloads/linux")
-    return legacy if (legacy / "Image").is_file() else primary
+    primary = REPO_ROOT / "tmp" / profile.default_dir_name
+    if arch == "riscv64" and prefer_existing and not (primary / "Image").is_file():
+        legacy = Path("/tmp/prism-workloads/linux")
+        if (legacy / "Image").is_file():
+            return legacy
+    return primary
 
 
 def resolve_bios(explicit: Path | None, linux_dir: Path) -> Path | None:
@@ -89,6 +170,7 @@ def build_prism_cmd(
     hostfwd: list[str] | None = None,
     shares: list[str] | None = None,
     console: str | None = None,
+    virtio_transport: str | None = None,
     exec_mode: str | None = None,
     aia: str | None = None,
     vnc: str | None = None,
@@ -100,17 +182,15 @@ def build_prism_cmd(
     extra_args: list[str] | None = None,
 ) -> list[str]:
     """Assemble a `prism` CLI invocation from structured launch options."""
-    effective_cmdline = (
-        cmdline
-        if cmdline is not None
-        else (DEFAULT_ARM64_CMDLINE if arch == "aarch64" else DEFAULT_CMDLINE)
-    )
+    profile = get_arch_profile(arch)
+    board = machine if machine is not None else profile.default_machine
+    effective_cmdline = cmdline if cmdline is not None else profile.default_cmdline
     cmd = [str(prism_bin)]
     if arch != "riscv64":
         cmd.extend(["--arch", arch])
-    if machine and machine != "virt":
-        cmd.extend(["--machine", machine])
-    if bios is not None and arch == "riscv64":
+    if board != profile.default_machine:
+        cmd.extend(["--machine", board])
+    if bios is not None and profile.needs_bios:
         cmd.extend(["--bios", str(bios)])
     cmd.extend(
         [
@@ -143,6 +223,8 @@ def build_prism_cmd(
         cmd.extend(["--exec", exec_mode])
     if console:
         cmd.extend(["--console", console])
+    if virtio_transport:
+        cmd.extend(["--virtio-transport", virtio_transport])
     if aia:
         cmd.extend(["--aia", aia])
     if vnc:
@@ -177,17 +259,14 @@ def build_qemu_cmd(
     hostfwd: list[str] | None = None,
     extra_args: list[str] | None = None,
 ) -> list[str]:
-    """Assemble an equivalent `qemu-system-riscv64` or `qemu-system-aarch64` command."""
-    board = machine or "virt"
-    effective_cmdline = (
-        cmdline
-        if cmdline is not None
-        else (DEFAULT_ARM64_CMDLINE if arch == "aarch64" else DEFAULT_CMDLINE)
-    )
+    """Assemble an equivalent QEMU system invocation for `arch`."""
+    profile = get_arch_profile(arch)
+    board = machine or profile.default_machine
+    effective_cmdline = cmdline if cmdline is not None else profile.default_cmdline
     if arch == "aarch64":
         if accel == "hvf":
             cmd = [
-                "qemu-system-aarch64",
+                profile.qemu_bin,
                 "-accel",
                 "hvf",
                 "-machine",
@@ -197,7 +276,7 @@ def build_qemu_cmd(
             ]
         elif accel == "kvm":
             cmd = [
-                "qemu-system-aarch64",
+                profile.qemu_bin,
                 "-accel",
                 "kvm",
                 "-machine",
@@ -207,18 +286,37 @@ def build_qemu_cmd(
             ]
         else:
             cmd = [
-                "qemu-system-aarch64",
+                profile.qemu_bin,
                 "-machine",
                 f"{board},gic-version=3",
                 "-cpu",
                 "cortex-a57",
+            ]
+    elif arch == "x86_64":
+        if accel in ("hvf", "kvm"):
+            cmd = [
+                profile.qemu_bin,
+                "-accel",
+                accel,
+                "-machine",
+                board,
+                "-cpu",
+                "max",
+            ]
+        else:
+            cmd = [
+                profile.qemu_bin,
+                "-machine",
+                board,
+                "-cpu",
+                "qemu64",
             ]
     else:
         qemu_machine = (
             f"{board},aia={aia}" if board == "virt" and aia and aia != "none" else board
         )
         cmd = [
-            "qemu-system-riscv64",
+            profile.qemu_bin,
             "-machine",
             qemu_machine,
         ]
@@ -232,7 +330,7 @@ def build_qemu_cmd(
             str(smp),
         ]
     )
-    if bios is not None and arch == "riscv64":
+    if bios is not None and profile.needs_bios:
         cmd.extend(["-bios", str(bios)])
     cmd.extend(
         [
@@ -261,6 +359,8 @@ def build_qemu_cmd(
         if hostfwd:
             netdev += "".join(f",hostfwd={rule}" for rule in hostfwd)
         cmd.extend(["-netdev", netdev, "-device", "virtio-net-pci,netdev=net0"])
+    if arch == "x86_64":
+        cmd.extend(["-device", "virtio-rng-pci"])
     if extra_args:
         cmd.extend(extra_args)
     return cmd

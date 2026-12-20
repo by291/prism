@@ -14,13 +14,27 @@ from .env import (
     DEFAULT_ARM64_CMDLINE,
     DEFAULT_CMDLINE,
     DEFAULT_SIFIVE_U_CMDLINE,
+    DEFAULT_X86_64_CMDLINE,
+    SUPPORTED_ARCHES,
+    SUPPORTED_MACHINES,
     build_prism_cmd,
     build_qemu_cmd,
     default_linux_dir,
     default_prism_bin,
+    get_arch_profile,
     resolve_bios,
 )
 from .fetch import run_fetch
+
+
+def _extra_requests_mmio(extra: list[str]) -> bool:
+    """Return True if raw passthrough args request `--virtio-transport mmio`."""
+    for i, tok in enumerate(extra):
+        if tok == "--virtio-transport=mmio":
+            return True
+        if tok == "--virtio-transport" and i + 1 < len(extra) and extra[i + 1] == "mmio":
+            return True
+    return False
 
 
 def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -28,22 +42,25 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         "run",
         help="Boot interactive Linux in prism (or QEMU with --qemu).",
         description=(
-            "Boot OpenSBI + Linux + BusyBox + ext4 directly in the current terminal. "
+            "Boot Linux + BusyBox + ext4 directly in the current terminal. "
             "Pass extra emulator flags after `--`."
         ),
     )
     p.add_argument(
         "--arch",
-        choices=("riscv64", "aarch64"),
+        choices=SUPPORTED_ARCHES,
         default="riscv64",
-        help="Target guest architecture: riscv64 (default) or aarch64.",
+        help="Target guest architecture: riscv64 (default), aarch64, or x86_64.",
     )
     p.add_argument(
         "-M",
         "--machine",
-        choices=("virt", "sifive_u"),
-        default="virt",
-        help="Target hardware board: virt (default) or sifive_u (SiFive FU540, riscv64 only).",
+        choices=SUPPORTED_MACHINES,
+        default=None,
+        help=(
+            "Target hardware board (default: virt for riscv64/aarch64, "
+            "q35 for x86_64; sifive_u is riscv64 only)."
+        ),
     )
     p.add_argument(
         "--smp",
@@ -70,7 +87,7 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--qemu",
         action="store_true",
-        help="Launch in qemu-system-{riscv64,aarch64} instead.",
+        help="Launch in qemu-system-{riscv64,aarch64,x86_64} instead.",
     )
     p.add_argument(
         "--gdb",
@@ -85,6 +102,12 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         choices=("auto", "uart", "virtio"),
         default=None,
         help="Console routing (prism only).",
+    )
+    p.add_argument(
+        "--virtio-transport",
+        choices=("pci", "mmio"),
+        default=None,
+        help="VirtIO transport bus: pci or mmio (prism only; q35 supports pci only).",
     )
     p.add_argument(
         "--aia",
@@ -188,7 +211,8 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
         help=(
             f'Kernel command line (default: "{DEFAULT_CMDLINE}" on riscv64 virt, '
             f'"{DEFAULT_SIFIVE_U_CMDLINE}" on sifive_u, '
-            f'"{DEFAULT_ARM64_CMDLINE}" on aarch64 virt).'
+            f'"{DEFAULT_ARM64_CMDLINE}" on aarch64 virt, '
+            f'"{DEFAULT_X86_64_CMDLINE}" on x86_64 q35).'
         ),
     )
     p.add_argument(
@@ -201,16 +225,31 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def cmd_run(args: argparse.Namespace) -> int:
     arch = args.arch
-    machine = args.machine
-    if arch == "aarch64" and machine == "sifive_u":
+    profile = get_arch_profile(arch)
+    machine = args.machine if args.machine is not None else profile.default_machine
+    if machine not in profile.supported_machines:
+        allowed = ", ".join(profile.supported_machines)
         print(
-            "error: --machine sifive_u is only supported with --arch riscv64.",
+            f"error: --machine {machine} is not supported with --arch {arch} "
+            f"(supported: {allowed}).",
             file=sys.stderr,
         )
         return 1
-    if arch == "aarch64" and args.aia is not None:
+    if arch != "riscv64" and args.aia is not None:
         print(
             "error: --aia is only supported with --arch riscv64.",
+            file=sys.stderr,
+        )
+        return 1
+
+    extra = list(args.extra_args)
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    if machine == "q35" and (
+        args.virtio_transport == "mmio" or _extra_requests_mmio(extra)
+    ):
+        print(
+            "error: --virtio-transport mmio is not supported on q35 (use pci).",
             file=sys.stderr,
         )
         return 1
@@ -220,6 +259,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.linux_dir is not None
         else default_linux_dir(prefer_existing=True, arch=arch)
     )
+    arch_flag = f" --arch {arch}" if arch != "riscv64" else ""
     is_sifive_u = machine == "sifive_u"
     use_rootfs = args.rootfs is not None
     use_desktop = args.desktop is not None
@@ -231,10 +271,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     ram_mb = args.ram_mb if args.ram_mb is not None else (512 if use_desktop else 256)
     vnc_spec = args.vnc if args.vnc is not None else ("5900" if use_desktop else None)
     audio_spec = args.audio if args.audio is not None else ("auto" if use_desktop else None)
-    if arch == "aarch64":
-        default_cmdline = DEFAULT_ARM64_CMDLINE
-    else:
-        default_cmdline = DEFAULT_SIFIVE_U_CMDLINE if is_sifive_u else DEFAULT_CMDLINE
+    default_cmdline = DEFAULT_SIFIVE_U_CMDLINE if is_sifive_u else profile.default_cmdline
     no_disk = args.no_disk
     no_net = args.no_net
 
@@ -263,7 +300,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             if rc != 0:
                 return rc
 
-    bios = resolve_bios(args.bios, linux_dir) if arch == "riscv64" else None
+    bios = resolve_bios(args.bios, linux_dir) if profile.needs_bios else None
     cmdline = args.cmdline if args.cmdline is not None else default_cmdline
     persist = args.persist
 
@@ -278,7 +315,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             print(
-                "Run './scripts/linux.py fetch --desktop' first (or pass --desktop --fetch).",
+                f"Run './scripts/linux.py fetch{arch_flag} --desktop' first (or pass --desktop --fetch).",
                 file=sys.stderr,
             )
             return 1
@@ -293,7 +330,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             print(
-                "Run './scripts/linux.py fetch --rootfs' first (or pass --rootfs --fetch).",
+                f"Run './scripts/linux.py fetch{arch_flag} --rootfs' first (or pass --rootfs --fetch).",
                 file=sys.stderr,
             )
             return 1
@@ -301,7 +338,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         disk_path = args.disk or (linux_dir / "disk.ext4")
 
     prism_bin = default_prism_bin()
-    qemu_bin = "qemu-system-aarch64" if arch == "aarch64" else "qemu-system-riscv64"
+    qemu_bin = profile.qemu_bin
     if not args.qemu and not (prism_bin.is_file() and os.access(prism_bin, os.X_OK)):
         print(f"error: prism binary not found at '{prism_bin}'.", file=sys.stderr)
         print("Build it first with: cmake --build --preset default", file=sys.stderr)
@@ -309,7 +346,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.qemu and not shutil.which(qemu_bin):
         print(f"error: {qemu_bin} not found in PATH.", file=sys.stderr)
         return 1
-    if arch == "riscv64" and (bios is None or not bios.is_file()):
+    if profile.needs_bios and (bios is None or not bios.is_file()):
         print(
             "error: OpenSBI firmware not found (set OPENSBI_BIOS or pass --bios).",
             file=sys.stderr,
@@ -318,21 +355,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     for label, path in (("Linux kernel Image", kernel), ("initramfs", initrd)):
         if not path.is_file():
             print(f"error: {label} not found at '{path}'.", file=sys.stderr)
-            if arch == "aarch64":
-                fetch_hint = "./scripts/linux.py fetch --arch aarch64"
-            elif is_sifive_u:
+            if is_sifive_u:
                 fetch_hint = "./scripts/linux.py fetch --sifive"
             else:
-                fetch_hint = "./scripts/linux.py fetch"
+                fetch_hint = f"./scripts/linux.py fetch{arch_flag}"
             print(
                 f"Run '{fetch_hint}' first (or pass --fetch / --linux-dir <dir>).",
                 file=sys.stderr,
             )
             return 1
-
-    extra = list(args.extra_args)
-    if extra and extra[0] == "--":
-        extra = extra[1:]
 
     tmp_disk: Path | None = None
     try:
@@ -390,6 +421,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 hostfwd=args.hostfwd,
                 shares=args.share,
                 console=args.console,
+                virtio_transport=args.virtio_transport,
                 aia=args.aia,
                 vnc=vnc_spec,
                 display=args.display,

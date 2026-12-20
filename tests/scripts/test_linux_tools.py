@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import os
 import stat
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -16,7 +18,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import linux
-from linux_tools import env, fetch
+from linux_tools import bench, env, fetch, modules, run
 
 
 class TestLinuxAssets(unittest.TestCase):
@@ -220,6 +222,19 @@ class TestFetchParsers(unittest.TestCase):
             fetch._decompress_or_copy(src, dst)
             self.assertEqual(dst.read_bytes(), expected_image)
 
+    def test_decompress_or_copy_copies_x86_64_bzimage_verbatim(self) -> None:
+        bzimage = b"MZ" + b"\x00" * 0x3E + b"HdrS" + b"\x90" * 128
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "vmlinuz-lts"
+            dst = Path(td) / "Image"
+            src.write_bytes(bzimage)
+            fetch._decompress_or_copy(src, dst)
+            self.assertEqual(dst.read_bytes(), bzimage)
+
+    def test_root_kernel_modules_includes_x86_64_optional_modules(self) -> None:
+        for mod in ("crc32c_intel", "hid", "hid_generic", "virtio_pci", "virtiofs"):
+            self.assertIn(mod, modules.ROOT_KERNEL_MODULES)
+
 
 class TestEnvAndCommandBuilders(unittest.TestCase):
     """Verify OpenSBI resolution and prism / QEMU command assembly."""
@@ -377,6 +392,116 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
             qemu_cmd[qemu_cmd.index("-append") + 1], env.DEFAULT_ARM64_CMDLINE
         )
 
+    def test_arch_profiles_and_default_linux_dir(self) -> None:
+        self.assertEqual(env.SUPPORTED_ARCHES, ("riscv64", "aarch64", "x86_64"))
+        self.assertEqual(env.get_arch_profile("riscv64").default_machine, "virt")
+        self.assertEqual(
+            env.get_arch_profile("riscv64").supported_machines, ("virt", "sifive_u")
+        )
+        self.assertTrue(env.get_arch_profile("riscv64").needs_bios)
+        self.assertEqual(env.get_arch_profile("aarch64").default_machine, "virt")
+        self.assertFalse(env.get_arch_profile("aarch64").needs_bios)
+
+        x86_profile = env.get_arch_profile("x86_64")
+        self.assertEqual(x86_profile.default_machine, "q35")
+        self.assertEqual(x86_profile.supported_machines, ("q35",))
+        self.assertEqual(x86_profile.default_cmdline, env.DEFAULT_X86_64_CMDLINE)
+        self.assertEqual(x86_profile.qemu_bin, "qemu-system-x86_64")
+        self.assertFalse(x86_profile.needs_bios)
+
+        with self.assertRaises(ValueError):
+            env.get_arch_profile("mips64")
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LINUX_X86_64_WORKLOAD_DIR", None)
+            self.assertEqual(
+                env.default_linux_dir(arch="x86_64"),
+                env.REPO_ROOT / "tmp" / "linux-x86_64",
+            )
+        with mock.patch.dict(
+            os.environ, {"LINUX_X86_64_WORKLOAD_DIR": "/custom/x86_64"}
+        ):
+            self.assertEqual(
+                env.default_linux_dir(arch="x86_64"),
+                Path("/custom/x86_64"),
+            )
+
+    def test_build_prism_and_qemu_cmd_for_x86_64_q35(self) -> None:
+        for explicit_machine in (None, "q35"):
+            prism_cmd = env.build_prism_cmd(
+                prism_bin=Path("/bin/prism"),
+                bios=Path("/ignored-fw.bin"),
+                kernel=Path("/x86/Image"),
+                initrd=Path("/x86/initramfs.cpio.gz"),
+                arch="x86_64",
+                machine=explicit_machine,
+                smp=4,
+                ram_mb=512,
+                disk=Path("/x86/disk.ext4"),
+                net_mode="user",
+                hostfwd=["tcp::2222-:22"],
+                shares=["/src:src:rw"],
+                vnc="127.0.0.1:5900",
+                display="1024x768",
+                audio="null",
+                no_reboot=True,
+            )
+            self.assertEqual(prism_cmd[prism_cmd.index("--arch") + 1], "x86_64")
+            self.assertNotIn("--machine", prism_cmd)
+            self.assertNotIn("--bios", prism_cmd)
+            self.assertEqual(
+                prism_cmd[prism_cmd.index("--cmdline") + 1],
+                env.DEFAULT_X86_64_CMDLINE,
+            )
+            self.assertEqual(prism_cmd[prism_cmd.index("--smp") + 1], "4")
+            self.assertEqual(prism_cmd[prism_cmd.index("--ram-mb") + 1], "512")
+            self.assertEqual(prism_cmd[prism_cmd.index("--drive") + 1], "/x86/disk.ext4")
+            self.assertEqual(prism_cmd[prism_cmd.index("--net") + 1], "user")
+            self.assertEqual(
+                prism_cmd[prism_cmd.index("--hostfwd") + 1], "tcp::2222-:22"
+            )
+            self.assertEqual(prism_cmd[prism_cmd.index("--share") + 1], "/src:src:rw")
+            self.assertEqual(prism_cmd[prism_cmd.index("--vnc") + 1], "127.0.0.1:5900")
+            self.assertEqual(prism_cmd[prism_cmd.index("--display") + 1], "1024x768")
+            self.assertEqual(prism_cmd[prism_cmd.index("--audio") + 1], "null")
+            self.assertIn("--no-reboot", prism_cmd)
+
+        qemu_cmd = env.build_qemu_cmd(
+            bios=Path("/ignored-fw.bin"),
+            kernel=Path("/x86/Image"),
+            initrd=Path("/x86/initramfs.cpio.gz"),
+            arch="x86_64",
+            smp=4,
+            ram_mb=512,
+            disk=Path("/x86/disk.ext4"),
+            enable_net=True,
+            hostfwd=["tcp::2222-:22"],
+        )
+        self.assertEqual(qemu_cmd[0], "qemu-system-x86_64")
+        self.assertEqual(qemu_cmd[qemu_cmd.index("-machine") + 1], "q35")
+        self.assertEqual(qemu_cmd[qemu_cmd.index("-cpu") + 1], "qemu64")
+        self.assertEqual(qemu_cmd[qemu_cmd.index("-m") + 1], "512M")
+        self.assertEqual(qemu_cmd[qemu_cmd.index("-smp") + 1], "4")
+        self.assertNotIn("-bios", qemu_cmd)
+        self.assertEqual(
+            qemu_cmd[qemu_cmd.index("-append") + 1], env.DEFAULT_X86_64_CMDLINE
+        )
+        self.assertIn("-nographic", qemu_cmd)
+        self.assertIn("-no-reboot", qemu_cmd)
+        self.assertIn("virtio-blk-pci,drive=hd0", qemu_cmd)
+        self.assertIn("virtio-net-pci,netdev=net0", qemu_cmd)
+        self.assertIn("virtio-rng-pci", qemu_cmd)
+
+        qemu_hvf = env.build_qemu_cmd(
+            kernel=Path("/x86/Image"),
+            initrd=Path("/x86/initramfs.cpio.gz"),
+            arch="x86_64",
+            accel="hvf",
+            enable_net=False,
+        )
+        self.assertEqual(qemu_hvf[qemu_hvf.index("-accel") + 1], "hvf")
+        self.assertEqual(qemu_hvf[qemu_hvf.index("-cpu") + 1], "max")
+
 
 class TestCliParsing(unittest.TestCase):
     """Verify subcommand CLI parsing across fetch, run, and bench."""
@@ -487,6 +612,112 @@ class TestCliParsing(unittest.TestCase):
         b_arm = parser.parse_args(["bench", "--arch", "aarch64", "--prism-only"])
         self.assertEqual(b_arm.arch, "aarch64")
         self.assertIsNone(b_arm.linux_dir)
+
+        f_x86 = parser.parse_args(["fetch", "--arch", "x86_64"])
+        self.assertEqual(f_x86.arch, "x86_64")
+        self.assertIsNone(f_x86.out_dir)
+
+        r_x86 = parser.parse_args(["run", "--arch", "x86_64", "--smp", "4"])
+        self.assertEqual(r_x86.arch, "x86_64")
+        self.assertIsNone(r_x86.machine)
+        self.assertEqual(r_x86.smp, 4)
+
+        b_x86 = parser.parse_args(["bench", "--arch", "x86_64", "--prism-only"])
+        self.assertEqual(b_x86.arch, "x86_64")
+        self.assertIsNone(b_x86.linux_dir)
+
+    def test_run_x86_64_resolves_q35_and_validates_incompatible_flags(self) -> None:
+        parser = linux.build_parser()
+
+        # Verify `--arch x86_64` auto-resolves machine `q35` and launches cleanly.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_prism = td_path / "prism"
+            fake_prism.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_prism.chmod(0o755)
+            for name in ("Image", "initramfs.cpio.gz", "disk.ext4"):
+                (td_path / name).write_bytes(b"stub")
+
+            args = parser.parse_args(
+                ["run", "--arch", "x86_64", "--linux-dir", str(td_path), "--smp", "4"]
+            )
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"PRISM_BIN": str(fake_prism)}),
+                mock.patch("subprocess.run") as mock_run,
+                redirect_stderr(stderr_buf),
+            ):
+                mock_run.return_value.returncode = 0
+                rc = run.cmd_run(args)
+
+            self.assertEqual(rc, 0)
+            self.assertIn("machine=q35", stderr_buf.getvalue())
+            launched = mock_run.call_args.args[0]
+            self.assertEqual(launched[launched.index("--arch") + 1], "x86_64")
+            self.assertNotIn("--machine", launched)
+            self.assertNotIn("--bios", launched)
+            self.assertEqual(
+                launched[launched.index("--cmdline") + 1],
+                env.DEFAULT_X86_64_CMDLINE,
+            )
+
+        invalid_cases = (
+            (["run", "--arch", "x86_64", "--machine", "virt"], "not supported"),
+            (["run", "--arch", "x86_64", "--machine", "sifive_u"], "not supported"),
+            (["run", "--arch", "x86_64", "--aia", "aplic"], "--aia"),
+            (["run", "--arch", "x86_64", "--virtio-transport", "mmio"], "mmio"),
+            (
+                ["run", "--arch", "x86_64", "--", "--virtio-transport", "mmio"],
+                "mmio",
+            ),
+            (
+                ["run", "--arch", "x86_64", "--", "--virtio-transport=mmio"],
+                "mmio",
+            ),
+            (["run", "--arch", "riscv64", "--machine", "q35"], "not supported"),
+            (["run", "--arch", "aarch64", "--machine", "q35"], "not supported"),
+            (["run", "--arch", "aarch64", "--aia", "aplic"], "--aia"),
+        )
+        for argv, expected_msg in invalid_cases:
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = run.cmd_run(parser.parse_args(argv))
+                self.assertEqual(rc, 1)
+                self.assertIn(expected_msg, err.getvalue())
+
+    def test_fetch_rejects_sifive_for_non_riscv64_and_bench_hints_x86_64(self) -> None:
+        for arch in ("aarch64", "x86_64"):
+            with self.subTest(arch=arch):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = fetch.run_fetch(arch=arch, sifive=True)
+                self.assertEqual(rc, 1)
+                self.assertIn("riscv64", err.getvalue())
+
+        parser = linux.build_parser()
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_prism = td_path / "prism"
+            fake_prism.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_prism.chmod(0o755)
+            args = parser.parse_args(
+                [
+                    "bench",
+                    "--arch",
+                    "x86_64",
+                    "--prism-only",
+                    "--prism-bin",
+                    str(fake_prism),
+                    "--linux-dir",
+                    str(td_path),
+                ]
+            )
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = bench.cmd_bench(args)
+            self.assertEqual(rc, 1)
+            self.assertIn("--arch x86_64", err.getvalue())
 
 
 if __name__ == "__main__":
