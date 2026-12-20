@@ -130,8 +130,13 @@ bool AtomicDramCas(uint8_t* ptr, uint64_t expected_val, uint64_t desired_val,
 bool AtomicDramCas128(uint8_t* ptr, uint64_t expected_lo, uint64_t expected_hi, uint64_t desired_lo,
                       uint64_t desired_hi, uint64_t& old_lo_out, uint64_t& old_hi_out,
                       bool& matched_out) noexcept {
-#if defined(__SIZEOF_INT128__) && (defined(__aarch64__) || defined(__x86_64__))
-  if (__atomic_is_lock_free(16U, nullptr)) {
+#if defined(__SIZEOF_INT128__) && \
+    (defined(__aarch64__) ||      \
+     (defined(__x86_64__) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)))
+  if constexpr (__atomic_always_lock_free(16U, nullptr)) {
+    if ((reinterpret_cast<uintptr_t>(ptr) & 0xFULL) != 0U) {
+      return false;
+    }
     __extension__ using u128 = unsigned __int128;
     const u128 desired = static_cast<u128>(desired_lo) | (static_cast<u128>(desired_hi) << 64U);
     u128 expected = static_cast<u128>(expected_lo) | (static_cast<u128>(expected_hi) << 64U);
