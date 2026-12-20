@@ -4,7 +4,9 @@
 
 #include "core/arch/x86_64/x86_sysregs.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -60,8 +62,8 @@ X86CpuidResult BrandStringLeaf(uint32_t leaf_index) noexcept {
 
 }  // namespace
 
-X86SysRegBank::X86SysRegBank(uint32_t cpu_id, X86CpuFeatures features) noexcept
-    : cpu_id_(cpu_id), features_(features) {
+X86SysRegBank::X86SysRegBank(uint32_t cpu_id, X86CpuFeatures features, uint32_t num_cpus) noexcept
+    : cpu_id_(cpu_id), num_cpus_(std::max(1U, num_cpus)), features_(features) {
   apic_base_ = kDefaultApicBase | ((cpu_id_ == 0U) ? kApicBaseBsp : 0ULL);
   dr_[6] = kDr6Reset;
   dr_[7] = kDr7Reset;
@@ -82,7 +84,11 @@ void X86SysRegBank::ResetCommonState(CpuState& cpu) noexcept {
   apic_base_ = kDefaultApicBase | ((cpu_id_ == 0U) ? kApicBaseBsp : 0ULL);
   tsc_aux_ = 0ULL;
   tsc_adjust_ = 0ULL;
+  sysenter_cs_ = 0ULL;
+  sysenter_esp_ = 0ULL;
+  sysenter_eip_ = 0ULL;
   pat_ = kDefaultPat;
+  mtrr_def_type_ = kDefaultMtrrDefType;
   misc_enable_ = kDefaultMiscEnable;
   cpl_ = 0U;
 
@@ -377,11 +383,27 @@ bool X86SysRegBank::ReadMsr(uint32_t msr, const CpuState& cpu, uint64_t& val_out
     case kX86MsrTscAdjust:
       val_out = tsc_adjust_;
       return true;
+    case kX86MsrMtrrCap:
+      // Advertise 0 variable MTRR ranges and no fixed-range MTRRs.
+      val_out = 0ULL;
+      return true;
+    case kX86MsrSysenterCs:
+      val_out = sysenter_cs_;
+      return true;
+    case kX86MsrSysenterEsp:
+      val_out = sysenter_esp_;
+      return true;
+    case kX86MsrSysenterEip:
+      val_out = sysenter_eip_;
+      return true;
     case kX86MsrMiscEnable:
       val_out = misc_enable_;
       return true;
     case kX86MsrPat:
       val_out = pat_;
+      return true;
+    case kX86MsrMtrrDefType:
+      val_out = mtrr_def_type_;
       return true;
     case kX86MsrTscDeadline:
       if (!features_.tsc_deadline) {
@@ -438,7 +460,13 @@ bool X86SysRegBank::WriteMsr(uint32_t msr, uint64_t val, CpuState& cpu,
         apic_target_->WriteApicBase(val);
       }
       if (old_val != val) {
-        change_out = x86_sysreg_change::kIrqStateChanged;
+        change_out |= x86_sysreg_change::kIrqStateChanged;
+        // Relocating or toggling `IA32_APIC_BASE` can shadow or expose a DRAM
+        // page; flush cached SoftTLB entries so reads/writes cannot bypass xAPIC.
+        constexpr uint64_t kApicRelocMask = (~kPageMask & kMaxPhysAddrMask) | kApicBaseEnable;
+        if (((old_val ^ val) & kApicRelocMask) != 0ULL) {
+          change_out |= x86_sysreg_change::kTlbFlushAll;
+        }
       }
       return true;
     }
@@ -446,6 +474,31 @@ bool X86SysRegBank::WriteMsr(uint32_t msr, uint64_t val, CpuState& cpu,
     case kX86MsrTscAdjust:
       tsc_adjust_ = val;
       change_out = x86_sysreg_change::kTimerChanged;
+      return true;
+
+    case kX86MsrMtrrCap:
+      // `IA32_MTRRCAP` is read-only.
+      return false;
+
+    case kX86MsrSysenterCs:
+      if ((val >> 32) != 0ULL) {
+        return false;
+      }
+      sysenter_cs_ = val;
+      return true;
+
+    case kX86MsrSysenterEsp:
+      if (!IsCanonicalX86Addr(val)) {
+        return false;
+      }
+      sysenter_esp_ = val;
+      return true;
+
+    case kX86MsrSysenterEip:
+      if (!IsCanonicalX86Addr(val)) {
+        return false;
+      }
+      sysenter_eip_ = val;
       return true;
 
     case kX86MsrMiscEnable:
@@ -461,6 +514,19 @@ bool X86SysRegBank::WriteMsr(uint32_t msr, uint64_t val, CpuState& cpu,
         change_out = x86_sysreg_change::kTlbFlushAll;
       }
       return true;
+
+    case kX86MsrMtrrDefType: {
+      // Bits [63:12] and [9:8] are reserved; valid default memory types are
+      // UC(0), WC(1), WT(4), WP(5), and WB(6) (Intel SDM Vol. 3A §11.11.2.1).
+      const uint64_t mem_type = val & 0xFFULL;
+      const bool valid_type = (mem_type == 0ULL || mem_type == 1ULL || mem_type == 4ULL ||
+                               mem_type == 5ULL || mem_type == 6ULL);
+      if ((val & ~0x0CFFULL) != 0ULL || !valid_type) {
+        return false;
+      }
+      mtrr_def_type_ = val;
+      return true;
+    }
 
     case kX86MsrTscDeadline:
       if (!features_.tsc_deadline) {
@@ -565,10 +631,11 @@ X86CpuidResult X86SysRegBank::ExecuteCpuid(uint32_t leaf, uint32_t subleaf) cons
       res.ecx = PackAscii4('n', 't', 'e', 'l');
       return res;
 
-    case 0x01U:
+    case 0x01U: {
       // Family 6, Model 0x8E, Stepping 9; CLFLUSH line = 64 B (`8 * 8`).
       res.eax = 0x0008'06E9U;
-      res.ebx = ((cpu_id_ & 0xFFU) << 24) | (8U << 8);
+      const uint32_t max_logical_ids = (num_cpus_ > 1U) ? (std::bit_ceil(num_cpus_) & 0xFFU) : 1U;
+      res.ebx = ((cpu_id_ & 0xFFU) << 24) | (max_logical_ids << 16) | (8U << 8);
       if (features_.sse3) {
         res.ecx |= uint32_t{1} << 0;
       }
@@ -594,10 +661,11 @@ X86CpuidResult X86SysRegBank::ExecuteCpuid(uint32_t leaf, uint32_t subleaf) cons
       if (features_.x87) {
         res.edx |= uint32_t{1} << 0;
       }
-      // Architectural baseline bits: TSC, MSR, PAE, CX8, APIC, PGE, CMOV, PAT, CLFSH, FXSR.
-      res.edx |= (uint32_t{1} << 4) | (uint32_t{1} << 5) | (uint32_t{1} << 6) | (uint32_t{1} << 8) |
-                 (uint32_t{1} << 9) | (uint32_t{1} << 13) | (uint32_t{1} << 15) |
-                 (uint32_t{1} << 16) | (uint32_t{1} << 19) | (uint32_t{1} << 24);
+      // Architectural baseline bits: PSE, TSC, MSR, PAE, CX8, APIC, PGE, CMOV, PAT, CLFSH, FXSR.
+      res.edx |= (uint32_t{1} << 3) | (uint32_t{1} << 4) | (uint32_t{1} << 5) | (uint32_t{1} << 6) |
+                 (uint32_t{1} << 8) | (uint32_t{1} << 9) | (uint32_t{1} << 13) |
+                 (uint32_t{1} << 15) | (uint32_t{1} << 16) | (uint32_t{1} << 19) |
+                 (uint32_t{1} << 24);
       if (features_.mmx) {
         res.edx |= uint32_t{1} << 23;
       }
@@ -607,7 +675,11 @@ X86CpuidResult X86SysRegBank::ExecuteCpuid(uint32_t leaf, uint32_t subleaf) cons
       if (features_.sse2) {
         res.edx |= uint32_t{1} << 26;
       }
+      if (num_cpus_ > 1U) {
+        res.edx |= uint32_t{1} << 28;  // HTT: multi-logical-processor package.
+      }
       return res;
+    }
 
     case 0x07U:
       if (subleaf == 0U) {
@@ -633,7 +705,7 @@ X86CpuidResult X86SysRegBank::ExecuteCpuid(uint32_t leaf, uint32_t subleaf) cons
         res.ebx = 1U;
         res.ecx = (1U << 8) | 0U;  // Level type 1 = SMT.
       } else if (subleaf == 1U) {
-        res.ebx = 1U;
+        res.ebx = std::max(1U, num_cpus_);
         res.ecx = (2U << 8) | 1U;  // Level type 2 = Core.
       } else {
         res.ecx = subleaf & 0xFFU;

@@ -1026,4 +1026,227 @@ TEST(X86MmuTest, UnalignedAtomicsAndCmpxchg16bReleaseMutexBeforeSmcCallback) {
   EXPECT_EQ(verify_hi, 0xDEAD'BEEFULL);
 }
 
+class RecordingApicTarget final : public prism::X86ApicTarget {
+ public:
+  explicit RecordingApicTarget(uint32_t id, uint64_t base = X86SysRegBank::kDefaultApicBase)
+      : apic_base_(base | ((id == 0U) ? X86SysRegBank::kApicBaseBsp : 0ULL)) {}
+
+  uint8_t ReadTpr() const noexcept override { return tpr_; }
+  void WriteTpr(uint8_t tpr) noexcept override { tpr_ = tpr; }
+  uint64_t ReadApicBase() const noexcept override { return apic_base_; }
+  void WriteApicBase(uint64_t val) noexcept override { apic_base_ = val; }
+  uint64_t ReadTscDeadline() const noexcept override { return tsc_deadline_; }
+  void WriteTscDeadline(uint64_t deadline) noexcept override { tsc_deadline_ = deadline; }
+  bool AcknowledgePendingVector(uint8_t& /*vector_out*/) noexcept override { return false; }
+  bool HasPendingInterrupt(bool /*if_enabled*/) const noexcept override { return false; }
+  bool HasPendingNmi() const noexcept override { return false; }
+  void ConsumePendingNmi() noexcept override {}
+  uint64_t TimerDeadline() const noexcept override { return tsc_deadline_; }
+
+  uint64_t ReadMmio(uint64_t offset, uint8_t size) noexcept override {
+    ++read_calls;
+    if (check_mutex != nullptr) {
+      const bool could_lock = check_mutex->try_lock();
+      mutex_locked_in_read = !could_lock;
+      if (could_lock) {
+        check_mutex->unlock();
+      }
+    }
+    read_sizes.push_back(size);
+    uint64_t out = 0ULL;
+    if (offset + size <= regs.size()) {
+      std::memcpy(&out, regs.data() + offset, size);
+    }
+    return out;
+  }
+
+  uint64_t PeekMmio(uint64_t offset, uint8_t size) const noexcept override {
+    ++peek_calls;
+    uint64_t out = 0ULL;
+    if (offset + size <= regs.size()) {
+      std::memcpy(&out, regs.data() + offset, size);
+    }
+    return out;
+  }
+
+  void WriteMmio(uint64_t offset, uint8_t size, uint64_t val) noexcept override {
+    ++write_calls;
+    if (check_mutex != nullptr) {
+      const bool could_lock = check_mutex->try_lock();
+      mutex_locked_in_write = !could_lock;
+      if (could_lock) {
+        check_mutex->unlock();
+      }
+    }
+    write_sizes.push_back(size);
+    if (offset + size <= regs.size()) {
+      std::memcpy(regs.data() + offset, &val, size);
+    }
+  }
+
+  std::array<uint8_t, 4096> regs{};
+  uint32_t read_calls = 0U;
+  mutable uint32_t peek_calls = 0U;
+  uint32_t write_calls = 0U;
+  std::vector<uint8_t> read_sizes;
+  std::vector<uint8_t> write_sizes;
+  std::mutex* check_mutex = nullptr;
+  bool mutex_locked_in_read = false;
+  bool mutex_locked_in_write = false;
+
+ private:
+  uint8_t tpr_ = 0U;
+  uint64_t apic_base_ = X86SysRegBank::kDefaultApicBase;
+  uint64_t tsc_deadline_ = std::numeric_limits<uint64_t>::max();
+};
+
+TEST(X86MmuTest, PerCpuXapicMmioRoutingRelocationOverDramAndDisableFallback) {
+  AddressSpace bus(kLowDramBase, kLowDramSize);
+  ScratchMmioDevice fallback_mmio;
+  constexpr Addr kDefaultLapicPa = 0x0000'FEE0'0000ULL;
+  ASSERT_TRUE(bus.RegisterMmio(kDefaultLapicPa, 4096U, &fallback_mmio).IsOk());
+  ASSERT_TRUE(bus.WritePhys(kDefaultLapicPa + 0x20ULL, 4U, 0xDEAD'BEEFU));
+
+  // Page tables mapping both `0xFEE0'0000` (default xAPIC) and `0x0003'0000` (DRAM).
+  constexpr Addr kDramPa = 0x0003'0000ULL;
+  constexpr Addr kVaLapic = 0xFFFF'8000'FEE0'0000ULL;
+  constexpr Addr kVaDram = 0x0000'0000'0003'0000ULL;
+  constexpr Addr kPdptHi = 0x0000'6000ULL;
+  constexpr Addr kPdHi = 0x0000'7000ULL;
+  constexpr Addr kPtHi = 0x0000'8000ULL;
+
+  WriteEntry(bus, kPml4Pa, kVaDram, 39U, kPdptPa | kPteP | kPteW);
+  WriteEntry(bus, kPdptPa, kVaDram, 30U, kPdPa | kPteP | kPteW);
+  WriteEntry(bus, kPdPa, kVaDram, 21U, kPtPa | kPteP | kPteW);
+  WriteEntry(bus, kPtPa, kVaDram, 12U, kDramPa | kPteP | kPteW);
+  WriteEntry(bus, kPtPa, kDramPa - 0x1000ULL, 12U, (kDramPa - 0x1000ULL) | kPteP | kPteW);
+
+  WriteEntry(bus, kPml4Pa, kVaLapic, 39U, kPdptHi | kPteP | kPteW);
+  WriteEntry(bus, kPdptHi, kVaLapic, 30U, kPdHi | kPteP | kPteW);
+  WriteEntry(bus, kPdHi, kVaLapic, 21U, kPtHi | kPteP | kPteW);
+  WriteEntry(bus, kPtHi, kVaLapic, 12U, kDefaultLapicPa | kPteP | kPteW);
+
+  // Two independent per-CPU xAPIC targets sharing the same `0xFEE0'0000` GPA.
+  RecordingApicTarget apic0(0U);
+  RecordingApicTarget apic1(1U);
+  SoftTlb tlb0;
+  SoftTlb tlb1;
+  std::vector<uint64_t> smc_hits;
+  X86Mmu mmu0(bus, tlb0, [&](uint64_t pa) { smc_hits.push_back(pa); });
+  X86Mmu mmu1(bus, tlb1);
+  X86SysRegBank sys0(0U);
+  X86SysRegBank sys1(1U);
+  sys0.SetApicTarget(&apic0);
+  sys1.SetApicTarget(&apic1);
+  CpuState cpu0{};
+  CpuState cpu1{};
+  sys0.ResetToLongMode(cpu0, 0x1000ULL, kPml4Pa, kGdtPa);
+  sys1.ResetToLongMode(cpu1, 0x1000ULL, kPml4Pa, kGdtPa);
+  mmu0.SyncActiveTlb(cpu0, sys0);
+  mmu1.SyncActiveTlb(cpu1, sys1);
+
+  // 1. Store/Load/Peek route independently to apic0 vs apic1 at identical VA/PA.
+  ASSERT_TRUE(mmu0.Store(cpu0, sys0, kVaLapic + 0x20ULL, MemWidth::U32, 0x0000'0000U));
+  ASSERT_TRUE(mmu1.Store(cpu1, sys1, kVaLapic + 0x20ULL, MemWidth::U32, 0x0100'0000U));
+  uint64_t v0 = 0ULL;
+  uint64_t v1 = 0ULL;
+  ASSERT_TRUE(mmu0.Load(cpu0, sys0, kVaLapic + 0x20ULL, MemWidth::U32, v0));
+  ASSERT_TRUE(mmu1.Load(cpu1, sys1, kVaLapic + 0x20ULL, MemWidth::U32, v1));
+  EXPECT_EQ(v0, 0x0000'0000ULL);
+  EXPECT_EQ(v1, 0x0100'0000ULL);
+
+  std::array<uint8_t, 4> peek_buf{};
+  ASSERT_TRUE(mmu1.DebugRead(cpu1, sys1, kVaLapic + 0x20ULL, peek_buf.data(), peek_buf.size()));
+  EXPECT_EQ(peek_buf[3], 0x01U);
+  EXPECT_EQ(apic1.peek_calls, 1U);
+  EXPECT_EQ(apic0.peek_calls, 0U);
+  // Underlying AddressSpace device remains untouched by per-CPU xAPIC accesses.
+  uint64_t bus_val = 0ULL;
+  ASSERT_TRUE(bus.PeekPhys(kDefaultLapicPa + 0x20ULL, 4U, bus_val));
+  EXPECT_EQ(bus_val, 0xDEAD'BEEFULL);
+
+  // 2. LoadBytes / StoreBytes chunk non-standard widths (12 bytes -> 8 + 4).
+  apic0.read_sizes.clear();
+  apic0.write_sizes.clear();
+  const std::array<uint8_t, 12> pattern{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  std::array<uint8_t, 12> readback{};
+  ASSERT_TRUE(mmu0.StoreBytes(cpu0, sys0, kVaLapic + 0x100ULL, pattern.data(), pattern.size()));
+  ASSERT_TRUE(mmu0.LoadBytes(cpu0, sys0, kVaLapic + 0x100ULL, readback.data(), readback.size()));
+  EXPECT_EQ(readback, pattern);
+  EXPECT_EQ(apic0.write_sizes, (std::vector<uint8_t>{8U, 4U}));
+  EXPECT_EQ(apic0.read_sizes, (std::vector<uint8_t>{8U, 4U}));
+
+  // 3. AtomicRmw and AtomicCmpxchg hold mmio_amo_mutex and skip SMC callbacks.
+  std::mutex amo_mu;
+  apic0.check_mutex = &amo_mu;
+  ASSERT_TRUE(mmu0.Store(cpu0, sys0, kVaLapic + 0x200ULL, MemWidth::U32, 10U));
+  uint64_t old_val = 0ULL;
+  uint64_t new_val = 0ULL;
+  ASSERT_TRUE(mmu0.AtomicRmw(cpu0, sys0, kVaLapic + 0x200ULL, 4U, X86AtomicOp::ADD, 32U, false,
+                             old_val, new_val, &amo_mu));
+  EXPECT_EQ(old_val, 10U);
+  EXPECT_EQ(new_val, 42U);
+  EXPECT_TRUE(apic0.mutex_locked_in_read);
+  EXPECT_TRUE(apic0.mutex_locked_in_write);
+
+  bool matched = false;
+  apic0.mutex_locked_in_read = false;
+  apic0.mutex_locked_in_write = false;
+  ASSERT_TRUE(
+      mmu0.AtomicCmpxchg(cpu0, sys0, kVaLapic + 0x200ULL, 4U, 42U, 99U, old_val, matched, &amo_mu));
+  EXPECT_TRUE(matched);
+  EXPECT_EQ(old_val, 42U);
+  EXPECT_TRUE(apic0.mutex_locked_in_read);
+  EXPECT_TRUE(apic0.mutex_locked_in_write);
+  apic0.check_mutex = nullptr;
+
+  // 4. Relocating IA32_APIC_BASE over a marked DRAM code page: SoftTLB must NOT
+  //    cache DRAM for that page, and accesses route to apic0 with zero SMC hits.
+  ASSERT_TRUE(bus.WritePhys(kDramPa + 0x40ULL, 4U, 0xCAFE'BABEU));
+  ASSERT_TRUE(bus.MarkCodePage(kDramPa, 0U));
+  ASSERT_TRUE(mmu0.Load(cpu0, sys0, kVaDram + 0x40ULL, MemWidth::U32, v0));
+  EXPECT_EQ(v0, 0xCAFE'BABEULL);
+  EXPECT_EQ(tlb0.EntryFor(TlbBank::SUPERVISOR_SUM, kVaDram).read_tag, kVaDram);
+
+  uint32_t msr_chg = 0U;
+  ASSERT_TRUE(sys0.WriteMsr(prism::kX86MsrApicBase, kDramPa | X86SysRegBank::kApicBaseEnable, cpu0,
+                            msr_chg));
+  EXPECT_NE(msr_chg & prism::x86_sysreg_change::kTlbFlushAll, 0U);
+  mmu0.FlushAllTlb();
+  smc_hits.clear();
+
+  // TranslateFetch must not install a SoftTLB read_tag for the relocated LAPIC page.
+  const X86FetchTranslation ft = mmu0.TranslateFetch(cpu0, sys0, kVaDram);
+  ASSERT_TRUE(ft.ok);
+  EXPECT_EQ(tlb0.EntryFor(TlbBank::SUPERVISOR_SUM, kVaDram).read_tag, prism::kInvalidTlbTag);
+
+  ASSERT_TRUE(mmu0.Store(cpu0, sys0, kVaDram + 0x40ULL, MemWidth::U32, 0x1234'5678U));
+  ASSERT_TRUE(mmu0.Load(cpu0, sys0, kVaDram + 0x40ULL, MemWidth::U32, v0));
+  EXPECT_EQ(v0, 0x1234'5678ULL);
+  EXPECT_EQ(tlb0.EntryFor(TlbBank::SUPERVISOR_SUM, kVaDram).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb0.EntryFor(TlbBank::SUPERVISOR_SUM, kVaDram).write_tag, prism::kInvalidTlbTag);
+  EXPECT_TRUE(smc_hits.empty());
+  ASSERT_TRUE(bus.PeekPhys(kDramPa + 0x40ULL, 4U, bus_val));
+  EXPECT_EQ(bus_val, 0xCAFE'BABEULL);
+
+  // Cross-page Store/Load spanning DRAM (`kDramPa - 2`) into relocated LAPIC (`kDramPa`).
+  const std::array<uint8_t, 4> cross_in{0xAAU, 0xBBU, 0xCCU, 0xDDU};
+  ASSERT_TRUE(mmu0.StoreBytes(cpu0, sys0, kVaDram - 2ULL, cross_in.data(), cross_in.size()));
+  std::array<uint8_t, 4> cross_out{};
+  ASSERT_TRUE(mmu0.LoadBytes(cpu0, sys0, kVaDram - 2ULL, cross_out.data(), cross_out.size()));
+  EXPECT_EQ(cross_out, cross_in);
+  uint64_t dram_tail = 0ULL;
+  ASSERT_TRUE(bus.PeekPhys(kDramPa - 2ULL, 2U, dram_tail));
+  EXPECT_EQ(dram_tail, 0xBBAAULL);
+  EXPECT_EQ(apic0.PeekMmio(0ULL, 2U), 0xDDCCULL);
+
+  // 5. Disabling IA32_APIC_BASE.ENABLE falls back cleanly to AddressSpace.
+  ASSERT_TRUE(sys0.WriteMsr(prism::kX86MsrApicBase, kDefaultLapicPa, cpu0, msr_chg));
+  mmu0.FlushAllTlb();
+  ASSERT_TRUE(mmu0.Load(cpu0, sys0, kVaLapic + 0x20ULL, MemWidth::U32, v0));
+  EXPECT_EQ(v0, 0xDEAD'BEEFULL);
+  ASSERT_TRUE(mmu0.Load(cpu0, sys0, kVaDram + 0x40ULL, MemWidth::U32, v0));
+  EXPECT_EQ(v0, 0xCAFE'BABEULL);
+}
+
 }  // namespace

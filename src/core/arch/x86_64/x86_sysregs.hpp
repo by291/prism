@@ -315,12 +315,14 @@ class X86SysRegBank {
   static constexpr uint64_t kDefaultPat = 0x0007'0406'0007'0406ULL;
   // Default `IA32_MISC_ENABLE` value (fast strings enabled, bit 0).
   static constexpr uint64_t kDefaultMiscEnable = 0x0000'0000'0000'0001ULL;
+  // Default `IA32_MTRR_DEF_TYPE` value (MTRRs enabled, no fixed ranges, WB = 6).
+  static constexpr uint64_t kDefaultMtrrDefType = 0x0000'0000'0000'0806ULL;
   // Advertised physical/virtual address widths matching CPUID leaf `0x8000'0008`.
   static constexpr uint32_t kPhysAddrBits = 40U;
   static constexpr uint32_t kVirtAddrBits = 48U;
 
-  explicit X86SysRegBank(uint32_t cpu_id = 0U,
-                         X86CpuFeatures features = X86CpuFeatures::X86_64V2()) noexcept;
+  explicit X86SysRegBank(uint32_t cpu_id = 0U, X86CpuFeatures features = X86CpuFeatures::X86_64V2(),
+                         uint32_t num_cpus = 1U) noexcept;
 
   // Initializes the vCPU directly in 64-bit ring-0 long mode (`CS.L = 1`,
   // `CR4.PAE = 1`, `EFER.LME|LMA = 1`) at `entry_rip`. Enables paging
@@ -382,7 +384,11 @@ class X86SysRegBank {
   uint64_t ApicBase() const noexcept;
   uint64_t TscAux() const noexcept { return tsc_aux_; }
   uint64_t TscAdjust() const noexcept { return tsc_adjust_; }
+  uint64_t SysenterCs() const noexcept { return sysenter_cs_; }
+  uint64_t SysenterEsp() const noexcept { return sysenter_esp_; }
+  uint64_t SysenterEip() const noexcept { return sysenter_eip_; }
   uint64_t Pat() const noexcept { return pat_; }
+  uint64_t MtrrDefType() const noexcept { return mtrr_def_type_; }
   uint64_t MiscEnable() const noexcept { return misc_enable_; }
 
   // Architectural `RDMSR` / `WRMSR` / `SWAPGS`. Returns `false` for `#GP(0)`.
@@ -402,12 +408,15 @@ class X86SysRegBank {
   X86ApicTarget* ApicTarget() const noexcept { return apic_target_; }
   uint32_t CpuId() const noexcept { return cpu_id_; }
   void SetCpuId(uint32_t cpu_id) noexcept { cpu_id_ = cpu_id; }
+  uint32_t NumCpus() const noexcept { return num_cpus_; }
+  void SetNumCpus(uint32_t num_cpus) noexcept { num_cpus_ = (num_cpus > 0U) ? num_cpus : 1U; }
   const X86CpuFeatures& Features() const noexcept { return features_; }
 
  private:
   void ResetCommonState(CpuState& cpu) noexcept;
 
   uint32_t cpu_id_ = 0U;
+  uint32_t num_cpus_ = 1U;
   X86CpuFeatures features_{};
   X86ApicTarget* apic_target_ = nullptr;
 
@@ -434,7 +443,11 @@ class X86SysRegBank {
   uint64_t apic_base_ = kDefaultApicBase | kApicBaseBsp;
   uint64_t tsc_aux_ = 0ULL;
   uint64_t tsc_adjust_ = 0ULL;
+  uint64_t sysenter_cs_ = 0ULL;
+  uint64_t sysenter_esp_ = 0ULL;
+  uint64_t sysenter_eip_ = 0ULL;
   uint64_t pat_ = kDefaultPat;
+  uint64_t mtrr_def_type_ = kDefaultMtrrDefType;
   uint64_t misc_enable_ = kDefaultMiscEnable;
   X86FpuState fpu_{};
 };

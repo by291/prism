@@ -16,6 +16,32 @@ namespace prism {
 namespace {
 
 constexpr uint64_t kMaxPhysAddr = uint64_t{1} << X86SysRegBank::kPhysAddrBits;
+constexpr uint64_t kMaxPhysAddrMask = kMaxPhysAddr - 1ULL;
+
+bool IsLocalApicPage(const X86SysRegBank& sysregs, Addr paddr) noexcept {
+  if (sysregs.ApicTarget() == nullptr) {
+    return false;
+  }
+  const uint64_t apic_base = sysregs.ApicBase();
+  if ((apic_base & X86SysRegBank::kApicBaseEnable) == 0ULL) {
+    return false;
+  }
+  const Addr apic_page = apic_base & ~kPageMask & kMaxPhysAddrMask;
+  return (paddr & ~kPageMask) == apic_page;
+}
+
+uint8_t PickApicChunkSize(size_t remaining) noexcept {
+  if (remaining >= 8U) {
+    return 8U;
+  }
+  if (remaining >= 4U) {
+    return 4U;
+  }
+  if (remaining >= 2U) {
+    return 2U;
+  }
+  return 1U;
+}
 
 uint64_t LoadLeBytes(const uint8_t* buf, size_t n) noexcept {
   uint64_t val = 0ULL;
@@ -28,6 +54,35 @@ uint64_t LoadLeBytes(const uint8_t* buf, size_t n) noexcept {
 void StoreLeBytes(uint8_t* buf, size_t n, uint64_t val) noexcept {
   for (size_t i = 0U; i < n; ++i) {
     buf[i] = static_cast<uint8_t>((val >> (i * 8U)) & 0xFFULL);
+  }
+}
+
+void ReadApicBytes(X86ApicTarget& apic, Addr paddr, uint8_t* dst, size_t len) noexcept {
+  size_t off = 0U;
+  while (off < len) {
+    const uint8_t chunk = PickApicChunkSize(len - off);
+    const uint64_t val = apic.ReadMmio((paddr + off) & kPageMask, chunk);
+    StoreLeBytes(dst + off, chunk, val);
+    off += chunk;
+  }
+}
+
+void PeekApicBytes(const X86ApicTarget& apic, Addr paddr, uint8_t* dst, size_t len) noexcept {
+  size_t off = 0U;
+  while (off < len) {
+    const uint8_t chunk = PickApicChunkSize(len - off);
+    const uint64_t val = apic.PeekMmio((paddr + off) & kPageMask, chunk);
+    StoreLeBytes(dst + off, chunk, val);
+    off += chunk;
+  }
+}
+
+void WriteApicBytes(X86ApicTarget& apic, Addr paddr, const uint8_t* src, size_t len) noexcept {
+  size_t off = 0U;
+  while (off < len) {
+    const uint8_t chunk = PickApicChunkSize(len - off);
+    apic.WriteMmio((paddr + off) & kPageMask, chunk, LoadLeBytes(src + off, chunk));
+    off += chunk;
   }
 }
 
@@ -377,7 +432,10 @@ bool X86Mmu::TranslateDataPage(const CpuState& cpu, const X86SysRegBank& sysregs
     out.dirty = true;
 
     const Addr page_pa = vaddr & ~kPageMask;
-    if (allow_tlb_install && (watchpoints_ == nullptr || watchpoints_->empty())) {
+    // Never install a SoftTLB DRAM entry for an active xAPIC page, even if the
+    // guest relocated `IA32_APIC_BASE` onto a DRAM physical address.
+    if (allow_tlb_install && (watchpoints_ == nullptr || watchpoints_->empty()) &&
+        !IsLocalApicPage(sysregs, page_pa)) {
       if (uint8_t* const host_ptr = bus_.DramHostPtr(page_pa, kPageSize); host_ptr != nullptr) {
         uint8_t tag_mask = SoftTlb::kTagRead | SoftTlb::kTagExec;
         if (!bus_.IsCodePage(page_pa)) {
@@ -401,21 +459,23 @@ bool X86Mmu::TranslateDataPage(const CpuState& cpu, const X86SysRegBank& sysregs
   if (allow_tlb_install && update_ad && (watchpoints_ == nullptr || watchpoints_->empty())) {
     const Addr page_va = vaddr & ~kPageMask;
     const Addr page_pa = out.paddr & ~kPageMask;
-    if (uint8_t* const host_ptr = bus_.DramHostPtr(page_pa, kPageSize); host_ptr != nullptr) {
-      uint8_t tag_mask = 0U;
-      if (out.readable) {
-        tag_mask |= SoftTlb::kTagRead;
-      }
-      if (out.writable && out.dirty && !bus_.IsCodePage(page_pa)) {
-        tag_mask |= SoftTlb::kTagWrite;
-      }
-      if (out.executable) {
-        tag_mask |= SoftTlb::kTagExec;
-      }
-      if (tag_mask != 0U) {
-        const bool is_super = out.page_shift > kPageShift;
-        InstallTlbSlot(SelectBank(cpu, sysregs), page_va, page_pa, host_ptr, tag_mask, out.global,
-                       is_super, is_super ? out.page_shift : 0U);
+    if (!IsLocalApicPage(sysregs, page_pa)) {
+      if (uint8_t* const host_ptr = bus_.DramHostPtr(page_pa, kPageSize); host_ptr != nullptr) {
+        uint8_t tag_mask = 0U;
+        if (out.readable) {
+          tag_mask |= SoftTlb::kTagRead;
+        }
+        if (out.writable && out.dirty && !bus_.IsCodePage(page_pa)) {
+          tag_mask |= SoftTlb::kTagWrite;
+        }
+        if (out.executable) {
+          tag_mask |= SoftTlb::kTagExec;
+        }
+        if (tag_mask != 0U) {
+          const bool is_super = out.page_shift > kPageShift;
+          InstallTlbSlot(SelectBank(cpu, sysregs), page_va, page_pa, host_ptr, tag_mask, out.global,
+                         is_super, is_super ? out.page_shift : 0U);
+        }
       }
     }
   }
@@ -498,15 +558,17 @@ X86FetchTranslation X86Mmu::TranslateFetch(const CpuState& cpu, const X86SysRegB
 
   const bool is_super = walk.page_shift > kPageShift;
   const Addr page_pa = walk.paddr & ~kPageMask;
-  if (uint8_t* const host_ptr = bus_.DramHostPtr(page_pa, kPageSize); host_ptr != nullptr) {
-    uint8_t tag_mask = SoftTlb::kTagExec;
-    // Respect SMAP (`walk.readable`) and active GDB watchpoints when opportunistically
-    // caching `read_tag` alongside `exec_tag`.
-    if (walk.readable && (watchpoints_ == nullptr || watchpoints_->empty())) {
-      tag_mask |= SoftTlb::kTagRead;
+  if (!IsLocalApicPage(sysregs, page_pa)) {
+    if (uint8_t* const host_ptr = bus_.DramHostPtr(page_pa, kPageSize); host_ptr != nullptr) {
+      uint8_t tag_mask = SoftTlb::kTagExec;
+      // Respect SMAP (`walk.readable`) and active GDB watchpoints when opportunistically
+      // caching `read_tag` alongside `exec_tag`.
+      if (walk.readable && (watchpoints_ == nullptr || watchpoints_->empty())) {
+        tag_mask |= SoftTlb::kTagRead;
+      }
+      InstallTlbSlot(bank, page_va, page_pa, host_ptr, tag_mask, walk.global, is_super,
+                     is_super ? walk.page_shift : 0U);
     }
-    InstallTlbSlot(bank, page_va, page_pa, host_ptr, tag_mask, walk.global, is_super,
-                   is_super ? walk.page_shift : 0U);
   }
 
   res.ok = true;
@@ -611,6 +673,14 @@ bool X86Mmu::Load(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, MemWi
       return false;
     }
 
+    // Route active per-CPU xAPIC accesses before checking DRAM so relocating
+    // `IA32_APIC_BASE` over DRAM still hits this CPU's Local APIC.
+    if (IsLocalApicPage(sysregs, walk.paddr)) {
+      val_out =
+          NormalizeLoadValue(width, sysregs.ApicTarget()->ReadMmio(walk.paddr & kPageMask, bytes));
+      return true;
+    }
+
     if (uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, bytes); host_ptr != nullptr) {
       uint64_t raw = 0ULL;
       std::memcpy(&raw, host_ptr, bytes);
@@ -664,6 +734,13 @@ bool X86Mmu::Store(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, MemW
                            /*allow_tlb_install=*/true, walk, fault)) {
       RaiseTrap(cpu, fault);
       return false;
+    }
+
+    // Route active per-CPU xAPIC writes before DRAM/SMC checks so relocating
+    // `IA32_APIC_BASE` over DRAM never bypasses this CPU's Local APIC.
+    if (IsLocalApicPage(sysregs, walk.paddr)) {
+      sysregs.ApicTarget()->WriteMmio(walk.paddr & kPageMask, bytes, val);
+      return true;
     }
 
     if (uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, bytes); host_ptr != nullptr) {
@@ -744,6 +821,10 @@ bool X86Mmu::LoadBytes(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
         RaiseTrap(cpu, fault);
         return false;
       }
+      if (IsLocalApicPage(sysregs, walk.paddr)) {
+        ReadApicBytes(*sysregs.ApicTarget(), walk.paddr, dst + spans[s].offset, spans[s].chunk);
+        continue;
+      }
       if (uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, spans[s].chunk);
           host_ptr != nullptr) {
         std::memcpy(dst + spans[s].offset, host_ptr, spans[s].chunk);
@@ -772,7 +853,9 @@ bool X86Mmu::LoadBytes(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
       RaiseTrap(cpu, fault);
       return false;
     }
-    if (uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, chunk); host_ptr != nullptr) {
+    if (IsLocalApicPage(sysregs, walk.paddr)) {
+      ReadApicBytes(*sysregs.ApicTarget(), walk.paddr, dst + done, chunk);
+    } else if (uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, chunk); host_ptr != nullptr) {
       std::memcpy(dst + done, host_ptr, chunk);
     } else {
       for (size_t i = 0U; i < chunk; ++i) {
@@ -848,6 +931,10 @@ bool X86Mmu::StoreBytes(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
         RaiseTrap(cpu, fault);
         return false;
       }
+      if (IsLocalApicPage(sysregs, walk.paddr)) {
+        WriteApicBytes(*sysregs.ApicTarget(), walk.paddr, src + spans[s].offset, spans[s].chunk);
+        continue;
+      }
       if (uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, spans[s].chunk);
           host_ptr != nullptr) {
         std::memcpy(host_ptr, src + spans[s].offset, spans[s].chunk);
@@ -875,17 +962,21 @@ bool X86Mmu::StoreBytes(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
       RaiseTrap(cpu, fault);
       return false;
     }
-    if (uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, chunk); host_ptr != nullptr) {
-      std::memcpy(host_ptr, src + done, chunk);
+    if (IsLocalApicPage(sysregs, walk.paddr)) {
+      WriteApicBytes(*sysregs.ApicTarget(), walk.paddr, src + done, chunk);
     } else {
-      for (size_t i = 0U; i < chunk; ++i) {
-        if (!bus_.WritePhys(walk.paddr + i, 1U, src[done + i])) {
-          RaiseTrap(cpu, MakeBusFault(is_ss_seg));
-          return false;
+      if (uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, chunk); host_ptr != nullptr) {
+        std::memcpy(host_ptr, src + done, chunk);
+      } else {
+        for (size_t i = 0U; i < chunk; ++i) {
+          if (!bus_.WritePhys(walk.paddr + i, 1U, src[done + i])) {
+            RaiseTrap(cpu, MakeBusFault(is_ss_seg));
+            return false;
+          }
         }
       }
+      NotifyCodePageWrite(walk.paddr);
     }
-    NotifyCodePageWrite(walk.paddr);
     done += chunk;
   }
   return true;
@@ -944,6 +1035,19 @@ bool X86Mmu::AtomicRmw(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
                            /*allow_tlb_install=*/true, walk, fault)) {
       RaiseTrap(cpu, fault);
       return false;
+    }
+
+    if (IsLocalApicPage(sysregs, walk.paddr)) {
+      std::unique_lock<std::mutex> lock;
+      if (mmio_amo_mutex != nullptr) {
+        lock = std::unique_lock<std::mutex>(*mmio_amo_mutex);
+      }
+      X86ApicTarget* const apic = sysregs.ApicTarget();
+      const uint64_t cur = apic->ReadMmio(walk.paddr & kPageMask, size);
+      old_val_out = cur & WidthMask(size);
+      new_val_out = ApplyX86AtomicOpSized(size, op, old_val_out, operand, carry_in);
+      apic->WriteMmio(walk.paddr & kPageMask, size, new_val_out);
+      return true;
     }
 
     dram = bus_.DramHostPtr(walk.paddr, size);
@@ -1023,6 +1127,11 @@ bool X86Mmu::AtomicRmw(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
 
   std::array<uint8_t, 8> buf{};
   for (size_t s = 0U; s < span_count; ++s) {
+    if (IsLocalApicPage(sysregs, spans[s].paddr)) {
+      ReadApicBytes(*sysregs.ApicTarget(), spans[s].paddr, buf.data() + spans[s].offset,
+                    spans[s].chunk);
+      continue;
+    }
     if (uint8_t* const host_ptr = bus_.DramHostPtr(spans[s].paddr, spans[s].chunk);
         host_ptr != nullptr) {
       AtomicLoadDramBytes(host_ptr, buf.data() + spans[s].offset, spans[s].chunk);
@@ -1043,6 +1152,11 @@ bool X86Mmu::AtomicRmw(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
   StoreLeBytes(buf.data(), size, new_val_out);
 
   for (size_t s = 0U; s < span_count; ++s) {
+    if (IsLocalApicPage(sysregs, spans[s].paddr)) {
+      WriteApicBytes(*sysregs.ApicTarget(), spans[s].paddr, buf.data() + spans[s].offset,
+                     spans[s].chunk);
+      continue;
+    }
     if (uint8_t* const host_ptr = bus_.DramHostPtr(spans[s].paddr, spans[s].chunk);
         host_ptr != nullptr) {
       AtomicStoreDramBytes(host_ptr, buf.data() + spans[s].offset, spans[s].chunk);
@@ -1060,7 +1174,9 @@ bool X86Mmu::AtomicRmw(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
     lock.unlock();
   }
   for (size_t s = 0U; s < span_count; ++s) {
-    NotifyCodePageWrite(spans[s].paddr);
+    if (!IsLocalApicPage(sysregs, spans[s].paddr)) {
+      NotifyCodePageWrite(spans[s].paddr);
+    }
   }
   return true;
 }
@@ -1110,6 +1226,22 @@ bool X86Mmu::AtomicCmpxchg(CpuState& cpu, const X86SysRegBank& sysregs, Addr vad
                            /*allow_tlb_install=*/true, walk, fault)) {
       RaiseTrap(cpu, fault);
       return false;
+    }
+
+    if (IsLocalApicPage(sysregs, walk.paddr)) {
+      std::unique_lock<std::mutex> lock;
+      if (mmio_amo_mutex != nullptr) {
+        lock = std::unique_lock<std::mutex>(*mmio_amo_mutex);
+      }
+      X86ApicTarget* const apic = sysregs.ApicTarget();
+      const uint64_t cur = apic->ReadMmio(walk.paddr & kPageMask, size);
+      const uint64_t mask = WidthMask(size);
+      old_val_out = cur & mask;
+      if (old_val_out == (expected & mask)) {
+        apic->WriteMmio(walk.paddr & kPageMask, size, desired & mask);
+        matched_out = true;
+      }
+      return true;
     }
 
     dram = bus_.DramHostPtr(walk.paddr, size);
@@ -1193,6 +1325,11 @@ bool X86Mmu::AtomicCmpxchg(CpuState& cpu, const X86SysRegBank& sysregs, Addr vad
 
   std::array<uint8_t, 8> buf{};
   for (size_t s = 0U; s < span_count; ++s) {
+    if (IsLocalApicPage(sysregs, spans[s].paddr)) {
+      ReadApicBytes(*sysregs.ApicTarget(), spans[s].paddr, buf.data() + spans[s].offset,
+                    spans[s].chunk);
+      continue;
+    }
     if (uint8_t* const host_ptr = bus_.DramHostPtr(spans[s].paddr, spans[s].chunk);
         host_ptr != nullptr) {
       AtomicLoadDramBytes(host_ptr, buf.data() + spans[s].offset, spans[s].chunk);
@@ -1213,6 +1350,11 @@ bool X86Mmu::AtomicCmpxchg(CpuState& cpu, const X86SysRegBank& sysregs, Addr vad
   if (old_val_out == (expected & mask)) {
     StoreLeBytes(buf.data(), size, desired & mask);
     for (size_t s = 0U; s < span_count; ++s) {
+      if (IsLocalApicPage(sysregs, spans[s].paddr)) {
+        WriteApicBytes(*sysregs.ApicTarget(), spans[s].paddr, buf.data() + spans[s].offset,
+                       spans[s].chunk);
+        continue;
+      }
       if (uint8_t* const host_ptr = bus_.DramHostPtr(spans[s].paddr, spans[s].chunk);
           host_ptr != nullptr) {
         AtomicStoreDramBytes(host_ptr, buf.data() + spans[s].offset, spans[s].chunk);
@@ -1233,7 +1375,9 @@ bool X86Mmu::AtomicCmpxchg(CpuState& cpu, const X86SysRegBank& sysregs, Addr vad
   }
   if (matched_out) {
     for (size_t s = 0U; s < span_count; ++s) {
-      NotifyCodePageWrite(spans[s].paddr);
+      if (!IsLocalApicPage(sysregs, spans[s].paddr)) {
+        NotifyCodePageWrite(spans[s].paddr);
+      }
     }
   }
   return true;
@@ -1272,6 +1416,22 @@ bool X86Mmu::AtomicCmpxchg16b(CpuState& cpu, const X86SysRegBank& sysregs, Addr 
       return false;
     }
     paddr = walk.paddr;
+    if (IsLocalApicPage(sysregs, paddr)) {
+      std::unique_lock<std::mutex> lock;
+      if (mmio_amo_mutex != nullptr) {
+        lock = std::unique_lock<std::mutex>(*mmio_amo_mutex);
+      }
+      X86ApicTarget* const apic = sysregs.ApicTarget();
+      const uint64_t off = paddr & kPageMask;
+      old_lo_out = apic->ReadMmio(off, 8U);
+      old_hi_out = apic->ReadMmio(off + 8U, 8U);
+      if (old_lo_out == expected_lo && old_hi_out == expected_hi) {
+        apic->WriteMmio(off, 8U, desired_lo);
+        apic->WriteMmio(off + 8U, 8U, desired_hi);
+        matched_out = true;
+      }
+      return true;
+    }
     dram = bus_.DramHostPtr(paddr, 16U);
   }
 
@@ -1360,6 +1520,12 @@ bool X86Mmu::DebugRead(const CpuState& cpu, const X86SysRegBank& sysregs, Addr v
       return false;
     }
 
+    if (IsLocalApicPage(sysregs, pa)) {
+      PeekApicBytes(*sysregs.ApicTarget(), pa, dst + done, chunk);
+      done += chunk;
+      continue;
+    }
+
     for (size_t i = 0U; i < chunk; ++i) {
       uint64_t byte = 0ULL;
       if (!bus_.PeekPhys(pa + i, 1U, byte)) {
@@ -1405,6 +1571,12 @@ bool X86Mmu::DebugWrite(const CpuState& cpu, const X86SysRegBank& sysregs, Addr 
       pa = walk.paddr;
     } else if (cur_va >= kMaxPhysAddr) {
       return false;
+    }
+
+    if (IsLocalApicPage(sysregs, pa)) {
+      WriteApicBytes(*sysregs.ApicTarget(), pa, src + done, chunk);
+      done += chunk;
+      continue;
     }
 
     for (size_t i = 0U; i < chunk; ++i) {

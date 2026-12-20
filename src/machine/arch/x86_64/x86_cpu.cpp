@@ -89,10 +89,10 @@ const char* ExecModeLabel(X86ExecMode mode) noexcept {
 
 X86Cpu::X86Cpu(AddressSpace& bus, SoftTlb& tlb, uint32_t cpu_id, IoPortSpace* io_ports,
                std::function<void(uint64_t)> on_code_page_write, bool smp_mode,
-               std::function<uint64_t()> tsc_source, X86ApicTarget* apic_target)
+               std::function<uint64_t()> tsc_source, X86ApicTarget* apic_target, uint32_t num_cpus)
     : helpers_(MakeDefaultX86Helpers()),
       bus_(bus),
-      sysregs_(cpu_id),
+      sysregs_(cpu_id, X86CpuFeatures::X86_64V2(), num_cpus),
       translator_(helpers_),
       mmu_(bus_, tlb, on_code_page_write, smp_mode),
       apic_target_(apic_target) {
@@ -436,6 +436,32 @@ void X86Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*is_w
   } else {
     sysregs_.ResetToLongMode(ctx.cpu, boot.entry_pc, boot_cr3, boot_gdt_base);
     if (boot_params_addr != 0ULL) {
+      // Linux 64-bit `bzImage` direct boot protocol (`startup_64`):
+      // match the 4-entry boot GDT (`0x10` = `__BOOT_CS`, `0x18` = `__BOOT_DS`,
+      // limit `0x1F`), provide an initial stack below `boot_params`, and pass
+      // the zero-page address in `RSI`.
+      const X86SegDesc boot_cs{
+          0x10U,
+          0ULL,
+          0xFFFF'FFFFU,
+          x86_seg_flag::kP | x86_seg_flag::kS | x86_seg_flag::kG | x86_seg_flag::kL |
+              x86_seg_flag::kTypeCodeReadExec,
+      };
+      const X86SegDesc boot_ds{
+          0x18U,
+          0ULL,
+          0xFFFF'FFFFU,
+          x86_seg_flag::kP | x86_seg_flag::kS | x86_seg_flag::kG | x86_seg_flag::kDb |
+              x86_seg_flag::kTypeDataReadWrite,
+      };
+      sysregs_.SetSeg(X86Seg::CS, boot_cs);
+      sysregs_.SetSeg(X86Seg::DS, boot_ds);
+      sysregs_.SetSeg(X86Seg::ES, boot_ds);
+      sysregs_.SetSeg(X86Seg::SS, boot_ds);
+      sysregs_.SetSeg(X86Seg::FS, boot_ds);
+      sysregs_.SetSeg(X86Seg::GS, boot_ds);
+      sysregs_.SetGdtr(X86DescTable{boot_gdt_base, 0x1FU});
+      ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)] = 0x0000'FF00ULL;
       ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSI)] = boot_params_addr;
     }
   }

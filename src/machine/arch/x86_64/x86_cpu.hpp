@@ -56,7 +56,8 @@ class X86Cpu final : public ArchCpu {
 
   X86Cpu(AddressSpace& bus, SoftTlb& tlb, uint32_t cpu_id, IoPortSpace* io_ports = nullptr,
          std::function<void(uint64_t)> on_code_page_write = {}, bool smp_mode = false,
-         std::function<uint64_t()> tsc_source = {}, X86ApicTarget* apic_target = nullptr);
+         std::function<uint64_t()> tsc_source = {}, X86ApicTarget* apic_target = nullptr,
+         uint32_t num_cpus = 1U);
 
   ~X86Cpu() override = default;
 

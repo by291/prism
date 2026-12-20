@@ -50,6 +50,28 @@ class X86ApicTarget {
 
   // Returns the earliest armed APIC timer deadline in TSC ticks (`UINT64_MAX` if none).
   virtual uint64_t TimerDeadline() const noexcept = 0;
+
+  // Per-CPU xAPIC MMIO dispatch routed directly by `X86Mmu` for accesses
+  // targeting this CPU's active `IA32_APIC_BASE` 4 KiB page. Default no-op
+  // implementations preserve compatibility with existing lightweight mock targets.
+  virtual uint64_t ReadMmio(uint64_t offset, uint8_t size) noexcept {
+    (void)offset;
+    (void)size;
+    return 0ULL;
+  }
+  virtual uint64_t PeekMmio(uint64_t offset, uint8_t size) const noexcept {
+    (void)offset;
+    (void)size;
+    return 0ULL;
+  }
+  virtual void WriteMmio(uint64_t offset, uint8_t size, uint64_t val) noexcept {
+    (void)offset;
+    (void)size;
+    (void)val;
+  }
+
+  // Advances this CPU's Local APIC timer state to `now_ticks` (TSC domain).
+  virtual void PollTimer(uint64_t now_ticks) noexcept { (void)now_ticks; }
 };
 
 }  // namespace prism

@@ -347,8 +347,13 @@ inline constexpr uint64_t kX86EferNxe = uint64_t{1} << 11;  // No-Execute Enable
 
 inline constexpr uint32_t kX86MsrApicBase = 0x0000'001BU;      // IA32_APIC_BASE.
 inline constexpr uint32_t kX86MsrTscAdjust = 0x0000'003BU;     // IA32_TSC_ADJUST.
+inline constexpr uint32_t kX86MsrMtrrCap = 0x0000'00FEU;       // IA32_MTRRCAP.
+inline constexpr uint32_t kX86MsrSysenterCs = 0x0000'0174U;    // IA32_SYSENTER_CS.
+inline constexpr uint32_t kX86MsrSysenterEsp = 0x0000'0175U;   // IA32_SYSENTER_ESP.
+inline constexpr uint32_t kX86MsrSysenterEip = 0x0000'0176U;   // IA32_SYSENTER_EIP.
 inline constexpr uint32_t kX86MsrMiscEnable = 0x0000'01A0U;    // IA32_MISC_ENABLE.
 inline constexpr uint32_t kX86MsrPat = 0x0000'0277U;           // IA32_PAT.
+inline constexpr uint32_t kX86MsrMtrrDefType = 0x0000'02FFU;   // IA32_MTRR_DEF_TYPE.
 inline constexpr uint32_t kX86MsrTscDeadline = 0x0000'06E0U;   // IA32_TSC_DEADLINE.
 inline constexpr uint32_t kX86MsrEfer = 0xC000'0080U;          // IA32_EFER.
 inline constexpr uint32_t kX86MsrStar = 0xC000'0081U;          // IA32_STAR.

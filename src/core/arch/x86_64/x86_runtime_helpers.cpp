@@ -54,7 +54,13 @@ void ApplySysRegChanges(CpuState* cpu, X86RuntimeEnv* env, uint32_t change_flags
   }
 
   if ((change_flags & x86_sysreg_change::kTlbFlushAll) != 0U) {
-    env->mmu->FlushPagedTlb();
+    // Include `TlbBank::MACHINE` when paging is disabled so relocating
+    // `IA32_APIC_BASE` over DRAM in flat mode drops stale identity entries.
+    if ((env->sysregs->Cr0() & kX86Cr0Pg) == 0ULL) {
+      env->mmu->FlushAllTlb();
+    } else {
+      env->mmu->FlushPagedTlb();
+    }
     if (env->on_flush_vaddr_cache) {
       env->on_flush_vaddr_cache();
     }

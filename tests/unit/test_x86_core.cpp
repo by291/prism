@@ -1278,4 +1278,133 @@ TEST(X86RuntimeHelpersTest, IoPortsDivMulRepStringAtomicsMsrAndCr) {
   EXPECT_EQ(rig.cpu.exec_budget, 0);
 }
 
+TEST(X86SysRegsTest, PseTopologyCpuidLinuxBootMsrsAndApicBaseRelocationFlush) {
+  CpuState cpu{};
+  uint32_t msr_chg = 0U;
+  uint64_t val = 0ULL;
+
+  // 1. Single-CPU defaults: PSE advertised, HTT clear, 1 logical processor.
+  X86SysRegBank single(/*cpu_id=*/0U, X86CpuFeatures::X86_64V2(), /*num_cpus=*/1U);
+  EXPECT_EQ(single.NumCpus(), 1U);
+  const auto s1 = single.ExecuteCpuid(0x01U, 0x00U);
+  EXPECT_NE(s1.edx & (1U << 3), 0U);   // PSE
+  EXPECT_EQ(s1.edx & (1U << 28), 0U);  // HTT clear for single CPU
+  EXPECT_EQ((s1.ebx >> 16) & 0xFFU, 1U);
+  EXPECT_EQ(single.ExecuteCpuid(0x0BU, 1U).ebx, 1U);
+
+  // SetNumCpus(0) clamps to 1.
+  single.SetNumCpus(0U);
+  EXPECT_EQ(single.NumCpus(), 1U);
+
+  // 2. Multi-CPU topology: non-power-of-two num_cpus rounds EBX[23:16] via bit_ceil,
+  //    sets HTT, and publishes exact count in CPUID.0BH subleaf 1.
+  X86SysRegBank smp3(/*cpu_id=*/2U, X86CpuFeatures::X86_64V2(), /*num_cpus=*/3U);
+  EXPECT_EQ(smp3.NumCpus(), 3U);
+  const auto m1 = smp3.ExecuteCpuid(0x01U, 0x00U);
+  EXPECT_EQ((m1.ebx >> 24) & 0xFFU, 2U);
+  EXPECT_EQ((m1.ebx >> 16) & 0xFFU, 4U);  // bit_ceil(3) = 4
+  EXPECT_NE(m1.edx & (1U << 3), 0U);      // PSE
+  EXPECT_NE(m1.edx & (1U << 28), 0U);     // HTT
+  EXPECT_EQ(smp3.ExecuteCpuid(0x0BU, 1U).ebx, 3U);
+
+  X86SysRegBank smp4(/*cpu_id=*/1U, X86CpuFeatures::X86_64V2(), /*num_cpus=*/4U);
+  EXPECT_EQ((smp4.ExecuteCpuid(0x01U, 0x00U).ebx >> 16) & 0xFFU, 4U);
+  EXPECT_EQ(smp4.ExecuteCpuid(0x0BU, 1U).ebx, 4U);
+
+  // 3. IA32_MTRRCAP (0xFE): read-only 0.
+  ASSERT_TRUE(single.ReadMsr(prism::kX86MsrMtrrCap, cpu, val));
+  EXPECT_EQ(val, 0ULL);
+  EXPECT_FALSE(single.WriteMsr(prism::kX86MsrMtrrCap, 0x0008ULL, cpu, msr_chg));
+
+  // 4. IA32_MTRR_DEF_TYPE (0x2FF): reset = 0x0806 (E=1, FE=0, WB=6), validate bits & types.
+  ASSERT_TRUE(single.ReadMsr(prism::kX86MsrMtrrDefType, cpu, val));
+  EXPECT_EQ(val, 0x0806ULL);
+  for (uint64_t ok_val :
+       {0x0000ULL, 0x0800ULL, 0x0801ULL, 0x0804ULL, 0x0805ULL, 0x0806ULL, 0x0C06ULL}) {
+    ASSERT_TRUE(single.WriteMsr(prism::kX86MsrMtrrDefType, ok_val, cpu, msr_chg));
+    ASSERT_TRUE(single.ReadMsr(prism::kX86MsrMtrrDefType, cpu, val));
+    EXPECT_EQ(val, ok_val);
+  }
+  for (uint64_t bad_val :
+       {0x1006ULL, 0x0106ULL, 0x0206ULL, 0x0802ULL, 0x0803ULL, 0x0807ULL, 0x08FFULL}) {
+    EXPECT_FALSE(single.WriteMsr(prism::kX86MsrMtrrDefType, bad_val, cpu, msr_chg));
+  }
+
+  // 5. IA32_SYSENTER_{CS,ESP,EIP} (0x174..0x176): validation, read/write, and reset.
+  EXPECT_FALSE(single.WriteMsr(prism::kX86MsrSysenterCs, uint64_t{1} << 32, cpu, msr_chg));
+  ASSERT_TRUE(single.WriteMsr(prism::kX86MsrSysenterCs, 0x10ULL, cpu, msr_chg));
+  ASSERT_TRUE(single.ReadMsr(prism::kX86MsrSysenterCs, cpu, val));
+  EXPECT_EQ(val, 0x10ULL);
+
+  EXPECT_FALSE(single.WriteMsr(prism::kX86MsrSysenterEsp, 0x0001'0000'0000'0000ULL, cpu, msr_chg));
+  ASSERT_TRUE(single.WriteMsr(prism::kX86MsrSysenterEsp, 0xFFFF'8880'0001'0000ULL, cpu, msr_chg));
+  ASSERT_TRUE(single.ReadMsr(prism::kX86MsrSysenterEsp, cpu, val));
+  EXPECT_EQ(val, 0xFFFF'8880'0001'0000ULL);
+
+  EXPECT_FALSE(single.WriteMsr(prism::kX86MsrSysenterEip, 0x0000'8000'0000'0000ULL, cpu, msr_chg));
+  ASSERT_TRUE(single.WriteMsr(prism::kX86MsrSysenterEip, 0xFFFF'FFFF'8100'0000ULL, cpu, msr_chg));
+  ASSERT_TRUE(single.ReadMsr(prism::kX86MsrSysenterEip, cpu, val));
+  EXPECT_EQ(val, 0xFFFF'FFFF'8100'0000ULL);
+
+  single.ResetToLongMode(cpu, 0x1000ULL, 0ULL, 0ULL);
+  ASSERT_TRUE(single.ReadMsr(prism::kX86MsrSysenterCs, cpu, val));
+  EXPECT_EQ(val, 0ULL);
+  ASSERT_TRUE(single.ReadMsr(prism::kX86MsrSysenterEsp, cpu, val));
+  EXPECT_EQ(val, 0ULL);
+  ASSERT_TRUE(single.ReadMsr(prism::kX86MsrSysenterEip, cpu, val));
+  EXPECT_EQ(val, 0ULL);
+  ASSERT_TRUE(single.ReadMsr(prism::kX86MsrMtrrDefType, cpu, val));
+  EXPECT_EQ(val, 0x0806ULL);
+
+  // 6. IA32_APIC_BASE relocation / enable toggle emits kTlbFlushAll + kIrqStateChanged.
+  const uint64_t orig_apic = single.ApicBase();
+  ASSERT_TRUE(single.WriteMsr(prism::kX86MsrApicBase, orig_apic, cpu, msr_chg));
+  EXPECT_EQ(msr_chg, chg::kNone);
+
+  // Toggling BSP bit alone does not alter MMIO routing so TLB flush is not required.
+  ASSERT_TRUE(single.WriteMsr(prism::kX86MsrApicBase, orig_apic ^ X86SysRegBank::kApicBaseBsp, cpu,
+                              msr_chg));
+  EXPECT_EQ(msr_chg, chg::kIrqStateChanged);
+
+  // Disabling xAPIC emits kTlbFlushAll.
+  ASSERT_TRUE(single.WriteMsr(prism::kX86MsrApicBase, orig_apic & ~X86SysRegBank::kApicBaseEnable,
+                              cpu, msr_chg));
+  EXPECT_EQ(msr_chg, chg::kIrqStateChanged | chg::kTlbFlushAll);
+
+  // Relocating xAPIC base emits kTlbFlushAll.
+  ASSERT_TRUE(single.WriteMsr(prism::kX86MsrApicBase,
+                              0x0000'0000'0005'0000ULL | X86SysRegBank::kApicBaseEnable, cpu,
+                              msr_chg));
+  EXPECT_EQ(msr_chg, chg::kIrqStateChanged | chg::kTlbFlushAll);
+
+  // 7. HelperX86Wrmsr(IA32_APIC_BASE) in flat mode (CR0.PG == 0) must flush MACHINE bank.
+  prism::AddressSpace bus(0x0ULL, 2ULL * 1024ULL * 1024ULL);
+  prism::SoftTlb tlb;
+  prism::X86Mmu mmu(bus, tlb);
+  X86SysRegBank flat_sys(0U);
+  FakeApic flat_apic;
+  flat_apic.apic_base_ = X86SysRegBank::kDefaultApicBase | X86SysRegBank::kApicBaseBsp;
+  flat_sys.SetApicTarget(&flat_apic);
+  CpuState flat_cpu{};
+  flat_sys.ResetToLongMode(flat_cpu, 0x1000ULL, /*cr3=*/0ULL, 0ULL);
+  mmu.SyncActiveTlb(flat_cpu, flat_sys);
+
+  prism::X86RuntimeEnv env{};
+  env.sysregs = &flat_sys;
+  env.mmu = &mmu;
+  env.tlb = &tlb;
+  env.bus = &bus;
+  flat_cpu.machine_ptr = &env;
+
+  constexpr uint64_t kDramTargetPage = 0x0002'0000ULL;
+  uint64_t tmp = 0ULL;
+  ASSERT_TRUE(mmu.Load(flat_cpu, flat_sys, kDramTargetPage, prism::MemWidth::U64, tmp));
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, kDramTargetPage).read_tag, kDramTargetPage);
+
+  prism::HelperX86Wrmsr(&flat_cpu, prism::kX86MsrApicBase,
+                        kDramTargetPage | X86SysRegBank::kApicBaseEnable, 0x1000ULL, 0U);
+  EXPECT_FALSE(flat_cpu.trap_pending);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, kDramTargetPage).read_tag, prism::kInvalidTlbTag);
+}
+
 }  // namespace

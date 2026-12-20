@@ -1890,4 +1890,75 @@ TEST(X86BareMetalTest, MmxAliasingEmmsAndSse42StrAndCrc32Kernel) {
   }
 }
 
+TEST(X86BareMetalTest, LinuxBootParamsHandoffAndNumCpusTopology) {
+  AddressSpace bus(kDramBase, kDramSize);
+  CpuContext ctx(0U);
+  auto cpu = std::make_unique<X86Cpu>(bus, ctx.tlb, /*cpu_id=*/0U, /*io_ports=*/nullptr,
+                                      /*on_code_page_write=*/nullptr, /*smp_mode=*/false,
+                                      /*tsc_source=*/nullptr, /*apic_target=*/nullptr,
+                                      /*num_cpus=*/4U);
+  X86Cpu* raw = cpu.get();
+  ctx.arch = std::move(cpu);
+
+  // Constructor forwards `num_cpus` to `X86SysRegBank` CPUID topology leaves.
+  EXPECT_EQ(raw->SysRegs().NumCpus(), 4U);
+  const auto leaf1 = raw->SysRegs().ExecuteCpuid(0x01U, 0U);
+  EXPECT_EQ((leaf1.ebx >> 16) & 0xFFU, 4U);
+  EXPECT_NE(leaf1.edx & (1U << 28), 0U);
+  EXPECT_EQ(raw->SysRegs().ExecuteCpuid(0x0BU, 1U).ebx, 4U);
+
+  constexpr Addr kEntryPc = 0x0010'0000ULL;
+  constexpr Addr kCr3 = 0x0000'2000ULL;
+  constexpr Addr kGdtBase = 0x0000'1000ULL;
+  constexpr Addr kBootParams = 0x0001'0000ULL;
+
+  // 1. Linux 64-bit `bzImage` handoff (`boot_params_addr != 0`).
+  CpuBootParams linux_boot{};
+  linux_boot.entry_pc = kEntryPc;
+  linux_boot.arch_boot_args[0] = kBootParams;
+  linux_boot.arch_boot_args[1] = kCr3;
+  linux_boot.arch_boot_args[2] = kGdtBase;
+  ctx.ResetToBoot(linux_boot, /*is_warm_reboot=*/false);
+
+  namespace segf = prism::x86_seg_flag;
+  const uint32_t expected_cs_flags =
+      segf::kP | segf::kS | segf::kG | segf::kL | segf::kTypeCodeReadExec;
+  const uint32_t expected_ds_flags =
+      segf::kP | segf::kS | segf::kG | segf::kDb | segf::kTypeDataReadWrite;
+
+  EXPECT_EQ(ctx.cpu.pc, kEntryPc);
+  EXPECT_EQ(raw->SysRegs().Cr3(), kCr3);
+  EXPECT_EQ(raw->SysRegs().Seg(prism::X86Seg::CS).selector, 0x10U);
+  EXPECT_EQ(raw->SysRegs().Seg(prism::X86Seg::CS).flags, expected_cs_flags);
+  for (prism::X86Seg seg : {prism::X86Seg::DS, prism::X86Seg::ES, prism::X86Seg::SS,
+                            prism::X86Seg::FS, prism::X86Seg::GS}) {
+    EXPECT_EQ(raw->SysRegs().Seg(seg).selector, 0x18U);
+    EXPECT_EQ(raw->SysRegs().Seg(seg).flags, expected_ds_flags);
+  }
+  EXPECT_EQ(raw->SysRegs().Gdtr().base, kGdtBase);
+  EXPECT_EQ(raw->SysRegs().Gdtr().limit, 0x1FU);
+  EXPECT_EQ(ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)], 0x0000'FF00ULL);
+  EXPECT_EQ(ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSI)], kBootParams);
+
+  // 2. Bare-metal ELF64 (`boot_params_addr == 0`) stays unchanged.
+  CpuBootParams elf_boot{};
+  elf_boot.entry_pc = kEntryPc;
+  elf_boot.arch_boot_args[0] = 0ULL;
+  elf_boot.arch_boot_args[1] = kCr3;
+  elf_boot.arch_boot_args[2] = kGdtBase;
+  ctx.ResetToBoot(elf_boot, /*is_warm_reboot=*/false);
+
+  EXPECT_EQ(raw->SysRegs().Seg(prism::X86Seg::CS).selector, 0x08U);
+  EXPECT_EQ(raw->SysRegs().Seg(prism::X86Seg::CS).flags, expected_cs_flags);
+  for (prism::X86Seg seg : {prism::X86Seg::DS, prism::X86Seg::ES, prism::X86Seg::SS,
+                            prism::X86Seg::FS, prism::X86Seg::GS}) {
+    EXPECT_EQ(raw->SysRegs().Seg(seg).selector, 0x10U);
+    EXPECT_EQ(raw->SysRegs().Seg(seg).flags, expected_ds_flags);
+  }
+  EXPECT_EQ(raw->SysRegs().Gdtr().base, kGdtBase);
+  EXPECT_EQ(raw->SysRegs().Gdtr().limit, 0xFFFFU);
+  EXPECT_EQ(ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)], 0ULL);
+  EXPECT_EQ(ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSI)], 0ULL);
+}
+
 }  // namespace
