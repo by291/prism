@@ -72,6 +72,7 @@ prism_add_unit_test_target(prism_mmu_tests
 prism_add_unit_test_target(prism_jit_tests
   SOURCES
     unit/test_a64_frontend.cpp
+    unit/test_x86_frontend.cpp
     unit/test_ir.cpp
     unit/test_decoder.cpp
     unit/test_translators.cpp
