@@ -3733,4 +3733,145 @@ TEST(GdbX86MachineTest, PageFaultTakesPriorityOverDataWatchpoint) {
   }
 }
 
+TEST(GdbX86MachineTest, HostGdbBreakpointAndWatchpointTakePriorityOverGuestDebug) {
+  constexpr prism::Addr kEntry = 0x0010'0000ULL;
+  constexpr prism::Addr kGdtBase = 0x0002'0000ULL;
+  constexpr prism::Addr kGdtrAddr = 0x0002'0100ULL;
+  constexpr prism::Addr kIdtBase = 0x0002'1000ULL;
+  constexpr prism::Addr kIdtrAddr = 0x0002'2000ULL;
+  constexpr prism::Addr kStackTop = 0x0002'8000ULL;
+  constexpr prism::Addr kWatchAddr = 0x0002'9000ULL;
+  constexpr size_t kDbHandlerOff = 0x200U;
+  constexpr prism::Addr kDbHandler = kEntry + kDbHandlerOff;
+
+  // Guest program:
+  //   - Loads GDT + IDT64 (vector 1 = `kDbHandler` incrementing R12 and clearing DR6).
+  //   - Arms DR0 = `bp_pc` (exec BP) and DR1 = `kWatchAddr` (8B write WP).
+  //   - Executes `bp_pc` (`MOV R9, 0x1111`): Host `Z0` MUST win over Guest `DR0`!
+  //   - Sets `TF = 1` via `POPF`, then executes `MOV [kWatchAddr], RAX`:
+  //     Host `Z2` MUST win over BOTH Guest `DR1` AND `RFLAGS.TF = 1`, and
+  //     `finalize_watch_stop` MUST retire the store and stop cleanly at
+  //     `after_store_pc` without entering `kDbHandler`!
+  prism::test_asm::X86Asm a;
+  a.MovRegImm64(prism::X86Gpr::RSP, kStackTop);
+  a.Xor(8U, prism::X86Gpr::R12, prism::X86Gpr::R12);
+  a.MovRegImm64(prism::X86Gpr::RDX, kGdtrAddr);
+  a.EmitByte(0x0FU).EmitByte(0x01U).EmitByte(0x12U);  // `lgdt [rdx]`
+  a.MovRegImm64(prism::X86Gpr::RCX, kIdtrAddr);
+  a.EmitByte(0x0FU).EmitByte(0x01U).EmitByte(0x19U);  // `lidt [rcx]`
+
+  const size_t patch_bp_pc = a.Size() + 2U;
+  a.MovRegImm64(prism::X86Gpr::RAX, 0ULL);
+  a.MovToDr(0U, prism::X86Gpr::RAX);
+  a.MovRegImm64(prism::X86Gpr::RAX, kWatchAddr);
+  a.MovToDr(1U, prism::X86Gpr::RAX);
+  // L0=1 (exec), L1=1 (8B write-only: R/W=01, LEN=10 -> 0b1001 = 0x9).
+  a.MovRegImm64(prism::X86Gpr::RAX, (uint64_t{1} << 0) | (uint64_t{1} << 2) | (uint64_t{9} << 20));
+  a.MovToDr(7U, prism::X86Gpr::RAX);
+
+  const prism::Addr bp_pc = kEntry + a.Size();
+  a.MovRegImm32(prism::X86Gpr::R9, 0x1111U);
+  a.MovRegImm64(prism::X86Gpr::RBX, kWatchAddr);
+  a.MovRegImm64(prism::X86Gpr::RAX, 0xABCD'1234'5678'9999ULL);
+  // Arm TF=1 right before the watched store so BOTH `TF=1` and Guest `DR1`
+  // coincide with Host GDB `Z2` on `MOV [RBX], RAX`!
+  a.PushImm(static_cast<int32_t>(prism::kX86DefaultRflags | prism::kX86RflagsTf));
+  a.Popf();
+  a.StoreMem(8U, prism::X86Gpr::RBX, 0, prism::X86Gpr::RAX);
+  const prism::Addr after_store_pc = kEntry + a.Size();
+  // Clear TF and power off cleanly.
+  a.PushImm(static_cast<int32_t>(prism::kX86DefaultRflags));
+  a.Popf();
+  EmitQ35Poweroff(a);
+
+  ASSERT_LE(a.Size(), kDbHandlerOff);
+  while (a.Size() < kDbHandlerOff) {
+    a.EmitByte(0x90U);
+  }
+  // `#DB` handler: increment R12, clear DR6, IRETQ.
+  a.Push(prism::X86Gpr::RAX);
+  a.AddImm(8U, prism::X86Gpr::R12, 1);
+  a.Xor(8U, prism::X86Gpr::RAX, prism::X86Gpr::RAX);
+  a.MovToDr(6U, prism::X86Gpr::RAX);
+  a.Pop(prism::X86Gpr::RAX).Iretq();
+
+  auto bytes = a.Bytes();
+  std::memcpy(bytes.data() + patch_bp_pc, &bp_pc, 8U);
+
+  for (const auto mode : ActiveX86GdbExecModes()) {
+    SCOPED_TRACE(mode == prism::MachineConfig::ExecMode::JIT ? "jit" : "ir-interp");
+    const std::string elf_path = WriteTempX86Elf("host_gdb_over_guest_db", kEntry, bytes);
+
+    auto machine_res = prism::Machine::Create(MakeX86GdbConfig(elf_path, mode));
+    ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+    auto machine = std::move(machine_res).Value();
+
+    // Populate GDT (`0x08` 64-bit code, `0x10` flat data) and IDT64 gate 1 (`#DB`).
+    ASSERT_TRUE(machine->Bus().WritePhys(kGdtBase, 8U, 0ULL));
+    ASSERT_TRUE(machine->Bus().WritePhys(kGdtBase + 8U, 8U, 0x00AF'9A00'0000'FFFFULL));
+    ASSERT_TRUE(machine->Bus().WritePhys(kGdtBase + 16U, 8U, 0x00CF'9200'0000'FFFFULL));
+    ASSERT_TRUE(machine->Bus().WritePhys(kGdtrAddr, 2U, 0x0017ULL));
+    ASSERT_TRUE(machine->Bus().WritePhys(kGdtrAddr + 2U, 8U, kGdtBase));
+
+    const uint64_t db_gate_addr = kIdtBase + (1ULL * 16ULL);
+    const uint64_t gate_lo = (kDbHandler & 0xFFFFULL) | (uint64_t{0x0008U} << 16U) |
+                             (uint64_t{0x8EU} << 40U) | (((kDbHandler >> 16U) & 0xFFFFULL) << 48U);
+    const uint64_t gate_hi = (kDbHandler >> 32U) & 0xFFFF'FFFFULL;
+    ASSERT_TRUE(machine->Bus().WritePhys(db_gate_addr, 8U, gate_lo));
+    ASSERT_TRUE(machine->Bus().WritePhys(db_gate_addr + 8U, 8U, gate_hi));
+    ASSERT_TRUE(machine->Bus().WritePhys(kIdtrAddr, 2U, 0x00FFULL));
+    ASSERT_TRUE(machine->Bus().WritePhys(kIdtrAddr + 2U, 8U, kIdtBase));
+
+    const uint16_t port = machine->GdbBoundPort();
+    prism::Result<int> run_res = 1;
+    std::thread runner([&]() { run_res = machine->Run(); });
+
+    TestRspClient client(port);
+    ScopedGdbTestRunner guard{client, runner, elf_path};
+    ASSERT_TRUE(client.Connected());
+
+    std::string reply;
+    ASSERT_TRUE(client.Exchange("QStartNoAckMode", reply));
+    ASSERT_EQ(reply, "OK");
+
+    // Arm Host GDB `Z0` at `bp_pc` (co-located with Guest DR0) and `Z2` at `kWatchAddr`
+    // (co-located with Guest DR1 + TF=1).
+    ASSERT_TRUE(client.Exchange(fmt::format("Z0,{:x},1", bp_pc), reply));
+    ASSERT_EQ(reply, "OK");
+    ASSERT_TRUE(client.Exchange(fmt::format("Z2,{:x},8", kWatchAddr), reply));
+    ASSERT_EQ(reply, "OK");
+
+    // 1. Continue: Host GDB `Z0` MUST stop at `bp_pc` BEFORE Guest DR0 runs `#DB` (R12 == 0).
+    ASSERT_TRUE(client.Exchange("c", reply));
+    EXPECT_EQ(reply, "T05swbreak:;thread:01;");
+    ASSERT_TRUE(client.Exchange("p10", reply));
+    EXPECT_EQ(reply, EncodeRegLe64(bp_pc));
+    ASSERT_TRUE(client.Exchange("pc", reply));  // GDB reg 12 == R12
+    EXPECT_EQ(reply, EncodeRegLe64(0ULL));
+
+    // Remove Host `Z0` and continue: Guest DR0 fires once (R12 == 1), then `MOV [kWatchAddr], RAX`
+    // hits Host GDB `Z2` with simultaneous `TF=1` + Guest DR1. `finalize_watch_stop` MUST retire
+    // the store cleanly, stopping at `after_store_pc` with committed memory and R12 STILL == 1!
+    ASSERT_TRUE(client.Exchange(fmt::format("z0,{:x},1", bp_pc), reply));
+    ASSERT_EQ(reply, "OK");
+    ASSERT_TRUE(client.Exchange("c", reply));
+    EXPECT_EQ(reply, fmt::format("T05watch:{:x};thread:01;", kWatchAddr));
+    ASSERT_TRUE(client.Exchange("p10", reply));
+    EXPECT_EQ(reply, EncodeRegLe64(after_store_pc));
+    ASSERT_TRUE(client.Exchange("pc", reply));
+    EXPECT_EQ(reply, EncodeRegLe64(1ULL));
+    uint64_t stored_val = 0ULL;
+    ASSERT_TRUE(machine->Bus().ReadPhys(kWatchAddr, 8U, stored_val));
+    EXPECT_EQ(stored_val, 0xABCD'1234'5678'9999ULL);
+
+    // Continue to clean ACPI S5 exit.
+    ASSERT_TRUE(client.Exchange("c", reply));
+    EXPECT_EQ(reply, "W00");
+
+    guard.Join();
+    ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+    EXPECT_EQ(run_res.Value(), 0);
+  }
+}
+
 }  // namespace

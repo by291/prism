@@ -3898,4 +3898,155 @@ TEST(X86IrVsJitDiffTest, FpSimdExceptionsAndGatingParity) {
   }
 }
 
+TEST(X86IrVsJitDiffTest, GuestDebugSingleStepExecAndDataWatchpointsParity) {
+  constexpr Addr kGdtBase = 0x0000'2000ULL;
+  constexpr Addr kIdtBase = 0x0000'3000ULL;
+  constexpr Addr kDbHandler = 0x0000'4000ULL;
+  constexpr Addr kDataWatchAddr = 0x0000'8100ULL;
+  constexpr Addr kStosBuf = 0x0000'8200ULL;
+  constexpr Addr kLogCountAddr = 0x0000'8400ULL;
+  constexpr Addr kLogEntriesAddr = 0x0000'8420ULL;  // 24B/entry: rip, rflags, dr6
+
+  auto write_idt_gate = [](X86DiffEnv& e, uint8_t vec, Addr target) {
+    const uint64_t lo = (target & 0xFFFFULL) | (uint64_t{0x0008U} << 16U) |
+                        (uint64_t{0x8EU} << 40U) | (((target >> 16U) & 0xFFFFULL) << 48U);
+    const uint64_t hi = (target >> 32U) & 0xFFFF'FFFFULL;
+    e.WriteU64(kIdtBase + static_cast<Addr>(vec) * 16U, lo);
+    e.WriteU64(kIdtBase + static_cast<Addr>(vec) * 16U + 8U, hi);
+  };
+
+  Addr exec_bp_pc = 0ULL;
+  Addr after_data_write = 0ULL;
+  Addr after_mov_ss_shadow = 0ULL;
+  Addr gd_fault_pc = 0ULL;
+
+  CompareX86(
+      [&](X86DiffEnv& e) {
+        e.WriteU64(kGdtBase + 0x00ULL, 0ULL);
+        e.WriteU64(kGdtBase + 0x08ULL, 0x00AF'9A00'0000'FFFFULL);
+        e.WriteU64(kGdtBase + 0x10ULL, 0x00CF'9200'0000'FFFFULL);
+        write_idt_gate(e, 1U, kDbHandler);
+
+        // `#DB` handler: log `(saved_rip, saved_rflags, dr6)` into `kLogEntriesAddr`,
+        // clear `DR6`, and return via `IRETQ`.
+        X86Asm isr;
+        isr.Push(X86Gpr::RAX).Push(X86Gpr::RBX).Push(X86Gpr::RDX);
+        isr.MovRegImm64(X86Gpr::RBX, kLogCountAddr);
+        isr.LoadMem(8U, X86Gpr::RDX, X86Gpr::RBX, 0);
+        isr.AddImm(8U, X86Gpr::RDX, 1);
+        isr.StoreMem(8U, X86Gpr::RBX, 0, X86Gpr::RDX);
+        isr.SubImm(8U, X86Gpr::RDX, 1);
+        // idx * 24 = (idx << 4) + (idx << 3)
+        isr.MovRegReg(8U, X86Gpr::RAX, X86Gpr::RDX);
+        isr.ShlImm(8U, X86Gpr::RDX, 4U);
+        isr.ShlImm(8U, X86Gpr::RAX, 3U);
+        isr.Add(8U, X86Gpr::RDX, X86Gpr::RAX);
+        isr.MovRegImm64(X86Gpr::RBX, kLogEntriesAddr);
+        isr.Add(8U, X86Gpr::RBX, X86Gpr::RDX);
+        isr.LoadMem(8U, X86Gpr::RAX, X86Gpr::RSP, 24);
+        isr.StoreMem(8U, X86Gpr::RBX, 0, X86Gpr::RAX);
+        isr.LoadMem(8U, X86Gpr::RAX, X86Gpr::RSP, 40);
+        isr.StoreMem(8U, X86Gpr::RBX, 8, X86Gpr::RAX);
+        isr.MovFromDr(X86Gpr::RAX, 6U);
+        isr.StoreMem(8U, X86Gpr::RBX, 16, X86Gpr::RAX);
+        isr.Xor(8U, X86Gpr::RAX, X86Gpr::RAX);
+        isr.MovToDr(6U, X86Gpr::RAX);
+        isr.Pop(X86Gpr::RDX).Pop(X86Gpr::RBX).Pop(X86Gpr::RAX).Iretq();
+        e.WriteBytes(kDbHandler, isr.Bytes());
+
+        // Main guest sequence exercising:
+        //   1. DR0 exec BP (RF=1 pushed -> IRETQ resumes -> RF cleared).
+        //   2. DR1 4B write-only data watchpoint in multi-insn TB (post-access replay).
+        //   3. MOV SS shadow with TF=1 + REP STOSB per-iteration TF=1.
+        //   4. DR7.GD fault `#DB` (`DR6.BD`) on `MOV RAX, DR0` (GD auto-cleared -> retry succeeds).
+        //   5. CR4.DE=1 I/O port watchpoint (`OUT 0x80, AL`, zero double I/O).
+        X86Asm a;
+        a.MovRegImm64(X86Gpr::RSP, kStackTop);
+        const size_t patch_exec_bp = a.Size() + 2U;
+        a.MovRegImm64(X86Gpr::RAX, 0ULL);
+        a.MovToDr(0U, X86Gpr::RAX);
+        a.MovRegImm64(X86Gpr::RAX, kDataWatchAddr);
+        a.MovToDr(1U, X86Gpr::RAX);
+        // L0=1 (exec), L1=1 (4B write-only: R/W=01, LEN=11 -> 0xD).
+        a.MovRegImm64(X86Gpr::RAX,
+                      (uint64_t{1} << 0) | (uint64_t{1} << 2) | (uint64_t{0xDULL} << 20));
+        a.MovToDr(7U, X86Gpr::RAX);
+
+        exec_bp_pc = kCodeBase + a.Size();
+        a.MovRegImm32(X86Gpr::R8, 0x1111U);  // #DB[0]: DR0 exec BP (fault, RF=1)
+        a.MovRegImm64(X86Gpr::RBX, kDataWatchAddr);
+        a.MovRegImm32(X86Gpr::RAX, 0xDEAD'BEEFU);
+        a.StoreMem(4U, X86Gpr::RBX, 0, X86Gpr::RAX);  // #DB[1]: DR1 write WP (post-access)
+        after_data_write = kCodeBase + a.Size();
+
+        // Disable DR0/DR1, enable TF=1 across MOV SS + 1 insn + 2-iter REP STOSB.
+        a.Xor(8U, X86Gpr::RAX, X86Gpr::RAX);
+        a.MovToDr(7U, X86Gpr::RAX);
+        a.MovRegImm64(X86Gpr::RDI, kStosBuf);
+        a.MovRegImm32(X86Gpr::RCX, 2U);
+        a.MovRegImm32(X86Gpr::RAX, 0x10U);
+        a.Cld();
+        a.PushImm(static_cast<int32_t>(prism::kX86DefaultRflags | prism::kX86RflagsTf));
+        a.Popf();
+        a.MovToSreg(prism::X86Seg::SS, X86Gpr::RAX);  // Suppresses `#DB` on this boundary.
+        a.MovRegImm32(X86Gpr::RAX, 0x5AU);            // #DB[2]: BS after shadowed insn.
+        after_mov_ss_shadow = kCodeBase + a.Size();
+        a.Rep().Stos(1U);                             // #DB[3] (RCX=1) + #DB[4] (RCX=0).
+        a.PushImm(static_cast<int32_t>(prism::kX86DefaultRflags));  // #DB[5]
+        a.Popf();                                                   // #DB[6] (TF=1->0)
+
+        // Arm DR7.GD -> `MOV R10, DR0` faults `#DB` (#DB[7], DR6.BD=1), clears GD, retries cleanly.
+        a.MovRegImm64(X86Gpr::RAX, prism::kX86Dr7Gd);
+        a.MovToDr(7U, X86Gpr::RAX);
+        gd_fault_pc = kCodeBase + a.Size();
+        a.MovFromDr(X86Gpr::R10, 0U);
+
+        // CR4.DE=1 I/O port watchpoint on port 0x80 (logged by `RecordingIoPortDevice`).
+        a.MovFromCr(X86Gpr::RAX, 4U);
+        a.OrImm(8U, X86Gpr::RAX, static_cast<int32_t>(prism::kX86Cr4De));
+        a.MovToCr(4U, X86Gpr::RAX);
+        a.MovRegImm64(X86Gpr::RAX, 0x80ULL);
+        a.MovToDr(0U, X86Gpr::RAX);
+        a.MovRegImm64(X86Gpr::RAX, (uint64_t{1} << 0) | (uint64_t{2} << 16));  // L0=1, I/O 1B
+        a.MovToDr(7U, X86Gpr::RAX);
+        a.MovRegImm32(X86Gpr::RAX, 0x42U);
+        a.OutImm(1U, 0x80U);  // #DB[8]: post-access I/O WP, written ONCE!
+        a.Hlt();
+
+        auto code = a.Bytes();
+        std::memcpy(code.data() + patch_exec_bp, &exec_bp_pc, 8U);
+        e.WriteBytes(kCodeBase, code);
+        e.Boot(kCodeBase, /*cr3=*/0ULL, kGdtBase);
+        e.x86->SysRegs().SetIdtr(prism::X86DescTable{kIdtBase, 0x0FFFU});
+      },
+      [&](const X86DiffEnv& e) {
+        EXPECT_EQ(e.ReadU64(kLogCountAddr), 9ULL);
+        auto entry_rip = [&](size_t i) { return e.ReadU64(kLogEntriesAddr + i * 24U + 0U); };
+        auto entry_rflags = [&](size_t i) { return e.ReadU64(kLogEntriesAddr + i * 24U + 8U); };
+        auto entry_dr6 = [&](size_t i) { return e.ReadU64(kLogEntriesAddr + i * 24U + 16U); };
+
+        EXPECT_EQ(entry_rip(0U), exec_bp_pc);
+        EXPECT_NE(entry_rflags(0U) & prism::kX86RflagsRf, 0ULL);
+        EXPECT_EQ(entry_dr6(0U) & 0xE00FULL, prism::kX86Dr6B0);
+
+        EXPECT_EQ(entry_rip(1U), after_data_write);
+        EXPECT_EQ(entry_rflags(1U) & prism::kX86RflagsRf, 0ULL);
+        EXPECT_EQ(entry_dr6(1U) & 0xE00FULL, prism::kX86Dr6B1);
+        EXPECT_EQ(e.ReadU32(kDataWatchAddr), 0xDEAD'BEEFU);
+
+        EXPECT_EQ(entry_rip(2U), after_mov_ss_shadow);
+        EXPECT_EQ(entry_dr6(2U) & 0xE00FULL, prism::kX86Dr6Bs);
+
+        EXPECT_EQ(entry_rip(7U), gd_fault_pc);
+        EXPECT_NE(entry_rflags(7U) & prism::kX86RflagsRf, 0ULL);
+        EXPECT_EQ(entry_dr6(7U) & 0xE00FULL, prism::kX86Dr6Bd);
+        EXPECT_EQ(e.Gpr(X86Gpr::R10), exec_bp_pc);
+
+        EXPECT_EQ(entry_dr6(8U) & 0xE00FULL, prism::kX86Dr6B0);
+        EXPECT_EQ(e.io_80.Log().size(), 1U);  // Zero double I/O!
+        EXPECT_EQ(e.ReadU8(kStosBuf + 0U), 0x5AU);
+        EXPECT_EQ(e.ReadU8(kStosBuf + 1U), 0x5AU);
+      });
+}
+
 }  // namespace

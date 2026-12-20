@@ -732,6 +732,10 @@ bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn) {
         };
         b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.load_seg), args, 3U,
                          /*has_ret=*/false, CallHelperEffect::CLOBBER_ALL);
+        if (static_cast<X86Seg>(insn.seg_reg) == X86Seg::SS) {
+          b.EmitExitDirect(/*exit_slot=*/0U, ctx.next_rip, next_insns);
+          ctx.block_ended = true;
+        }
       }
       return true;
 
@@ -769,6 +773,10 @@ bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn) {
         const IrTemp new_sp =
             ctx.MaskToWidth(b.EmitAlu(IrOp::ADD, old_sp, b.EmitConst(insn.op_size)), stack_sz);
         ctx.WriteGpr(kRsp, new_sp, stack_sz);
+        if (static_cast<X86Seg>(insn.seg_reg) == X86Seg::SS) {
+          b.EmitExitDirect(/*exit_slot=*/0U, ctx.next_rip, next_insns);
+          ctx.block_ended = true;
+        }
       }
       return true;
 

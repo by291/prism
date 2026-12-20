@@ -2528,4 +2528,770 @@ TEST(X86BareMetalTest, Trampoline16To32To64AndRealModeCallFarRetf) {
   }
 }
 
+TEST(X86BareMetalTest, GuestDebugSingleStepPopfIretqSyscallSysretAndHlt) {
+  constexpr Addr kGdtBase = 0x0000'1000ULL;
+  constexpr Addr kIdtBase = 0x0000'2000ULL;
+  constexpr Addr kTssBase = 0x0000'3000ULL;
+  constexpr Addr kPml4 = 0x0000'4000ULL;
+  constexpr Addr kPdpt = 0x0000'5000ULL;
+  constexpr Addr kPd = 0x0000'6000ULL;
+  constexpr Addr kPt = 0x0000'7000ULL;
+  constexpr Addr kKernelStack = 0x0000'B000ULL;
+  constexpr Addr kUserStack = 0x0000'C000ULL;
+  constexpr Addr kCodePage = 0x0001'0000ULL;
+  constexpr Addr kDbHandler = 0x0001'1000ULL;
+  constexpr Addr kSyscallHandler = 0x0001'1800ULL;
+  constexpr Addr kUserCode = 0x0001'2000ULL;
+  constexpr Addr kLogCountAddr = 0x0001'3000ULL;
+  constexpr Addr kLogEntriesAddr = 0x0001'3020ULL;  // 32B/entry: rip, rflags, dr6, extra
+  constexpr Addr kSyscallFlagAddr = 0x0001'3F00ULL;
+  constexpr Addr kSyscallR11Addr = 0x0001'3F08ULL;
+
+  // Build reusable `#DB` handler logging `(saved_rip, saved_rflags, dr6, r10)`
+  // and optionally clearing `TF` in the saved frame when `r15 != 0` (used to
+  // break out after `HLT` with `TF=1`).
+  X86Asm db_isr;
+  db_isr.Push(X86Gpr::RAX).Push(X86Gpr::RBX).Push(X86Gpr::RDX);
+  db_isr.MovRegImm64(X86Gpr::RBX, kLogCountAddr);
+  db_isr.LoadMem(8U, X86Gpr::RDX, X86Gpr::RBX, 0);
+  db_isr.AddImm(8U, X86Gpr::RDX, 1);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 0, X86Gpr::RDX);
+  db_isr.SubImm(8U, X86Gpr::RDX, 1);
+  db_isr.ShlImm(8U, X86Gpr::RDX, 5U);  // idx * 32
+  db_isr.MovRegImm64(X86Gpr::RBX, kLogEntriesAddr);
+  db_isr.Add(8U, X86Gpr::RBX, X86Gpr::RDX);
+  // [RBX+0] = saved_rip ([RSP+24]), [RBX+8] = saved_rflags ([RSP+40]).
+  db_isr.LoadMem(8U, X86Gpr::RAX, X86Gpr::RSP, 24);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 0, X86Gpr::RAX);
+  db_isr.LoadMem(8U, X86Gpr::RAX, X86Gpr::RSP, 40);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 8, X86Gpr::RAX);
+  db_isr.MovFromDr(X86Gpr::RAX, 6U);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 16, X86Gpr::RAX);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 24, X86Gpr::R10);
+  // Clear DR6 = 0 so each entry captures fresh status bits.
+  db_isr.Xor(8U, X86Gpr::RAX, X86Gpr::RAX);
+  db_isr.MovToDr(6U, X86Gpr::RAX);
+  // If R15 != 0, clear TF in saved RFLAGS so `HLT` wakeup can finish cleanly.
+  db_isr.CmpImm(8U, X86Gpr::R15, 0);
+  const size_t skip_clear_jcc = db_isr.Size();
+  db_isr.JccRel8(4U, 0);  // JE skip
+  db_isr.LoadMem(8U, X86Gpr::RAX, X86Gpr::RSP, 40);
+  db_isr.AndImm(8U, X86Gpr::RAX, ~static_cast<int32_t>(prism::kX86RflagsTf));
+  db_isr.StoreMem(8U, X86Gpr::RSP, 40, X86Gpr::RAX);
+  db_isr.Xor(8U, X86Gpr::R15, X86Gpr::R15);
+  const size_t after_clear = db_isr.Size();
+  db_isr.Pop(X86Gpr::RDX).Pop(X86Gpr::RBX).Pop(X86Gpr::RAX).Iretq();
+  auto db_bytes = db_isr.Bytes();
+  db_bytes[skip_clear_jcc + 1U] = static_cast<uint8_t>(after_clear - (skip_clear_jcc + 2U));
+
+  // Build `SYSCALL` handler at `kSyscallHandler`: records `R11` and current
+  // `RFLAGS` (via `PUSHF; POP`) to prove `SFMASK` cleared `TF` and no `#DB`
+  // fired at `LSTAR`, then returns to Ring 3 via `SYSRETQ` (restoring `TF=1`).
+  X86Asm sys_isr;
+  sys_isr.MovRegImm64(X86Gpr::RDX, kSyscallR11Addr);
+  sys_isr.StoreMem(8U, X86Gpr::RDX, 0, X86Gpr::R11);
+  sys_isr.Pushf().Pop(X86Gpr::RAX);
+  sys_isr.MovRegImm64(X86Gpr::RDX, kSyscallFlagAddr);
+  sys_isr.StoreMem(8U, X86Gpr::RDX, 0, X86Gpr::RAX);
+  sys_isr.MovRegImm32(X86Gpr::R10, 0x55U);
+  sys_isr.Sysretq();
+
+  // Build Ring 3 user code at `kUserCode`:
+  //   1. `NOP` (fires `#DB` #4 after `IRETQ` with `TF=1`!)
+  //   2. `SYSCALL` (with `SFMASK` clearing `TF`: must NOT fire `#DB` at `LSTAR`!)
+  //   3. `ADD R10, 1` (fires `#DB` #5 after `SYSRETQ` restores `TF=1`!)
+  //   4. `INT 0x80` -> returns control to kernel `after_user`!
+  X86Asm u;
+  const Addr u_nop_after = kUserCode + 1ULL;
+  u.Nop();
+  u.Syscall();
+  u.AddImm(8U, X86Gpr::R10, 1);
+  const Addr u_after_add = kUserCode + u.Size();
+  u.Int(0x80U);
+
+  // Build Ring 0 test program at `kCodePage`:
+  //   Part 1: `POPF` (`TF: 0 -> 1`) followed by `MOV R10, 1` (fires `#DB` #0
+  //           at `after_mov1`), then `POPF` (`TF: 1 -> 0`) (fires `#DB` #1 at
+  //           `after_popf_clear` with pushed `TF=0`!).
+  //   Part 2: Enter Ring 3 via `IRETQ` with `TF=1` (`#DB` must NOT fire after
+  //           `IRETQ`, fires after `u_nop` -> `#DB` #2, `SYSCALL` suppressed,
+  //           `SYSRETQ` restores `TF=1` -> `#DB` #3 after `ADD R10, 1`, `INT 0x80`
+  //           enters `int80_handler`).
+  //   Part 3 (`int80_handler`): Set `R15 = 1`, set `TF = 1` via `POPF`, execute
+  //           `HLT`! `#DB` #4 must clear `hlt_requested` and wake immediately
+  //           (clearing `TF` via `R15`), then execute final `HLT` cleanly!
+  X86Asm k;
+  k.MovRegImm64(X86Gpr::RSP, kKernelStack);
+  k.Xor(8U, X86Gpr::R15, X86Gpr::R15);
+  k.Xor(8U, X86Gpr::R10, X86Gpr::R10);
+  // Part 1: `POPF` (0 -> 1).
+  k.PushImm(static_cast<int32_t>(prism::kX86DefaultRflags | prism::kX86RflagsTf));
+  k.Popf();
+  k.MovRegImm32(X86Gpr::R10, 1U);
+  const Addr after_mov1 = kCodePage + k.Size();
+  // `POPF` (1 -> 0): must fire `#DB` right after `POPF` with pushed `TF=0`.
+  k.PushImm(static_cast<int32_t>(prism::kX86DefaultRflags));
+  k.Popf();
+  const Addr after_popf_clear = kCodePage + k.Size();
+
+  // Part 2: Push Ring 3 `IRETQ` frame (`SS=0x23, RSP=kUserStack, RFLAGS=TF|2, CS=0x2B,
+  // RIP=kUserCode`).
+  k.PushImm(0x23);
+  k.MovRegImm64(X86Gpr::RAX, kUserStack);
+  k.Push(X86Gpr::RAX);
+  k.PushImm(static_cast<int32_t>(prism::kX86DefaultRflags | prism::kX86RflagsTf));
+  k.PushImm(0x2B);
+  k.MovRegImm64(X86Gpr::RAX, kUserCode);
+  k.Push(X86Gpr::RAX);
+  k.Iretq();
+
+  const Addr kInt80Handler = kCodePage + 0x200ULL;
+  X86Asm int80;
+  // Part 3: `HLT` with `TF=1` must wake into `#DB` rather than sleeping.
+  int80.MovRegImm32(X86Gpr::R15, 1U);
+  int80.MovRegImm32(X86Gpr::R10, 0x99U);
+  int80.PushImm(static_cast<int32_t>(prism::kX86DefaultRflags | prism::kX86RflagsTf));
+  int80.Popf();
+  int80.Hlt();
+  const Addr after_tf_hlt = kInt80Handler + int80.Size();
+  int80.MovRegImm32(X86Gpr::R8, 0xC0DEU);
+  int80.Hlt();
+
+  for (bool use_jit : {false, true}) {
+    SCOPED_TRACE(use_jit ? "jit" : "ir-interp");
+    AddressSpace bus(kDramBase, kDramSize);
+
+    // 4-level identity page tables covering `[0, 2 MiB)` with `U=1, W=1, P=1`.
+    constexpr uint64_t kUwp = 0x07ULL;
+    WriteU64Phys(bus, kPml4, kPdpt | kUwp);
+    WriteU64Phys(bus, kPdpt, kPd | kUwp);
+    WriteU64Phys(bus, kPd, kPt | kUwp);
+    for (size_t i = 0U; i < 64U; ++i) {
+      WriteU64Phys(bus, kPt + i * 8U, (static_cast<uint64_t>(i) << 12) | kUwp);
+    }
+
+    // GDT: 0x08 KCODE64, 0x10 KDATA, 0x18 unused, 0x20 UDATA (DPL3), 0x28 UCODE64 (DPL3), 0x30
+    // TSS64.
+    WriteU64Phys(bus, kGdtBase + 0x00ULL, 0ULL);
+    WriteU64Phys(bus, kGdtBase + 0x08ULL, MakeSegDesc64(0x9AU, 0xA0U));
+    WriteU64Phys(bus, kGdtBase + 0x10ULL, MakeSegDesc64(0x92U, 0xC0U));
+    WriteU64Phys(bus, kGdtBase + 0x18ULL, 0ULL);
+    WriteU64Phys(bus, kGdtBase + 0x20ULL, MakeSegDesc64(0xF2U, 0xC0U));
+    WriteU64Phys(bus, kGdtBase + 0x28ULL, MakeSegDesc64(0xFAU, 0xA0U));
+    WriteU64Phys(bus, kTssBase + 4U, kKernelStack);                       // TSS64.RSP0
+
+    WriteIdtGate64(bus, kIdtBase, 1U, kDbHandler, 0x0008U, 0x8EU);        // `#DB`
+    WriteIdtGate64(bus, kIdtBase, 0x80U, kInt80Handler, 0x0008U, 0xEEU);  // `INT 0x80` (DPL3)
+
+    WriteBytesPhys(bus, kCodePage, k.Bytes());
+    WriteBytesPhys(bus, kInt80Handler, int80.Bytes());
+    WriteBytesPhys(bus, kDbHandler, db_bytes);
+    WriteBytesPhys(bus, kSyscallHandler, sys_isr.Bytes());
+    WriteBytesPhys(bus, kUserCode, u.Bytes());
+
+    X86TestHarness h(bus, /*io=*/nullptr, use_jit);
+    CpuBootParams boot{};
+    boot.entry_pc = kCodePage;
+    boot.arch_boot_args[1] = kPml4;
+    boot.arch_boot_args[2] = kGdtBase;
+    h.Boot(boot);
+    h.x86->SysRegs().SetIdtr(prism::X86DescTable{kIdtBase, 0x0FFFU});
+    h.x86->SysRegs().SetTr(prism::X86SegDesc{
+        0x30U, kTssBase, 0x67U, prism::x86_seg_flag::kP | prism::x86_seg_flag::kTypeTss64Busy});
+    uint32_t chg = 0U;
+    ASSERT_TRUE(h.x86->SysRegs().WriteMsr(
+        prism::kX86MsrEfer, h.x86->SysRegs().Efer() | prism::kX86EferSce, h.ctx.cpu, chg));
+    // STAR: SYSCALL CS=0x08/SS=0x10; SYSRET64 CS=0x18+16|3=0x2B, SS=0x18+8|3=0x23.
+    ASSERT_TRUE(h.x86->SysRegs().WriteMsr(
+        prism::kX86MsrStar, (uint64_t{0x0018U} << 48) | (uint64_t{0x0008U} << 32), h.ctx.cpu, chg));
+    ASSERT_TRUE(h.x86->SysRegs().WriteMsr(prism::kX86MsrLstar, kSyscallHandler, h.ctx.cpu, chg));
+    ASSERT_TRUE(
+        h.x86->SysRegs().WriteMsr(prism::kX86MsrSfmask, prism::kX86RflagsTf, h.ctx.cpu, chg));
+
+    h.RunUntilHlt(/*max_slices=*/64, /*slice_budget=*/1000U);
+
+    EXPECT_TRUE(h.x86->IsWfiRequested());
+    EXPECT_EQ(h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::R8)], 0xC0DEULL);
+
+    // Verify SYSCALL saved TF=1 in R11 and SFMASK cleared TF in kernel RFLAGS.
+    EXPECT_NE(ReadU64Phys(bus, kSyscallR11Addr) & prism::kX86RflagsTf, 0ULL);
+    EXPECT_EQ(ReadU64Phys(bus, kSyscallFlagAddr) & prism::kX86RflagsTf, 0ULL);
+
+    // Expect exactly 5 `#DB` traps:
+    //   [0] after `MOV R10, 1` (POPF 0->1 did not fire immediately)
+    //   [1] after `PUSH; POPF`? Wait: `PUSHImm` executes with TF=1 (fires #DB!),
+    //       then `POPF` (1->0) executes with TF=1 (fires #DB with pushed TF=0)!
+    //   Let's check exact recorded entries:
+    //   [0] after `MOV R10, 1` (RIP = after_mov1, TF=1, BS=1)
+    //   [1] after `PUSHImm` before `POPF` (TF=1, BS=1)
+    //   [2] after `POPF` (1->0) (RIP = after_popf_clear, pushed TF=0, BS=1)
+    //   [3] after Ring 3 `NOP` (RIP = u_nop_after, TF=1, BS=1) — NO `#DB` at LSTAR!
+    //   [4] after Ring 3 `ADD R10, 1` (RIP = u_after_add, R10=0x56, TF=1, BS=1)
+    //   [5] after `HLT` with TF=1 (RIP = after_tf_hlt, R10=0x99, BS=1)
+    const uint64_t count = ReadU64Phys(bus, kLogCountAddr);
+    ASSERT_EQ(count, 6ULL);
+
+    auto entry_rip = [&](size_t i) { return ReadU64Phys(bus, kLogEntriesAddr + i * 32U + 0U); };
+    auto entry_rflags = [&](size_t i) { return ReadU64Phys(bus, kLogEntriesAddr + i * 32U + 8U); };
+    auto entry_dr6 = [&](size_t i) { return ReadU64Phys(bus, kLogEntriesAddr + i * 32U + 16U); };
+    auto entry_extra = [&](size_t i) { return ReadU64Phys(bus, kLogEntriesAddr + i * 32U + 24U); };
+
+    // #0: POPF (0->1) fired after `MOV R10, 1`, not after POPF.
+    EXPECT_EQ(entry_rip(0U), after_mov1);
+    EXPECT_NE(entry_rflags(0U) & prism::kX86RflagsTf, 0ULL);
+    EXPECT_EQ(entry_rflags(0U) & prism::kX86RflagsRf, 0ULL);
+    EXPECT_EQ(entry_dr6(0U) & 0xE00FULL, prism::kX86Dr6Bs);
+    EXPECT_EQ(entry_extra(0U), 1ULL);
+
+    // #2: POPF (1->0) fired immediately after POPF with pushed TF == 0.
+    EXPECT_EQ(entry_rip(2U), after_popf_clear);
+    EXPECT_EQ(entry_rflags(2U) & prism::kX86RflagsTf, 0ULL);
+    EXPECT_EQ(entry_dr6(2U) & 0xE00FULL, prism::kX86Dr6Bs);
+
+    // #3: IRETQ (0->1) fired after Ring 3 `NOP` (not immediately after IRETQ).
+    EXPECT_EQ(entry_rip(3U), u_nop_after);
+    EXPECT_NE(entry_rflags(3U) & prism::kX86RflagsTf, 0ULL);
+    EXPECT_EQ(entry_dr6(3U) & 0xE00FULL, prism::kX86Dr6Bs);
+
+    // #4: SYSCALL suppressed `#DB` at LSTAR; SYSRETQ restored TF=1 -> fired after `ADD R10, 1`.
+    EXPECT_EQ(entry_rip(4U), u_after_add);
+    EXPECT_EQ(entry_extra(4U), 0x56ULL);
+    EXPECT_EQ(entry_dr6(4U) & 0xE00FULL, prism::kX86Dr6Bs);
+
+    // #5: HLT with TF=1 woke immediately into `#DB` at `after_tf_hlt`.
+    EXPECT_EQ(entry_rip(5U), after_tf_hlt);
+    EXPECT_EQ(entry_extra(5U), 0x99ULL);
+    EXPECT_EQ(entry_dr6(5U) & 0xE00FULL, prism::kX86Dr6Bs);
+  }
+}
+
+TEST(X86BareMetalTest, GuestDebugExecBreakpointRfDataWatchpointsAndPfPriority) {
+  constexpr Addr kGdtBase = 0x0000'1000ULL;
+  constexpr Addr kIdtBase = 0x0000'2000ULL;
+  constexpr Addr kPml4 = 0x0000'4000ULL;
+  constexpr Addr kPdpt = 0x0000'5000ULL;
+  constexpr Addr kPd = 0x0000'6000ULL;
+  constexpr Addr kPt = 0x0000'7000ULL;
+  constexpr Addr kStackTop = 0x0000'B000ULL;
+  constexpr Addr kCodePage = 0x0001'0000ULL;
+  constexpr Addr kDbHandler = 0x0001'1000ULL;
+  constexpr Addr kPfHandler = 0x0001'1800ULL;
+  constexpr Addr kDataPage = 0x0001'2000ULL;
+  constexpr Addr kWatchWrite4 = kDataPage + 0x100ULL;
+  constexpr Addr kWatchRw8 = kDataPage + 0x200ULL;
+  constexpr Addr kUnmappedVa = 0x0002'0000ULL;      // PTE not present -> `#PF`!
+  constexpr Addr kLogCountAddr = 0x0001'3000ULL;
+  constexpr Addr kLogEntriesAddr = 0x0001'3020ULL;  // 32B/entry: rip, rflags, dr6, extra
+  constexpr Addr kPfCountAddr = 0x0001'3F00ULL;
+  constexpr Addr kPfCr2Addr = 0x0001'3F08ULL;
+
+  // `#DB` handler: records `(saved_rip, saved_rflags, dr6, [kWatchWrite4])`, clears DR6, IRETQ.
+  X86Asm db_isr;
+  db_isr.Push(X86Gpr::RAX).Push(X86Gpr::RBX).Push(X86Gpr::RDX);
+  db_isr.MovRegImm64(X86Gpr::RBX, kLogCountAddr);
+  db_isr.LoadMem(8U, X86Gpr::RDX, X86Gpr::RBX, 0);
+  db_isr.AddImm(8U, X86Gpr::RDX, 1);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 0, X86Gpr::RDX);
+  db_isr.SubImm(8U, X86Gpr::RDX, 1);
+  db_isr.ShlImm(8U, X86Gpr::RDX, 5U);
+  db_isr.MovRegImm64(X86Gpr::RBX, kLogEntriesAddr);
+  db_isr.Add(8U, X86Gpr::RBX, X86Gpr::RDX);
+  db_isr.LoadMem(8U, X86Gpr::RAX, X86Gpr::RSP, 24);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 0, X86Gpr::RAX);
+  db_isr.LoadMem(8U, X86Gpr::RAX, X86Gpr::RSP, 40);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 8, X86Gpr::RAX);
+  db_isr.MovFromDr(X86Gpr::RAX, 6U);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 16, X86Gpr::RAX);
+  db_isr.MovRegImm64(X86Gpr::RDX, kWatchWrite4);
+  db_isr.LoadMem(4U, X86Gpr::RAX, X86Gpr::RDX, 0);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 24, X86Gpr::RAX);
+  db_isr.Xor(8U, X86Gpr::RAX, X86Gpr::RAX);
+  db_isr.MovToDr(6U, X86Gpr::RAX);
+  db_isr.Pop(X86Gpr::RDX).Pop(X86Gpr::RBX).Pop(X86Gpr::RAX).Iretq();
+
+  // `#PF` handler: increments `kPfCountAddr`, records `CR2` into `kPfCr2Addr + (idx*8)`,
+  // and redirects `saved_rip` to `R14` (resume target) so test continues cleanly.
+  X86Asm pf_isr;
+  pf_isr.AddImm(8U, X86Gpr::RSP, 8);  // Pop error code.
+  pf_isr.Push(X86Gpr::RAX).Push(X86Gpr::RBX).Push(X86Gpr::RDX);
+  pf_isr.MovRegImm64(X86Gpr::RBX, kPfCountAddr);
+  pf_isr.LoadMem(8U, X86Gpr::RDX, X86Gpr::RBX, 0);
+  pf_isr.AddImm(8U, X86Gpr::RDX, 1);
+  pf_isr.StoreMem(8U, X86Gpr::RBX, 0, X86Gpr::RDX);
+  pf_isr.SubImm(8U, X86Gpr::RDX, 1);
+  pf_isr.ShlImm(8U, X86Gpr::RDX, 3U);
+  pf_isr.MovRegImm64(X86Gpr::RBX, kPfCr2Addr);
+  pf_isr.Add(8U, X86Gpr::RBX, X86Gpr::RDX);
+  pf_isr.MovFromCr(X86Gpr::RAX, 2U);
+  pf_isr.StoreMem(8U, X86Gpr::RBX, 0, X86Gpr::RAX);
+  pf_isr.StoreMem(8U, X86Gpr::RSP, 24, X86Gpr::R14);  // Overwrite saved RIP with resume target.
+  pf_isr.Pop(X86Gpr::RDX).Pop(X86Gpr::RBX).Pop(X86Gpr::RAX).Iretq();
+
+  // Main code at `kCodePage` (also runs data watchpoints from a second code page
+  // `kDataTestCode` with NO exec BP on that page so multi-instruction JIT TBs
+  // exercise deferred post-access replay!):
+  constexpr Addr kDataTestCode = 0x0001'4000ULL;
+  X86Asm k;
+  k.MovRegImm64(X86Gpr::RSP, kStackTop);
+  k.MovRegImm32(X86Gpr::RCX, 2U);
+  k.Xor(8U, X86Gpr::R12, X86Gpr::R12);
+  // Loop executed twice: `exec_bp_pc` hits DR0 on iteration 1 (`RF=1` resumes
+  // without re-triggering, `DEC RCX` clears `RF=0`), then hits DR0 AGAIN on
+  // iteration 2 proving `RF` was cleared!
+  const Addr exec_bp_pc = kCodePage + k.Size();
+  k.AddImm(8U, X86Gpr::R12, 1);
+  k.SubImm(8U, X86Gpr::RCX, 1);
+  const int8_t loop_rel = static_cast<int8_t>(static_cast<int64_t>(exec_bp_pc) -
+                                              static_cast<int64_t>(kCodePage + k.Size() + 2U));
+  k.JccRel8(5U, loop_rel);  // JNE exec_bp_pc
+  // Jump to `kDataTestCode` (separate page with NO exec BP!) to test multi-insn
+  // JIT TB data watchpoints + `#PF` priority.
+  k.MovRegImm64(X86Gpr::RAX, kDataTestCode);
+  k.JmpReg(X86Gpr::RAX);
+
+  X86Asm d;
+  // Disable DR0 exec BP and arm:
+  //   DR1 = kWatchWrite4 (4B write-only: R/W=01, LEN=11 -> 0b1101 = 0xD)
+  //   DR2 = kWatchRw8    (8B R/W:        R/W=11, LEN=10 -> 0b1011 = 0xB)
+  //   DR3 = kUnmappedVa  (8B write-only: R/W=01, LEN=10 -> 0b1001 = 0x9)
+  d.MovRegImm64(X86Gpr::RAX, kWatchWrite4);
+  d.MovToDr(1U, X86Gpr::RAX);
+  d.MovRegImm64(X86Gpr::RAX, kWatchRw8);
+  d.MovToDr(2U, X86Gpr::RAX);
+  d.MovRegImm64(X86Gpr::RAX, kUnmappedVa);
+  d.MovToDr(3U, X86Gpr::RAX);
+  const uint64_t data_dr7 = (uint64_t{1} << 2) | (uint64_t{1} << 4) | (uint64_t{1} << 6) |
+                            (uint64_t{0xDULL} << 20) | (uint64_t{0xBULL} << 24) |
+                            (uint64_t{0x9ULL} << 28);
+  d.MovRegImm64(X86Gpr::RAX, data_dr7);
+  d.MovToDr(7U, X86Gpr::RAX);
+
+  // Multi-instruction TB:
+  //   1. Read `[kWatchWrite4]` (write-only -> must NOT fire `#DB`!)
+  //   2. Write `0xCAFEBABE` to `[kWatchWrite4]` -> post-access `#DB` at `after_w4`!
+  //   3. Read `[kWatchRw8]` -> post-access `#DB` at `after_r8`!
+  d.MovRegImm64(X86Gpr::RBX, kWatchWrite4);
+  d.LoadMem(4U, X86Gpr::R8, X86Gpr::RBX, 0);
+  d.MovRegImm32(X86Gpr::RAX, 0xCAFE'BABEU);
+  d.StoreMem(4U, X86Gpr::RBX, 0, X86Gpr::RAX);
+  const Addr after_w4 = kDataTestCode + d.Size();
+  d.MovRegImm64(X86Gpr::RBX, kWatchRw8);
+  d.LoadMem(8U, X86Gpr::R9, X86Gpr::RBX, 0);
+  const Addr after_r8 = kDataTestCode + d.Size();
+
+  // `#PF` priority over Guest DR3 data watchpoint: write to `kUnmappedVa`.
+  const size_t patch_r14_pf1 = d.Size() + 2U;
+  d.MovRegImm64(X86Gpr::R14, 0ULL);
+  d.MovRegImm64(X86Gpr::RBX, kUnmappedVa);
+  d.StoreMem(8U, X86Gpr::RBX, 0, X86Gpr::RAX);  // Must raise `#PF`, NOT `#DB`!
+  const Addr resume_after_data_pf = kDataTestCode + d.Size();
+
+  // `#PF` priority over Guest DR0 exec breakpoint: arm DR0 = `kUnmappedVa` (exec)
+  // and jump to `kUnmappedVa` -> must raise `#PF`, NOT `#DB`!
+  d.MovRegImm64(X86Gpr::RAX, kUnmappedVa);
+  d.MovToDr(0U, X86Gpr::RAX);
+  d.MovRegImm64(X86Gpr::RAX, 0x1ULL);  // L0=1, R/W=00 (exec)
+  d.MovToDr(7U, X86Gpr::RAX);
+  const size_t patch_r14_pf2 = d.Size() + 2U;
+  d.MovRegImm64(X86Gpr::R14, 0ULL);
+  d.MovRegImm64(X86Gpr::RAX, kUnmappedVa);
+  d.JmpReg(X86Gpr::RAX);  // Must raise `#PF`, NOT `#DB`!
+  const Addr resume_after_exec_pf = kDataTestCode + d.Size();
+  d.Hlt();
+
+  auto d_bytes = d.Bytes();
+  std::memcpy(d_bytes.data() + patch_r14_pf1, &resume_after_data_pf, 8U);
+  std::memcpy(d_bytes.data() + patch_r14_pf2, &resume_after_exec_pf, 8U);
+
+  for (bool use_jit : {false, true}) {
+    SCOPED_TRACE(use_jit ? "jit" : "ir-interp");
+    AddressSpace bus(kDramBase, kDramSize);
+
+    // Map pages `0..0x1F` (`0x00000..0x1FFFF`), leaving `kUnmappedVa` (`0x20000`) unmapped.
+    constexpr uint64_t kPteRw = 0x03ULL;
+    WriteU64Phys(bus, kPml4, kPdpt | kPteRw);
+    WriteU64Phys(bus, kPdpt, kPd | kPteRw);
+    WriteU64Phys(bus, kPd, kPt | kPteRw);
+    for (size_t i = 0U; i < 32U; ++i) {
+      WriteU64Phys(bus, kPt + i * 8U, (static_cast<uint64_t>(i) << 12) | kPteRw);
+    }
+
+    WriteU64Phys(bus, kGdtBase + 0x00ULL, 0ULL);
+    WriteU64Phys(bus, kGdtBase + 0x08ULL, MakeSegDesc64(0x9AU, 0xA0U));
+    WriteU64Phys(bus, kGdtBase + 0x10ULL, MakeSegDesc64(0x92U, 0xC0U));
+    WriteIdtGate64(bus, kIdtBase, 1U, kDbHandler, 0x0008U, 0x8EU);
+    WriteIdtGate64(bus, kIdtBase, 14U, kPfHandler, 0x0008U, 0x8EU);
+
+    WriteBytesPhys(bus, kCodePage, k.Bytes());
+    WriteBytesPhys(bus, kDataTestCode, d_bytes);
+    WriteBytesPhys(bus, kDbHandler, db_isr.Bytes());
+    WriteBytesPhys(bus, kPfHandler, pf_isr.Bytes());
+    WriteU64Phys(bus, kWatchWrite4, 0x1122'3344ULL);
+    WriteU64Phys(bus, kWatchRw8, 0x0123'4567'89AB'CDEFULL);
+
+    X86TestHarness h(bus, /*io=*/nullptr, use_jit);
+    CpuBootParams boot{};
+    boot.entry_pc = kCodePage;
+    boot.arch_boot_args[1] = kPml4;
+    boot.arch_boot_args[2] = kGdtBase;
+    h.Boot(boot);
+    h.x86->SysRegs().SetIdtr(prism::X86DescTable{kIdtBase, 0x0FFFU});
+    // Arm DR0 = exec_bp_pc (L0=1, R/W=00).
+    ASSERT_TRUE(h.x86->SysRegs().WriteDr(0U, exec_bp_pc));
+    ASSERT_TRUE(h.x86->SysRegs().WriteDr(7U, 0x1ULL));
+
+    h.RunUntilHlt(/*max_slices=*/64, /*slice_budget=*/1000U);
+
+    EXPECT_TRUE(h.x86->IsWfiRequested());
+    EXPECT_EQ(h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::R12)], 2ULL);
+    EXPECT_EQ(h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::R8)], 0x1122'3344ULL);
+    EXPECT_EQ(h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::R9)], 0x0123'4567'89AB'CDEFULL);
+
+    // Exactly 4 `#DB` events: 2 exec BPs + 1 data write WP + 1 data read WP.
+    ASSERT_EQ(ReadU64Phys(bus, kLogCountAddr), 4ULL);
+    auto entry_rip = [&](size_t i) { return ReadU64Phys(bus, kLogEntriesAddr + i * 32U + 0U); };
+    auto entry_rflags = [&](size_t i) { return ReadU64Phys(bus, kLogEntriesAddr + i * 32U + 8U); };
+    auto entry_dr6 = [&](size_t i) { return ReadU64Phys(bus, kLogEntriesAddr + i * 32U + 16U); };
+    auto entry_val = [&](size_t i) { return ReadU64Phys(bus, kLogEntriesAddr + i * 32U + 24U); };
+
+    // #0 & #1: Fault-class DR0 exec BP fired TWICE (proving RF=1 pushed on frame,
+    // IRETQ resumed without re-triggering, and subsequent insn cleared RF=0).
+    for (size_t i = 0U; i < 2U; ++i) {
+      EXPECT_EQ(entry_rip(i), exec_bp_pc);
+      EXPECT_NE(entry_rflags(i) & prism::kX86RflagsRf, 0ULL);
+      EXPECT_EQ(entry_dr6(i) & 0xE00FULL, prism::kX86Dr6B0);
+    }
+
+    // #2: Post-access DR1 write-only 4B watchpoint: RIP = after_w4, RF=0, store committed!
+    EXPECT_EQ(entry_rip(2U), after_w4);
+    EXPECT_EQ(entry_rflags(2U) & prism::kX86RflagsRf, 0ULL);
+    EXPECT_EQ(entry_dr6(2U) & 0xE00FULL, prism::kX86Dr6B1);
+    EXPECT_EQ(entry_val(2U), 0xCAFE'BABEULL);
+
+    // #3: Post-access DR2 R/W 8B watchpoint: RIP = after_r8, RF=0, DR6.B2=1.
+    EXPECT_EQ(entry_rip(3U), after_r8);
+    EXPECT_EQ(entry_rflags(3U) & prism::kX86RflagsRf, 0ULL);
+    EXPECT_EQ(entry_dr6(3U) & 0xE00FULL, prism::kX86Dr6B2);
+
+    // Both unmapped accesses (data WP & exec BP) raised `#PF` with CR2 = kUnmappedVa!
+    ASSERT_EQ(ReadU64Phys(bus, kPfCountAddr), 2ULL);
+    EXPECT_EQ(ReadU64Phys(bus, kPfCr2Addr + 0U), kUnmappedVa);
+    EXPECT_EQ(ReadU64Phys(bus, kPfCr2Addr + 8U), kUnmappedVa);
+  }
+
+  // Verify 1-byte (`LEN=00`) and 2-byte (`LEN=01`) data watchpoints in both engines.
+  {
+    constexpr Addr kSmallCode = 0x0001'5000ULL;
+    constexpr Addr kWatch1B = kDataPage + 0x301ULL;
+    constexpr Addr kWatch2B = kDataPage + 0x312ULL;
+    X86Asm s;
+    s.MovRegImm64(X86Gpr::RSP, kStackTop);
+    s.MovRegImm64(X86Gpr::RAX, kWatch1B);
+    s.MovToDr(0U, X86Gpr::RAX);
+    s.MovRegImm64(X86Gpr::RAX, kWatch2B);
+    s.MovToDr(1U, X86Gpr::RAX);
+    // DR0: L0=1, 1B write-only (R/W=01, LEN=00 -> 0x1);
+    // DR1: L1=1, 2B R/W        (R/W=11, LEN=01 -> 0x7).
+    s.MovRegImm64(X86Gpr::RAX, (uint64_t{1} << 0) | (uint64_t{1} << 2) | (uint64_t{1} << 16) |
+                                   (uint64_t{7} << 20));
+    s.MovToDr(7U, X86Gpr::RAX);
+    s.MovRegImm64(X86Gpr::RBX, kWatch1B);
+    s.MovRegImm32(X86Gpr::RAX, 0x5AU);
+    s.StoreMem(1U, X86Gpr::RBX, 0, X86Gpr::RAX);
+    const Addr after_1b = kSmallCode + s.Size();
+    s.MovRegImm64(X86Gpr::RBX, kWatch2B);
+    s.LoadMem(2U, X86Gpr::R10, X86Gpr::RBX, 0);
+    const Addr after_2b = kSmallCode + s.Size();
+    s.Hlt();
+
+    for (bool use_jit : {false, true}) {
+      SCOPED_TRACE(use_jit ? "jit-1b2b" : "ir-interp-1b2b");
+      AddressSpace bus(kDramBase, kDramSize);
+      WriteU64Phys(bus, kGdtBase + 0x00ULL, 0ULL);
+      WriteU64Phys(bus, kGdtBase + 0x08ULL, MakeSegDesc64(0x9AU, 0xA0U));
+      WriteU64Phys(bus, kGdtBase + 0x10ULL, MakeSegDesc64(0x92U, 0xC0U));
+      WriteIdtGate64(bus, kIdtBase, 1U, kDbHandler, 0x0008U, 0x8EU);
+      WriteBytesPhys(bus, kSmallCode, s.Bytes());
+      WriteBytesPhys(bus, kDbHandler, db_isr.Bytes());
+      WriteU64Phys(bus, kWatch2B, 0xABCDULL);
+
+      X86TestHarness h(bus, /*io=*/nullptr, use_jit);
+      CpuBootParams boot{};
+      boot.entry_pc = kSmallCode;
+      boot.arch_boot_args[2] = kGdtBase;
+      h.Boot(boot);
+      h.x86->SysRegs().SetIdtr(prism::X86DescTable{kIdtBase, 0x0FFFU});
+      h.RunUntilHlt(/*max_slices=*/32, /*slice_budget=*/1000U);
+
+      EXPECT_TRUE(h.x86->IsWfiRequested());
+      ASSERT_EQ(ReadU64Phys(bus, kLogCountAddr), 2ULL);
+      EXPECT_EQ(ReadU64Phys(bus, kLogEntriesAddr + 0U), after_1b);
+      EXPECT_EQ(ReadU64Phys(bus, kLogEntriesAddr + 16U) & 0xE00FULL, prism::kX86Dr6B0);
+      EXPECT_EQ(ReadU8Phys(bus, kWatch1B), 0x5AU);
+      EXPECT_EQ(ReadU64Phys(bus, kLogEntriesAddr + 32U + 0U), after_2b);
+      EXPECT_EQ(ReadU64Phys(bus, kLogEntriesAddr + 32U + 16U) & 0xE00FULL, prism::kX86Dr6B1);
+      EXPECT_EQ(h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::R10)] & 0xFFFFULL, 0xABCDULL);
+    }
+  }
+}
+
+TEST(X86BareMetalTest, GuestDebugMovSsShadowRepIterationAndIoWatchpoint) {
+  constexpr Addr kGdtBase = 0x0000'1000ULL;
+  constexpr Addr kIdtBase = 0x0000'2000ULL;
+  constexpr Addr kStackTop = 0x0000'B000ULL;
+  constexpr Addr kCodePage = 0x0001'0000ULL;
+  constexpr Addr kDbHandler = 0x0001'1000ULL;
+  constexpr Addr kStosBuf = 0x0001'2000ULL;
+  constexpr Addr kMovsSrc = 0x0001'2100ULL;
+  constexpr Addr kMovsDst = 0x0001'2200ULL;
+  constexpr Addr kLogCountAddr = 0x0001'3000ULL;
+  constexpr Addr kLogEntriesAddr = 0x0001'3020ULL;  // 32B/entry: rip, dr6, rcx, rdi
+
+  // `#DB` handler: logs `(saved_rip, dr6, rcx, rdi)` and clears DR6.
+  X86Asm db_isr;
+  db_isr.Push(X86Gpr::RAX).Push(X86Gpr::RBX).Push(X86Gpr::RDX);
+  db_isr.MovRegImm64(X86Gpr::RBX, kLogCountAddr);
+  db_isr.LoadMem(8U, X86Gpr::RDX, X86Gpr::RBX, 0);
+  db_isr.AddImm(8U, X86Gpr::RDX, 1);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 0, X86Gpr::RDX);
+  db_isr.SubImm(8U, X86Gpr::RDX, 1);
+  db_isr.ShlImm(8U, X86Gpr::RDX, 5U);
+  db_isr.MovRegImm64(X86Gpr::RBX, kLogEntriesAddr);
+  db_isr.Add(8U, X86Gpr::RBX, X86Gpr::RDX);
+  db_isr.LoadMem(8U, X86Gpr::RAX, X86Gpr::RSP, 24);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 0, X86Gpr::RAX);
+  db_isr.MovFromDr(X86Gpr::RAX, 6U);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 8, X86Gpr::RAX);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 16, X86Gpr::RCX);
+  db_isr.StoreMem(8U, X86Gpr::RBX, 24, X86Gpr::RDI);
+  db_isr.Xor(8U, X86Gpr::RAX, X86Gpr::RAX);
+  db_isr.MovToDr(6U, X86Gpr::RAX);
+  db_isr.Pop(X86Gpr::RDX).Pop(X86Gpr::RBX).Pop(X86Gpr::RAX).Iretq();
+
+  // Part A: `MOV SS` 1-instruction debug shadow (with BOTH `TF=1` and `DR0` exec
+  // BP on the immediately following instruction):
+  //   - `MOV SS, ax` must NOT fire `#DB` at its retirement boundary.
+  //   - Next insn `MOV R9, 0x7777` must NOT fire `DR0` exec BP.
+  //   - `#DB` fires with `DR6.BS` (not `B0`) right after `MOV R9, 0x7777`!
+  // Part B: `REP STOSB` (`RCX = 4`) with `TF = 1`: fires `#DB` after EACH single
+  //   iteration (3x at `rep_stos_pc` with RCX=3,2,1; 1x at `after_stos` with RCX=0).
+  // Part C: Mid-`REP MOVSB` `DR0` data write watchpoint on `kMovsDst + 2` (`TF = 0`,
+  //   multi-instruction TB!): fires once at `rep_movs_pc` with RCX=2, RDI=kMovsDst+3,
+  //   then finishes remaining 2 bytes cleanly on `IRETQ`.
+  // Part D: `CR4.DE = 1` I/O port watchpoint (`DR0 = 0x3F8`, `R/W = 10`, `LEN = 00`)
+  //   inside a multi-instruction TB: `OUT DX, AL` writes `'X'` EXACTLY ONCE and
+  //   fires post-access `#DB` at `after_io` with `DR6.B0 = 1`.
+  X86Asm k;
+  k.MovRegImm64(X86Gpr::RSP, kStackTop);
+  k.MovRegImm32(X86Gpr::RAX, 0x10U);  // Flat writable data selector.
+  // Arm DR0 on `shadowed_insn_pc` (patched below).
+  const size_t patch_dr0_shadow = k.Size() + 2U;
+  k.MovRegImm64(X86Gpr::RBX, 0ULL);
+  k.MovToDr(0U, X86Gpr::RBX);
+  k.MovRegImm32(X86Gpr::RBX, 0x1U);  // L0=1, R/W=00 (exec)
+  k.MovToDr(7U, X86Gpr::RBX);
+  // Enable TF=1 via POPF; next insn is `MOV SS, ax`.
+  k.PushImm(static_cast<int32_t>(prism::kX86DefaultRflags | prism::kX86RflagsTf));
+  k.Popf();
+  k.MovToSreg(prism::X86Seg::SS, X86Gpr::RAX);
+  const Addr shadowed_insn_pc = kCodePage + k.Size();
+  k.MovRegImm32(X86Gpr::R9, 0x7777U);
+  const Addr after_shadowed = kCodePage + k.Size();
+  // Clear DR7 so no exec BP interferes, and clear TF to set up REP STOSB.
+  k.PushImm(static_cast<int32_t>(prism::kX86DefaultRflags));  // fires `#DB` #1 (TF=1)
+  k.Popf();                                                   // fires `#DB` #2 (TF=1->0)
+  k.Xor(8U, X86Gpr::RAX, X86Gpr::RAX);
+  k.MovToDr(7U, X86Gpr::RAX);
+
+  // Part B: `REP STOSB` with `RCX = 4`, `AL = 0xAA`, `TF = 1`.
+  k.MovRegImm64(X86Gpr::RDI, kStosBuf);
+  k.MovRegImm32(X86Gpr::RCX, 4U);
+  k.MovRegImm32(X86Gpr::RAX, 0xAAU);
+  k.Cld();
+  k.PushImm(static_cast<int32_t>(prism::kX86DefaultRflags | prism::kX86RflagsTf));
+  k.Popf();
+  const Addr rep_stos_pc = kCodePage + k.Size();
+  k.Rep().Stos(1U);  // Fires `#DB` 4 times: #3, #4, #5 at rep_stos_pc; #6 at after_stos.
+  const Addr after_stos = kCodePage + k.Size();
+  k.PushImm(static_cast<int32_t>(prism::kX86DefaultRflags));  // fires `#DB` #7
+  k.Popf();                                                   // fires `#DB` #8
+
+  // Part C: Mid-`REP MOVSB` DR0 1B write-only watchpoint on `kMovsDst + 2` with `TF = 0`.
+  k.MovRegImm64(X86Gpr::RAX, kMovsDst + 2ULL);
+  k.MovToDr(0U, X86Gpr::RAX);
+  k.MovRegImm64(X86Gpr::RAX, (uint64_t{1} << 0) | (uint64_t{1} << 16));  // L0=1, R/W=01, LEN=00
+  k.MovToDr(7U, X86Gpr::RAX);
+  k.MovRegImm64(X86Gpr::RSI, kMovsSrc);
+  k.MovRegImm64(X86Gpr::RDI, kMovsDst);
+  k.MovRegImm32(X86Gpr::RCX, 5U);
+  const Addr rep_movs_pc = kCodePage + k.Size();
+  k.Rep().Movs(1U);  // Fires `#DB` #9 at rep_movs_pc with RCX=2, RDI=kMovsDst+3!
+
+  // Part D: `CR4.DE = 1` I/O watchpoint on `0x3F8` (`R/W = 10`, `LEN = 00`) in multi-insn TB.
+  k.MovFromCr(X86Gpr::RAX, 4U);
+  k.OrImm(8U, X86Gpr::RAX, static_cast<int32_t>(prism::kX86Cr4De));
+  k.MovToCr(4U, X86Gpr::RAX);
+  k.MovRegImm64(X86Gpr::RAX, 0x03F8ULL);
+  k.MovToDr(0U, X86Gpr::RAX);
+  k.MovRegImm64(X86Gpr::RAX, (uint64_t{1} << 0) | (uint64_t{2} << 16));  // L0=1, R/W=10, LEN=00
+  k.MovToDr(7U, X86Gpr::RAX);
+  k.MovRegImm32(X86Gpr::RDX, 0x03F8U);
+  k.MovRegImm32(X86Gpr::RAX, static_cast<uint32_t>('X'));
+  k.OutDx(1U);  // Fires `#DB` #10 post-access at `after_io`, writing 'X' ONCE!
+  const Addr after_io = kCodePage + k.Size();
+  k.Hlt();
+
+  auto k_bytes = k.Bytes();
+  std::memcpy(k_bytes.data() + patch_dr0_shadow, &shadowed_insn_pc, 8U);
+
+  for (bool use_jit : {false, true}) {
+    SCOPED_TRACE(use_jit ? "jit" : "ir-interp");
+    AddressSpace bus(kDramBase, kDramSize);
+    IoPortSpace io_ports;
+    StubSerialPort serial;
+    ASSERT_TRUE(io_ports.RegisterPortRange(0x3F8U, 8U, &serial).IsOk());
+
+    WriteU64Phys(bus, kGdtBase + 0x00ULL, 0ULL);
+    WriteU64Phys(bus, kGdtBase + 0x08ULL, MakeSegDesc64(0x9AU, 0xA0U));
+    WriteU64Phys(bus, kGdtBase + 0x10ULL, MakeSegDesc64(0x92U, 0xC0U));
+    WriteIdtGate64(bus, kIdtBase, 1U, kDbHandler, 0x0008U, 0x8EU);
+
+    WriteBytesPhys(bus, kCodePage, k_bytes);
+    WriteBytesPhys(bus, kDbHandler, db_isr.Bytes());
+    const std::array<uint8_t, 5> src_data = {'H', 'E', 'L', 'L', 'O'};
+    WriteBytesPhys(bus, kMovsSrc, src_data.data(), src_data.size());
+
+    X86TestHarness h(bus, &io_ports, use_jit);
+    CpuBootParams boot{};
+    boot.entry_pc = kCodePage;
+    boot.arch_boot_args[2] = kGdtBase;
+    h.Boot(boot);
+    h.x86->SysRegs().SetIdtr(prism::X86DescTable{kIdtBase, 0x0FFFU});
+
+    h.RunUntilHlt(/*max_slices=*/64, /*slice_budget=*/1000U);
+
+    EXPECT_TRUE(h.x86->IsWfiRequested());
+    EXPECT_EQ(h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::R9)], 0x7777ULL);
+
+    ASSERT_EQ(ReadU64Phys(bus, kLogCountAddr), 11ULL);
+    auto entry_rip = [&](size_t i) { return ReadU64Phys(bus, kLogEntriesAddr + i * 32U + 0U); };
+    auto entry_dr6 = [&](size_t i) { return ReadU64Phys(bus, kLogEntriesAddr + i * 32U + 8U); };
+    auto entry_rcx = [&](size_t i) { return ReadU64Phys(bus, kLogEntriesAddr + i * 32U + 16U); };
+    auto entry_rdi = [&](size_t i) { return ReadU64Phys(bus, kLogEntriesAddr + i * 32U + 24U); };
+
+    // Part A (#0): MOV SS suppressed `#DB` at its own boundary AND suppressed DR0
+    // exec BP on `MOV R9, 0x7777`; fired BS right after `MOV R9, 0x7777`.
+    EXPECT_EQ(entry_rip(0U), after_shadowed);
+    EXPECT_EQ(entry_dr6(0U) & 0xE00FULL, prism::kX86Dr6Bs);
+
+    // Part B (#3..#6): REP STOSB with TF=1 fired after each of the 4 iterations.
+    EXPECT_EQ(entry_rip(3U), rep_stos_pc);
+    EXPECT_EQ(entry_rcx(3U), 3ULL);
+    EXPECT_EQ(entry_rdi(3U), kStosBuf + 1ULL);
+    EXPECT_EQ(entry_dr6(3U) & 0xE00FULL, prism::kX86Dr6Bs);
+
+    EXPECT_EQ(entry_rip(4U), rep_stos_pc);
+    EXPECT_EQ(entry_rcx(4U), 2ULL);
+    EXPECT_EQ(entry_rdi(4U), kStosBuf + 2ULL);
+
+    EXPECT_EQ(entry_rip(5U), rep_stos_pc);
+    EXPECT_EQ(entry_rcx(5U), 1ULL);
+    EXPECT_EQ(entry_rdi(5U), kStosBuf + 3ULL);
+
+    EXPECT_EQ(entry_rip(6U), after_stos);
+    EXPECT_EQ(entry_rcx(6U), 0ULL);
+    EXPECT_EQ(entry_rdi(6U), kStosBuf + 4ULL);
+    for (size_t i = 0U; i < 4U; ++i) {
+      EXPECT_EQ(ReadU8Phys(bus, kStosBuf + i), 0xAAU);
+    }
+
+    // Part C (#9): Mid-REP MOVSB DR0 write watchpoint at byte 2 (`kMovsDst + 2`).
+    EXPECT_EQ(entry_rip(9U), rep_movs_pc);
+    EXPECT_EQ(entry_rcx(9U), 2ULL);
+    EXPECT_EQ(entry_rdi(9U), kMovsDst + 3ULL);
+    EXPECT_EQ(entry_dr6(9U) & 0xE00FULL, prism::kX86Dr6B0);
+    std::array<uint8_t, 5> dst_data{};
+    ReadBytesPhys(bus, kMovsDst, dst_data.data(), dst_data.size());
+    EXPECT_EQ(dst_data, src_data);
+
+    // Part D (#10): CR4.DE=1 I/O port watchpoint fired post-access with ZERO double I/O.
+    EXPECT_EQ(entry_rip(10U), after_io);
+    EXPECT_EQ(entry_dr6(10U) & 0xE00FULL, prism::kX86Dr6B0);
+    EXPECT_EQ(serial.Output(), "X");
+  }
+
+  // Part E: `POP SS` (`0x17`) 1-instruction debug shadow in 32-bit compatibility
+  // mode (`EFER.LMA == 1, CS.L == 0, CS.D == 1`) with BOTH `TF = 1` and `DR0`
+  // exec BP on the immediately following `MOV EAX, 0x33333333`.
+  {
+    constexpr Addr kCompatCode = 0x0001'6000ULL;
+    constexpr Addr kCompatStack = 0x0000'A000ULL;
+    // `pop ss` (0x17); `mov eax, 0x33333333` (B8 33 33 33 33); `hlt` (F4)
+    const std::vector<uint8_t> compat_code = {0x17U, 0xB8U, 0x33U, 0x33U, 0x33U, 0x33U, 0xF4U};
+    const Addr compat_shadowed_pc = kCompatCode + 1ULL;
+    const Addr compat_after_shadowed = kCompatCode + 6ULL;
+
+    // 64-bit `#DB` handler: log `(saved_rip, dr6, eax)` and clear TF in saved RFLAGS
+    // so `HLT` halts cleanly after returning.
+    X86Asm compat_db;
+    compat_db.Push(X86Gpr::RAX).Push(X86Gpr::RBX);
+    compat_db.MovRegImm64(X86Gpr::RBX, kLogCountAddr);
+    compat_db.LoadMem(8U, X86Gpr::RAX, X86Gpr::RBX, 0);
+    compat_db.AddImm(8U, X86Gpr::RAX, 1);
+    compat_db.StoreMem(8U, X86Gpr::RBX, 0, X86Gpr::RAX);
+    compat_db.LoadMem(8U, X86Gpr::RAX, X86Gpr::RSP, 16);  // saved RIP
+    compat_db.StoreMem(8U, X86Gpr::RBX, 8, X86Gpr::RAX);
+    compat_db.MovFromDr(X86Gpr::RAX, 6U);
+    compat_db.StoreMem(8U, X86Gpr::RBX, 16, X86Gpr::RAX);
+    compat_db.LoadMem(8U, X86Gpr::RAX, X86Gpr::RSP, 32);  // saved RFLAGS
+    compat_db.AndImm(8U, X86Gpr::RAX, ~static_cast<int32_t>(prism::kX86RflagsTf));
+    compat_db.StoreMem(8U, X86Gpr::RSP, 32, X86Gpr::RAX);
+    compat_db.Xor(8U, X86Gpr::RAX, X86Gpr::RAX);
+    compat_db.MovToDr(6U, X86Gpr::RAX);
+    compat_db.Pop(X86Gpr::RBX).Pop(X86Gpr::RAX).Iretq();
+
+    for (bool use_jit : {false, true}) {
+      SCOPED_TRACE(use_jit ? "jit-pop-ss" : "ir-interp-pop-ss");
+      AddressSpace bus(kDramBase, kDramSize);
+      WriteU64Phys(bus, kGdtBase + 0x00ULL, 0ULL);
+      WriteU64Phys(bus, kGdtBase + 0x08ULL, MakeSegDesc64(0x9AU, 0xA0U));  // 64-bit KCODE
+      WriteU64Phys(bus, kGdtBase + 0x10ULL, MakeSegDesc64(0x92U, 0xC0U));  // flat 32-bit DATA
+      WriteU64Phys(bus, kGdtBase + 0x18ULL, MakeSegDesc64(0x9AU, 0xC0U));  // 32-bit compat CODE
+      WriteIdtGate64(bus, kIdtBase, 1U, kDbHandler, 0x0008U, 0x8EU);
+      WriteBytesPhys(bus, kCompatCode, compat_code);
+      WriteBytesPhys(bus, kDbHandler, compat_db.Bytes());
+      // Push `0x10` onto the 32-bit stack for `POP SS`.
+      WriteU64Phys(bus, kCompatStack, 0x10ULL);
+
+      X86TestHarness h(bus, /*io=*/nullptr, use_jit);
+      CpuBootParams boot{};
+      boot.entry_pc = kCompatCode;
+      boot.arch_boot_args[2] = kGdtBase;
+      h.Boot(boot);
+      h.x86->SysRegs().SetIdtr(prism::X86DescTable{kIdtBase, 0x0FFFU});
+      h.x86->SysRegs().SetSeg(
+          prism::X86Seg::CS,
+          prism::X86SegDesc{0x18U, 0ULL, 0xFFFF'FFFFU,
+                            prism::x86_seg_flag::kP | prism::x86_seg_flag::kS |
+                                prism::x86_seg_flag::kG | prism::x86_seg_flag::kDb |
+                                prism::x86_seg_flag::kTypeCodeReadExec});
+      h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)] = kCompatStack;
+      prism::X86Rflags(h.ctx.cpu) = prism::kX86DefaultRflags | prism::kX86RflagsTf;
+      ASSERT_TRUE(h.x86->SysRegs().WriteDr(0U, compat_shadowed_pc));
+      ASSERT_TRUE(h.x86->SysRegs().WriteDr(7U, 0x1ULL));  // L0=1, exec BP on shadowed insn.
+
+      h.RunUntilHlt(/*max_slices=*/32, /*slice_budget=*/1000U);
+
+      EXPECT_TRUE(h.x86->IsWfiRequested());
+      EXPECT_EQ(h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RAX)], 0x3333'3333ULL);
+      EXPECT_EQ(h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)], kCompatStack + 4ULL);
+      // Exactly 1 `#DB` fired: AFTER `MOV EAX, 0x33333333` with `DR6.BS` (NOT `B0`,
+      // and NOT on the `POP SS` boundary!).
+      EXPECT_EQ(ReadU64Phys(bus, kLogCountAddr), 1ULL);
+      EXPECT_EQ(ReadU64Phys(bus, kLogCountAddr + 8U), compat_after_shadowed);
+      EXPECT_EQ(ReadU64Phys(bus, kLogCountAddr + 16U) & 0xE00FULL, prism::kX86Dr6Bs);
+    }
+  }
+}
+
 }  // namespace

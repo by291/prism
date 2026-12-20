@@ -8,8 +8,10 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <span>
 #include <utility>
 
+#include "core/arch/x86_64/x86_trap.hpp"
 #include "core/mmu/address_space.hpp"
 
 namespace prism {
@@ -363,6 +365,31 @@ bool X86Mmu::CheckLinearRange(const X86SysRegBank& sysregs, Addr vaddr, size_t l
   return true;
 }
 
+bool X86Mmu::IsPageWatchedForData(Addr vaddr, const X86SysRegBank& sysregs) const noexcept {
+  if (watchpoints_ != nullptr && !watchpoints_->empty()) {
+    const std::span<const Watchpoint> wps(*watchpoints_);
+    if (WatchpointsCoverPage(wps, vaddr, /*is_write=*/false) ||
+        WatchpointsCoverPage(wps, vaddr, /*is_write=*/true)) {
+      return true;
+    }
+  }
+  return sysregs.DebugUnit().HasDataWatchOnPage(vaddr);
+}
+
+bool X86Mmu::ValidateFetchAccess(const CpuState& cpu, const X86SysRegBank& sysregs,
+                                 Addr pc) const noexcept {
+  TrapCause ignored{};
+  if (!CheckLinearAddr(sysregs, pc, /*is_ss_seg=*/false, ignored)) {
+    return false;
+  }
+  if ((sysregs.Cr0() & kX86Cr0Pg) == 0ULL) {
+    return bus_.IsPhysMapped(pc, 1U);
+  }
+  const X86WalkResult walk =
+      WalkX86PageTable(bus_, sysregs, X86Rflags(cpu), pc, X86AccessType::EXEC, /*update_ad=*/false);
+  return walk.ok && bus_.IsPhysMapped(walk.paddr, 1U);
+}
+
 bool X86Mmu::CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write,
                              WatchpointHit* wp_out) noexcept {
   if (len == 0U || watchpoints_ == nullptr || watchpoints_->empty() || suppress_watchpoints_once_) {
@@ -398,15 +425,22 @@ bool X86Mmu::CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write,
 bool X86Mmu::CheckWatchpointValidated(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
                                       size_t len, bool is_write, bool is_ss_seg,
                                       WatchpointHit* wp_out) noexcept {
-  WatchpointHit hit{};
-  if (!CheckWatchpoint(vaddr, len, is_write, &hit)) {
+  if (len == 0U || suppress_watchpoints_once_) {
+    return false;
+  }
+
+  WatchpointHit host_hit{};
+  const bool host_matched = CheckWatchpoint(vaddr, len, is_write, &host_hit);
+  const uint8_t guest_mask =
+      suppress_guest_data_db_ ? 0U : sysregs.DebugUnit().MatchData(vaddr, len, is_write);
+  if (!host_matched && guest_mask == 0U) {
     return false;
   }
 
   // Intel SDM Vol. 3B §17.3.1.4: page/protection/bus faults take priority over
-  // data watchpoints. Validate every touched page without mutating `A`/`D` bits
-  // or guest memory; if any page faults, return `false` so the normal fault
-  // path delivers `#PF`/`#GP`/`#SS` instead of a spurious watchpoint stop.
+  // both Host GDB and Guest `DR0..DR3` data watchpoints. Validate every touched
+  // page without mutating `A`/`D` bits or guest memory; if any page faults,
+  // return `false` so the normal fault path delivers `#PF`/`#GP`/`#SS` first.
   const X86AccessType access = is_write ? X86AccessType::WRITE : X86AccessType::READ;
   size_t done = 0U;
   while (done < len) {
@@ -429,10 +463,32 @@ bool X86Mmu::CheckWatchpointValidated(CpuState& cpu, const X86SysRegBank& sysreg
     done += chunk;
   }
 
-  if (wp_out != nullptr) {
-    *wp_out = hit;
+  // Priority 1: Host GDB watchpoint (`Z2`/`Z3`/`Z4`) always takes priority
+  // over Guest `DR0..DR3` data watchpoints.
+  if (host_matched) {
+    if (wp_out != nullptr) {
+      *wp_out = host_hit;
+    }
+    cpu.debug_exit_pending = true;
+    return true;
   }
-  cpu.debug_exit_pending = true;
+
+  // Priority 2: Guest `DR0..DR3` data watchpoint.
+  if (in_guest_debug_step_) {
+    // Single-step execution (or deferred replay): latch matching `DR6.B0..B3`
+    // bits and return `false` so the memory access commits before
+    // `CheckAndDeliverPostInsnDebug` delivers trap-class `#DB` at `next_pc`.
+    pending_data_db_mask_ = static_cast<uint8_t>(pending_data_db_mask_ | guest_mask);
+    return false;
+  }
+
+  // Multi-instruction TB fast path: abort BEFORE mutating guest memory or
+  // `A`/`D` bits so `ExecutionEngine` replays this 1 instruction under
+  // `in_guest_debug_step_ = true`.
+  RaiseTrap(cpu, TrapCause::RawException(
+                     PackX86TrapCode(static_cast<uint8_t>(X86Exception::DB), false, 0U) |
+                         kX86TrapDeferredDataDbBit,
+                     vaddr));
   return true;
 }
 
@@ -475,7 +531,7 @@ bool X86Mmu::TranslateDataPage(const CpuState& cpu, const X86SysRegBank& sysregs
     const Addr page_pa = vaddr & ~kPageMask;
     // Never install a SoftTLB DRAM entry for an active xAPIC page, even if the
     // guest relocated `IA32_APIC_BASE` onto a DRAM physical address.
-    if (allow_tlb_install && (watchpoints_ == nullptr || watchpoints_->empty()) &&
+    if (allow_tlb_install && !IsPageWatchedForData(vaddr, sysregs) &&
         !IsLocalApicPage(sysregs, page_pa)) {
       if (uint8_t* const host_ptr = bus_.DramHostPtr(page_pa, kPageSize); host_ptr != nullptr) {
         uint8_t tag_mask = SoftTlb::kTagRead | SoftTlb::kTagExec;
@@ -497,7 +553,7 @@ bool X86Mmu::TranslateDataPage(const CpuState& cpu, const X86SysRegBank& sysregs
 
   // Only cache DRAM pages when `update_ad` ran (so `A == 1`), and only install
   // `write_tag` when `D == 1` and the physical page is not a compiled code page.
-  if (allow_tlb_install && update_ad && (watchpoints_ == nullptr || watchpoints_->empty())) {
+  if (allow_tlb_install && update_ad && !IsPageWatchedForData(vaddr, sysregs)) {
     const Addr page_va = vaddr & ~kPageMask;
     const Addr page_pa = out.paddr & ~kPageMask;
     if (!IsLocalApicPage(sysregs, page_pa)) {
@@ -526,7 +582,7 @@ bool X86Mmu::TranslateDataPage(const CpuState& cpu, const X86SysRegBank& sysregs
 bool X86Mmu::TrySoftTlbDramHostPtr(const CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
                                    bool need_read, bool need_write,
                                    uint8_t*& host_ptr_out) noexcept {
-  if (watchpoints_ != nullptr && !watchpoints_->empty()) {
+  if (IsPageWatchedForData(vaddr, sysregs)) {
     return false;
   }
   if ((sysregs.Cr0() & kX86Cr0Pg) == 0ULL) {
@@ -604,7 +660,7 @@ X86FetchTranslation X86Mmu::TranslateFetch(const CpuState& cpu, const X86SysRegB
       uint8_t tag_mask = SoftTlb::kTagExec;
       // Respect SMAP (`walk.readable`) and active GDB watchpoints when opportunistically
       // caching `read_tag` alongside `exec_tag`.
-      if (walk.readable && (watchpoints_ == nullptr || watchpoints_->empty())) {
+      if (walk.readable && !IsPageWatchedForData(vaddr, sysregs)) {
         tag_mask |= SoftTlb::kTagRead;
       }
       InstallTlbSlot(bank, page_va, page_pa, host_ptr, tag_mask, walk.global, is_super,
@@ -1031,7 +1087,7 @@ bool X86Mmu::ValidateWriteByte(const CpuState& cpu, const X86SysRegBank& sysregs
 bool X86Mmu::ResolveBulkDramPage(const CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
                                  size_t min_bytes, bool is_write, bool is_ss_seg,
                                  BulkDramPage& out) noexcept {
-  if (min_bytes == 0U || (watchpoints_ != nullptr && !watchpoints_->empty())) {
+  if (min_bytes == 0U || IsPageWatchedForData(vaddr, sysregs)) {
     return false;
   }
 

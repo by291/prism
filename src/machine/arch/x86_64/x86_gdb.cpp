@@ -459,9 +459,14 @@ bool WriteX86GdbReg(CpuContext& ctx, X86SysRegBank& sysregs, X86Mmu& mmu, uint32
     if (data.size() != 4U) {
       return false;
     }
+    const uint64_t old_rflags = X86Rflags(ctx.cpu);
     const uint64_t next_low = static_cast<uint64_t>(LoadLe32(data));
-    X86Rflags(ctx.cpu) = ((X86Rflags(ctx.cpu) & ~0xFFFF'FFFFULL) | next_low) | kX86RflagsReserved1;
+    const uint64_t next_rflags = ((old_rflags & ~0xFFFF'FFFFULL) | next_low) | kX86RflagsReserved1;
+    X86Rflags(ctx.cpu) = next_rflags;
     X86CcOpSlot(ctx.cpu) = static_cast<uint64_t>(X86CcOp::EFLAGS);
+    if (((old_rflags ^ next_rflags) & (kX86RflagsTf | kX86RflagsRf)) != 0ULL) {
+      ctx.cpu.exec_budget = 0;
+    }
     mmu.SyncActiveTlb(ctx.cpu, sysregs);
     return true;
   }

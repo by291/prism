@@ -320,6 +320,9 @@ class X86Asm {
   X86Asm& Ud2() { return EmitByte(0x0FU).EmitByte(0x0BU); }
   X86Asm& Syscall() { return EmitByte(0x0FU).EmitByte(0x05U); }
   X86Asm& Sysret() { return EmitByte(0x0FU).EmitByte(0x07U); }
+  X86Asm& Sysretq() { return Rex(true, false, false, false).EmitByte(0x0FU).EmitByte(0x07U); }
+  X86Asm& Pushf() { return EmitByte(0x9CU); }
+  X86Asm& Popf() { return EmitByte(0x9DU); }
   X86Asm& Int3() { return EmitByte(0xCCU); }
   X86Asm& Int(uint8_t vec) { return EmitByte(0xCDU).EmitByte(vec); }
   X86Asm& Iretq() { return Rex(true, false, false, false).EmitByte(0xCFU); }
@@ -355,6 +358,27 @@ class X86Asm {
       Rex(false, cr >= 8U, false, RegIdx(gpr) >= 8U);
     }
     return EmitByte(0x0FU).EmitByte(0x22U).EmitModRm(3U, cr, RegIdx(gpr));
+  }
+
+  X86Asm& MovFromDr(X86Gpr gpr, uint8_t dr) {
+    if (dr >= 8U || RegIdx(gpr) >= 8U) {
+      Rex(false, dr >= 8U, false, RegIdx(gpr) >= 8U);
+    }
+    return EmitByte(0x0FU).EmitByte(0x21U).EmitModRm(3U, dr, RegIdx(gpr));
+  }
+
+  X86Asm& MovToDr(uint8_t dr, X86Gpr gpr) {
+    if (dr >= 8U || RegIdx(gpr) >= 8U) {
+      Rex(false, dr >= 8U, false, RegIdx(gpr) >= 8U);
+    }
+    return EmitByte(0x0FU).EmitByte(0x23U).EmitModRm(3U, dr, RegIdx(gpr));
+  }
+
+  X86Asm& MovToSreg(X86Seg seg, X86Gpr gpr) {
+    if (RegIdx(gpr) >= 8U) {
+      Rex(false, false, false, true);
+    }
+    return EmitByte(0x8EU).EmitModRm(3U, static_cast<uint8_t>(seg), RegIdx(gpr));
   }
 
   X86Asm& Movs(uint8_t size) { return StringOp(0xA4U, size); }

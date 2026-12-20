@@ -101,11 +101,34 @@ class X86Mmu {
   // same address half may contain `vaddr`. Non-canonical inputs are ignored.
   void Invlpg(Addr vaddr) noexcept;
 
-  // Host GDB watchpoint integration (matching `Mmu` and `A64Mmu`).
+  // Host GDB watchpoint & Guest `DR0..DR3` hardware debug integration.
   void SetWatchpoints(const std::vector<Watchpoint>* watchpoints) noexcept {
     watchpoints_ = watchpoints;
   }
   void SetSuppressWatchpointsOnce(bool suppress) noexcept { suppress_watchpoints_once_ = suppress; }
+  [[nodiscard]] bool IsSuppressWatchpointsOnce() const noexcept {
+    return suppress_watchpoints_once_;
+  }
+  void SetInGuestDebugStep(bool active) noexcept { in_guest_debug_step_ = active; }
+  [[nodiscard]] bool IsInGuestDebugStep() const noexcept { return in_guest_debug_step_; }
+  void SetSuppressGuestDataDb(bool suppress) noexcept { suppress_guest_data_db_ = suppress; }
+  [[nodiscard]] bool HasPendingDataDb() const noexcept { return pending_data_db_mask_ != 0U; }
+  [[nodiscard]] uint8_t ConsumePendingDataDbMask() noexcept {
+    const uint8_t mask = pending_data_db_mask_;
+    pending_data_db_mask_ = 0U;
+    return mask;
+  }
+  void ResetDebugState() noexcept {
+    in_guest_debug_step_ = false;
+    suppress_guest_data_db_ = false;
+    pending_data_db_mask_ = 0U;
+  }
+
+  // Side-effect-free instruction-fetch canonicality, page-table, and bus
+  // mapping check (`update_ad = false`, no TLB install, no traps raised on
+  // `cpu`) used to enforce `#PF`/`#GP` priority over `DR0..DR3` exec `#DB`.
+  [[nodiscard]] bool ValidateFetchAccess(const CpuState& cpu, const X86SysRegBank& sysregs,
+                                         Addr pc) const noexcept;
 
   // Translates an instruction fetch at `vaddr` (raises `#GP(0)` on non-canonical
   // linear addresses and `#PF` with `I = 1` on paging faults).
@@ -218,6 +241,7 @@ class X86Mmu {
                        TrapCause& fault_out) const noexcept;
   bool CheckLinearRange(const X86SysRegBank& sysregs, Addr vaddr, size_t len, bool is_ss_seg,
                         TrapCause& fault_out) const noexcept;
+  bool IsPageWatchedForData(Addr vaddr, const X86SysRegBank& sysregs) const noexcept;
   bool CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write, WatchpointHit* wp_out) noexcept;
   // Validates translation, permissions, and physical mapping across every
   // touched page (without mutating A/D bits or guest memory) before flagging a
@@ -247,6 +271,9 @@ class X86Mmu {
 
   const std::vector<Watchpoint>* watchpoints_ = nullptr;
   bool suppress_watchpoints_once_ = false;
+  bool in_guest_debug_step_ = false;
+  bool suppress_guest_data_db_ = false;
+  uint8_t pending_data_db_mask_ = 0U;
 };
 
 }  // namespace prism

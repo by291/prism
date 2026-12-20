@@ -1840,4 +1840,156 @@ TEST(X86RuntimeHelpersTest, BulkRepMovsStosMultiPageOverlapWrapSmcWatchpointAndF
   }
 }
 
+TEST(X86DebugUnitTest, SlotDecodingAlignmentMasksFixedBitsGdAndCr4De) {
+  X86TestRig rig;
+  namespace chg = prism::x86_sysreg_change;
+
+  // CPUID.01H:EDX[2] (`DE`) advertised and `IA32_DEBUGCTL` (`0x1D9`) accepts 0 only.
+  const auto leaf1 = rig.sysregs.ExecuteCpuid(0x01U, 0x00U);
+  EXPECT_NE(leaf1.edx & (uint32_t{1} << 2), 0U);
+
+  uint64_t msr_val = 0x1234ULL;
+  uint32_t msr_chg = 0U;
+  EXPECT_TRUE(rig.sysregs.ReadMsr(prism::kX86MsrDebugCtl, rig.cpu, msr_val));
+  EXPECT_EQ(msr_val, 0ULL);
+  EXPECT_TRUE(rig.sysregs.WriteMsr(prism::kX86MsrDebugCtl, 0ULL, rig.cpu, msr_chg));
+  EXPECT_FALSE(rig.sysregs.WriteMsr(prism::kX86MsrDebugCtl, 1ULL, rig.cpu, msr_chg));
+
+  // DR6 / DR7 fixed-bit enforcement and upper-32-bit rejection.
+  EXPECT_EQ(rig.sysregs.Dr(6U), 0xFFFF'0FF0ULL);
+  EXPECT_EQ(rig.sysregs.Dr(7U), 0x0400ULL);
+  EXPECT_FALSE(rig.sysregs.WriteDr(6U, uint64_t{1} << 32));
+  EXPECT_FALSE(rig.sysregs.WriteDr(7U, uint64_t{1} << 32));
+
+  // Bit 12 of DR6 is fixed-0; bits [31:16] and [11:4] are fixed-1.
+  EXPECT_TRUE(rig.sysregs.WriteDr(6U, 0x0000'1001ULL));
+  EXPECT_EQ(rig.sysregs.Dr(6U), 0xFFFF'0FF1ULL);
+  // Sticky `LatchDr6Bits` preserves B0 while adding BS, keeping bit 12 clear.
+  rig.sysregs.LatchDr6Bits(prism::kX86Dr6Bs | prism::kX86Dr6FixedZeroBit);
+  EXPECT_EQ(rig.sysregs.Dr(6U), 0xFFFF'4FF1ULL);
+  EXPECT_TRUE(rig.sysregs.WriteDr(6U, 0ULL));
+  EXPECT_EQ(rig.sysregs.Dr(6U), 0xFFFF'0FF0ULL);
+
+  // Bit 10 of DR7 is fixed-1; bits 15, 14, 12, 11 are fixed-0; bit 13 (`GD`) is writable.
+  EXPECT_TRUE(rig.sysregs.WriteDr(7U, 0x0000'FFFFULL));
+  EXPECT_EQ(rig.sysregs.Dr(7U), 0x0000'27FFULL);
+  EXPECT_TRUE(rig.sysregs.WriteDr(7U, 0ULL));
+  EXPECT_EQ(rig.sysregs.Dr(7U), 0x0000'0400ULL);
+
+  // Slot decoding across all 4 slots:
+  //   DR0: exec (R/W=00, LEN=00 -> 1B exact), L0=1
+  //   DR1: data write-only (R/W=01, LEN=01 -> 2B aligned), G1=1 (unaligned 0x2003 -> 0x2002)
+  //   DR2: data R/W (R/W=11, LEN=10 -> 8B aligned), L2=1 (unaligned 0x300D -> 0x3008)
+  //   DR3: I/O R/W (R/W=10, LEN=11 -> 4B aligned), G3=1 (unaligned 0x03FA -> 0x03F8)
+  ASSERT_TRUE(rig.sysregs.WriteDr(0U, 0x0000'0000'0001'1005ULL));
+  ASSERT_TRUE(rig.sysregs.WriteDr(1U, 0x0000'0000'0002'2003ULL));
+  ASSERT_TRUE(rig.sysregs.WriteDr(2U, 0x0000'0000'0003'300DULL));
+  ASSERT_TRUE(rig.sysregs.WriteDr(3U, 0x0000'0000'0000'03FAULL));
+
+  const uint64_t dr7 = (uint64_t{1} << 0) |        // L0
+                       (uint64_t{1} << 3) |        // G1
+                       (uint64_t{1} << 4) |        // L2
+                       (uint64_t{1} << 7) |        // G3
+                       (uint64_t{0x0ULL} << 16) |  // DR0: exec, 1B
+                       (uint64_t{0x5ULL} << 20) |  // DR1: write-only (01), 2B (01) -> 0b0101
+                       (uint64_t{0xBULL} << 24) |  // DR2: R/W (11), 8B (10) -> 0b1011
+                       (uint64_t{0xEULL} << 28);   // DR3: I/O (10), 4B (11) -> 0b1110
+  const auto dr7_res = rig.sysregs.WriteDrWithChanges(7U, dr7);
+  ASSERT_TRUE(dr7_res.ok);
+  EXPECT_NE(dr7_res.change_flags & chg::kDebugChanged, 0U);
+
+  const prism::X86DebugUnit& dbg = rig.sysregs.DebugUnit();
+  EXPECT_TRUE(dbg.HasAnyExec());
+  EXPECT_TRUE(dbg.HasAnyData());
+  EXPECT_FALSE(dbg.HasAnyIo());  // CR4.DE is still 0.
+
+  EXPECT_TRUE(dbg.HasExecBreakpointOnPage(0x1'1FFFULL));
+  EXPECT_FALSE(dbg.HasExecBreakpointOnPage(0x1'2000ULL));
+  EXPECT_EQ(dbg.MatchExec(0x1'1005ULL), 0x1U);
+  EXPECT_EQ(dbg.MatchExec(0x1'1006ULL), 0x0U);
+
+  // DR1 aligned to [0x22002, 0x22003], write-only.
+  EXPECT_TRUE(dbg.HasDataWatchOnPage(0x2'2000ULL));
+  EXPECT_FALSE(dbg.HasDataWatchOnPage(0x2'3000ULL));
+  EXPECT_EQ(dbg.MatchData(0x2'2002ULL, 1U, /*is_write=*/false), 0x0U);
+  EXPECT_EQ(dbg.MatchData(0x2'2002ULL, 1U, /*is_write=*/true), 0x2U);
+  EXPECT_EQ(dbg.MatchData(0x2'2003ULL, 4U, /*is_write=*/true), 0x2U);
+  EXPECT_EQ(dbg.MatchData(0x2'2004ULL, 4U, /*is_write=*/true), 0x0U);
+
+  // DR2 aligned to [0x33008, 0x3300F], read-or-write.
+  EXPECT_EQ(dbg.MatchData(0x3'3007ULL, 1U, /*is_write=*/false), 0x0U);
+  EXPECT_EQ(dbg.MatchData(0x3'3007ULL, 2U, /*is_write=*/false), 0x4U);
+  EXPECT_EQ(dbg.MatchData(0x3'300FULL, 1U, /*is_write=*/true), 0x4U);
+  EXPECT_EQ(dbg.MatchData(0x3'3010ULL, 8U, /*is_write=*/true), 0x0U);
+
+  // DR3 I/O watchpoint activates when CR4.DE is enabled.
+  EXPECT_EQ(dbg.MatchIo(0x03F8U, 1U), 0x0U);
+  const auto cr4_res = rig.sysregs.WriteCr4(rig.sysregs.Cr4() | prism::kX86Cr4De);
+  ASSERT_TRUE(cr4_res.ok);
+  EXPECT_NE(cr4_res.change_flags & chg::kDebugChanged, 0U);
+  EXPECT_TRUE(dbg.HasAnyIo());
+  EXPECT_EQ(dbg.MatchIo(0x03F8U, 1U), 0x8U);
+  EXPECT_EQ(dbg.MatchIo(0x03FBU, 1U), 0x8U);
+  EXPECT_EQ(dbg.MatchIo(0x03FCU, 1U), 0x0U);
+  EXPECT_EQ(dbg.MatchIo(0x03F7U, 2U), 0x8U);
+
+  // HelperX86ReadDr / HelperX86WriteDr priority:
+  //   1. CPL != 0 -> #GP(0)
+  //   2. DR4/DR5 when CR4.DE == 1 -> #UD (higher priority than DR7.GD!)
+  //   3. DR7.GD == 1 -> clear GD, latch DR6.BD, fault #DB with kX86TrapSetRfBit
+  ASSERT_TRUE(rig.sysregs.WriteDr(7U, dr7 | prism::kX86Dr7Gd));
+
+  // Priority 1: CPL 3 raises #GP(0) even for DR4 with CR4.DE=1 and GD=1.
+  rig.sysregs.SetCpl(3U);
+  rig.cpu.trap_pending = false;
+  (void)prism::HelperX86ReadDr(&rig.cpu, 4U, 0x1000ULL, 0U, 0U);
+  ASSERT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::GP));
+  EXPECT_NE(rig.sysregs.Dr(7U) & prism::kX86Dr7Gd, 0ULL);  // GD untouched.
+  rig.sysregs.SetCpl(0U);
+  rig.cpu.trap_pending = false;
+
+  // Priority 2: DR4/DR5 with CR4.DE=1 raises #UD without clearing GD.
+  (void)prism::HelperX86ReadDr(&rig.cpu, 4U, 0x1000ULL, 0U, 0U);
+  ASSERT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::UD));
+  EXPECT_NE(rig.sysregs.Dr(7U) & prism::kX86Dr7Gd, 0ULL);
+  rig.cpu.trap_pending = false;
+  (void)prism::HelperX86WriteDr(&rig.cpu, 5U, 0x400ULL, 0x1000ULL, 0U);
+  ASSERT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::UD));
+  rig.cpu.trap_pending = false;
+
+  // Priority 3: DR7.GD=1 raises fault #DB + SetRf, clears GD, latches DR6.BD,
+  // and does NOT mutate DR0.
+  (void)prism::HelperX86WriteDr(&rig.cpu, 0U, 0x9999ULL, 0x1000ULL, 0U);
+  ASSERT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::DB));
+  EXPECT_TRUE(prism::UnpackX86TrapSetRf(rig.cpu.pending_trap.code));
+  EXPECT_EQ(rig.sysregs.Dr(7U) & prism::kX86Dr7Gd, 0ULL);
+  EXPECT_NE(rig.sysregs.Dr(6U) & prism::kX86Dr6Bd, 0ULL);
+  EXPECT_EQ(rig.sysregs.Dr(0U), 0x1'1005ULL);  // Target DR0 untouched.
+  rig.cpu.trap_pending = false;
+
+  // Normal HelperX86WriteDr flushes vaddr cache and zeroes exec_budget.
+  int vaddr_flushes = 0;
+  rig.env.on_flush_vaddr_cache = [&]() { ++vaddr_flushes; };
+  rig.cpu.exec_budget = 100;
+  (void)prism::HelperX86WriteDr(&rig.cpu, 0U, 0x2'0000ULL, 0x1000ULL, 0U);
+  EXPECT_FALSE(rig.cpu.trap_pending);
+  EXPECT_EQ(rig.sysregs.Dr(0U), 0x2'0000ULL);
+  EXPECT_EQ(vaddr_flushes, 1);
+  EXPECT_EQ(rig.cpu.exec_budget, 0);
+
+  // With CR4.DE cleared, DR4/DR5 alias DR6/DR7 cleanly.
+  ASSERT_TRUE(rig.sysregs.WriteCr4(rig.sysregs.Cr4() & ~prism::kX86Cr4De).ok);
+  EXPECT_EQ(prism::HelperX86ReadDr(&rig.cpu, 4U, 0x1000ULL, 0U, 0U), rig.sysregs.Dr(6U));
+  EXPECT_EQ(prism::HelperX86ReadDr(&rig.cpu, 5U, 0x1000ULL, 0U, 0U), rig.sysregs.Dr(7U));
+  EXPECT_FALSE(rig.cpu.trap_pending);
+}
+
 }  // namespace

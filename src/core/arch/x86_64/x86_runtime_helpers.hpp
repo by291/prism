@@ -156,6 +156,29 @@ struct X86RuntimeEnv {
   // single-step TB exits.
   bool sti_shadow_active = false;
   Addr sti_shadow_pc = 0ULL;
+
+  // Transient guest-debug tracking flags (Intel SDM Vol. 3B Ch. 17/18), reset
+  // on boot/real-mode reset and drained across single-step boundaries:
+  //   - `mov_ss_shadow_pending`: armed by non-faulting `MOV SS` / `POP SS` in
+  //     `HelperX86LoadSeg` to suppress `#DB` on its own retirement boundary
+  //     and activate `mov_ss_shadow_active` for the immediately following insn.
+  //   - `mov_ss_shadow_active`: active across the 1 instruction following
+  //     `MOV SS` / `POP SS` to suppress pre-instruction exec `#DB` and IRQs.
+  //   - `retired_iret`: set by non-faulting `HelperX86Iretq` so post-insn
+  //     cleanup preserves `RFLAGS.RF` restored from the stack frame.
+  //   - `syscall_cleared_tf`: set when `HelperX86Syscall` clears `RFLAGS.TF`
+  //     via `IA32_FMASK` (`SFMASK`), suppressing `#DB` at `LSTAR`.
+  //   - `pre_step_tf`: pre-instruction `RFLAGS.TF` snapshot consumed by
+  //     `HelperX86RepString` to yield after each single iteration.
+  //   - `pending_io_db_mask`: `DR6.B0..B3` mask latched by `HelperX86IoIn` /
+  //     `HelperX86IoOut` when `CR4.DE == 1` and an I/O watchpoint matches.
+  bool mov_ss_shadow_pending = false;
+  bool mov_ss_shadow_active = false;
+  bool retired_iret = false;
+  bool syscall_cleared_tf = false;
+  bool pre_step_tf = false;
+  uint8_t pending_io_db_mask = 0U;
+
   WatchpointHit gdb_watch_info{};
 
   // Optional deterministic guest TSC callback used by `RDTSC`/`RDTSCP` (falls

@@ -21,14 +21,14 @@ constexpr uint64_t kCr0WritableMask = kX86Cr0Pe | kX86Cr0Mp | kX86Cr0Em | kX86Cr
                                       kX86Cr0Ne | kX86Cr0Wp | kX86Cr0Am | kX86Cr0Nw | kX86Cr0Cd |
                                       kX86Cr0Pg;
 
-constexpr uint64_t kCr4SupportedMask = kX86Cr4Pse | kX86Cr4Pae | kX86Cr4Mce | kX86Cr4Pge |
-                                       kX86Cr4Osfxsr | kX86Cr4Osxmmexcpt | kX86Cr4Fsgsbase |
-                                       kX86Cr4Pcide | kX86Cr4Smep | kX86Cr4Smap;
+constexpr uint64_t kCr4SupportedMask = kX86Cr4De | kX86Cr4Pse | kX86Cr4Pae | kX86Cr4Mce |
+                                       kX86Cr4Pge | kX86Cr4Osfxsr | kX86Cr4Osxmmexcpt |
+                                       kX86Cr4Fsgsbase | kX86Cr4Pcide | kX86Cr4Smep | kX86Cr4Smap;
 
 constexpr uint64_t kEferKnownMask = kX86EferSce | kX86EferLme | kX86EferLma | kX86EferNxe;
 
-constexpr uint64_t kDr6Reset = 0xFFFF'0FF0ULL;
-constexpr uint64_t kDr7Reset = 0x0400ULL;
+constexpr uint64_t kDr6Reset = kX86Dr6FixedOneMask;
+constexpr uint64_t kDr7Reset = kX86Dr7FixedOneMask;
 
 // Intel SDM Vol. 3A §11.12.4: valid PAT memory types are UC(0), WC(1), WT(4),
 // WP(5), WB(6), and UC-(7); encodings 2, 3, and bits [7:3] are reserved.
@@ -75,6 +75,7 @@ void X86SysRegBank::ResetCommonState(CpuState& cpu) noexcept {
   dr_.fill(0ULL);
   dr_[6] = kDr6Reset;
   dr_[7] = kDr7Reset;
+  debug_unit_.Reset();
 
   star_ = 0ULL;
   lstar_ = 0ULL;
@@ -305,6 +306,10 @@ X86SysRegWriteResult X86SysRegBank::WriteCr4(uint64_t val) noexcept {
   if ((diff & (kX86Cr4Osfxsr | kX86Cr4Fsgsbase)) != 0ULL) {
     flags |= x86_sysreg_change::kSpecFlagsChanged;
   }
+  if ((diff & kX86Cr4De) != 0ULL) {
+    debug_unit_.Rebuild(dr_, (cr4_ & kX86Cr4De) != 0ULL);
+    flags |= x86_sysreg_change::kDebugChanged;
+  }
   return X86SysRegWriteResult{true, flags};
 }
 
@@ -338,17 +343,54 @@ uint64_t X86SysRegBank::Dr(size_t idx) const noexcept {
 }
 
 bool X86SysRegBank::WriteDr(size_t idx, uint64_t val) noexcept {
+  return WriteDrWithChanges(idx, val).ok;
+}
+
+X86SysRegWriteResult X86SysRegBank::WriteDrWithChanges(size_t idx, uint64_t val) noexcept {
   if (idx >= dr_.size()) {
-    return false;
+    return X86SysRegWriteResult{false, x86_sysreg_change::kNone};
   }
+  // `DR4`/`DR5` alias `DR6`/`DR7` when `CR4.DE == 0` (when `CR4.DE == 1`,
+  // `HelperX86ReadDr`/`HelperX86WriteDr` raise `#UD` before reaching here).
   if (idx == 4U || idx == 5U) {
     idx += 2U;
   }
-  if ((idx == 6U || idx == 7U) && ((val >> 32) != 0ULL)) {
-    return false;
+  if (idx == 6U) {
+    if ((val >> 32) != 0ULL) {
+      return X86SysRegWriteResult{false, x86_sysreg_change::kNone};
+    }
+    dr_[6] = (val & kX86Dr6WritableMask) | kX86Dr6FixedOneMask;
+    return X86SysRegWriteResult{true, x86_sysreg_change::kNone};
   }
+  if (idx == 7U) {
+    if ((val >> 32) != 0ULL) {
+      return X86SysRegWriteResult{false, x86_sysreg_change::kNone};
+    }
+    const uint64_t next = (val & kX86Dr7WritableMask) | kX86Dr7FixedOneMask;
+    const bool changed = (dr_[7] != next);
+    dr_[7] = next;
+    if (changed) {
+      debug_unit_.Rebuild(dr_, (cr4_ & kX86Cr4De) != 0ULL);
+      return X86SysRegWriteResult{true, x86_sysreg_change::kDebugChanged};
+    }
+    return X86SysRegWriteResult{true, x86_sysreg_change::kNone};
+  }
+
+  const bool changed = (dr_[idx] != val);
   dr_[idx] = val;
-  return true;
+  if (changed) {
+    debug_unit_.Rebuild(dr_, (cr4_ & kX86Cr4De) != 0ULL);
+    return X86SysRegWriteResult{true, x86_sysreg_change::kDebugChanged};
+  }
+  return X86SysRegWriteResult{true, x86_sysreg_change::kNone};
+}
+
+void X86SysRegBank::LatchDr6Bits(uint64_t new_bits) noexcept {
+  dr_[6] = (dr_[6] | kX86Dr6FixedOneMask | (new_bits & kX86Dr6WritableMask)) & ~kX86Dr6FixedZeroBit;
+}
+
+void X86SysRegBank::ClearDr7Gd() noexcept {
+  dr_[7] &= ~kX86Dr7Gd;
 }
 
 void X86SysRegBank::SetSeg(X86Seg seg, const X86SegDesc& desc) noexcept {
@@ -408,6 +450,10 @@ bool X86SysRegBank::ReadMsr(uint32_t msr, const CpuState& cpu, uint64_t& val_out
       return true;
     case kX86MsrMiscEnable:
       val_out = misc_enable_;
+      return true;
+    case kX86MsrDebugCtl:
+      // `IA32_DEBUGCTL`: LBR/BTF/BTS/TR extensions are not implemented.
+      val_out = 0ULL;
       return true;
     case kX86MsrPat:
       val_out = pat_;
@@ -523,6 +569,10 @@ bool X86SysRegBank::WriteMsr(uint32_t msr, uint64_t val, CpuState& cpu,
     case kX86MsrMiscEnable:
       misc_enable_ = val;
       return true;
+
+    case kX86MsrDebugCtl:
+      // Accept clearing `IA32_DEBUGCTL` to `0`; reject unsupported non-zero bits.
+      return val == 0ULL;
 
     case kX86MsrPat:
       if (!IsValidPatValue(val)) {
@@ -684,11 +734,12 @@ X86CpuidResult X86SysRegBank::ExecuteCpuid(uint32_t leaf, uint32_t subleaf) cons
       if (features_.x87) {
         res.edx |= uint32_t{1} << 0;
       }
-      // Architectural baseline bits: PSE, TSC, MSR, PAE, CX8, APIC, PGE, CMOV, PAT, CLFSH, FXSR.
-      res.edx |= (uint32_t{1} << 3) | (uint32_t{1} << 4) | (uint32_t{1} << 5) | (uint32_t{1} << 6) |
-                 (uint32_t{1} << 8) | (uint32_t{1} << 9) | (uint32_t{1} << 13) |
-                 (uint32_t{1} << 15) | (uint32_t{1} << 16) | (uint32_t{1} << 19) |
-                 (uint32_t{1} << 24);
+      // Architectural baseline bits: DE, PSE, TSC, MSR, PAE, CX8, APIC, PGE, CMOV, PAT, CLFSH,
+      // FXSR.
+      res.edx |= (uint32_t{1} << 2) | (uint32_t{1} << 3) | (uint32_t{1} << 4) | (uint32_t{1} << 5) |
+                 (uint32_t{1} << 6) | (uint32_t{1} << 8) | (uint32_t{1} << 9) |
+                 (uint32_t{1} << 13) | (uint32_t{1} << 15) | (uint32_t{1} << 16) |
+                 (uint32_t{1} << 19) | (uint32_t{1} << 24);
       if (features_.mmx) {
         res.edx |= uint32_t{1} << 23;
       }

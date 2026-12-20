@@ -244,6 +244,23 @@ class ScopedCplSwitch {
   bool switched_ = false;
 };
 
+// Suppresses guest `DR0..DR3` data watchpoints during implicit IDT/GDT/TSS
+// fetches and IDT64 stack-frame pushes inside `DeliverX86Trap` so trap delivery
+// cannot self-abort with a deferred replay `#DB`.
+class ScopedSuppressGuestDataDb {
+ public:
+  explicit ScopedSuppressGuestDataDb(X86Mmu& mmu) noexcept : mmu_(mmu) {
+    mmu_.SetSuppressGuestDataDb(true);
+  }
+  ~ScopedSuppressGuestDataDb() noexcept { mmu_.SetSuppressGuestDataDb(false); }
+
+  ScopedSuppressGuestDataDb(const ScopedSuppressGuestDataDb&) = delete;
+  ScopedSuppressGuestDataDb& operator=(const ScopedSuppressGuestDataDb&) = delete;
+
+ private:
+  X86Mmu& mmu_;
+};
+
 X86SegDesc MakeFlatNullStackDesc(uint8_t cpl) noexcept {
   return X86SegDesc{
       static_cast<uint16_t>(cpl),
@@ -374,11 +391,17 @@ bool DeliverX86Trap(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu,
     return false;
   }
 
+  const ScopedSuppressGuestDataDb suppress_guest_db(mmu);
+
   // Snapshot the interrupted context ONCE before any escalation so nested
   // faults (`#DF(0)`) still save the original RIP/CS/RFLAGS/RSP/SS and check
   // software-interrupt DPL against the original caller CPL.
+  // Fault-class `#DB` (`kX86TrapSetRfBit`) sets `RF = 1` in the pushed `RFLAGS`
+  // image while clearing `TF | RF` in active `RFLAGS` on IDT64 entry.
   const uint64_t saved_rip = cpu.pc;
-  const uint64_t saved_rflags = MaterializeRflags(cpu);
+  const uint64_t saved_rflags =
+      MaterializeRflags(cpu) |
+      ((!trap.is_interrupt && UnpackX86TrapSetRf(trap.code)) ? kX86RflagsRf : 0ULL);
   const uint8_t old_cpl = sysregs.Cpl();
   const X86SegDesc old_cs = sysregs.Seg(X86Seg::CS);
   const X86SegDesc old_ss = sysregs.Seg(X86Seg::SS);

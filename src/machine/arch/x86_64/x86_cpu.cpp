@@ -160,6 +160,132 @@ void X86Cpu::BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks) {
   ctx.cpu.machine_ptr = &env_;
 }
 
+bool X86Cpu::HasExecTriggerOnPage(const CpuState& cpu, Addr pc) const noexcept {
+  return sysregs_.DebugUnit().HasExecBreakpointOnPage(pc) ||
+         ((X86Rflags(cpu) & (kX86RflagsTf | kX86RflagsRf)) != 0ULL) || env_.mov_ss_shadow_active ||
+         env_.mov_ss_shadow_pending;
+}
+
+void X86Cpu::SetGuestDebugSingleStep(bool active) noexcept {
+  mmu_.SetInGuestDebugStep(active);
+}
+
+bool X86Cpu::NeedsPostAccessDebugReplay(const CpuState& cpu) const noexcept {
+  return cpu.trap_pending && !cpu.pending_trap.is_interrupt &&
+         UnpackX86TrapIsDeferredDataDb(cpu.pending_trap.code);
+}
+
+bool X86Cpu::CheckAndDeliverExecTrigger(CpuContext& ctx, bool trace_trap, spdlog::logger* logger) {
+  // Unconditionally refresh all per-step snapshots and drain transient runtime
+  // flags BEFORE any early return so stale state from a previous step, trap, or
+  // JIT TB exit can never leak into `CheckAndDeliverPostInsnDebug`.
+  if (env_.mov_ss_shadow_pending) {
+    // Promote a `MOV SS` / `POP SS` shadow armed at the end of a JIT TB (which
+    // bypassed `CheckAndDeliverPostInsnDebug`).
+    env_.mov_ss_shadow_active = true;
+    env_.mov_ss_shadow_pending = false;
+  }
+
+  const uint64_t rflags = X86Rflags(ctx.cpu);
+  pre_step_tf_ = (rflags & kX86RflagsTf) != 0ULL;
+  pre_step_rf_ = (rflags & kX86RflagsRf) != 0ULL;
+  pre_step_mov_ss_shadow_ = env_.mov_ss_shadow_active;
+  env_.pre_step_tf = pre_step_tf_;
+  env_.retired_iret = false;
+  env_.syscall_cleared_tf = false;
+  env_.pending_io_db_mask = 0U;
+  (void)mmu_.ConsumePendingDataDbMask();
+
+  // Suppress pre-instruction exec breakpoints while `RFLAGS.RF == 1`, inside a
+  // `MOV SS` / `POP SS` 1-instruction debug shadow, or while Host GDB is
+  // finalizing a post-access watchpoint step-over.
+  if (pre_step_rf_ || pre_step_mov_ss_shadow_ || suppress_watchpoints_once_) {
+    return false;
+  }
+
+  const uint8_t exec_mask = sysregs_.DebugUnit().MatchExec(ctx.cpu.pc);
+  if (exec_mask == 0U) {
+    return false;
+  }
+
+  // Intel SDM Vol. 3A Table 6-2 / Vol. 3B §17.3.1.4: instruction-fetch faults
+  // (`#PF` / `#GP`) take priority over `DR0..DR3` execution breakpoints.
+  if (!mmu_.ValidateFetchAccess(ctx.cpu, sysregs_, ctx.cpu.pc)) {
+    return false;
+  }
+
+  sysregs_.LatchDr6Bits(exec_mask);
+  const TrapCause db_trap = TrapCause::RawException(
+      PackX86TrapCode(static_cast<uint8_t>(X86Exception::DB), /*has_error_code=*/false, 0U) |
+          kX86TrapSetRfBit,
+      0ULL);
+  DeliverPendingTrap(ctx, db_trap, trace_trap, logger);
+  ctx.cpu.exec_budget = 0;
+  return true;
+}
+
+bool X86Cpu::CheckAndDeliverPostInsnDebug(CpuContext& ctx, bool retired_without_trap,
+                                          bool trace_trap, spdlog::logger* logger) {
+  const bool retired_iret = env_.retired_iret;
+  const bool syscall_cleared_tf = env_.syscall_cleared_tf;
+  const bool mov_ss_pending = env_.mov_ss_shadow_pending;
+  const uint8_t pending_data_db = mmu_.ConsumePendingDataDbMask();
+  const uint8_t pending_io_db = env_.pending_io_db_mask;
+
+  env_.retired_iret = false;
+  env_.syscall_cleared_tf = false;
+  env_.mov_ss_shadow_pending = false;
+  env_.pending_io_db_mask = 0U;
+  env_.pre_step_tf = false;
+
+  if (!retired_without_trap) {
+    // Synchronous fault/trap inhibits post-instruction `#DB` (Intel SDM Vol. 3B
+    // §17.3.1.4) and terminates any active `MOV SS` / `POP SS` shadow.
+    env_.mov_ss_shadow_active = false;
+    return false;
+  }
+
+  // Intel SDM Vol. 3B §17.3.1.1: clear `RFLAGS.RF` after every successfully
+  // completed instruction except `IRET`, which explicitly restores `RF` from
+  // the interrupted stack frame.
+  if (pre_step_rf_ && !retired_iret) {
+    X86Rflags(ctx.cpu) &= ~kX86RflagsRf;
+  }
+
+  // Intel SDM Vol. 3B §17.3.1.4: `MOV SS` / `POP SS` suppresses `#DB` on its
+  // own retirement boundary and arms a 1-instruction debug shadow covering the
+  // immediately following instruction (typically `MOV RSP, ...`).
+  if (mov_ss_pending) {
+    env_.mov_ss_shadow_active = true;
+    return false;
+  }
+  env_.mov_ss_shadow_active = false;
+
+  uint64_t db_bits = static_cast<uint64_t>(pending_data_db | pending_io_db);
+  if (pre_step_tf_ && !syscall_cleared_tf) {
+    db_bits |= kX86Dr6Bs;
+  }
+
+  // During Host GDB `finalize_watch_stop`, suppress guest `#DB` trap delivery
+  // after draining transient state and advancing `RF`/`MOV SS` shadow so GDB
+  // stops cleanly at `next_pc`.
+  if (suppress_watchpoints_once_ || db_bits == 0ULL) {
+    return false;
+  }
+
+  // Clear any `HLT` sleep request raised by a single-stepped `HLT` so the vCPU
+  // enters the `#DB` handler immediately instead of hanging in WFI sleep.
+  env_.hlt_requested = false;
+  env_.hlt_if_enabled = true;
+
+  sysregs_.LatchDr6Bits(db_bits);
+  const TrapCause db_trap = TrapCause::RawException(
+      PackX86TrapCode(static_cast<uint8_t>(X86Exception::DB), /*has_error_code=*/false, 0U), 0ULL);
+  DeliverPendingTrap(ctx, db_trap, trace_trap, logger);
+  ctx.cpu.exec_budget = 0;
+  return true;
+}
+
 TbFetchResult X86Cpu::PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakpoints,
                                      uint8_t isa_profile, bool mark_before_lookup,
                                      const std::function<void(CpuContext&, Addr)>& mark_code_page,
@@ -298,6 +424,8 @@ void X86Cpu::DeliverPendingTrap(CpuContext& ctx, const TrapCause& trap, bool tra
   ctx.cpu.trap_pending = false;
   ctx.cpu.pending_trap = {};
   env_.sti_shadow_active = false;
+  env_.mov_ss_shadow_active = false;
+  env_.mov_ss_shadow_pending = false;
   mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
 
   if (!delivered) {
@@ -333,6 +461,9 @@ void X86Cpu::DeliverPendingTrap(CpuContext& ctx, const TrapCause& trap, bool tra
 
 bool X86Cpu::DeliverPendingIrq(CpuContext& ctx, bool trace_irq, spdlog::logger* logger) {
   if (triple_faulted_ || apic_target_ == nullptr) {
+    return false;
+  }
+  if (env_.mov_ss_shadow_active || env_.mov_ss_shadow_pending) {
     return false;
   }
 
@@ -439,6 +570,7 @@ void X86Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*is_w
   env_.sti_shadow_active = false;
   env_.sti_shadow_pc = 0ULL;
   env_.gdb_watch_info = {};
+  ResetTransientDebugState();
 
   std::memset(ctx.cpu.gpr, 0, sizeof(ctx.cpu.gpr));
   std::memset(ctx.cpu.fpr, 0, sizeof(ctx.cpu.fpr));
@@ -498,6 +630,7 @@ void X86Cpu::ResetToRealModeLocal(CpuContext& ctx, uint16_t cs_selector) {
   env_.sti_shadow_active = false;
   env_.sti_shadow_pc = 0ULL;
   env_.gdb_watch_info = {};
+  ResetTransientDebugState();
 
   std::memset(ctx.cpu.gpr, 0, sizeof(ctx.cpu.gpr));
   std::memset(ctx.cpu.fpr, 0, sizeof(ctx.cpu.fpr));
@@ -511,6 +644,19 @@ void X86Cpu::ResetToRealModeLocal(CpuContext& ctx, uint16_t cs_selector) {
   if (ctx.engine != nullptr) {
     ctx.engine->SyncPriv(ctx, ActivePrivBank(ctx.cpu));
   }
+}
+
+void X86Cpu::ResetTransientDebugState() noexcept {
+  mmu_.ResetDebugState();
+  env_.mov_ss_shadow_pending = false;
+  env_.mov_ss_shadow_active = false;
+  env_.retired_iret = false;
+  env_.syscall_cleared_tf = false;
+  env_.pre_step_tf = false;
+  env_.pending_io_db_mask = 0U;
+  pre_step_tf_ = false;
+  pre_step_rf_ = false;
+  pre_step_mov_ss_shadow_ = false;
 }
 
 bool X86Cpu::ConsumePendingPowerOn(CpuContext& ctx) {

@@ -25,6 +25,7 @@
 #include <cstdint>
 
 #include "core/arch/x86_64/x86_apic_interface.hpp"
+#include "core/arch/x86_64/x86_debug_unit.hpp"
 #include "core/arch/x86_64/x86_defs.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/cpu/softfp_f80.hpp"
@@ -131,6 +132,7 @@ inline constexpr uint32_t kTlbBankSwitch = 1U << 2;      // Re-sync active SoftT
 inline constexpr uint32_t kSpecFlagsChanged = 1U << 3;   // Invalidate TB spec cache & exit slice.
 inline constexpr uint32_t kIrqStateChanged = 1U << 4;    // Re-evaluate deliverable interrupts.
 inline constexpr uint32_t kTimerChanged = 1U << 5;       // Re-evaluate APIC / TSC timer state.
+inline constexpr uint32_t kDebugChanged = 1U << 6;       // Guest debug registers / CR4.DE changed.
 
 }  // namespace x86_sysreg_change
 
@@ -354,9 +356,16 @@ class X86SysRegBank {
   X86FpuState& Fpu() noexcept { return fpu_; }
   const X86FpuState& Fpu() const noexcept { return fpu_; }
 
-  // Debug registers (`DR0..DR7`).
+  // Debug registers (`DR0..DR7`) and hardware breakpoint/watchpoint unit.
   uint64_t Dr(size_t idx) const noexcept;
   bool WriteDr(size_t idx, uint64_t val) noexcept;
+  X86SysRegWriteResult WriteDrWithChanges(size_t idx, uint64_t val) noexcept;
+  const X86DebugUnit& DebugUnit() const noexcept { return debug_unit_; }
+  // Sticky `DR6` status latch per Intel SDM Vol. 3B §18.2.3: merges `new_bits`
+  // into `DR6` while keeping fixed-1 bits (`0xFFFF'0FF0`) set and bit 12 clear.
+  void LatchDr6Bits(uint64_t new_bits) noexcept;
+  // Clears `DR7.GD` (bit 13) on a general-detect `#DB` fault.
+  void ClearDr7Gd() noexcept;
 
   // Segment registers, descriptor tables, CPL, and effective execution mode.
   const X86SegDesc& Seg(X86Seg seg) const noexcept { return segs_[static_cast<size_t>(seg)]; }
@@ -426,6 +435,7 @@ class X86SysRegBank {
   uint64_t cr4_ = 0ULL;
   uint64_t cr8_ = 0ULL;
   std::array<uint64_t, 8> dr_{};
+  X86DebugUnit debug_unit_{};
 
   std::array<X86SegDesc, 6> segs_{};
   X86DescTable gdtr_{};

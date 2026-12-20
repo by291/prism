@@ -61,6 +61,9 @@ bool IsStaticTbTerminator(const X86DecodedInsn& insn) noexcept {
     case X86OpKind::STAC:
     case X86OpKind::LMSW:
       return true;
+    case X86OpKind::MOV_TO_SREG:
+    case X86OpKind::POP_SEG:
+      return static_cast<X86Seg>(insn.seg_reg) == X86Seg::SS;
     case X86OpKind::MOVS:
     case X86OpKind::STOS:
     case X86OpKind::LODS:

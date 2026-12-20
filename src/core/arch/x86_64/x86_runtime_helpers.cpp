@@ -102,6 +102,14 @@ void ApplySysRegChanges(CpuState* cpu, X86RuntimeEnv* env, uint32_t change_flags
     cpu->exec_budget = 0;
   }
 
+  if ((change_flags & x86_sysreg_change::kDebugChanged) != 0U) {
+    env->mmu->FlushAllTlb();
+    if (env->on_flush_vaddr_cache) {
+      env->on_flush_vaddr_cache();
+    }
+    cpu->exec_budget = 0;
+  }
+
   if ((change_flags & (x86_sysreg_change::kTimerChanged | x86_sysreg_change::kIrqStateChanged)) !=
       0U) {
     cpu->exec_budget = 0;
@@ -875,6 +883,13 @@ uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_
   uint64_t rsi = ReadIndexReg(*cpu, kRsi, addr_size);
   uint64_t rdi = ReadIndexReg(*cpu, kRdi, addr_size);
   auto should_yield = [&]() noexcept -> bool {
+    if (env->pre_step_tf || env->mmu->HasPendingDataDb()) {
+      if (has_rep && count > 0ULL) {
+        RecordTrapOrWatchExit(cpu, pc, insns);
+        return true;
+      }
+      return false;
+    }
     if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
       if (count > 0ULL) {
         RecordTrapOrWatchExit(cpu, pc, insns);
@@ -889,11 +904,15 @@ uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_
   // Caps each chunk to at most `kMaxBulkChunkBytes` (one 4 KiB page) so
   // `should_yield()` runs promptly for Ctrl-C / IPIs, and falls back to the
   // scalar loop on page-straddling elements, forward physical overlap,
-  // watchpoints, MMIO/LAPIC, or translation faults.
+  // watchpoints, guest single-step/debug watchpoints, MMIO/LAPIC, or
+  // translation faults.
   constexpr size_t kMaxBulkChunkBytes = 4096U;
   const bool stop_already_requested =
       env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire);
-  bool allow_bulk = has_rep && !df && !stop_already_requested &&
+  const bool debug_step_rep = env->pre_step_tf || ((X86Rflags(*cpu) & kX86RflagsTf) != 0ULL) ||
+                              env->mmu->IsInGuestDebugStep() ||
+                              env->sysregs->DebugUnit().HasAnyData();
+  bool allow_bulk = has_rep && !df && !stop_already_requested && !debug_step_rep &&
                     (op == X86StringOp::MOVS || op == X86StringOp::STOS);
 
   while (count > 0ULL) {
@@ -1112,10 +1131,28 @@ uint64_t HelperX86IoIn(CpuState* cpu, uint64_t port, uint64_t width, uint64_t pc
   }
 
   const uint8_t size = static_cast<uint8_t>(width);
+  const uint16_t port16 = static_cast<uint16_t>(port);
+  if (env->mmu != nullptr && !env->mmu->IsSuppressWatchpointsOnce()) {
+    const uint8_t io_match = env->sysregs->DebugUnit().MatchIo(port16, size);
+    if (io_match != 0U) {
+      if (!env->mmu->IsInGuestDebugStep()) {
+        // Defer port read to 1-instruction replay so I/O side effects occur
+        // strictly once before post-access `#DB` fires.
+        RaiseAndExit(cpu,
+                     TrapCause::RawException(
+                         PackX86TrapCode(static_cast<uint8_t>(X86Exception::DB), false, 0U) |
+                             kX86TrapDeferredDataDbBit,
+                         port16),
+                     pc, insns);
+        return 0ULL;
+      }
+      env->pending_io_db_mask = static_cast<uint8_t>(env->pending_io_db_mask | io_match);
+    }
+  }
   if (env->io_ports == nullptr) {
     return FloatingBusRead(size);
   }
-  return static_cast<uint64_t>(env->io_ports->Read(static_cast<uint16_t>(port), size));
+  return static_cast<uint64_t>(env->io_ports->Read(port16, size));
 }
 
 uint64_t HelperX86IoOut(CpuState* cpu, uint64_t port, uint64_t value, uint64_t packed,
@@ -1131,8 +1168,27 @@ uint64_t HelperX86IoOut(CpuState* cpu, uint64_t port, uint64_t value, uint64_t p
     return 0ULL;
   }
 
+  const uint16_t port16 = static_cast<uint16_t>(port);
+  if (env->mmu != nullptr && !env->mmu->IsSuppressWatchpointsOnce()) {
+    const uint8_t io_match = env->sysregs->DebugUnit().MatchIo(port16, size);
+    if (io_match != 0U) {
+      if (!env->mmu->IsInGuestDebugStep()) {
+        // Defer port write to 1-instruction replay so I/O side effects occur
+        // strictly once before post-access `#DB` fires.
+        RaiseAndExit(cpu,
+                     TrapCause::RawException(
+                         PackX86TrapCode(static_cast<uint8_t>(X86Exception::DB), false, 0U) |
+                             kX86TrapDeferredDataDbBit,
+                         port16),
+                     pc, insns);
+        return 0ULL;
+      }
+      env->pending_io_db_mask = static_cast<uint8_t>(env->pending_io_db_mask | io_match);
+    }
+  }
+
   if (env->io_ports != nullptr) {
-    env->io_ports->Write(static_cast<uint16_t>(port), size, static_cast<uint32_t>(value));
+    env->io_ports->Write(port16, size, static_cast<uint32_t>(value));
   }
   if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
     cpu->exec_budget = 0;
@@ -1306,9 +1362,13 @@ uint64_t HelperX86Syscall(CpuState* cpu, uint64_t next_rip, uint64_t pc, uint64_
     return 0ULL;
   }
   const uint8_t old_cpl = env->sysregs->Cpl();
+  const bool had_tf = (X86Rflags(*cpu) & kX86RflagsTf) != 0ULL;
   if (!ExecuteX86Syscall(*cpu, *env->sysregs, *env->mmu, next_rip)) {
     RecordTrapOrWatchExit(cpu, pc, insns);
     return 0ULL;
+  }
+  if (had_tf && (X86Rflags(*cpu) & kX86RflagsTf) == 0ULL) {
+    env->syscall_cleared_tf = true;
   }
   if (old_cpl != env->sysregs->Cpl() && env->on_priv_change) {
     env->on_priv_change((env->sysregs->Cpl() == 3U) ? 0U : 1U);
@@ -1346,6 +1406,7 @@ uint64_t HelperX86Iretq(CpuState* cpu, uint64_t pc, uint64_t insns, uint64_t /*u
     RecordTrapOrWatchExit(cpu, pc, insns);
     return 0ULL;
   }
+  env->retired_iret = true;
   if (old_cpl != env->sysregs->Cpl() && env->on_priv_change) {
     env->on_priv_change((env->sysregs->Cpl() == 3U) ? 0U : 1U);
   }
@@ -1560,6 +1621,9 @@ uint64_t HelperX86LoadSeg(CpuState* cpu, uint64_t selector, uint64_t packed, uin
       X86FsBase(*cpu) = desc.base;
     } else if (seg == X86Seg::GS) {
       X86GsBase(*cpu) = desc.base;
+    } else if (seg == X86Seg::SS) {
+      env->mov_ss_shadow_pending = true;
+      cpu->exec_budget = 0;
     }
     return 0ULL;
   }
@@ -1575,6 +1639,8 @@ uint64_t HelperX86LoadSeg(CpuState* cpu, uint64_t selector, uint64_t packed, uin
         return 0ULL;
       }
       env->sysregs->SetSeg(X86Seg::SS, X86SegDesc{sel, 0ULL, 0U, 0U});
+      env->mov_ss_shadow_pending = true;
+      cpu->exec_budget = 0;
       return 0ULL;
     }
     env->sysregs->SetSeg(seg, X86SegDesc{sel, 0ULL, 0U, 0U});
@@ -1652,6 +1718,9 @@ uint64_t HelperX86LoadSeg(CpuState* cpu, uint64_t selector, uint64_t packed, uin
     X86FsBase(*cpu) = desc.base;
   } else if (seg == X86Seg::GS) {
     X86GsBase(*cpu) = desc.base;
+  } else if (seg == X86Seg::SS) {
+    env->mov_ss_shadow_pending = true;
+    cpu->exec_budget = 0;
   }
   return 0ULL;
 }
@@ -1903,6 +1972,21 @@ uint64_t HelperX86ReadDr(CpuState* cpu, uint64_t dr_idx, uint64_t pc, uint64_t i
     RaiseAndExit(cpu, MakeX86Exception(X86Exception::UD), pc, insns);
     return 0ULL;
   }
+  if ((dr_idx == 4ULL || dr_idx == 5ULL) && ((env->sysregs->Cr4() & kX86Cr4De) != 0ULL)) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::UD), pc, insns);
+    return 0ULL;
+  }
+  if ((env->sysregs->Dr(7U) & kX86Dr7Gd) != 0ULL) {
+    env->sysregs->ClearDr7Gd();
+    env->sysregs->LatchDr6Bits(kX86Dr6Bd);
+    RaiseAndExit(
+        cpu,
+        TrapCause::RawException(
+            PackX86TrapCode(static_cast<uint8_t>(X86Exception::DB), false, 0U) | kX86TrapSetRfBit,
+            0ULL),
+        pc, insns);
+    return 0ULL;
+  }
   return env->sysregs->Dr(static_cast<size_t>(dr_idx));
 }
 
@@ -1920,9 +2004,28 @@ uint64_t HelperX86WriteDr(CpuState* cpu, uint64_t dr_idx, uint64_t val, uint64_t
     RaiseAndExit(cpu, MakeX86Exception(X86Exception::UD), pc, insns);
     return 0ULL;
   }
-  if (!env->sysregs->WriteDr(static_cast<size_t>(dr_idx), val)) {
-    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+  if ((dr_idx == 4ULL || dr_idx == 5ULL) && ((env->sysregs->Cr4() & kX86Cr4De) != 0ULL)) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::UD), pc, insns);
+    return 0ULL;
   }
+  if ((env->sysregs->Dr(7U) & kX86Dr7Gd) != 0ULL) {
+    env->sysregs->ClearDr7Gd();
+    env->sysregs->LatchDr6Bits(kX86Dr6Bd);
+    RaiseAndExit(
+        cpu,
+        TrapCause::RawException(
+            PackX86TrapCode(static_cast<uint8_t>(X86Exception::DB), false, 0U) | kX86TrapSetRfBit,
+            0ULL),
+        pc, insns);
+    return 0ULL;
+  }
+  const X86SysRegWriteResult res =
+      env->sysregs->WriteDrWithChanges(static_cast<size_t>(dr_idx), val);
+  if (!res.ok) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+  ApplySysRegChanges(cpu, env, res.change_flags);
   return 0ULL;
 }
 
@@ -2007,6 +2110,9 @@ uint64_t HelperX86Popf(CpuState* cpu, uint64_t popped, uint64_t op_size, uint64_
     cpu->exec_budget = 0;
   }
   if ((cur & kX86RflagsIf) == 0ULL && (next_rflags & kX86RflagsIf) != 0ULL) {
+    cpu->exec_budget = 0;
+  }
+  if (((cur ^ next_rflags) & kX86RflagsTf) != 0ULL) {
     cpu->exec_budget = 0;
   }
   return 0ULL;

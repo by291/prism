@@ -39,8 +39,9 @@ add_library(prism_core STATIC
   arch/aarch64/a64_sysregs.cpp
   arch/aarch64/a64_trap.cpp
 
-  # x86_64 architectural lazy RFLAGS engine, system register bank, FP/x87/SIMD/
-  # CRC32 helpers, MMU, traps, and C-ABI runtime helpers.
+  # x86_64 architectural hardware debug unit, lazy RFLAGS engine, system register
+  # bank, FP/x87/SIMD/CRC32 helpers, MMU, traps, and C-ABI runtime helpers.
+  arch/x86_64/x86_debug_unit.cpp
   arch/x86_64/x86_flags.cpp
   arch/x86_64/x86_fp_helpers.cpp
   arch/x86_64/x86_mmu.cpp

@@ -88,13 +88,13 @@ class X86Cpu final : public ArchCpu {
   const IrRuntimeHooks& IrHooks() const noexcept override;
   void BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks) override;
 
-  bool HasExecTriggerOnPage(const CpuState& /*cpu*/, Addr /*pc*/) const noexcept override {
-    return false;
-  }
-  bool CheckAndDeliverExecTrigger(CpuContext& /*ctx*/, bool /*trace_trap*/,
-                                  spdlog::logger* /*logger*/) override {
-    return false;
-  }
+  bool HasExecTriggerOnPage(const CpuState& cpu, Addr pc) const noexcept override;
+  bool CheckAndDeliverExecTrigger(CpuContext& ctx, bool trace_trap,
+                                  spdlog::logger* logger) override;
+  void SetGuestDebugSingleStep(bool active) noexcept override;
+  bool CheckAndDeliverPostInsnDebug(CpuContext& ctx, bool retired_without_trap, bool trace_trap,
+                                    spdlog::logger* logger) override;
+  bool NeedsPostAccessDebugReplay(const CpuState& cpu) const noexcept override;
   TbFetchResult PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakpoints, uint8_t isa_profile,
                                bool mark_before_lookup,
                                const std::function<void(CpuContext&, Addr)>& mark_code_page,
@@ -147,6 +147,7 @@ class X86Cpu final : public ArchCpu {
 
  private:
   void ResetToRealModeLocal(CpuContext& ctx, uint16_t cs_selector);
+  void ResetTransientDebugState() noexcept;
 
   X86HelperTable helpers_;
   AddressSpace& bus_;
@@ -173,6 +174,12 @@ class X86Cpu final : public ArchCpu {
 
   const std::vector<Watchpoint>* gdb_watchpoints_ = nullptr;
   bool suppress_watchpoints_once_ = false;
+
+  // Per-step pre-instruction snapshots captured in `CheckAndDeliverExecTrigger`
+  // and consumed in `CheckAndDeliverPostInsnDebug`.
+  bool pre_step_tf_ = false;
+  bool pre_step_rf_ = false;
+  bool pre_step_mov_ss_shadow_ = false;
 };
 
 }  // namespace prism

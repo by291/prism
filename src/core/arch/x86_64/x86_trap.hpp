@@ -35,13 +35,30 @@
 
 namespace prism {
 
-// Unused bit within `TrapCause::code` (between `kX86TrapHasErrorBit` at bit 8
-// and `kX86TrapErrorShift` at bit 32) marking software `INT n` / `INT3` / `INTO`
-// traps that must pass the `old_cpl <= gate.DPL` check in `DeliverX86Trap`.
+// Unused bits within `TrapCause::code` (between `kX86TrapHasErrorBit` at bit 8
+// and `kX86TrapErrorShift` at bit 32):
+//   - Bit  9 (`kX86TrapSoftIntBit`): software `INT n` / `INT3` / `INTO` that
+//     must pass `old_cpl <= gate.DPL` in `DeliverX86Trap`.
+//   - Bit 10 (`kX86TrapSetRfBit`): fault-class `#DB` (`DR0..DR3` exec match or
+//     `DR7.GD`) instructing `DeliverX86Trap` to set `RFLAGS.RF = 1` in the
+//     pushed IDT64 `RFLAGS` image (Intel SDM Vol. 3B §17.3.1.1).
+//   - Bit 11 (`kX86TrapDeferredDataDbBit`): deferred post-access guest data or
+//     I/O `#DB` raised mid-TB before mutating memory/ports so `ExecutionEngine`
+//     replays that single instruction under `in_guest_debug_step_ = true`.
 inline constexpr uint64_t kX86TrapSoftIntBit = uint64_t{1} << 9;
+inline constexpr uint64_t kX86TrapSetRfBit = uint64_t{1} << 10;
+inline constexpr uint64_t kX86TrapDeferredDataDbBit = uint64_t{1} << 11;
 
 constexpr bool UnpackX86TrapIsSoftInt(uint64_t code) noexcept {
   return (code & kX86TrapSoftIntBit) != 0ULL;
+}
+
+constexpr bool UnpackX86TrapSetRf(uint64_t code) noexcept {
+  return (code & kX86TrapSetRfBit) != 0ULL;
+}
+
+constexpr bool UnpackX86TrapIsDeferredDataDb(uint64_t code) noexcept {
+  return (code & kX86TrapDeferredDataDbBit) != 0ULL;
 }
 
 // Builds a software-interrupt `TrapCause` (`INT n`, `INT3`, `INTO`) that
