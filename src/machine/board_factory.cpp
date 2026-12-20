@@ -65,6 +65,9 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
       case BoardKind::SIFIVE_U:
         return Status::Error(ErrorCode::INVALID_ARGUMENT,
                              "aarch64: board 'sifive_u' is only supported for --arch riscv64");
+      case BoardKind::Q35:
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "aarch64: board 'q35' is only supported for --arch x86_64");
       case BoardKind::VIRT: {
         if (cfg.platform.num_cpus == 0U || cfg.platform.num_cpus > kMaxCpus) {
           return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
@@ -79,6 +82,41 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
         if (cfg.platform.aia_mode != AiaMode::NONE) {
           return Status::Error(ErrorCode::INVALID_ARGUMENT,
                                "aarch64 virt: --aia is RISC-V only (board uses ARM GICv3 + ITS)");
+        }
+        return Status::Ok();
+      }
+    }
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",
+                          static_cast<int>(cfg.platform.board_kind));
+  }
+
+  if (cfg.platform.arch == GuestArch::X86_64) {
+    switch (cfg.platform.board_kind) {
+      case BoardKind::VIRT:
+        return Status::Error(
+            ErrorCode::INVALID_ARGUMENT,
+            "x86_64: board 'virt' is only supported for --arch riscv64 or --arch aarch64");
+      case BoardKind::SIFIVE_U:
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "x86_64: board 'sifive_u' is only supported for --arch riscv64");
+      case BoardKind::Q35: {
+        if (cfg.platform.num_cpus == 0U || cfg.platform.num_cpus > kMaxCpus) {
+          return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                                "x86_64 q35: --smp must be in range 1..{} (got {})", kMaxCpus,
+                                cfg.platform.num_cpus);
+        }
+        if (!cfg.boot.bios_path.empty()) {
+          return Status::Error(
+              ErrorCode::INVALID_ARGUMENT,
+              "x86_64 q35: --bios is not supported (direct long-mode boot loads --kernel)");
+        }
+        if (cfg.platform.aia_mode != AiaMode::NONE) {
+          return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                               "x86_64 q35: --aia is RISC-V only (board uses LAPIC/IOAPIC)");
+        }
+        if (cfg.platform.virtio_transport == VirtioTransportMode::MMIO) {
+          return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                               "x86_64 q35: --virtio-transport mmio is not supported (use pci)");
         }
         return Status::Ok();
       }
@@ -140,9 +178,9 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
       break;
     }
 
-    default:
-      return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",
-                            static_cast<int>(cfg.platform.board_kind));
+    case BoardKind::Q35:
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "riscv64: board 'q35' is only supported for --arch x86_64");
   }
 
   // Validate RV64 ISA string upfront so invalid or unimplemented extensions
@@ -168,6 +206,9 @@ Result<std::unique_ptr<PlatformBoard>> CreateBoard(const PlatformBoardConfig& cf
       case BoardKind::SIFIVE_U:
         return Status::Error(ErrorCode::INVALID_ARGUMENT,
                              "aarch64: board 'sifive_u' is only supported for --arch riscv64");
+      case BoardKind::Q35:
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "aarch64: board 'q35' is only supported for --arch x86_64");
       case BoardKind::VIRT: {
         auto res = ArmVirtBoard::Create(cfg);
         if (!res.IsOk()) {
@@ -175,6 +216,23 @@ Result<std::unique_ptr<PlatformBoard>> CreateBoard(const PlatformBoardConfig& cf
         }
         return std::unique_ptr<PlatformBoard>(std::move(res).Value());
       }
+    }
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",
+                          static_cast<int>(cfg.kind));
+  }
+
+  if (cfg.arch == GuestArch::X86_64) {
+    switch (cfg.kind) {
+      case BoardKind::VIRT:
+        return Status::Error(
+            ErrorCode::INVALID_ARGUMENT,
+            "x86_64: board 'virt' is only supported for --arch riscv64 or --arch aarch64");
+      case BoardKind::SIFIVE_U:
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "x86_64: board 'sifive_u' is only supported for --arch riscv64");
+      case BoardKind::Q35:
+        return Status::Error(ErrorCode::UNIMPLEMENTED,
+                             "x86_64: board 'q35' is not implemented yet");
     }
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",
                           static_cast<int>(cfg.kind));
@@ -201,6 +259,10 @@ Result<std::unique_ptr<PlatformBoard>> CreateBoard(const PlatformBoardConfig& cf
       }
       return std::unique_ptr<PlatformBoard>(std::move(res).Value());
     }
+
+    case BoardKind::Q35:
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "riscv64: board 'q35' is only supported for --arch x86_64");
   }
 
   return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",

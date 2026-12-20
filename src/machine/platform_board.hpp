@@ -21,6 +21,7 @@
 // `hw/intc/*`.
 // =============================================================================
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -56,6 +57,10 @@ struct PlatformBootInfo {
   Addr fw_dynamic_info_addr = 0;
   std::optional<Addr> tohost_addr;
   bool secondary_start_off = false;
+  // Arch-neutral boot handoff words carried verbatim into `CpuBootParams` on
+  // cold boot and warm reboot (e.g., x86_64 `boot_params_addr`, `boot_cr3`,
+  // `boot_gdt_addr`, `boot_flags`).
+  std::array<uint64_t, 4> arch_boot_args{};
 };
 
 // Board-neutral assembly parameters passed from `Machine` into `CreateBoard()`.

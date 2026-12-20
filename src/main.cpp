@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
 
   prism::MachineConfig cfg;
   std::string arch_name = "riscv64";
-  std::string machine_name = "virt";
+  std::string machine_name;
   std::string exec_mode = "jit";
   std::string virtio_transport = "pci";
   std::string aia_mode = "none";
@@ -32,13 +32,15 @@ int main(int argc, char** argv) {
   std::vector<std::string> hostfwd_specs;
   std::vector<std::string> share_specs;
 
-  app.add_option("--arch", arch_name, "Guest ISA architecture: riscv64 (default) or aarch64")
+  app.add_option("--arch", arch_name,
+                 "Guest ISA architecture: riscv64 (default), aarch64, or x86_64")
       ->default_val("riscv64")
-      ->check(CLI::IsMember({"riscv64", "aarch64"}));
-  app.add_option("-M,--machine", machine_name,
-                 "Target hardware board: virt (default, QEMU virt) or sifive_u (FU540)")
-      ->default_val("virt")
-      ->check(CLI::IsMember({"virt", "sifive_u"}));
+      ->check(CLI::IsMember({"riscv64", "aarch64", "x86_64"}));
+  auto* machine_opt =
+      app.add_option("-M,--machine", machine_name,
+                     "Target hardware board: virt (riscv64/aarch64 default), sifive_u (FU540), "
+                     "or q35 (x86_64 default)");
+  machine_opt->check(CLI::IsMember({"virt", "sifive_u", "q35"}));
   app.add_option("--bios", cfg.boot.bios_path,
                  "Path to firmware (e.g. OpenSBI fw_dynamic.bin / fw_jump.bin)")
       ->check(CLI::ExistingFile);
@@ -59,10 +61,10 @@ int main(int argc, char** argv) {
       ->check(CLI::PositiveNumber);
   auto* smp_opt =
       app.add_option("--smp", cfg.platform.num_cpus,
-                     "Number of guest CPUs (virt: 1..8 default 1; sifive_u: 2..5 default 2)");
+                     "Number of guest CPUs (virt/q35: 1..8 default 1; sifive_u: 2..5 default 2)");
   smp_opt->default_val(1U)->check(CLI::Range(1U, prism::Machine::kMaxCpus));
-  app.add_option("--isa", cfg.platform.isa_str, "Guest ISA / CPU profile string")
-      ->default_val(std::string(prism::kDefaultRiscv64Isa));
+  auto* isa_opt = app.add_option("--isa", cfg.platform.isa_str,
+                                 "Guest ISA / CPU profile string (default: arch-specific)");
   app.add_option("--exec", exec_mode, "Execution mode: jit, ir-interp, hvf, or kvm")
       ->default_val("jit")
       ->check(CLI::IsMember({"jit", "ir-interp", "hvf", "kvm"}));
@@ -142,12 +144,21 @@ int main(int argc, char** argv) {
   }
   cfg.platform.arch = *parsed_arch;
 
-  const auto parsed_board = prism::ParseBoardKind(machine_name);
-  if (!parsed_board.has_value()) {
-    fmt::print(stderr, "Error: unknown --machine '{}'\n", machine_name);
-    return 1;
+  // Apply per-architecture defaults for `-M,--machine` and `--isa` whenever omitted.
+  if (machine_opt->count() == 0U) {
+    cfg.platform.board_kind = prism::DefaultBoardKindForArch(cfg.platform.arch);
+  } else {
+    const auto parsed_board = prism::ParseBoardKind(machine_name);
+    if (!parsed_board.has_value()) {
+      fmt::print(stderr, "Error: unknown --machine '{}'\n", machine_name);
+      return 1;
+    }
+    cfg.platform.board_kind = *parsed_board;
   }
-  cfg.platform.board_kind = *parsed_board;
+
+  if (isa_opt->count() == 0U) {
+    cfg.platform.isa_str = std::string(prism::DefaultIsaForArch(cfg.platform.arch));
+  }
 
   // Apply the selected board's default SMP CPU count (`1` on `virt`, `2` on
   // heterogeneous `sifive_u`) whenever `--smp` was not passed explicitly.

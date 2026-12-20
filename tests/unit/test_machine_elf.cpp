@@ -231,6 +231,54 @@ TEST(ElfLoaderTest, RejectsMissingOrInvalidElfAndHandlesMissingTohost) {
   EXPECT_EQ(out_of_ram_res.GetStatus().Code(), prism::ErrorCode::ELF_ERROR);
 }
 
+TEST(ElfLoaderTest, LoadsX86_64Elf64AndRejectsArchMismatch) {
+  constexpr Addr kX86LoadAddr = 0x10'0000ULL;
+  constexpr uint64_t kExtraBssBytes = 64ULL;
+  const std::vector<uint8_t> code = {0x48, 0x31, 0xC0, 0x90, 0xF4, 0xEB, 0xFD, 0xC3};
+
+  TempElfFile x86_elf("x86_64_valid");
+  WriteRv64Elf(x86_elf.path, kX86LoadAddr, kX86LoadAddr, kX86LoadAddr, code, kExtraBssBytes,
+               std::nullopt, ELFIO::ELFCLASS64, ELFIO::EM_X86_64);
+
+  AddressSpace bus(0x0ULL, 2ULL * 1024ULL * 1024ULL);
+  uint8_t* const bss_ptr = bus.DramHostPtr(kX86LoadAddr + code.size(), kExtraBssBytes);
+  ASSERT_NE(bss_ptr, nullptr);
+  std::memset(bss_ptr, 0xAA, kExtraBssBytes);
+
+  const auto loaded_res = prism::LoadElf64(x86_elf.path.string(), bus, prism::GuestArch::X86_64);
+  ASSERT_TRUE(loaded_res.IsOk()) << loaded_res.GetStatus().Message();
+  const LoadedElf& loaded = loaded_res.Value();
+  EXPECT_EQ(loaded.entry_pc, kX86LoadAddr);
+  EXPECT_EQ(loaded.min_paddr, kX86LoadAddr);
+  EXPECT_EQ(loaded.max_paddr, kX86LoadAddr + code.size() + kExtraBssBytes);
+
+  for (size_t i = 0; i < code.size(); ++i) {
+    uint64_t b = 0;
+    ASSERT_TRUE(bus.ReadPhys(kX86LoadAddr + i, 1, b));
+    EXPECT_EQ(b, code[i]) << "code offset " << i;
+  }
+  for (size_t i = 0; i < kExtraBssBytes; ++i) {
+    uint64_t b = 0xFF;
+    ASSERT_TRUE(bus.ReadPhys(kX86LoadAddr + code.size() + i, 1, b));
+    EXPECT_EQ(b, 0ULL) << "bss offset " << i;
+  }
+
+  const auto rv_mismatch = prism::LoadElf64(x86_elf.path.string(), bus, prism::GuestArch::RISCV64);
+  EXPECT_FALSE(rv_mismatch.IsOk());
+  EXPECT_EQ(rv_mismatch.GetStatus().Code(), prism::ErrorCode::ELF_ERROR);
+
+  const auto arm_mismatch = prism::LoadElf64(x86_elf.path.string(), bus, prism::GuestArch::AARCH64);
+  EXPECT_FALSE(arm_mismatch.IsOk());
+  EXPECT_EQ(arm_mismatch.GetStatus().Code(), prism::ErrorCode::ELF_ERROR);
+
+  TempElfFile rv_elf("rv64_mismatch_for_x86");
+  WriteRv64Elf(rv_elf.path, kX86LoadAddr, kX86LoadAddr, kX86LoadAddr, {0x13, 0x00, 0x00, 0x00}, 0,
+               std::nullopt, ELFIO::ELFCLASS64, ELFIO::EM_RISCV);
+  const auto x86_mismatch = prism::LoadElf64(rv_elf.path.string(), bus, prism::GuestArch::X86_64);
+  EXPECT_FALSE(x86_mismatch.IsOk());
+  EXPECT_EQ(x86_mismatch.GetStatus().Code(), prism::ErrorCode::ELF_ERROR);
+}
+
 TEST(MachineElfTest, HelloUartAndHtifPassInIrInterpAndJit) {
   TempElfFile elf_file("hello_uart");
 

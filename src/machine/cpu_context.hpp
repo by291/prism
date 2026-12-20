@@ -20,6 +20,7 @@
 //    drained exclusively on this CPU's own thread.
 // =============================================================================
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -38,7 +39,8 @@ class ExecutionEngine;
 
 // Arch-neutral power-on / boot ABI parameters applied uniformly on cold boot
 // and warm reboot (e.g., RV64 `a0=hartid, a1=dtb, a2=fw_dynamic_info`;
-// AArch64 `x0=dtb, pc=entry_pc`).
+// AArch64 `x0=dtb, pc=entry_pc`; x86_64 `boot_params_addr`, `boot_cr3`,
+// `boot_gdt_addr`, `boot_flags` in `arch_boot_args`).
 struct CpuBootParams {
   Addr entry_pc = 0;
   Addr dtb_addr = 0;
@@ -46,6 +48,8 @@ struct CpuBootParams {
   // When true (ARM64 PSCI direct boot), secondary CPUs (`cpu_id > 0`) start in
   // powered-off state waiting for `PSCI CPU_ON` rather than executing at `entry_pc`.
   bool secondary_start_off = false;
+  // Arch-neutral boot handoff words copied from `PlatformBootInfo::arch_boot_args`.
+  std::array<uint64_t, 4> arch_boot_args{};
 };
 
 // Per-CPU isolated execution context owned by `Machine`.

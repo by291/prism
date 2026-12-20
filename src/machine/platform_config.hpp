@@ -7,10 +7,12 @@
 // Centralizes emulator-wide architectural limits and CLI/machine configuration
 // enums shared across all layers without pulling in any board-specific
 // physical memory map (`virt_map.hpp` or `sifive_u_map.hpp`) or arch headers:
-//   - `kDefaultRiscv64Isa`:  Canonical default RV64 ISA profile string.
-//   - `BoardKind`:           Target hardware platform (`VIRT`, `SIFIVE_U`).
-//   - `VirtioTransportMode`: VirtIO bus transport (`PCI`, `MMIO`).
-//   - `AiaMode`:             Interrupt controller mode (`NONE`, `APLIC`, `APLIC_IMSIC`).
+//   - `kDefaultRiscv64Isa`:      Canonical default RV64 ISA profile string.
+//   - `BoardKind`:               Target hardware platform (`VIRT`, `SIFIVE_U`, `Q35`).
+//   - `DefaultBoardKindForArch`: Per-arch default board when `-M` is omitted.
+//   - `DefaultIsaForArch`:       Per-arch default `--isa` profile when omitted.
+//   - `VirtioTransportMode`:     VirtIO bus transport (`PCI`, `MMIO`).
+//   - `AiaMode`:                 Interrupt controller mode (`NONE`, `APLIC`, `APLIC_IMSIC`).
 // =============================================================================
 
 #include <cstdint>
@@ -27,8 +29,9 @@ inline constexpr std::string_view kDefaultRiscv64Isa =
 
 // Target emulated hardware platform (`--machine` / `-M`).
 enum class BoardKind : uint8_t {
-  VIRT = 0,      // QEMU `virt` generic VirtIO/PCIe platform (default).
+  VIRT = 0,      // QEMU `virt` generic VirtIO/PCIe platform (RV64 / AArch64 default).
   SIFIVE_U = 1,  // SiFive HiFive Unleashed (FU540) heterogeneous SoC.
+  Q35 = 2,       // Intel Q35/ICH9 PCIe platform (x86_64 default).
 };
 
 // VirtIO transport bus selection (`--virtio-transport pci|mmio`).
@@ -44,11 +47,13 @@ constexpr std::string_view BoardKindName(BoardKind kind) noexcept {
       return "virt";
     case BoardKind::SIFIVE_U:
       return "sifive_u";
+    case BoardKind::Q35:
+      return "q35";
   }
   return "virt";
 }
 
-// Parses a canonical `--machine` argument (`"virt"` or `"sifive_u"`).
+// Parses a canonical `--machine` argument (`"virt"`, `"sifive_u"`, or `"q35"`).
 constexpr std::optional<BoardKind> ParseBoardKind(std::string_view name) noexcept {
   if (name == "virt") {
     return BoardKind::VIRT;
@@ -56,7 +61,20 @@ constexpr std::optional<BoardKind> ParseBoardKind(std::string_view name) noexcep
   if (name == "sifive_u") {
     return BoardKind::SIFIVE_U;
   }
+  if (name == "q35") {
+    return BoardKind::Q35;
+  }
   return std::nullopt;
+}
+
+// Returns the default board topology for `arch` when `-M,--machine` is omitted.
+constexpr BoardKind DefaultBoardKindForArch(GuestArch arch) noexcept {
+  return (arch == GuestArch::X86_64) ? BoardKind::Q35 : BoardKind::VIRT;
+}
+
+// Returns the default `--isa` profile string for `arch` when `--isa` is omitted.
+constexpr std::string_view DefaultIsaForArch(GuestArch arch) noexcept {
+  return (arch == GuestArch::RISCV64) ? kDefaultRiscv64Isa : std::string_view{};
 }
 
 }  // namespace prism

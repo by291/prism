@@ -2353,4 +2353,132 @@ TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
   }
 }
 
+TEST(MachineComponentsTest, X86Q35BoardDefaultsValidationAndBootArgs) {
+  // 1. `BoardKind::Q35` identity and per-arch CLI defaults.
+  EXPECT_EQ(prism::BoardKindName(prism::BoardKind::Q35), "q35");
+  EXPECT_EQ(prism::ParseBoardKind("q35"), prism::BoardKind::Q35);
+  EXPECT_EQ(prism::DefaultBoardKindForArch(prism::GuestArch::X86_64), prism::BoardKind::Q35);
+  EXPECT_EQ(prism::DefaultBoardKindForArch(prism::GuestArch::RISCV64), prism::BoardKind::VIRT);
+  EXPECT_EQ(prism::DefaultBoardKindForArch(prism::GuestArch::AARCH64), prism::BoardKind::VIRT);
+  EXPECT_EQ(prism::DefaultIsaForArch(prism::GuestArch::RISCV64), prism::kDefaultRiscv64Isa);
+  EXPECT_TRUE(prism::DefaultIsaForArch(prism::GuestArch::AARCH64).empty());
+  EXPECT_TRUE(prism::DefaultIsaForArch(prism::GuestArch::X86_64).empty());
+  EXPECT_EQ(prism::DefaultCpuCountForBoard(prism::GuestArch::X86_64, prism::BoardKind::Q35), 1U);
+
+  // 2. Valid `X86_64 + Q35` configs (`jit` and `ir-interp`, SMP `1..kMaxCpus`,
+  //    default or explicit PCI VirtIO).
+  prism::MachineConfig base{};
+  base.platform.arch = prism::GuestArch::X86_64;
+  base.platform.board_kind = prism::BoardKind::Q35;
+  base.platform.isa_str.clear();
+  base.platform.num_cpus = 1U;
+  base.platform.exec_mode = prism::MachineConfig::ExecMode::JIT;
+  EXPECT_TRUE(prism::ValidateBoardConfig(base).IsOk());
+
+  auto valid_ir = base;
+  valid_ir.platform.exec_mode = prism::MachineConfig::ExecMode::IR_INTERP;
+  valid_ir.platform.num_cpus = prism::kMaxCpus;
+  valid_ir.platform.virtio_transport = prism::VirtioTransportMode::PCI;
+  valid_ir.platform.virtio_transport_explicit = true;
+  EXPECT_TRUE(prism::ValidateBoardConfig(valid_ir).IsOk());
+
+  // 3. Disallowed arch/board pairs and feature flags.
+  auto expect_invalid = [](const prism::MachineConfig& bad) {
+    const prism::Status st = prism::ValidateBoardConfig(bad);
+    EXPECT_FALSE(st.IsOk());
+    EXPECT_EQ(st.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  };
+
+  auto x86_virt = base;
+  x86_virt.platform.board_kind = prism::BoardKind::VIRT;
+  expect_invalid(x86_virt);
+
+  auto x86_fu540 = base;
+  x86_fu540.platform.board_kind = prism::BoardKind::SIFIVE_U;
+  expect_invalid(x86_fu540);
+
+  auto rv_q35 = base;
+  rv_q35.platform.arch = prism::GuestArch::RISCV64;
+  expect_invalid(rv_q35);
+
+  auto arm_q35 = base;
+  arm_q35.platform.arch = prism::GuestArch::AARCH64;
+  expect_invalid(arm_q35);
+
+  auto bad_smp0 = base;
+  bad_smp0.platform.num_cpus = 0U;
+  expect_invalid(bad_smp0);
+
+  auto bad_smp_hi = base;
+  bad_smp_hi.platform.num_cpus = prism::kMaxCpus + 1U;
+  expect_invalid(bad_smp_hi);
+
+  auto with_bios = base;
+  with_bios.boot.bios_path = "bios.bin";
+  expect_invalid(with_bios);
+
+  auto with_aia_aplic = base;
+  with_aia_aplic.platform.aia_mode = prism::AiaMode::APLIC;
+  expect_invalid(with_aia_aplic);
+
+  auto with_aia_imsic = base;
+  with_aia_imsic.platform.aia_mode = prism::AiaMode::APLIC_IMSIC;
+  expect_invalid(with_aia_imsic);
+
+  auto with_mmio = base;
+  with_mmio.platform.virtio_transport = prism::VirtioTransportMode::MMIO;
+  with_mmio.platform.virtio_transport_explicit = true;
+  expect_invalid(with_mmio);
+
+  auto with_hvf = base;
+  with_hvf.platform.exec_mode = prism::MachineConfig::ExecMode::HVF;
+  expect_invalid(with_hvf);
+
+  auto with_kvm = base;
+  with_kvm.platform.exec_mode = prism::MachineConfig::ExecMode::KVM;
+  expect_invalid(with_kvm);
+
+  // 4. `CreateBoard` returns `UNIMPLEMENTED` for `X86_64 + Q35` and
+  //    `INVALID_ARGUMENT` for mismatched `(arch, kind)` pairs.
+  prism::PlatformBoardConfig bcfg{};
+  bcfg.arch = prism::GuestArch::X86_64;
+  bcfg.kind = prism::BoardKind::Q35;
+  bcfg.num_cpus = 1U;
+  auto q35_res = prism::CreateBoard(bcfg);
+  EXPECT_FALSE(q35_res.IsOk());
+  EXPECT_EQ(q35_res.GetStatus().Code(), prism::ErrorCode::UNIMPLEMENTED);
+
+  auto expect_create_invalid = [](prism::GuestArch arch, prism::BoardKind kind) {
+    prism::PlatformBoardConfig cfg{};
+    cfg.arch = arch;
+    cfg.kind = kind;
+    cfg.num_cpus = 1U;
+    auto res = prism::CreateBoard(cfg);
+    EXPECT_FALSE(res.IsOk());
+    EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  };
+  expect_create_invalid(prism::GuestArch::X86_64, prism::BoardKind::VIRT);
+  expect_create_invalid(prism::GuestArch::X86_64, prism::BoardKind::SIFIVE_U);
+  expect_create_invalid(prism::GuestArch::RISCV64, prism::BoardKind::Q35);
+  expect_create_invalid(prism::GuestArch::AARCH64, prism::BoardKind::Q35);
+
+  // 5. Arch-neutral `arch_boot_args` defaults to all zeros and carries 4
+  //    independent 64-bit handoff values.
+  const prism::PlatformBootInfo default_plat_boot{};
+  EXPECT_EQ(default_plat_boot.arch_boot_args, (std::array<uint64_t, 4>{0ULL, 0ULL, 0ULL, 0ULL}));
+
+  prism::CpuBootParams cpu_boot{};
+  EXPECT_EQ(cpu_boot.arch_boot_args, (std::array<uint64_t, 4>{0ULL, 0ULL, 0ULL, 0ULL}));
+  cpu_boot.arch_boot_args = {
+      0x0001'0000ULL,
+      0x0002'0000ULL,
+      0x0003'0000ULL,
+      0xDEAD'BEEF'CAFE'BABEULL,
+  };
+  EXPECT_EQ(cpu_boot.arch_boot_args[0], 0x0001'0000ULL);
+  EXPECT_EQ(cpu_boot.arch_boot_args[1], 0x0002'0000ULL);
+  EXPECT_EQ(cpu_boot.arch_boot_args[2], 0x0003'0000ULL);
+  EXPECT_EQ(cpu_boot.arch_boot_args[3], 0xDEAD'BEEF'CAFE'BABEULL);
+}
+
 }  // namespace

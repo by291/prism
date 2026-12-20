@@ -1,5 +1,5 @@
 // =============================================================================
-// machine/boot/elf_loader.cpp — RV64 ELF64 Executable Loader Implementation
+// machine/boot/elf_loader.cpp — Multi-Arch ELF64 Executable Loader Implementation
 // =============================================================================
 
 #include "machine/boot/elf_loader.hpp"
@@ -28,9 +28,27 @@ Result<LoadedElf> LoadElf64(const std::string& path, AddressSpace& bus, GuestArc
                           "LoadElf64: '{}' is not little-endian (ELFDATA2LSB)", path);
   }
 
-  const uint16_t want_machine =
-      (expected_arch == GuestArch::AARCH64) ? ELFIO::EM_AARCH64 : ELFIO::EM_RISCV;
-  const char* const arch_name = (expected_arch == GuestArch::AARCH64) ? "AArch64" : "RISC-V";
+  uint16_t want_machine = 0U;
+  const char* arch_name = nullptr;
+  switch (expected_arch) {
+    case GuestArch::RISCV64:
+      want_machine = ELFIO::EM_RISCV;
+      arch_name = "RISC-V";
+      break;
+    case GuestArch::AARCH64:
+      want_machine = ELFIO::EM_AARCH64;
+      arch_name = "AArch64";
+      break;
+    case GuestArch::X86_64:
+      want_machine = ELFIO::EM_X86_64;
+      arch_name = "x86_64";
+      break;
+  }
+  if (arch_name == nullptr) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "LoadElf64: unsupported guest architecture ({})",
+                          static_cast<int>(expected_arch));
+  }
   if (reader.get_machine() != want_machine) {
     return Status::Errorf(ErrorCode::ELF_ERROR, "LoadElf64: '{}' is not a {} ELF (machine={})",
                           path, arch_name, reader.get_machine());

@@ -406,6 +406,7 @@ Status Machine::InitCpuEngines() {
       .dtb_addr = boot.dtb_addr,
       .fw_dynamic_info_addr = boot.fw_dynamic_info_addr,
       .secondary_start_off = boot.secondary_start_off,
+      .arch_boot_args = boot.arch_boot_args,
   };
 
   // 1. Allocate per-CPU contexts and `ArchCpu` plugins.
@@ -803,6 +804,7 @@ Status Machine::PerformWarmReboot() {
       .dtb_addr = boot.dtb_addr,
       .fw_dynamic_info_addr = boot.fw_dynamic_info_addr,
       .secondary_start_off = boot.secondary_start_off,
+      .arch_boot_args = boot.arch_boot_args,
   };
   for (auto& ctx : cpus_) {
     smp_->FlushAllCpuJit(*ctx);
