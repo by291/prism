@@ -73,6 +73,112 @@ uint16_t ReadLeU16(const uint8_t* buf) noexcept {
   return val;
 }
 
+constexpr uint64_t MaskToWidthU64(uint64_t val, uint8_t size) noexcept {
+  switch (size) {
+    case 2U:
+      return val & 0xFFFFULL;
+    case 4U:
+      return val & 0xFFFF'FFFFULL;
+    default:
+      return val;
+  }
+}
+
+constexpr uint8_t StackWidthOf(const X86SysRegBank& sysregs) noexcept {
+  if (sysregs.ExecMode() == X86ExecMode::LONG_64) {
+    return 8U;
+  }
+  return ((sysregs.Seg(X86Seg::SS).flags & x86_seg_flag::kDb) != 0U) ? 4U : 2U;
+}
+
+void WriteStackPtr(uint64_t& reg, uint8_t stack_sz, uint64_t val) noexcept {
+  if (stack_sz == 2U) {
+    reg = (reg & ~0xFFFFULL) | (val & 0xFFFFULL);
+  } else if (stack_sz == 4U) {
+    reg = val & 0xFFFF'FFFFULL;
+  } else {
+    reg = val;
+  }
+}
+
+uint64_t ReadSlotLe(const uint8_t* ptr, uint8_t op_size) noexcept {
+  if (op_size == 8U) {
+    return ReadLeU64(ptr);
+  }
+  if (op_size == 4U) {
+    return static_cast<uint64_t>(ReadLeU32(ptr));
+  }
+  return static_cast<uint64_t>(ReadLeU16(ptr));
+}
+
+void WriteSlotLe(uint8_t* ptr, uint8_t op_size, uint64_t val) noexcept {
+  if (op_size == 8U) {
+    std::memcpy(ptr, &val, 8U);
+  } else if (op_size == 4U) {
+    const uint32_t v = static_cast<uint32_t>(val);
+    std::memcpy(ptr, &v, 4U);
+  } else {
+    const uint16_t v = static_cast<uint16_t>(val);
+    std::memcpy(ptr, &v, 2U);
+  }
+}
+
+// Loads a `(offset, selector)` pair of `op_size` bytes each from the stack,
+// handling 16-bit `SP` wraparound when the two slots straddle `0x10000`.
+bool LoadFarFrameFromStack(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint64_t ss_base,
+                           uint8_t stack_sz, uint64_t sp, uint8_t op_size, uint64_t& off_out,
+                           uint16_t& sel_out) noexcept {
+  std::array<uint8_t, 16> frame_buf{};
+  const size_t pair_bytes = static_cast<size_t>(op_size) * 2U;
+  const uint64_t sel_sp = MaskToWidthU64(sp + op_size, stack_sz);
+  if (sp + op_size == sel_sp) {
+    if (!mmu.LoadBytes(cpu, sysregs, ss_base + sp, frame_buf.data(), pair_bytes,
+                       /*is_ss_seg=*/true)) {
+      return false;
+    }
+    off_out = ReadSlotLe(frame_buf.data(), op_size);
+    sel_out = static_cast<uint16_t>(ReadSlotLe(frame_buf.data() + op_size, op_size) & 0xFFFFU);
+    return true;
+  }
+  if (!mmu.LoadBytes(cpu, sysregs, ss_base + sp, frame_buf.data(), op_size, /*is_ss_seg=*/true) ||
+      !mmu.LoadBytes(cpu, sysregs, ss_base + sel_sp, frame_buf.data() + op_size, op_size,
+                     /*is_ss_seg=*/true)) {
+    return false;
+  }
+  off_out = ReadSlotLe(frame_buf.data(), op_size);
+  sel_out = static_cast<uint16_t>(ReadSlotLe(frame_buf.data() + op_size, op_size) & 0xFFFFU);
+  return true;
+}
+
+// Pushes `(selector, return_offset)` (`op_size` bytes each) onto the stack,
+// leaving `SP/ESP/RSP` untouched if the guest store faults.
+bool StoreFarFrameToStack(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint64_t ss_base,
+                          uint8_t stack_sz, uint64_t old_sp, uint8_t op_size, uint16_t cs_sel,
+                          uint64_t ret_off, uint64_t& new_sp_out) noexcept {
+  std::array<uint8_t, 16> frame_buf{};
+  WriteSlotLe(frame_buf.data(), op_size, ret_off);
+  WriteSlotLe(frame_buf.data() + op_size, op_size, static_cast<uint64_t>(cs_sel));
+
+  const uint64_t cs_sp = MaskToWidthU64(old_sp - op_size, stack_sz);
+  const uint64_t off_sp = MaskToWidthU64(cs_sp - op_size, stack_sz);
+  const size_t pair_bytes = static_cast<size_t>(op_size) * 2U;
+  if (off_sp + op_size == cs_sp) {
+    if (!mmu.StoreBytes(cpu, sysregs, ss_base + off_sp, frame_buf.data(), pair_bytes,
+                        /*is_ss_seg=*/true)) {
+      return false;
+    }
+  } else {
+    if (!mmu.StoreBytes(cpu, sysregs, ss_base + cs_sp, frame_buf.data() + op_size, op_size,
+                        /*is_ss_seg=*/true) ||
+        !mmu.StoreBytes(cpu, sysregs, ss_base + off_sp, frame_buf.data(), op_size,
+                        /*is_ss_seg=*/true)) {
+      return false;
+    }
+  }
+  new_sp_out = off_sp;
+  return true;
+}
+
 void SetTrap(CpuState& cpu, const TrapCause& trap) noexcept {
   cpu.trap_pending = true;
   cpu.pending_trap = trap;
@@ -645,6 +751,117 @@ bool ExecuteX86Iretq(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu) noexcep
   return true;
 }
 
+bool ExecuteX86FarJumpCall(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, bool is_call,
+                           uint8_t op_size, uint16_t new_sel, uint64_t new_off,
+                           Addr next_linear) noexcept {
+  ClearTrap(cpu);
+
+  if (op_size != 2U && op_size != 4U && op_size != 8U) {
+    SetTrap(cpu, MakeX86Exception(X86Exception::UD));
+    return false;
+  }
+
+  const X86SegDesc old_cs = sysregs.Seg(X86Seg::CS);
+  const X86SegDesc old_ss = sysregs.Seg(X86Seg::SS);
+  const bool caller_is_64 = (sysregs.ExecMode() == X86ExecMode::LONG_64);
+  const uint8_t stack_sz = StackWidthOf(sysregs);
+  const uint64_t stack_base = caller_is_64 ? 0ULL : old_ss.base;
+  const uint64_t old_sp = MaskToWidthU64(cpu.gpr[kRspIdx], stack_sz);
+  const uint64_t ret_off =
+      caller_is_64 ? next_linear : MaskToWidthU64(next_linear - old_cs.base, op_size);
+
+  // Real Mode (`CR0.PE == 0`): load `CS.base = new_sel << 4` without fetching a descriptor.
+  if ((sysregs.Cr0() & kX86Cr0Pe) == 0ULL) {
+    uint64_t new_sp = old_sp;
+    if (is_call && !StoreFarFrameToStack(cpu, sysregs, mmu, stack_base, stack_sz, old_sp, op_size,
+                                         old_cs.selector, ret_off, new_sp)) {
+      return false;
+    }
+
+    const X86SegDesc new_cs{
+        new_sel,
+        static_cast<uint64_t>(new_sel) << 4,
+        0xFFFFU,
+        x86_seg_flag::kP | x86_seg_flag::kS | x86_seg_flag::kTypeCodeReadExec,
+    };
+    const uint64_t target_linear = new_cs.base + MaskToWidthU64(new_off, op_size);
+    if (is_call) {
+      WriteStackPtr(cpu.gpr[kRspIdx], stack_sz, new_sp);
+    }
+    sysregs.SetSeg(X86Seg::CS, new_cs);
+    cpu.pc = target_linear;
+    cpu.next_pc = target_linear;
+    cpu.reservation_valid = false;
+    ClearTrap(cpu);
+    return true;
+  }
+
+  // Protected / Compatibility / Long Mode (`CR0.PE == 1`).
+  if ((new_sel & 0xFFFCU) == 0U) {
+    SetTrap(cpu, MakeX86Exception(X86Exception::GP, true, 0U));
+    return false;
+  }
+
+  X86SegDesc new_cs{};
+  TrapCause fault{};
+  if (!FetchLegacySegDesc(cpu, sysregs, mmu, new_sel, /*is_ext=*/false, new_cs, fault)) {
+    SetTrap(cpu, fault);
+    return false;
+  }
+
+  const uint32_t cs_err = static_cast<uint32_t>(new_sel & ~3U);
+  const uint8_t old_cpl = sysregs.Cpl();
+  const uint8_t rpl = static_cast<uint8_t>(new_sel & 3U);
+  const uint8_t cs_dpl =
+      static_cast<uint8_t>((new_cs.flags & x86_seg_flag::kDplMask) >> x86_seg_flag::kDplShift);
+  const bool is_code_data = (new_cs.flags & x86_seg_flag::kS) != 0U;
+  const bool is_exec = (new_cs.flags & kSegTypeExecutable) != 0U;
+  const bool cs_conforming = (new_cs.flags & kSegTypeConforming) != 0U;
+  const bool is_lma = (sysregs.Efer() & kX86EferLma) != 0ULL;
+  const bool cs_is_64 = is_lma && ((new_cs.flags & x86_seg_flag::kL) != 0U);
+  const bool priv_ok = cs_conforming ? (cs_dpl <= old_cpl) : (rpl <= old_cpl && cs_dpl == old_cpl);
+
+  if (!is_code_data || !is_exec || !priv_ok ||
+      (cs_is_64 && ((new_cs.flags & x86_seg_flag::kDb) != 0U))) {
+    SetTrap(cpu, MakeX86Exception(X86Exception::GP, true, cs_err));
+    return false;
+  }
+  if ((new_cs.flags & x86_seg_flag::kP) == 0U) {
+    SetTrap(cpu, MakeX86Exception(X86Exception::NP, true, cs_err));
+    return false;
+  }
+
+  uint64_t target_linear = 0ULL;
+  if (cs_is_64) {
+    if (!IsCanonicalX86Addr(new_off)) {
+      SetTrap(cpu, MakeX86Exception(X86Exception::GP, true, 0U));
+      return false;
+    }
+    target_linear = new_off;
+  } else {
+    target_linear = new_cs.base + MaskToWidthU64(new_off, op_size);
+  }
+
+  // Push caller return frame only after all descriptor/target checks pass.
+  uint64_t new_sp = old_sp;
+  if (is_call && !StoreFarFrameToStack(cpu, sysregs, mmu, stack_base, stack_sz, old_sp, op_size,
+                                       old_cs.selector, ret_off, new_sp)) {
+    return false;
+  }
+
+  new_cs.selector = static_cast<uint16_t>((new_sel & 0xFFFCU) | old_cpl);
+  if (is_call) {
+    WriteStackPtr(cpu.gpr[kRspIdx], stack_sz, new_sp);
+  }
+  sysregs.SetSeg(X86Seg::CS, new_cs);
+  cpu.pc = target_linear;
+  cpu.next_pc = target_linear;
+  cpu.reservation_valid = false;
+  ClearTrap(cpu);
+  mmu.SyncActiveTlb(cpu, sysregs);
+  return true;
+}
+
 bool ExecuteX86Retf(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint8_t op_size,
                     uint16_t imm16) noexcept {
   ClearTrap(cpu);
@@ -654,33 +871,41 @@ bool ExecuteX86Retf(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint8_t 
     return false;
   }
 
-  auto read_slot = [op_size](const uint8_t* ptr) -> uint64_t {
-    if (op_size == 8U) {
-      return ReadLeU64(ptr);
-    }
-    if (op_size == 4U) {
-      uint32_t v = 0U;
-      std::memcpy(&v, ptr, 4U);
-      return static_cast<uint64_t>(v);
-    }
-    uint16_t v = 0U;
-    std::memcpy(&v, ptr, 2U);
-    return static_cast<uint64_t>(v);
-  };
-
   const uint8_t old_cpl = sysregs.Cpl();
-  const uint64_t old_rsp = cpu.gpr[kRspIdx];
-
-  // 1. Pop target `RIP` and `CS` (`2 * op_size` bytes from `[RSP]`).
-  std::array<uint8_t, 16> frame_buf{};
+  const X86SegDesc old_ss = sysregs.Seg(X86Seg::SS);
+  const bool caller_is_64 = (sysregs.ExecMode() == X86ExecMode::LONG_64);
+  const uint8_t stack_sz = StackWidthOf(sysregs);
+  const uint64_t stack_base = caller_is_64 ? 0ULL : old_ss.base;
+  const uint64_t old_sp = MaskToWidthU64(cpu.gpr[kRspIdx], stack_sz);
   const size_t pair_bytes = static_cast<size_t>(op_size) * 2U;
-  if (!mmu.LoadBytes(cpu, sysregs, old_rsp, frame_buf.data(), pair_bytes, /*is_ss_seg=*/true)) {
+
+  // 1. Pop target `IP/EIP/RIP` and `CS` (`2 * op_size` bytes from `SS:SP/ESP/RSP`).
+  uint64_t new_rip = 0ULL;
+  uint16_t new_cs_sel = 0U;
+  if (!LoadFarFrameFromStack(cpu, sysregs, mmu, stack_base, stack_sz, old_sp, op_size, new_rip,
+                             new_cs_sel)) {
     return false;
   }
 
-  uint64_t new_rip = read_slot(frame_buf.data());
-  const uint16_t new_cs_sel =
-      static_cast<uint16_t>(read_slot(frame_buf.data() + op_size) & 0xFFFFU);
+  // Real Mode (`CR0.PE == 0`): reload `CS.base = new_cs_sel << 4` with no descriptor lookup.
+  if ((sysregs.Cr0() & kX86Cr0Pe) == 0ULL) {
+    const X86SegDesc new_cs{
+        new_cs_sel,
+        static_cast<uint64_t>(new_cs_sel) << 4,
+        0xFFFFU,
+        x86_seg_flag::kP | x86_seg_flag::kS | x86_seg_flag::kTypeCodeReadExec,
+    };
+    const uint64_t target_linear = new_cs.base + MaskToWidthU64(new_rip, op_size);
+    const uint64_t new_sp =
+        MaskToWidthU64(old_sp + pair_bytes + static_cast<uint64_t>(imm16), stack_sz);
+    sysregs.SetSeg(X86Seg::CS, new_cs);
+    WriteStackPtr(cpu.gpr[kRspIdx], stack_sz, new_sp);
+    cpu.pc = target_linear;
+    cpu.next_pc = target_linear;
+    cpu.reservation_valid = false;
+    ClearTrap(cpu);
+    return true;
+  }
 
   // 2. Validate target `CS` descriptor and privilege transition (`new_cpl >= old_cpl`).
   if ((new_cs_sel & 0xFFFCU) == 0U) {
@@ -700,7 +925,8 @@ bool ExecuteX86Retf(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint8_t 
   const uint8_t cs_dpl =
       static_cast<uint8_t>((new_cs.flags & x86_seg_flag::kDplMask) >> x86_seg_flag::kDplShift);
   const bool cs_conforming = (new_cs.flags & kSegTypeConforming) != 0U;
-  const bool cs_is_64 = (new_cs.flags & x86_seg_flag::kL) != 0U;
+  const bool is_lma = (sysregs.Efer() & kX86EferLma) != 0ULL;
+  const bool cs_is_64 = is_lma && ((new_cs.flags & x86_seg_flag::kL) != 0U);
   const bool cs_dpl_ok = cs_conforming ? (cs_dpl <= new_cpl) : (cs_dpl == new_cpl);
 
   if (new_cpl < old_cpl || ((new_cs.flags & x86_seg_flag::kS) == 0U) ||
@@ -714,41 +940,43 @@ bool ExecuteX86Retf(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint8_t 
     return false;
   }
 
-  // 3. Validate target `RIP` canonicality (64-bit) or truncate to 32 bits (compat).
+  // 3. Validate target `RIP` canonicality (64-bit) or add `CS.base` (non-64).
   if (cs_is_64) {
     if (!IsCanonicalX86Addr(new_rip)) {
       SetTrap(cpu, MakeX86Exception(X86Exception::GP, true, 0U));
       return false;
     }
   } else {
-    new_rip &= 0xFFFF'FFFFULL;
+    new_rip = new_cs.base + MaskToWidthU64(new_rip, op_size);
   }
 
-  // 4. Same-privilege far return: simply advance `RSP` past `RIP`/`CS` + `imm16`.
+  // 4. Same-privilege far return: simply advance `SP/ESP/RSP` past `IP`/`CS` + `imm16`.
   if (new_cpl == old_cpl) {
     sysregs.SetSeg(X86Seg::CS, new_cs);
-    cpu.gpr[kRspIdx] = old_rsp + pair_bytes + static_cast<uint64_t>(imm16);
+    const uint64_t new_sp =
+        MaskToWidthU64(old_sp + pair_bytes + static_cast<uint64_t>(imm16), stack_sz);
+    WriteStackPtr(cpu.gpr[kRspIdx], stack_sz, new_sp);
     cpu.pc = new_rip;
     cpu.next_pc = new_rip;
     cpu.reservation_valid = false;
     ClearTrap(cpu);
+    mmu.SyncActiveTlb(cpu, sysregs);
     return true;
   }
 
   // 5. Outer-privilege far return (`new_cpl > old_cpl`): pop outer `RSP`/`SS`.
-  const uint64_t outer_ptr = old_rsp + pair_bytes + static_cast<uint64_t>(imm16);
-  std::array<uint8_t, 16> outer_buf{};
-  if (!mmu.LoadBytes(cpu, sysregs, outer_ptr, outer_buf.data(), pair_bytes, /*is_ss_seg=*/true)) {
+  const uint64_t outer_sp =
+      MaskToWidthU64(old_sp + pair_bytes + static_cast<uint64_t>(imm16), stack_sz);
+  uint64_t popped_rsp = 0ULL;
+  uint16_t new_ss_sel = 0U;
+  if (!LoadFarFrameFromStack(cpu, sysregs, mmu, stack_base, stack_sz, outer_sp, op_size, popped_rsp,
+                             new_ss_sel)) {
     return false;
   }
 
-  const uint64_t popped_rsp = read_slot(outer_buf.data());
-  const uint16_t new_ss_sel =
-      static_cast<uint16_t>(read_slot(outer_buf.data() + op_size) & 0xFFFFU);
-
   X86SegDesc new_ss{};
   if ((new_ss_sel & 0xFFFCU) == 0U) {
-    if (new_cpl == 3U || (new_ss_sel & 3U) != new_cpl) {
+    if (!is_lma || new_cpl == 3U || (new_ss_sel & 3U) != new_cpl) {
       SetTrap(cpu, MakeX86Exception(X86Exception::GP, true, 0U));
       return false;
     }
@@ -791,7 +1019,9 @@ bool ExecuteX86Retf(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint8_t 
   sysregs.SetSeg(X86Seg::SS, new_ss);
   sysregs.SetCpl(new_cpl);
   cpu.priv = (new_cpl == 3U) ? PrivMode::USER : PrivMode::SUPERVISOR;
-  cpu.gpr[kRspIdx] = popped_rsp + static_cast<uint64_t>(imm16);
+  const uint8_t outer_stack_sz =
+      cs_is_64 ? 8U : (((new_ss.flags & x86_seg_flag::kDb) != 0U) ? 4U : 2U);
+  WriteStackPtr(cpu.gpr[kRspIdx], outer_stack_sz, popped_rsp + static_cast<uint64_t>(imm16));
   cpu.pc = new_rip;
   cpu.next_pc = new_rip;
   cpu.reservation_valid = false;

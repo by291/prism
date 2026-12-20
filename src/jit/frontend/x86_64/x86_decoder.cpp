@@ -52,6 +52,7 @@ enum class ImmRule : uint8_t {
   IMM_MOFFS,  // Matches `addr_size`: 2, 4, or 8 bytes (MOV rAX, moffs).
   REL_8,      // 1-byte signed relative offset stored in `disp`.
   REL_Z,      // 2 bytes if 16-bit non-long mode, else 4 bytes; stored in `disp`.
+  PTR_FAR,    // Direct far pointer: 2B/4B offset in `imm` + 2B selector in `imm2`.
 };
 
 enum class EntryKind : uint8_t {
@@ -499,6 +500,15 @@ consteval OpcodeTable BuildMap1() {
   }
   t[0x98] = Direct(X86OpKind::CBW_CWDE_CDQE, X86OperandForm::NONE, OpSizeRule::FULL);
   t[0x99] = Direct(X86OpKind::CWD_CDQ_CQO, X86OperandForm::NONE, OpSizeRule::FULL);
+  t[0x9A] = {EntryKind::INVALID_IN_64,
+             X86OpKind::CALL_FAR,
+             X86OperandForm::FAR_PTR,
+             OpSizeRule::FULL,
+             ImmRule::PTR_FAR,
+             false,
+             false,
+             0U,
+             0U};
   t[0x9B] = {EntryKind::NO_LOCK_OP, X86OpKind::FWAIT, X86OperandForm::NONE, OpSizeRule::NONE};
   t[0x9C] = Direct(X86OpKind::PUSHF, X86OperandForm::NONE, OpSizeRule::DEFAULT_64_STACK);
   t[0x9D] = Direct(X86OpKind::POPF, X86OperandForm::NONE, OpSizeRule::DEFAULT_64_STACK);
@@ -579,6 +589,15 @@ consteval OpcodeTable BuildMap1() {
   t[0xE8] =
       Direct(X86OpKind::CALL, X86OperandForm::REL_BRANCH, OpSizeRule::NO_W_64, ImmRule::REL_Z);
   t[0xE9] = Direct(X86OpKind::JMP, X86OperandForm::REL_BRANCH, OpSizeRule::NO_W_64, ImmRule::REL_Z);
+  t[0xEA] = {EntryKind::INVALID_IN_64,
+             X86OpKind::JMP_FAR,
+             X86OperandForm::FAR_PTR,
+             OpSizeRule::FULL,
+             ImmRule::PTR_FAR,
+             false,
+             false,
+             0U,
+             0U};
   t[0xEB] = Direct(X86OpKind::JMP, X86OperandForm::REL_BRANCH, OpSizeRule::NO_W_64, ImmRule::REL_8);
   t[0xEC] = Direct(X86OpKind::IN, X86OperandForm::ACC_DX_IO, OpSizeRule::BYTE);
   t[0xED] = Direct(X86OpKind::IN, X86OperandForm::ACC_DX_IO, OpSizeRule::NO_64_FULL);
@@ -615,6 +634,8 @@ consteval OpcodeTable BuildMap0F() {
   t[0x05] = Direct(X86OpKind::SYSCALL);
   t[0x06] = {EntryKind::NO_LOCK_OP, X86OpKind::CLTS, X86OperandForm::NONE, OpSizeRule::NONE};
   t[0x07] = Direct(X86OpKind::SYSRET);
+  t[0x08] = {EntryKind::NO_LOCK_OP, X86OpKind::INVD, X86OperandForm::NONE, OpSizeRule::NONE};
+  t[0x09] = {EntryKind::NO_LOCK_OP, X86OpKind::WBINVD, X86OperandForm::NONE, OpSizeRule::NONE};
   t[0x0B] = Direct(X86OpKind::UD2);
 
   // 0F 10..17: SSE/SSE2/SSE3 moves and unpacks.
@@ -1247,6 +1268,25 @@ X86DecodeStatus DecodeImm(ByteReader& r, ImmRule rule, X86ExecMode mode,
       }
       into_disp = true;
       break;
+    case ImmRule::PTR_FAR: {
+      const uint8_t off_bytes = (out.op_size == 2U) ? 2U : 4U;
+      uint64_t off_val = 0ULL;
+      uint64_t sel_val = 0ULL;
+      X86DecodeStatus st = r.ReadLe(off_bytes, off_val);
+      if (st != X86DecodeStatus::OK) {
+        return st;
+      }
+      st = r.ReadLe(2U, sel_val);
+      if (st != X86DecodeStatus::OK) {
+        return st;
+      }
+      out.has_imm = true;
+      out.imm_size = off_bytes;
+      out.imm = off_val;
+      out.has_imm2 = true;
+      out.imm2 = sel_val;
+      return X86DecodeStatus::OK;
+    }
   }
 
   uint64_t val = 0ULL;
@@ -2152,10 +2192,28 @@ X86DecodedInsn DecodeX86Insn(const uint8_t* bytes, size_t max_len, X86ExecMode m
           out.op_size = ComputeOpSize(OpSizeRule::NO_W_64, mode, out.prefixes);
           out.src_size = out.op_size;
           break;
+        case 3U:
+          if (!out.is_mem) {
+            return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+          }
+          out.op = X86OpKind::CALL_FAR;
+          out.operand_form = X86OperandForm::RM_ONLY;
+          out.op_size = ComputeOpSize(OpSizeRule::FULL, mode, out.prefixes);
+          out.src_size = out.op_size;
+          break;
         case 4U:
           out.op = X86OpKind::JMP;
           out.operand_form = X86OperandForm::RM_ONLY;
           out.op_size = ComputeOpSize(OpSizeRule::NO_W_64, mode, out.prefixes);
+          out.src_size = out.op_size;
+          break;
+        case 5U:
+          if (!out.is_mem) {
+            return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+          }
+          out.op = X86OpKind::JMP_FAR;
+          out.operand_form = X86OperandForm::RM_ONLY;
+          out.op_size = ComputeOpSize(OpSizeRule::FULL, mode, out.prefixes);
           out.src_size = out.op_size;
           break;
         case 6U:
@@ -2212,35 +2270,78 @@ X86DecodedInsn DecodeX86Insn(const uint8_t* bytes, size_t max_len, X86ExecMode m
               return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
             }
             out.op = X86OpKind::SWAPGS;
+            out.operand_form = X86OperandForm::NONE;
             break;
           case 0xF9U:
             out.op = X86OpKind::RDTSCP;
+            out.operand_form = X86OperandForm::NONE;
             break;
           case 0xCAU:
             out.op = X86OpKind::CLAC;
+            out.operand_form = X86OperandForm::NONE;
             break;
           case 0xCBU:
             out.op = X86OpKind::STAC;
+            out.operand_form = X86OperandForm::NONE;
             break;
           default:
-            return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+            if (raw_reg == 4U) {
+              // Register `SMSW`: `0F 01 /4` (writes `op_size`-wide low CR0 bits).
+              out.op = X86OpKind::SMSW;
+              out.operand_form = X86OperandForm::RM_ONLY;
+              out.op_size = ComputeOpSize(OpSizeRule::FULL, mode, out.prefixes);
+              out.src_size = 2U;
+            } else if (raw_reg == 6U) {
+              // Register `LMSW`: `0F 01 /6` (e.g. Linux `trampoline_64.S` `lmsw %ax`).
+              out.op = X86OpKind::LMSW;
+              out.operand_form = X86OperandForm::RM_ONLY;
+              out.op_size = 2U;
+              out.src_size = 2U;
+            } else {
+              return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+            }
+            break;
         }
-        out.operand_form = X86OperandForm::NONE;
       } else {
+        // `SGDT`/`SIDT`/`LGDT`/`LIDT`: always 10 bytes in `LONG_64` (even without `REX.W`),
+        // 6 bytes with 24-bit base mask when `op_size == 2`, or full 32-bit base when `op_size ==
+        // 4`.
+        const uint8_t dt_op_size = (mode == X86ExecMode::LONG_64)
+                                       ? 8U
+                                       : ComputeOpSize(OpSizeRule::FULL, mode, out.prefixes);
         switch (raw_reg) {
           case 0U:
             out.op = X86OpKind::SGDT;
             out.dst_is_mem = true;
+            out.op_size = dt_op_size;
+            out.src_size = dt_op_size;
             break;
           case 1U:
             out.op = X86OpKind::SIDT;
             out.dst_is_mem = true;
+            out.op_size = dt_op_size;
+            out.src_size = dt_op_size;
             break;
           case 2U:
             out.op = X86OpKind::LGDT;
+            out.op_size = dt_op_size;
+            out.src_size = dt_op_size;
             break;
           case 3U:
             out.op = X86OpKind::LIDT;
+            out.op_size = dt_op_size;
+            out.src_size = dt_op_size;
+            break;
+          case 4U:
+            out.op = X86OpKind::SMSW;
+            out.dst_is_mem = true;
+            out.op_size = 2U;
+            out.src_size = 2U;
+            break;
+          case 6U:
+            out.op = X86OpKind::LMSW;
+            out.op_size = 2U;
+            out.src_size = 2U;
             break;
           case 7U:
             out.op = X86OpKind::INVLPG;

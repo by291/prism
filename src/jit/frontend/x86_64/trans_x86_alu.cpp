@@ -299,11 +299,13 @@ void TranslatePush(X86TransCtx& ctx, const X86DecodedInsn& insn) {
     val = ReadRm(ctx, insn, sz, /*sign_extend=*/false, ea, is_ss);
   }
 
-  const IrTemp old_rsp = ctx.builder.EmitReadGpr(static_cast<uint8_t>(X86Gpr::RSP));
-  const IrTemp new_rsp = ctx.builder.EmitAlu(IrOp::SUB, old_rsp, ctx.builder.EmitConst(sz));
-  // Store before updating `RSP` so a faulting push leaves `RSP` unchanged.
-  ctx.EmitStoreMem(new_rsp, val, sz, /*is_ss_seg=*/true);
-  ctx.builder.EmitWriteGpr(static_cast<uint8_t>(X86Gpr::RSP), new_rsp);
+  const uint8_t stack_sz = ctx.StackWidth();
+  const IrTemp old_sp = ctx.ReadGpr(static_cast<uint8_t>(X86Gpr::RSP), stack_sz);
+  const IrTemp new_sp =
+      ctx.MaskToWidth(ctx.builder.EmitAlu(IrOp::SUB, old_sp, ctx.builder.EmitConst(sz)), stack_sz);
+  // Store before updating `SP/ESP/RSP` so a faulting push leaves it unchanged.
+  ctx.EmitStoreMem(ctx.EmitStackLinear(new_sp), val, sz, /*is_ss_seg=*/true);
+  ctx.WriteGpr(static_cast<uint8_t>(X86Gpr::RSP), new_sp, stack_sz);
 }
 
 void TranslatePop(X86TransCtx& ctx, const X86DecodedInsn& insn) {
@@ -313,22 +315,25 @@ void TranslatePop(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   }
   const uint8_t sz = insn.op_size;
   const bool rex = insn.prefixes.has_rex;
-  const IrTemp old_rsp = ctx.builder.EmitReadGpr(static_cast<uint8_t>(X86Gpr::RSP));
-  const IrTemp val = ctx.EmitLoadMem(old_rsp, sz, /*sign_extend=*/false, /*is_ss_seg=*/true);
-  const IrTemp new_rsp = ctx.builder.EmitAlu(IrOp::ADD, old_rsp, ctx.builder.EmitConst(sz));
+  const uint8_t stack_sz = ctx.StackWidth();
+  const IrTemp old_sp = ctx.ReadGpr(static_cast<uint8_t>(X86Gpr::RSP), stack_sz);
+  const IrTemp val =
+      ctx.EmitLoadMem(ctx.EmitStackLinear(old_sp), sz, /*sign_extend=*/false, /*is_ss_seg=*/true);
+  const IrTemp new_sp =
+      ctx.MaskToWidth(ctx.builder.EmitAlu(IrOp::ADD, old_sp, ctx.builder.EmitConst(sz)), stack_sz);
 
   if (insn.operand_form == X86OperandForm::REG_ONLY) {
-    ctx.builder.EmitWriteGpr(static_cast<uint8_t>(X86Gpr::RSP), new_rsp);
+    ctx.WriteGpr(static_cast<uint8_t>(X86Gpr::RSP), new_sp, stack_sz);
     ctx.WriteGpr(insn.reg, val, sz, rex);
   } else if (insn.is_mem) {
-    // Evaluate `POP [RSP+disp]` using the post-increment `RSP`, yet commit
-    // `RSP` strictly after the store so a destination fault stays trap-precise.
+    // Evaluate `POP [RSP+disp]` using the post-increment `SP/ESP/RSP`, yet commit
+    // it strictly after the store so a destination fault stays trap-precise.
     bool is_ss = false;
-    const IrTemp ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss, /*apply_seg_base=*/true, new_rsp);
+    const IrTemp ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss, /*apply_seg_base=*/true, new_sp);
     ctx.EmitStoreMem(ea, val, sz, is_ss);
-    ctx.builder.EmitWriteGpr(static_cast<uint8_t>(X86Gpr::RSP), new_rsp);
+    ctx.WriteGpr(static_cast<uint8_t>(X86Gpr::RSP), new_sp, stack_sz);
   } else {
-    ctx.builder.EmitWriteGpr(static_cast<uint8_t>(X86Gpr::RSP), new_rsp);
+    ctx.WriteGpr(static_cast<uint8_t>(X86Gpr::RSP), new_sp, stack_sz);
     ctx.WriteGpr(insn.rm, val, sz, rex);
   }
 }

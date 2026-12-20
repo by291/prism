@@ -78,6 +78,7 @@ enum class X86OperandForm : uint8_t {
   CR_REG,        // MOV CR(`reg`), gpr(`rm`) (`0F 22`).
   REG_DR,        // MOV gpr(`rm`), DR(`reg`) (`0F 21`).
   DR_REG,        // MOV DR(`reg`), gpr(`rm`) (`0F 23`).
+  FAR_PTR,  // Direct far pointer `ptr16:16/32` (`EA`/`9A`); offset in `imm`, selector in `imm2`.
 };
 
 // Semantic instruction kind covering Phase 1 Long Mode integer, control, string,
@@ -583,6 +584,14 @@ enum class X86OpKind : uint16_t {
   X87_FRSTOR,
   X87_FNSTENV,
   X87_FLDENV,
+
+  // Phase 4: 16/32-bit trampoline & cache-control instructions.
+  JMP_FAR,   // EA (ptr16:16/32, non-64) or FF /5 (m16:16/32/64).
+  CALL_FAR,  // 9A (ptr16:16/32, non-64) or FF /3 (m16:16/32/64).
+  LMSW,      // 0F 01 /6 (r/m16, reg or mem).
+  SMSW,      // 0F 01 /4 (r/m16 or r32/64, reg or mem).
+  INVD,      // 0F 08 (CPL 0 no-op).
+  WBINVD,    // 0F 09 (CPL 0 no-op).
 };
 
 // Legacy and REX prefix state parsed before the opcode byte.
@@ -642,7 +651,7 @@ struct X86DecodedInsn {
   bool has_imm2 = false;
   uint8_t imm_size = 0U;  // Encoded primary immediate byte width (`0/1/2/4/8`).
   uint64_t imm = 0ULL;    // Primary immediate (sign-extended where architecturally defined).
-  uint64_t imm2 = 0ULL;   // Secondary immediate for multi-immediate extensions.
+  uint64_t imm2 = 0ULL;   // Secondary immediate (far-pointer selector for `EA`/`9A`).
 
   uint8_t cc = 0U;        // Architectural condition code (`0..15`) for `JCC`/`CMOVCC`/`SETCC`.
 };

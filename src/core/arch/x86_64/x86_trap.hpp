@@ -75,11 +75,20 @@ bool DeliverX86Trap(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu,
 // when the frame fetch or descriptor/canonical validation faults.
 bool ExecuteX86Iretq(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu) noexcept;
 
+// Executes a far jump (`JMP ptr16:*` / `JMP m16:*`, `is_call == false`) or far
+// call (`CALL ptr16:*` / `CALL m16:*`, `is_call == true`) uniformly across Real
+// Mode (`CR0.PE == 0`) and Protected / Compatibility / Long Mode (`CR0.PE == 1`).
+// Sets linear `cpu.pc = cs_is_64 ? new_off : (new_cs.base + masked_off)` and
+// resyncs `SoftTlb`. Returns `false` with `cpu.trap_pending` set on any fault.
+bool ExecuteX86FarJumpCall(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, bool is_call,
+                           uint8_t op_size, uint16_t new_sel, uint64_t new_off,
+                           Addr next_linear) noexcept;
+
 // Executes a far return (`RETF` / `RETFQ`, opcodes `0xCA` / `0xCB`), popping
-// `RIP` and `CS` (`op_size` bytes each: 2, 4, or 8) from `RSP`, validating the
-// target code segment descriptor, and popping outer `RSP`/`SS` on an outer-
-// privilege return (`new_cpl > old_cpl`). Adds `imm16` to the restored stack
-// pointer. Returns `false` with `cpu.trap_pending` set on any fault.
+// `IP/EIP/RIP` and `CS` (`op_size` bytes each: 2, 4, or 8) from `SS:SP/ESP/RSP`.
+// Handles Real Mode (`CR0.PE == 0`), non-64 `CS.base`/`SS.base`/stack width, and
+// IA-32e outer-privilege returns (`new_cpl > old_cpl`), adding `imm16` to the
+// restored stack pointer. Returns `false` with `cpu.trap_pending` set on fault.
 bool ExecuteX86Retf(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint8_t op_size,
                     uint16_t imm16) noexcept;
 

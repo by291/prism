@@ -102,6 +102,25 @@ void TranslateInsOuts(X86TransCtx& ctx, const X86DecodedInsn& insn) {
 
     const IrTemp port = ctx.ReadGpr(kRdx, 2U);
     const IrTemp ptr = ctx.ReadGpr(ptr_reg, addr_sz, /*has_rex=*/true);
+    IrTemp ea = ptr;
+    bool is_ss = false;
+    if (ctx.spec.mode != X86ExecMode::LONG_64) {
+      if (is_ins) {
+        ea = b.EmitAlu(IrOp::ADD, ptr, ctx.EmitReadSegBase(X86Seg::ES));
+      } else {
+        const uint8_t seg_ov = insn.prefixes.seg_override;
+        if (seg_ov == static_cast<uint8_t>(X86Seg::FS)) {
+          ea = b.EmitAlu(IrOp::ADD, ptr, b.EmitReadCpuU64(x86_slot::kFsBase));
+        } else if (seg_ov == static_cast<uint8_t>(X86Seg::GS)) {
+          ea = b.EmitAlu(IrOp::ADD, ptr, b.EmitReadCpuU64(x86_slot::kGsBase));
+        } else {
+          const X86Seg src_seg =
+              (seg_ov != kX86NoSegOverride) ? static_cast<X86Seg>(seg_ov) : X86Seg::DS;
+          is_ss = (src_seg == X86Seg::SS);
+          ea = b.EmitAlu(IrOp::ADD, ptr, ctx.EmitReadSegBase(src_seg));
+        }
+      }
+    }
     if (is_ins) {
       const IrTemp in_args[4] = {
           port,
@@ -112,9 +131,9 @@ void TranslateInsOuts(X86TransCtx& ctx, const X86DecodedInsn& insn) {
       const IrTemp val = b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.io_in), in_args, 4U,
                                           /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
       ctx.InvalidateLazyCc();
-      ctx.EmitStoreMem(ptr, val, sz, /*is_ss_seg=*/false);
+      ctx.EmitStoreMem(ea, val, sz, /*is_ss_seg=*/false);
     } else {
-      const IrTemp val = ctx.EmitLoadMem(ptr, sz, /*sign_extend=*/false, /*is_ss_seg=*/false);
+      const IrTemp val = ctx.EmitLoadMem(ea, sz, /*sign_extend=*/false, is_ss);
       const IrTemp out_args[4] = {
           port,
           val,
@@ -540,6 +559,52 @@ bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn) {
       }
       return true;
 
+    case X86OpKind::INVD:
+    case X86OpKind::WBINVD:
+      if (!reject_lock()) {
+        if (ctx.spec.cpl != 0U) {
+          ctx.EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::GP), true, 0U), 0ULL);
+        }
+        // Emulated DRAM is coherent; no cache writeback/invalidation required.
+      }
+      return true;
+
+    case X86OpKind::LMSW:
+      if (!reject_lock()) {
+        if (ctx.spec.cpl != 0U) {
+          ctx.EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::GP), true, 0U), 0ULL);
+          return true;
+        }
+        IrTemp ea = kInvalidTemp;
+        bool is_ss = false;
+        const IrTemp val = ReadRm(ctx, insn, 2U, ea, is_ss);
+        ctx.FlushLazyCc();
+        const IrTemp args[3] = {
+            val,
+            ctx.EmitPcAddr(0),
+            b.EmitConst(ctx.insns_so_far),
+        };
+        b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.lmsw), args, 3U, /*has_ret=*/false,
+                         CallHelperEffect::CLOBBER_ALL);
+        b.EmitExitDirect(/*exit_slot=*/0U, ctx.next_rip, next_insns);
+        ctx.block_ended = true;
+      }
+      return true;
+
+    case X86OpKind::SMSW:
+      if (!reject_lock()) {
+        IrTemp ea = kInvalidTemp;
+        bool is_ss = false;
+        if (insn.is_mem) {
+          ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss);
+        }
+        ctx.FlushLazyCc();
+        const IrTemp val = b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.smsw), nullptr, 0U,
+                                            /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
+        WriteRm(ctx, insn, insn.is_mem ? 2U : insn.op_size, val, ea, is_ss);
+      }
+      return true;
+
     case X86OpKind::LGDT:
     case X86OpKind::LIDT:
       if (!reject_lock()) {
@@ -547,10 +612,10 @@ bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn) {
         const IrTemp ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss);
         ctx.FlushLazyCc();
         const bool is_lidt = (insn.op == X86OpKind::LIDT);
-        const bool is_64 = (ctx.spec.mode == X86ExecMode::LONG_64);
         const IrTemp args[3] = {
             ea,
-            b.EmitConst(PackX86DescTableArg(is_lidt, is_64, ctx.insns_so_far)),
+            b.EmitConst(
+                PackX86DescTableArg(is_lidt, insn.op_size == 8U, ctx.insns_so_far, insn.op_size)),
             ctx.EmitPcAddr(0),
         };
         b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.lgdt_lidt), args, 3U,
@@ -565,10 +630,10 @@ bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn) {
         const IrTemp ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss);
         ctx.FlushLazyCc();
         const bool is_sidt = (insn.op == X86OpKind::SIDT);
-        const bool is_64 = (ctx.spec.mode == X86ExecMode::LONG_64);
         const IrTemp args[3] = {
             ea,
-            b.EmitConst(PackX86DescTableArg(is_sidt, is_64, ctx.insns_so_far)),
+            b.EmitConst(
+                PackX86DescTableArg(is_sidt, insn.op_size == 8U, ctx.insns_so_far, insn.op_size)),
             ctx.EmitPcAddr(0),
         };
         b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.sgdt_sidt), args, 3U,
@@ -677,18 +742,21 @@ bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn) {
         const IrTemp sel =
             b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.read_seg), &seg_arg, 1U,
                              /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
-        const IrTemp old_rsp = ctx.ReadGpr(kRsp, 8U);
-        const IrTemp new_rsp = b.EmitAlu(IrOp::SUB, old_rsp, b.EmitConst(insn.op_size));
-        ctx.EmitStoreMem(new_rsp, sel, insn.op_size, /*is_ss_seg=*/true);
-        ctx.WriteGpr(kRsp, new_rsp, 8U);
+        const uint8_t stack_sz = ctx.StackWidth();
+        const IrTemp old_sp = ctx.ReadGpr(kRsp, stack_sz);
+        const IrTemp new_sp =
+            ctx.MaskToWidth(b.EmitAlu(IrOp::SUB, old_sp, b.EmitConst(insn.op_size)), stack_sz);
+        ctx.EmitStoreMem(ctx.EmitStackLinear(new_sp), sel, insn.op_size, /*is_ss_seg=*/true);
+        ctx.WriteGpr(kRsp, new_sp, stack_sz);
       }
       return true;
 
     case X86OpKind::POP_SEG:
       if (!reject_lock()) {
-        const IrTemp old_rsp = ctx.ReadGpr(kRsp, 8U);
-        const IrTemp sel =
-            ctx.EmitLoadMem(old_rsp, insn.op_size, /*sign_extend=*/false, /*is_ss_seg=*/true);
+        const uint8_t stack_sz = ctx.StackWidth();
+        const IrTemp old_sp = ctx.ReadGpr(kRsp, stack_sz);
+        const IrTemp sel = ctx.EmitLoadMem(ctx.EmitStackLinear(old_sp), insn.op_size,
+                                           /*sign_extend=*/false, /*is_ss_seg=*/true);
         ctx.FlushLazyCc();
         const IrTemp args[3] = {
             sel,
@@ -697,8 +765,10 @@ bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn) {
         };
         b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.load_seg), args, 3U,
                          /*has_ret=*/false, CallHelperEffect::CLOBBER_ALL);
-        // Commit `RSP` only after descriptor validation succeeds.
-        ctx.WriteGpr(kRsp, b.EmitAlu(IrOp::ADD, old_rsp, b.EmitConst(insn.op_size)), 8U);
+        // Commit `SP/ESP/RSP` only after descriptor validation succeeds.
+        const IrTemp new_sp =
+            ctx.MaskToWidth(b.EmitAlu(IrOp::ADD, old_sp, b.EmitConst(insn.op_size)), stack_sz);
+        ctx.WriteGpr(kRsp, new_sp, stack_sz);
       }
       return true;
 

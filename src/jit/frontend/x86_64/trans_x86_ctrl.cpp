@@ -70,17 +70,35 @@ IrTemp ReadRm(X86TransCtx& ctx, const X86DecodedInsn& insn, uint8_t size, IrTemp
   return ctx.ReadGpr(insn.rm, size, insn.prefixes.has_rex);
 }
 
+// Computes a wrapped linear target for non-64 relative branches (`cs_base + ((next_ip + disp) &
+// mask)`).
+IrTemp EmitNon64RelTarget(const X86TransCtx& ctx, IrTemp cs_base, int64_t disp, uint8_t op_size) {
+  IrBuilder& b = ctx.builder;
+  const IrTemp next_off = b.EmitAlu(IrOp::SUB, b.EmitConst(ctx.next_rip), cs_base);
+  const IrTemp raw_target =
+      b.EmitAlu(IrOp::ADD, next_off, b.EmitConst(static_cast<uint64_t>(disp)));
+  return b.EmitAlu(IrOp::ADD, cs_base, ctx.MaskToWidth(raw_target, op_size));
+}
+
 // Emits a taken/fallthrough exit pair for a direct conditional branch.
 // `slot 0` carries the taken target (or `#GP(0)` if non-canonical in `LONG_64`),
-// and `slot 1` carries the fallthrough `next_rip`.
-void EmitCondBranchExits(X86TransCtx& ctx, size_t br_fall, Addr target) {
+// and `slot 1` carries the fallthrough `next_rip`. In non-64 modes, the taken
+// target wraps cleanly modulo 16/32 bits relative to `CS.base`.
+void EmitCondBranchExits(X86TransCtx& ctx, size_t br_fall, int64_t disp, uint8_t op_size) {
   IrBuilder& b = ctx.builder;
   const uint16_t next_insns = static_cast<uint16_t>(ctx.insns_so_far + 1U);
-  if (ctx.spec.mode == X86ExecMode::LONG_64 && !IsCanonicalX86Addr(target)) {
-    ctx.EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::GP), true, 0U), 0ULL);
-    ctx.block_ended = false;
+  if (ctx.spec.mode == X86ExecMode::LONG_64) {
+    const Addr target = ctx.next_rip + static_cast<uint64_t>(disp);
+    if (!IsCanonicalX86Addr(target)) {
+      ctx.EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::GP), true, 0U), 0ULL);
+      ctx.block_ended = false;
+    } else {
+      b.EmitExitDirect(/*exit_slot=*/0U, target, next_insns);
+    }
   } else {
-    b.EmitExitDirect(/*exit_slot=*/0U, target, next_insns);
+    const IrTemp cs_base = ctx.EmitReadSegBase(X86Seg::CS);
+    const IrTemp target = EmitNon64RelTarget(ctx, cs_base, disp, op_size);
+    b.EmitExitIndirect(target, next_insns);
   }
   b.PatchBranchTarget(br_fall, b.NextInstIndex());
   b.EmitExitDirect(/*exit_slot=*/1U, ctx.next_rip, next_insns);
@@ -92,29 +110,79 @@ void TranslateJmp(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   const uint16_t next_insns = static_cast<uint16_t>(ctx.insns_so_far + 1U);
 
   if (insn.operand_form == X86OperandForm::REL_BRANCH) {
-    const Addr target = ctx.next_rip + static_cast<uint64_t>(insn.disp);
-    if (ctx.spec.mode == X86ExecMode::LONG_64 && !IsCanonicalX86Addr(target)) {
-      ctx.EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::GP), true, 0U), 0ULL);
-      return;
+    if (ctx.spec.mode == X86ExecMode::LONG_64) {
+      const Addr target = ctx.next_rip + static_cast<uint64_t>(insn.disp);
+      if (!IsCanonicalX86Addr(target)) {
+        ctx.EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::GP), true, 0U), 0ULL);
+        return;
+      }
+      ctx.FlushLazyCc();
+      b.EmitExitDirect(/*exit_slot=*/0U, target, next_insns);
+    } else {
+      ctx.FlushLazyCc();
+      const IrTemp cs_base = ctx.EmitReadSegBase(X86Seg::CS);
+      const IrTemp target = EmitNon64RelTarget(ctx, cs_base, insn.disp, insn.op_size);
+      b.EmitExitIndirect(target, next_insns);
     }
-    ctx.FlushLazyCc();
-    b.EmitExitDirect(/*exit_slot=*/0U, target, next_insns);
     ctx.block_ended = true;
     return;
   }
 
   IrTemp ea = kInvalidTemp;
   bool is_ss = false;
-  const IrTemp target = ReadRm(ctx, insn, insn.op_size, ea, is_ss);
-  ctx.EmitCanonicalCheck(target, X86Exception::GP);
+  IrTemp target = ReadRm(ctx, insn, insn.op_size, ea, is_ss);
+  if (ctx.spec.mode == X86ExecMode::LONG_64) {
+    ctx.EmitCanonicalCheck(target, X86Exception::GP);
+  } else {
+    target = b.EmitAlu(IrOp::ADD, ctx.EmitReadSegBase(X86Seg::CS),
+                       ctx.MaskToWidth(target, insn.op_size));
+  }
   ctx.FlushLazyCc();
+  b.EmitExitIndirect(target, next_insns);
+  ctx.block_ended = true;
+}
+
+void TranslateFarJmpCall(X86TransCtx& ctx, const X86DecodedInsn& insn) {
+  IrBuilder& b = ctx.builder;
+  const uint16_t next_insns = static_cast<uint16_t>(ctx.insns_so_far + 1U);
+  const bool is_call = (insn.op == X86OpKind::CALL_FAR);
+
+  IrTemp new_off = kInvalidTemp;
+  IrTemp new_sel = kInvalidTemp;
+  if (insn.operand_form == X86OperandForm::FAR_PTR) {
+    new_off = b.EmitConst(insn.imm);
+    new_sel = b.EmitConst(insn.imm2 & 0xFFFFULL);
+  } else {
+    if (!insn.is_mem) {
+      ctx.EmitUd();
+      return;
+    }
+    bool is_ss = false;
+    const IrTemp ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss);
+    new_off = ctx.EmitLoadMem(ea, insn.op_size, /*sign_extend=*/false, is_ss);
+    const IrTemp sel_ea = b.EmitAlu(IrOp::ADD, ea, b.EmitConst(insn.op_size));
+    new_sel = ctx.EmitLoadMem(sel_ea, 2U, /*sign_extend=*/false, is_ss);
+  }
+
+  ctx.FlushLazyCc();
+  const IrTemp meta = b.EmitConst(PackX86FarBranchMeta(is_call, insn.op_size, ctx.insns_so_far));
+  const IrTemp sel_and_meta =
+      b.EmitAlu(IrOp::OR, b.EmitAlu(IrOp::AND, new_sel, b.EmitConst(0xFFFFULL)), meta);
+  const IrTemp args[4] = {
+      new_off,
+      sel_and_meta,
+      ctx.EmitPcAddr(0),
+      ctx.EmitPcAddr(static_cast<int64_t>(ctx.next_rip - ctx.pc)),
+  };
+  const IrTemp target = b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.far_jmp_call), args,
+                                         4U, /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
+  ctx.InvalidateLazyCc();
   b.EmitExitIndirect(target, next_insns);
   ctx.block_ended = true;
 }
 
 void TranslateJcc(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   IrBuilder& b = ctx.builder;
-  const Addr target = ctx.next_rip + static_cast<uint64_t>(insn.disp);
 
   X86FusedCond fused{};
   size_t br_fall = 0U;
@@ -127,21 +195,19 @@ void TranslateJcc(X86TransCtx& ctx, const X86DecodedInsn& insn) {
     const IrTemp taken = ctx.EmitEvalCond(insn.cc);
     br_fall = b.EmitBranchCond(CondCode::EQ, taken, b.EmitConst(0ULL), 0ULL);
   }
-  EmitCondBranchExits(ctx, br_fall, target);
+  EmitCondBranchExits(ctx, br_fall, insn.disp, insn.op_size);
 }
 
 void TranslateJrcxz(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   IrBuilder& b = ctx.builder;
-  const Addr target = ctx.next_rip + static_cast<uint64_t>(insn.disp);
   const IrTemp count = ctx.ReadGpr(kRcx, insn.addr_size, /*has_rex=*/true);
   ctx.FlushLazyCc();
   const size_t br_fall = b.EmitBranchCond(CondCode::NE, count, b.EmitConst(0ULL), 0ULL);
-  EmitCondBranchExits(ctx, br_fall, target);
+  EmitCondBranchExits(ctx, br_fall, insn.disp, insn.op_size);
 }
 
 void TranslateLoop(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   IrBuilder& b = ctx.builder;
-  const Addr target = ctx.next_rip + static_cast<uint64_t>(insn.disp);
 
   // Sample `ZF` before modifying `RCX` (note `LOOP*` does not affect flags).
   IrTemp zf_match = kInvalidTemp;
@@ -165,37 +231,54 @@ void TranslateLoop(X86TransCtx& ctx, const X86DecodedInsn& insn) {
     const IrTemp taken = b.EmitAlu(IrOp::AND, nz, zf_match);
     br_fall = b.EmitBranchCond(CondCode::EQ, taken, b.EmitConst(0ULL), 0ULL);
   }
-  EmitCondBranchExits(ctx, br_fall, target);
+  EmitCondBranchExits(ctx, br_fall, insn.disp, insn.op_size);
 }
 
 void TranslateCall(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   IrBuilder& b = ctx.builder;
   const uint16_t next_insns = static_cast<uint16_t>(ctx.insns_so_far + 1U);
+  const uint8_t stack_sz = ctx.StackWidth();
+  const uint8_t ret_sz = insn.op_size;
+  const bool is_long64 = (ctx.spec.mode == X86ExecMode::LONG_64);
 
   Addr direct_target = 0ULL;
   IrTemp indirect_target = kInvalidTemp;
+  IrTemp cs_base = kInvalidTemp;
   if (insn.operand_form == X86OperandForm::REL_BRANCH) {
-    direct_target = ctx.next_rip + static_cast<uint64_t>(insn.disp);
-    if (ctx.spec.mode == X86ExecMode::LONG_64 && !IsCanonicalX86Addr(direct_target)) {
-      ctx.EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::GP), true, 0U), 0ULL);
-      return;
+    if (is_long64) {
+      direct_target = ctx.next_rip + static_cast<uint64_t>(insn.disp);
+      if (!IsCanonicalX86Addr(direct_target)) {
+        ctx.EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::GP), true, 0U), 0ULL);
+        return;
+      }
+    } else {
+      cs_base = ctx.EmitReadSegBase(X86Seg::CS);
+      indirect_target = EmitNon64RelTarget(ctx, cs_base, insn.disp, ret_sz);
     }
   } else {
     IrTemp ea = kInvalidTemp;
     bool is_ss = false;
-    indirect_target = ReadRm(ctx, insn, insn.op_size, ea, is_ss);
-    ctx.EmitCanonicalCheck(indirect_target, X86Exception::GP);
+    indirect_target = ReadRm(ctx, insn, ret_sz, ea, is_ss);
+    if (is_long64) {
+      ctx.EmitCanonicalCheck(indirect_target, X86Exception::GP);
+    } else {
+      cs_base = ctx.EmitReadSegBase(X86Seg::CS);
+      indirect_target = b.EmitAlu(IrOp::ADD, cs_base, ctx.MaskToWidth(indirect_target, ret_sz));
+    }
   }
 
-  // Push `next_rip` before committing `RSP` so stack faults remain precise.
-  const IrTemp old_rsp = ctx.ReadGpr(kRsp, 8U);
-  const IrTemp new_rsp = b.EmitAlu(IrOp::SUB, old_rsp, b.EmitConst(8ULL));
-  const IrTemp ret_rip = ctx.EmitPcAddr(static_cast<int64_t>(ctx.next_rip - ctx.pc));
-  ctx.EmitStoreMem(new_rsp, ret_rip, 8U, /*is_ss_seg=*/true);
-  ctx.WriteGpr(kRsp, new_rsp, 8U);
+  // Push `next_ip`/`next_rip` before committing `SP/ESP/RSP` so stack faults remain precise.
+  const IrTemp old_sp = ctx.ReadGpr(kRsp, stack_sz);
+  const IrTemp new_sp =
+      ctx.MaskToWidth(b.EmitAlu(IrOp::SUB, old_sp, b.EmitConst(ret_sz)), stack_sz);
+  const IrTemp ret_ip =
+      is_long64 ? ctx.EmitPcAddr(static_cast<int64_t>(ctx.next_rip - ctx.pc))
+                : ctx.MaskToWidth(b.EmitAlu(IrOp::SUB, b.EmitConst(ctx.next_rip), cs_base), ret_sz);
+  ctx.EmitStoreMem(ctx.EmitStackLinear(new_sp), ret_ip, ret_sz, /*is_ss_seg=*/true);
+  ctx.WriteGpr(kRsp, new_sp, stack_sz);
 
   ctx.FlushLazyCc();
-  if (insn.operand_form == X86OperandForm::REL_BRANCH) {
+  if (is_long64 && insn.operand_form == X86OperandForm::REL_BRANCH) {
     b.EmitExitDirect(/*exit_slot=*/0U, direct_target, next_insns);
   } else {
     b.EmitExitIndirect(indirect_target, next_insns);
@@ -206,14 +289,23 @@ void TranslateCall(X86TransCtx& ctx, const X86DecodedInsn& insn) {
 void TranslateRet(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   IrBuilder& b = ctx.builder;
   const uint16_t next_insns = static_cast<uint16_t>(ctx.insns_so_far + 1U);
+  const uint8_t stack_sz = ctx.StackWidth();
+  const uint8_t ret_sz = insn.op_size;
 
-  const IrTemp old_rsp = ctx.ReadGpr(kRsp, 8U);
-  const IrTemp target = ctx.EmitLoadMem(old_rsp, 8U, /*sign_extend=*/false, /*is_ss_seg=*/true);
+  const IrTemp old_sp = ctx.ReadGpr(kRsp, stack_sz);
+  IrTemp target = ctx.EmitLoadMem(ctx.EmitStackLinear(old_sp), ret_sz, /*sign_extend=*/false,
+                                  /*is_ss_seg=*/true);
   // Validate canonical target BEFORE committing `RSP` so `#GP(0)` leaves `RSP` intact.
-  ctx.EmitCanonicalCheck(target, X86Exception::GP);
+  if (ctx.spec.mode == X86ExecMode::LONG_64) {
+    ctx.EmitCanonicalCheck(target, X86Exception::GP);
+  } else {
+    target = b.EmitAlu(IrOp::ADD, ctx.EmitReadSegBase(X86Seg::CS), ctx.MaskToWidth(target, ret_sz));
+  }
 
-  const uint64_t pop_bytes = 8ULL + (insn.has_imm ? (insn.imm & 0xFFFFULL) : 0ULL);
-  ctx.WriteGpr(kRsp, b.EmitAlu(IrOp::ADD, old_rsp, b.EmitConst(pop_bytes)), 8U);
+  const uint64_t pop_bytes = ret_sz + (insn.has_imm ? (insn.imm & 0xFFFFULL) : 0ULL);
+  const IrTemp new_sp =
+      ctx.MaskToWidth(b.EmitAlu(IrOp::ADD, old_sp, b.EmitConst(pop_bytes)), stack_sz);
+  ctx.WriteGpr(kRsp, new_sp, stack_sz);
 
   ctx.FlushLazyCc();
   b.EmitExitIndirect(target, next_insns);
@@ -222,11 +314,14 @@ void TranslateRet(X86TransCtx& ctx, const X86DecodedInsn& insn) {
 
 void TranslateLeave(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   IrBuilder& b = ctx.builder;
+  const uint8_t stack_sz = ctx.StackWidth();
   const uint8_t sz = insn.op_size;
-  const IrTemp frame_ptr = ctx.ReadGpr(kRbp, 8U);
-  // Load saved frame pointer before committing `RSP`/`RBP` for precise traps.
-  const IrTemp saved_bp = ctx.EmitLoadMem(frame_ptr, sz, /*sign_extend=*/false, /*is_ss_seg=*/true);
-  ctx.WriteGpr(kRsp, b.EmitAlu(IrOp::ADD, frame_ptr, b.EmitConst(sz)), 8U);
+  const IrTemp frame_ptr = ctx.ReadGpr(kRbp, stack_sz);
+  // Load saved frame pointer before committing `SP/ESP/RSP` or `BP/EBP/RBP` for precise traps.
+  const IrTemp saved_bp = ctx.EmitLoadMem(ctx.EmitStackLinear(frame_ptr), sz, /*sign_extend=*/false,
+                                          /*is_ss_seg=*/true);
+  const IrTemp new_sp = ctx.MaskToWidth(b.EmitAlu(IrOp::ADD, frame_ptr, b.EmitConst(sz)), stack_sz);
+  ctx.WriteGpr(kRsp, new_sp, stack_sz);
   ctx.WriteGpr(kRbp, saved_bp, sz, /*has_rex=*/true);
 }
 
@@ -257,22 +352,26 @@ void TranslateSetcc(X86TransCtx& ctx, const X86DecodedInsn& insn) {
 
 void TranslatePushf(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   IrBuilder& b = ctx.builder;
+  const uint8_t stack_sz = ctx.StackWidth();
   const uint8_t sz = insn.op_size;
   const IrTemp rflags = ctx.EmitMaterializeRflags();
   const IrTemp image = b.EmitAlu(IrOp::AND, rflags, b.EmitConst(~(kX86RflagsRf | kX86RflagsVm)));
-  const IrTemp old_rsp = ctx.ReadGpr(kRsp, 8U);
-  const IrTemp new_rsp = b.EmitAlu(IrOp::SUB, old_rsp, b.EmitConst(sz));
-  ctx.EmitStoreMem(new_rsp, image, sz, /*is_ss_seg=*/true);
-  ctx.WriteGpr(kRsp, new_rsp, 8U);
+  const IrTemp old_sp = ctx.ReadGpr(kRsp, stack_sz);
+  const IrTemp new_sp = ctx.MaskToWidth(b.EmitAlu(IrOp::SUB, old_sp, b.EmitConst(sz)), stack_sz);
+  ctx.EmitStoreMem(ctx.EmitStackLinear(new_sp), image, sz, /*is_ss_seg=*/true);
+  ctx.WriteGpr(kRsp, new_sp, stack_sz);
 }
 
 void TranslatePopf(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   IrBuilder& b = ctx.builder;
+  const uint8_t stack_sz = ctx.StackWidth();
   const uint8_t sz = insn.op_size;
   const uint16_t next_insns = static_cast<uint16_t>(ctx.insns_so_far + 1U);
-  const IrTemp old_rsp = ctx.ReadGpr(kRsp, 8U);
-  const IrTemp popped = ctx.EmitLoadMem(old_rsp, sz, /*sign_extend=*/false, /*is_ss_seg=*/true);
-  ctx.WriteGpr(kRsp, b.EmitAlu(IrOp::ADD, old_rsp, b.EmitConst(sz)), 8U);
+  const IrTemp old_sp = ctx.ReadGpr(kRsp, stack_sz);
+  const IrTemp popped =
+      ctx.EmitLoadMem(ctx.EmitStackLinear(old_sp), sz, /*sign_extend=*/false, /*is_ss_seg=*/true);
+  const IrTemp new_sp = ctx.MaskToWidth(b.EmitAlu(IrOp::ADD, old_sp, b.EmitConst(sz)), stack_sz);
+  ctx.WriteGpr(kRsp, new_sp, stack_sz);
 
   // Delegate to `HelperX86Popf` for exact `CPL`/`IOPL` gating, `SMAP` `AC`
   // SoftTLB bank sync, and `IF` 0->1 budget yield, then end the TB so JIT
@@ -321,8 +420,8 @@ void TranslateStringOp(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   }
 
   ctx.FlushLazyCc();
-  const uint64_t packed =
-      PackX86RepStringArg(str_op, insn.op_size, rep, insn.addr_size, ctx.insns_so_far);
+  const uint64_t packed = PackX86RepStringArg(str_op, insn.op_size, rep, insn.addr_size,
+                                              ctx.insns_so_far, insn.prefixes.seg_override);
   const IrTemp args[2] = {b.EmitConst(packed), ctx.EmitPcAddr(0)};
   const IrTemp yielded = b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.rep_string), args, 2U,
                                           /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
@@ -357,6 +456,13 @@ bool TranslateX86Ctrl(X86TransCtx& ctx, const X86DecodedInsn& insn) {
     case X86OpKind::JMP:
       if (!reject_lock()) {
         TranslateJmp(ctx, insn);
+      }
+      return true;
+
+    case X86OpKind::JMP_FAR:
+    case X86OpKind::CALL_FAR:
+      if (!reject_lock()) {
+        TranslateFarJmpCall(ctx, insn);
       }
       return true;
 

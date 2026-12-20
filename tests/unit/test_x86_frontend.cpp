@@ -685,8 +685,10 @@ TEST(X86DecoderTest, AllGroupEncodingsAndAliases) {
   EXPECT_EQ(Decode({0xFF, 0xD0}).op, X86OpKind::CALL);
   EXPECT_EQ(Decode({0xFF, 0xE0}).op, X86OpKind::JMP);
   EXPECT_EQ(Decode({0xFF, 0x30}).op, X86OpKind::PUSH);
-  EXPECT_EQ(Decode({0xFF, 0x18}).status, X86DecodeStatus::INVALID_UD);
-  EXPECT_EQ(Decode({0xFF, 0x28}).status, X86DecodeStatus::INVALID_UD);
+  EXPECT_EQ(Decode({0xFF, 0x18}).op, X86OpKind::CALL_FAR);
+  EXPECT_EQ(Decode({0xFF, 0x28}).op, X86OpKind::JMP_FAR);
+  EXPECT_EQ(Decode({0xFF, 0xD8}).status, X86DecodeStatus::INVALID_UD);
+  EXPECT_EQ(Decode({0xFF, 0xE8}).status, X86DecodeStatus::INVALID_UD);
   EXPECT_EQ(Decode({0xFF, 0x38}).status, X86DecodeStatus::INVALID_UD);
 
   // Grp6: 0F 00 /0..5.
@@ -3363,6 +3365,291 @@ TEST(X86TranslatorFpSimdTest, MovbeCrc32MmxEmmsAndX87Sequences) {
     h.RunAt(kX86CodeBase, 7U);
     EXPECT_EQ(BitsToF64(h.ReadU64(kX86DataBase + 40ULL)), 1.0);
     EXPECT_EQ(BitsToF64(h.ReadU64(kX86DataBase + 48ULL)), 0.0);
+  }
+}
+
+TEST(X86DecoderTest, Phase4FarBranchesLmswSmswCacheAndGrp7Sizes) {
+  // Direct far jump (`0xEA`) and direct far call (`0x9A`): non-64 only.
+  {
+    const auto d16 = Decode({0xEA, 0x34, 0x12, 0x00, 0x08}, X86ExecMode::REAL_16);
+    EXPECT_EQ(d16.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d16.op, X86OpKind::JMP_FAR);
+    EXPECT_EQ(d16.operand_form, X86OperandForm::FAR_PTR);
+    EXPECT_EQ(d16.op_size, 2U);
+    EXPECT_TRUE(d16.has_imm);
+    EXPECT_EQ(d16.imm, 0x1234ULL);
+    EXPECT_TRUE(d16.has_imm2);
+    EXPECT_EQ(d16.imm2, 0x0800ULL);
+    EXPECT_EQ(d16.length, 5U);
+
+    const auto d32 = Decode({0x66, 0xEA, 0x78, 0x56, 0x34, 0x12, 0x08, 0x00}, X86ExecMode::REAL_16);
+    EXPECT_EQ(d32.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d32.op, X86OpKind::JMP_FAR);
+    EXPECT_EQ(d32.op_size, 4U);
+    EXPECT_EQ(d32.imm, 0x1234'5678ULL);
+    EXPECT_EQ(d32.imm2, 0x0008ULL);
+    EXPECT_EQ(d32.length, 8U);
+
+    const auto c16 = Decode({0x9A, 0x20, 0x00, 0x00, 0x09}, X86ExecMode::REAL_16);
+    EXPECT_EQ(c16.status, X86DecodeStatus::OK);
+    EXPECT_EQ(c16.op, X86OpKind::CALL_FAR);
+    EXPECT_EQ(c16.operand_form, X86OperandForm::FAR_PTR);
+    EXPECT_EQ(c16.op_size, 2U);
+    EXPECT_EQ(c16.imm, 0x0020ULL);
+    EXPECT_EQ(c16.imm2, 0x0900ULL);
+    EXPECT_EQ(c16.length, 5U);
+
+    EXPECT_EQ(Decode({0xEA, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00}, X86ExecMode::LONG_64).status,
+              X86DecodeStatus::INVALID_UD);
+    EXPECT_EQ(Decode({0x9A, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00}, X86ExecMode::LONG_64).status,
+              X86DecodeStatus::INVALID_UD);
+  }
+
+  // Indirect far call (`0xFF /3`) and far jump (`0xFF /5`): memory only.
+  {
+    const auto j_pm32 = Decode({0xFF, 0x2D, 0x00, 0x80, 0x00, 0x00}, X86ExecMode::PROT_32);
+    EXPECT_EQ(j_pm32.status, X86DecodeStatus::OK);
+    EXPECT_EQ(j_pm32.op, X86OpKind::JMP_FAR);
+    EXPECT_EQ(j_pm32.operand_form, X86OperandForm::RM_ONLY);
+    EXPECT_TRUE(j_pm32.is_mem);
+    EXPECT_EQ(j_pm32.op_size, 4U);
+
+    const auto c_rm16 = Decode({0xFF, 0x1F}, X86ExecMode::REAL_16);
+    EXPECT_EQ(c_rm16.status, X86DecodeStatus::OK);
+    EXPECT_EQ(c_rm16.op, X86OpKind::CALL_FAR);
+    EXPECT_TRUE(c_rm16.is_mem);
+    EXPECT_EQ(c_rm16.op_size, 2U);
+
+    const auto j_lm64 = Decode({0x48, 0xFF, 0x28}, X86ExecMode::LONG_64);
+    EXPECT_EQ(j_lm64.status, X86DecodeStatus::OK);
+    EXPECT_EQ(j_lm64.op, X86OpKind::JMP_FAR);
+    EXPECT_EQ(j_lm64.op_size, 8U);
+
+    EXPECT_EQ(Decode({0xFF, 0xD8}, X86ExecMode::PROT_32).status, X86DecodeStatus::INVALID_UD);
+    EXPECT_EQ(Decode({0xFF, 0xE8}, X86ExecMode::PROT_32).status, X86DecodeStatus::INVALID_UD);
+  }
+
+  // `INVD` (`0F 08`) and `WBINVD` (`0F 09`); reject `LOCK`.
+  {
+    const auto invd = Decode({0x0F, 0x08}, X86ExecMode::REAL_16);
+    EXPECT_EQ(invd.status, X86DecodeStatus::OK);
+    EXPECT_EQ(invd.op, X86OpKind::INVD);
+    const auto wbinvd = Decode({0x0F, 0x09}, X86ExecMode::REAL_16);
+    EXPECT_EQ(wbinvd.status, X86DecodeStatus::OK);
+    EXPECT_EQ(wbinvd.op, X86OpKind::WBINVD);
+    EXPECT_EQ(Decode({0xF0, 0x0F, 0x08}, X86ExecMode::REAL_16).status, X86DecodeStatus::INVALID_UD);
+    EXPECT_EQ(Decode({0xF0, 0x0F, 0x09}, X86ExecMode::REAL_16).status, X86DecodeStatus::INVALID_UD);
+  }
+
+  // `SMSW` (`0F 01 /4`) and `LMSW` (`0F 01 /6`): BOTH register and memory forms.
+  {
+    const auto lmsw_reg = Decode({0x0F, 0x01, 0xF0}, X86ExecMode::REAL_16);
+    EXPECT_EQ(lmsw_reg.status, X86DecodeStatus::OK);
+    EXPECT_EQ(lmsw_reg.op, X86OpKind::LMSW);
+    EXPECT_FALSE(lmsw_reg.is_mem);
+    EXPECT_EQ(lmsw_reg.rm, 0U);
+    EXPECT_EQ(lmsw_reg.op_size, 2U);
+
+    const auto lmsw_mem = Decode({0x0F, 0x01, 0x37}, X86ExecMode::REAL_16);
+    EXPECT_EQ(lmsw_mem.status, X86DecodeStatus::OK);
+    EXPECT_EQ(lmsw_mem.op, X86OpKind::LMSW);
+    EXPECT_TRUE(lmsw_mem.is_mem);
+    EXPECT_EQ(lmsw_mem.op_size, 2U);
+
+    const auto smsw_reg16 = Decode({0x0F, 0x01, 0xE0}, X86ExecMode::REAL_16);
+    EXPECT_EQ(smsw_reg16.status, X86DecodeStatus::OK);
+    EXPECT_EQ(smsw_reg16.op, X86OpKind::SMSW);
+    EXPECT_FALSE(smsw_reg16.is_mem);
+    EXPECT_EQ(smsw_reg16.op_size, 2U);
+
+    const auto smsw_reg32 = Decode({0x0F, 0x01, 0xE0}, X86ExecMode::LONG_64);
+    EXPECT_EQ(smsw_reg32.status, X86DecodeStatus::OK);
+    EXPECT_EQ(smsw_reg32.op, X86OpKind::SMSW);
+    EXPECT_EQ(smsw_reg32.op_size, 4U);
+
+    const auto smsw_reg64 = Decode({0x48, 0x0F, 0x01, 0xE0}, X86ExecMode::LONG_64);
+    EXPECT_EQ(smsw_reg64.status, X86DecodeStatus::OK);
+    EXPECT_EQ(smsw_reg64.op, X86OpKind::SMSW);
+    EXPECT_EQ(smsw_reg64.op_size, 8U);
+
+    const auto smsw_mem = Decode({0x0F, 0x01, 0x20}, X86ExecMode::LONG_64);
+    EXPECT_EQ(smsw_mem.status, X86DecodeStatus::OK);
+    EXPECT_EQ(smsw_mem.op, X86OpKind::SMSW);
+    EXPECT_TRUE(smsw_mem.is_mem);
+    EXPECT_TRUE(smsw_mem.dst_is_mem);
+    EXPECT_EQ(smsw_mem.op_size, 2U);
+  }
+
+  // `GRP7` `LGDT`/`LIDT`/`SGDT`/`SIDT`: `FORCE_64_LONG` in `LONG_64`, `FULL` in non-64.
+  {
+    const auto lgdtw_rm16 = Decode({0x0F, 0x01, 0x17}, X86ExecMode::REAL_16);
+    EXPECT_EQ(lgdtw_rm16.op, X86OpKind::LGDT);
+    EXPECT_EQ(lgdtw_rm16.op_size, 2U);
+
+    const auto lgdtl_rm16 = Decode({0x66, 0x0F, 0x01, 0x17}, X86ExecMode::REAL_16);
+    EXPECT_EQ(lgdtl_rm16.op, X86OpKind::LGDT);
+    EXPECT_EQ(lgdtl_rm16.op_size, 4U);
+
+    const auto lgdtl_pm32 = Decode({0x0F, 0x01, 0x13}, X86ExecMode::PROT_32);
+    EXPECT_EQ(lgdtl_pm32.op, X86OpKind::LGDT);
+    EXPECT_EQ(lgdtl_pm32.op_size, 4U);
+
+    const auto sgdtw_pm32 = Decode({0x66, 0x0F, 0x01, 0x03}, X86ExecMode::PROT_32);
+    EXPECT_EQ(sgdtw_pm32.op, X86OpKind::SGDT);
+    EXPECT_EQ(sgdtw_pm32.op_size, 2U);
+
+    // Crucial: `lgdt (%rax)` in `LONG_64` has no REX.W yet MUST keep `op_size == 8`.
+    const auto lgdt_lm64 = Decode({0x0F, 0x01, 0x10}, X86ExecMode::LONG_64);
+    EXPECT_EQ(lgdt_lm64.op, X86OpKind::LGDT);
+    EXPECT_EQ(lgdt_lm64.op_size, 8U);
+
+    const auto lgdt_lm64_66 = Decode({0x66, 0x0F, 0x01, 0x10}, X86ExecMode::LONG_64);
+    EXPECT_EQ(lgdt_lm64_66.op, X86OpKind::LGDT);
+    EXPECT_EQ(lgdt_lm64_66.op_size, 8U);
+  }
+}
+
+TEST(X86TranslatorTest, Non64SegBasesDescTableWidthsRep16AndLong64ZeroOverhead) {
+  // 1. Verify `LONG_64` IR for common ops emits ZERO `HelperX86ReadSegBase` calls.
+  {
+    X86FrontendHarness h;
+    X86Asm a;
+    a.EmitByte(0x50U)     // PUSH RAX
+        .EmitByte(0x5BU)  // POP RBX
+        .EmitByte(0x48U)
+        .EmitByte(0x8BU)
+        .EmitByte(0x07U)         // MOV RAX, [RDI]
+        .EmitByte(0xE8U)
+        .EmitU32(0x0000'0001U);  // CALL +1
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    const prism::IrBlock blk =
+        h.translator.TranslateBlock(h.cpu, h.sysregs, h.mmu, kX86CodeBase, nullptr, 4U, false);
+    for (const auto& inst : blk.insts) {
+      if (inst.op == prism::IrOp::CALL_HELPER) {
+        EXPECT_NE(inst.imm, reinterpret_cast<uint64_t>(h.helpers.read_seg_base));
+      }
+    }
+  }
+
+  // 2. Verify `LGDT`/`SGDT` 24-bit (`lgdtw`), 32-bit (`0x66 lgdtl`), and 64-bit (`LONG_64` no
+  // REX.W).
+  {
+    X86FrontendHarness h;
+    constexpr prism::Addr kDescPtr = kX86DataBase;
+    constexpr prism::Addr kSgdtOut = kX86DataBase + 0x40ULL;
+
+    // 64-bit `lgdt (%rdi)` without REX.W reads full 10-byte descriptor.
+    const uint64_t base64 = 0xFFFF'8000'1234'5678ULL;
+    h.WriteBytes(kDescPtr, {0x3F, 0x00});
+    h.WriteU64(kDescPtr + 2ULL, base64);
+    h.SetGpr(X86Gpr::RDI, kDescPtr);
+    h.WriteBytes(kX86CodeBase, {0x0F, 0x01, 0x17});  // LGDT [RDI]
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.sysregs.Gdtr().limit, 0x003FU);
+    EXPECT_EQ(h.sysregs.Gdtr().base, base64);
+
+    // Switch to `REAL_16` with `DS.base = 0x8000`, `SS.base = 0x9000`, `ES.base = 0xA000`.
+    h.sysregs.ResetToRealMode(h.cpu, 0x0800U);
+    h.sysregs.SetSeg(X86Seg::DS, {0x0800U, 0x8000ULL, 0xFFFFU,
+                                  prism::x86_seg_flag::kP | prism::x86_seg_flag::kS});
+    h.sysregs.SetSeg(X86Seg::SS, {0x0900U, 0x9000ULL, 0xFFFFU,
+                                  prism::x86_seg_flag::kP | prism::x86_seg_flag::kS});
+    h.sysregs.SetSeg(X86Seg::ES, {0x0A00U, 0xA000ULL, 0xFFFFU,
+                                  prism::x86_seg_flag::kP | prism::x86_seg_flag::kS});
+    h.mmu.SyncActiveTlb(h.cpu, h.sysregs);
+
+    // Write pseudo-descriptor at `DS:0x0100` (`0x8100`): limit=0x001F, base=0x1234'5678.
+    h.WriteBytes(0x8100ULL, {0x1F, 0x00, 0x78, 0x56, 0x34, 0x12});
+    h.SetGpr(X86Gpr::RBX, 0xDEAD'0000'0000'0100ULL);
+    // `lgdtw [bx]` masks base to 24 bits (`0x0034'5678`).
+    h.WriteBytes(0x8000ULL, {0x0F, 0x01, 0x17});
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_EQ(h.sysregs.Gdtr().limit, 0x001FU);
+    EXPECT_EQ(h.sysregs.Gdtr().base, 0x0034'5678ULL);
+
+    // `0x66 lgdtl [bx]` preserves full 32-bit base (`0x1234'5678`).
+    h.WriteBytes(0x8000ULL, {0x66, 0x0F, 0x01, 0x17});
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_EQ(h.sysregs.Gdtr().base, 0x1234'5678ULL);
+
+    // `sgdtw [bx]` writes 24-bit masked base (`0x0034'5678`).
+    h.SetGpr(X86Gpr::RBX, 0x0200ULL);
+    h.WriteBytes(0x8000ULL, {0x0F, 0x01, 0x07});
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_EQ(h.ReadU32(0x8202ULL), 0x0034'5678U);
+
+    // `0x66 sgdtl [bx]` writes full 32-bit base (`0x1234'5678`).
+    h.WriteBytes(0x8000ULL, {0x66, 0x0F, 0x01, 0x07});
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_EQ(h.ReadU32(0x8202ULL), 0x1234'5678U);
+
+    // 16-bit ModR/M with segment bases: `[bx+si+4]` (DS), `[bp+2]` (SS), `es:[di]` (ES).
+    h.WriteU64(0x8304ULL, 0x0000'0000'0000'1122ULL);
+    h.WriteU64(0x9402ULL, 0x0000'0000'0000'3344ULL);
+    h.WriteU64(0xA500ULL, 0x0000'0000'0000'5566ULL);
+    h.SetGpr(X86Gpr::RBX, 0xBEEF'0000'0000'0200ULL);
+    h.SetGpr(X86Gpr::RSI, 0xCAFE'0000'0000'0100ULL);
+    h.SetGpr(X86Gpr::RBP, 0x0400ULL);
+    h.SetGpr(X86Gpr::RDI, 0x0500ULL);
+    h.WriteBytes(0x8000ULL, {
+                                0x8B,
+                                0x40,
+                                0x04,  // mov ax, [bx+si+4]
+                                0x8B,
+                                0x4E,
+                                0x02,  // mov cx, [bp+2]
+                                0x26,
+                                0x8B,
+                                0x15,  // mov dx, es:[di]
+                            });
+    h.RunAt(0x8000ULL, 3U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX) & 0xFFFFULL, 0x1122ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RCX) & 0xFFFFULL, 0x3344ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RDX) & 0xFFFFULL, 0x5566ULL);
+
+    // 16-bit `REP MOVSB` with `CS:` override preserves upper `RCX`/`RSI`/`RDI` bits.
+    h.WriteBytes(0x8600ULL, {0xDE, 0xAD, 0xBE, 0xEF});
+    h.SetGpr(X86Gpr::RCX, 0xAAAA'BBBB'CCCC'0004ULL);
+    h.SetGpr(X86Gpr::RSI, 0x1111'2222'3333'0600ULL);
+    h.SetGpr(X86Gpr::RDI, 0x4444'5555'6666'0700ULL);
+    prism::X86Rflags(h.cpu) &= ~prism::kX86RflagsDf;
+    h.WriteBytes(0x8000ULL, {0x2E, 0xF3, 0xA4});  // cs rep movsb
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_EQ(h.ReadU32(0xA700ULL), 0xEFBE'ADDEU);
+    EXPECT_EQ(h.Gpr(X86Gpr::RCX), 0xAAAA'BBBB'CCCC'0000ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RSI), 0x1111'2222'3333'0604ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RDI), 0x4444'5555'6666'0704ULL);
+
+    // `LMSW` sets `CR0.PE` and cannot clear it; `SMSW` works even at CPL 3.
+    h.SetGpr(X86Gpr::RAX, 0x0003ULL);             // PE=1, MP=1
+    h.WriteBytes(0x8000ULL, {0x0F, 0x01, 0xF0});  // lmsw %ax
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_NE(h.sysregs.Cr0() & prism::kX86Cr0Pe, 0ULL);
+    EXPECT_NE(h.sysregs.Cr0() & prism::kX86Cr0Mp, 0ULL);
+
+    h.SetGpr(X86Gpr::RAX, 0x0000ULL);  // attempt to clear PE -> must stay 1
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_NE(h.sysregs.Cr0() & prism::kX86Cr0Pe, 0ULL);
+    EXPECT_EQ(h.sysregs.Cr0() & prism::kX86Cr0Mp, 0ULL);
+
+    h.sysregs.SetCpl(3U);
+    h.WriteBytes(0x8000ULL, {0x0F, 0x01, 0xE3});  // smsw %bx (unprivileged)
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_FALSE(h.cpu.trap_pending);
+    EXPECT_EQ(h.Gpr(X86Gpr::RBX) & 0xFFFFULL, h.sysregs.Cr0() & 0xFFFFULL);
+
+    // `WBINVD` and `INVD` trap `#GP(0)` at CPL 3 and succeed as no-ops at CPL 0.
+    h.WriteBytes(0x8000ULL, {0x0F, 0x09});  // wbinvd
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::GP));
+
+    h.sysregs.SetCpl(0U);
+    h.WriteBytes(0x8000ULL, {0x0F, 0x09, 0x0F, 0x08});  // wbinvd; invd
+    h.RunAt(0x8000ULL, 2U);
+    EXPECT_FALSE(h.cpu.trap_pending);
+    (void)kSgdtOut;
   }
 }
 

@@ -175,8 +175,9 @@ void X86SysRegBank::ResetToRealMode(CpuState& cpu, uint16_t cs_selector) noexcep
   ldtr_ = X86SegDesc{0U, 0ULL, 0xFFFFU, x86_seg_flag::kP | x86_seg_flag::kTypeLdt};
   tr_ = X86SegDesc{0U, 0ULL, 0xFFFFU, x86_seg_flag::kP | x86_seg_flag::kTypeTss16Busy};
 
-  // Real-mode reset/SIPI begins at IP = 0 within `CS.base = cs_selector << 4`.
-  cpu.pc = 0ULL;
+  // Real-mode reset/SIPI begins at IP = 0 with linear `cpu.pc = CS.base = cs_selector << 4`
+  // so TB caches, SoftTLB, and JumpCache index linear IP uniformly across modes.
+  cpu.pc = static_cast<uint64_t>(cs_selector) << 4;
 }
 
 uint64_t X86SysRegBank::Cr8() const noexcept {
@@ -809,7 +810,9 @@ X86TbSpecFlags X86SysRegBank::CaptureSpecFlags(const CpuState& /*cpu*/, bool is_
   flags.pg = (cr0_ & kX86Cr0Pg) != 0ULL;
   flags.sse_en = ((cr0_ & kX86Cr0Em) == 0ULL) && ((cr4_ & kX86Cr4Osfxsr) != 0ULL);
   flags.fsgsbase_en = (cr4_ & kX86Cr4Fsgsbase) != 0ULL;
-  flags.pcrel = allow_pcrel;
+  // Gate `pcrel` strictly on `LONG_64` so `READ_PC_PAGE_BASE` can never alias across
+  // non-64 `CS.base` values (including IA-32e Compatibility Mode at CPL 3 with PG = 1).
+  flags.pcrel = allow_pcrel && (flags.mode == X86ExecMode::LONG_64);
   flags.fp_ts = (cr0_ & kX86Cr0Ts) != 0ULL;
   flags.fp_em = (cr0_ & kX86Cr0Em) != 0ULL;
   flags.fp_mp = (cr0_ & kX86Cr0Mp) != 0ULL;

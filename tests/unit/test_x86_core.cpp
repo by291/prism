@@ -424,14 +424,17 @@ TEST(X86SysRegsTest, ControlRegsMsrsSwapGsCpuidAndSpecFlags) {
   EXPECT_TRUE(sf.straddle);
   EXPECT_EQ(X86TbSpecFlags::Unpack(sf.Pack()), sf);
 
-  // ResetToRealMode supports AP SIPI startup cleanly.
+  // ResetToRealMode supports AP SIPI startup cleanly with linear `cpu.pc == CS.base`.
   sys.ResetToRealMode(cpu, 0x0800U);
   EXPECT_EQ(sys.ExecMode(), X86ExecMode::REAL_16);
   EXPECT_EQ(sys.Seg(X86Seg::CS).selector, 0x0800U);
   EXPECT_EQ(sys.Seg(X86Seg::CS).base, 0x8000ULL);
+  EXPECT_EQ(cpu.pc, 0x8000ULL);
   EXPECT_EQ(sys.Cpl(), 0U);
   EXPECT_EQ(sys.CaptureSpecFlags(cpu, false, false, 0U).cpl, 0U);
   EXPECT_FALSE(sys.CaptureSpecFlags(cpu, false, false, 0U).pg);
+  // `pcrel` must remain disabled outside `LONG_64` even when `allow_pcrel == true`.
+  EXPECT_FALSE(sys.CaptureSpecFlags(cpu, false, true, 0U).pcrel);
 
   // Toggling `CR0.PE` (real <-> protected mode) must emit `kSpecFlagsChanged`.
   sys.SetSeg(X86Seg::CS, X86SegDesc{0x08U, 0ULL, 0xFFFF'FFFFU, segf::kP | segf::kS | segf::kDb});
@@ -1270,6 +1273,24 @@ TEST(X86RuntimeHelpersTest, IoPortsDivMulRepStringAtomicsMsrAndCr) {
   };
   prism::HelperX86Invlpg(&rig.cpu, 0x14000ULL, 0x1000ULL, 0U, 0U);
   EXPECT_EQ(flushed_va, 0x14000ULL);
+
+  // `ApplySysRegChanges` fires `on_priv_change` with the 3-bank priv ID on `CR0.PG` flips
+  // (`kPrivBankMachine = 2` <-> `kPrivBankSupervisor = 1`) in non-64 Compatibility Mode.
+  std::vector<uint8_t> bank_events;
+  rig.env.on_priv_change = [&](uint8_t bank) { bank_events.push_back(bank); };
+  const auto saved_cs = rig.sysregs.Seg(X86Seg::CS);
+  rig.sysregs.SetSeg(
+      X86Seg::CS,
+      prism::X86SegDesc{0x08U, 0ULL, 0xFFFF'FFFFU,
+                        prism::x86_seg_flag::kP | prism::x86_seg_flag::kS |
+                            prism::x86_seg_flag::kDb | prism::x86_seg_flag::kTypeCodeReadExec});
+  prism::HelperX86WriteCr(&rig.cpu, 0ULL, rig.sysregs.Cr0() & ~prism::kX86Cr0Pg, 0x1000ULL, 0U);
+  ASSERT_FALSE(rig.cpu.trap_pending);
+  prism::HelperX86WriteCr(&rig.cpu, 0ULL, rig.sysregs.Cr0() | prism::kX86Cr0Pg, 0x1000ULL, 0U);
+  ASSERT_FALSE(rig.cpu.trap_pending);
+  EXPECT_EQ(bank_events, (std::vector<uint8_t>{2U, 1U}));
+  rig.sysregs.SetSeg(X86Seg::CS, saved_cs);
+  rig.env.on_priv_change = {};
 
   // `HelperX86Syscall` / `HelperX86Sysret` fire `on_priv_change` on CPL transitions.
   uint32_t msr_chg = 0U;

@@ -246,9 +246,10 @@ TbFetchResult X86Cpu::PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakpoi
   }
 
   // Enable VA-page-independent `pcrel` TBs only for non-straddling paged Ring 3
-  // user code without active breakpoints.
-  const bool allow_pcrel = !has_breakpoints && !is_straddle && (sysregs_.Cpl() == 3U) &&
-                           ((sysregs_.Cr0() & kX86Cr0Pg) != 0ULL);
+  // Long Mode code without active breakpoints (non-64 modes may carry non-zero `CS.base`).
+  const bool allow_pcrel = !has_breakpoints && !is_straddle &&
+                           (sysregs_.ExecMode() == X86ExecMode::LONG_64) &&
+                           (sysregs_.Cpl() == 3U) && ((sysregs_.Cr0() & kX86Cr0Pg) != 0ULL);
   const X86TbSpecFlags spec =
       sysregs_.CaptureSpecFlags(ctx.cpu, is_straddle, allow_pcrel, isa_profile);
 

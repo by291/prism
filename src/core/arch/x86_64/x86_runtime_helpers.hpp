@@ -83,13 +83,16 @@ constexpr uint64_t PackX86Cmpxchg16bArg(bool is_ss_seg, uint16_t insns,
 
 // `HelperX86RepString` `a0`:
 //   [3:0] X86StringOp, [7:4] width (1/2/4/8), [11:8] X86RepPrefix,
-//   [15:12] addr_size_bytes (0 or 8 -> 64-bit, 4 -> 32-bit), [31:16] insns.
+//   [15:12] addr_size_bytes (0 or 8 -> 64-bit, 4 -> 32-bit, 2 -> 16-bit),
+//   [31:16] insns, [35:32] seg_override (`X86Seg` 0..5, or `0xF` for default `DS`).
 constexpr uint64_t PackX86RepStringArg(X86StringOp op, uint8_t width, X86RepPrefix rep,
-                                       uint8_t addr_size_bytes, uint16_t insns) noexcept {
+                                       uint8_t addr_size_bytes, uint16_t insns,
+                                       uint8_t seg_override = 0xFFU) noexcept {
   return (static_cast<uint64_t>(op) & 0xFULL) | ((static_cast<uint64_t>(width) & 0xFULL) << 4) |
          ((static_cast<uint64_t>(rep) & 0xFULL) << 8) |
          ((static_cast<uint64_t>(addr_size_bytes) & 0xFULL) << 12) |
-         (static_cast<uint64_t>(insns) << 16);
+         (static_cast<uint64_t>(insns) << 16) |
+         ((static_cast<uint64_t>(seg_override) & 0xFULL) << 32);
 }
 
 // `HelperX86IoOut` `a2`: [7:0] byte width (1/2/4), [23:8] insns.
@@ -97,11 +100,20 @@ constexpr uint64_t PackX86IoOutArg(uint8_t width, uint16_t insns) noexcept {
   return static_cast<uint64_t>(width) | (static_cast<uint64_t>(insns) << 8);
 }
 
-// `HelperX86LgdtLidt` `a1`: [0] is_lidt, [1] is_64bit_operand, [31:16] insns.
-constexpr uint64_t PackX86DescTableArg(bool is_lidt, bool is_64bit_operand,
-                                       uint16_t insns) noexcept {
+// `HelperX86LgdtLidt` / `HelperX86SgdtSidt` `a1`:
+//   [0] is_lidt/is_sidt, [1] is_64bit_operand, [15:8] op_size (2, 4, or 8;
+//   0 falls back to `is_64bit_operand ? 8 : 4`), [31:16] insns.
+constexpr uint64_t PackX86DescTableArg(bool is_lidt, bool is_64bit_operand, uint16_t insns,
+                                       uint8_t op_size = 0U) noexcept {
   return (is_lidt ? 1ULL : 0ULL) | (is_64bit_operand ? 2ULL : 0ULL) |
-         (static_cast<uint64_t>(insns) << 16);
+         (static_cast<uint64_t>(op_size) << 8) | (static_cast<uint64_t>(insns) << 16);
+}
+
+// `HelperX86FarJumpCall` `a1` metadata bits OR'd with runtime 16-bit `new_sel`:
+//   [15:0] new_sel, [23:16] op_size (2/4/8), [24] is_call, [47:32] insns.
+constexpr uint64_t PackX86FarBranchMeta(bool is_call, uint8_t op_size, uint16_t insns) noexcept {
+  return (static_cast<uint64_t>(op_size) << 16) | (is_call ? (uint64_t{1} << 24) : 0ULL) |
+         (static_cast<uint64_t>(insns) << 32);
 }
 
 // `HelperX86LtrLldt` `a1`: [0] is_ltr, [31:16] insns.
@@ -151,7 +163,7 @@ struct X86RuntimeEnv {
   std::function<uint64_t()> tsc_source;
 
   // Engine / SMP coherency hooks mirroring `A64RuntimeEnv` (`priv_bank`:
-  // `0` = Ring 3 user, `1` = supervisor).
+  // `0` = Ring 3 user, `1` = supervisor, `2` = flat/unpaged machine).
   std::function<void()> on_flush_vaddr_cache;
   std::function<void()> on_flush_non_global_vaddr;
   std::function<void(bool user_only, bool fp_only)> on_flush_spec_vaddr;
@@ -215,6 +227,10 @@ struct X86HelperTable {
   HelperFn fxsave_fxrstor = nullptr;
   HelperFn crc32 = nullptr;
   HelperFn clts = nullptr;
+  HelperFn read_seg_base = nullptr;
+  HelperFn far_jmp_call = nullptr;
+  HelperFn lmsw = nullptr;
+  HelperFn smsw = nullptr;
 
   constexpr JitSlowPathHelpers SlowPathHelpers() const noexcept {
     return JitSlowPathHelpers{load_slow, store_slow, nullptr};
@@ -337,6 +353,18 @@ uint64_t HelperX86LoadSeg(CpuState* cpu, uint64_t selector, uint64_t packed, uin
 // `a0 = X86Seg, a1..a3 = unused -> selector`
 uint64_t HelperX86ReadSeg(CpuState* cpu, uint64_t seg_idx, uint64_t unused1, uint64_t unused2,
                           uint64_t unused3) noexcept;
+// `a0 = X86Seg, a1..a3 = unused -> segment base` (used only in non-64 modes)
+uint64_t HelperX86ReadSegBase(CpuState* cpu, uint64_t seg_idx, uint64_t unused1, uint64_t unused2,
+                              uint64_t unused3) noexcept;
+// `a0 = new_off, a1 = new_sel | PackX86FarBranchMeta(...), a2 = pc, a3 = next_linear -> target`
+uint64_t HelperX86FarJumpCall(CpuState* cpu, uint64_t new_off, uint64_t sel_and_meta, uint64_t pc,
+                              uint64_t next_linear) noexcept;
+// `a0 = val16, a1 = pc, a2 = insns, a3 = unused -> 0` (CPL 0; preserves `CR0.PE` once set)
+uint64_t HelperX86Lmsw(CpuState* cpu, uint64_t val, uint64_t pc, uint64_t insns,
+                       uint64_t unused) noexcept;
+// `a0..a3 = unused -> CR0[15:0]` (unprivileged MSW read)
+uint64_t HelperX86Smsw(CpuState* cpu, uint64_t unused1, uint64_t unused2, uint64_t unused3,
+                       uint64_t unused4) noexcept;
 // `a0 = selector, a1 = PackX86SegQueryArg(...), a2 = pc, a3 = unused -> 0` (updates `ZF`)
 uint64_t HelperX86SegQuery(CpuState* cpu, uint64_t selector, uint64_t packed, uint64_t pc,
                            uint64_t unused) noexcept;

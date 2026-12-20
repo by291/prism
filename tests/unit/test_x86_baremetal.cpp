@@ -906,7 +906,7 @@ TEST(X86BareMetalTest, X86CpuGdbContractAndSipiReset) {
   EXPECT_EQ(raw->SysRegs().ExecMode(), prism::X86ExecMode::REAL_16);
   EXPECT_EQ(raw->SysRegs().Seg(prism::X86Seg::CS).selector, 0x0800U);
   EXPECT_EQ(raw->SysRegs().Seg(prism::X86Seg::CS).base, 0x8000ULL);
-  EXPECT_EQ(ctx.cpu.pc, 0ULL);
+  EXPECT_EQ(ctx.cpu.pc, 0x8000ULL);
 
   // Core GDB register contract (`RAX..R15`, `RIP = 16`, `EFLAGS = 17`).
   EXPECT_EQ(raw->Arch(), GuestArch::X86_64);
@@ -2159,6 +2159,238 @@ TEST(X86BareMetalTest, StiInterruptShadowAcrossPageBoundaryAndSingleStep) {
     EXPECT_EQ(apic.ack_count, 1U);
     EXPECT_EQ(h.ctx.cpu.pc, kIsrPc);
     EXPECT_FALSE(h.x86->IsWfiRequested());
+  }
+}
+
+TEST(X86BareMetalTest, Trampoline16To32To64AndRealModeCallFarRetf) {
+  // Layout in 4 MiB flat DRAM:
+  //   0x08000: 16-bit Real Mode trampoline (`CS = 0x0800, IP = 0 -> linear 0x8000`)
+  //   0x08100: 32-bit Protected Mode -> IA-32e Compatibility Mode stage
+  //   0x08200: 64-bit Long Mode entry (`CS = 0x10`)
+  //   0x08300: 6-byte `lgdtl` pseudo-descriptor & `m16:32` far-jump target
+  //   0x09020: Real-mode `CALL FAR` target (`CS = 0x0900, IP = 0x0020`)
+  //   0x10000: GDT (`0x08`=code32, `0x10`=code64, `0x18`=data32)
+  //   0x20000..0x22000: 4-level page tables identity-mapping `[0, 2 MiB)`
+  //                     and mapping `0x0040'0000 -> 0x0003'0000` (proves paging!)
+  constexpr Addr kRmBase = 0x08000ULL;
+  constexpr Addr kPm32Entry = 0x08100ULL;
+  constexpr Addr kLm64Entry = 0x08200ULL;
+  constexpr Addr kDataOff = 0x0300ULL;  // `CS:0300` = linear `0x08300`
+  constexpr Addr kGdtPtrPa = kRmBase + kDataOff;
+  constexpr Addr kFarPtrPa = kRmBase + 0x0310ULL;
+  constexpr Addr kRmCallTargetSeg = 0x0900U;
+  constexpr Addr kRmCallTargetOff = 0x0020U;
+  constexpr Addr kRmCallTargetPa = (kRmCallTargetSeg << 4) + kRmCallTargetOff;
+  constexpr Addr kGdtBase = 0x10000ULL;
+  constexpr Addr kPml4Pa = 0x20000ULL;
+  constexpr Addr kPdptPa = 0x21000ULL;
+  constexpr Addr kPdPa = 0x22000ULL;
+  constexpr Addr kPtPa = 0x23000ULL;
+  constexpr Addr kResultVa = 0x0040'0000ULL;
+  constexpr Addr kResultPa = 0x0003'0000ULL;
+  constexpr uint64_t kPteP = 1ULL << 0;
+  constexpr uint64_t kPteW = 1ULL << 1;
+  constexpr uint64_t kPteA = 1ULL << 5;
+  constexpr uint64_t kPteD = 1ULL << 6;
+  constexpr uint64_t kPtePs = 1ULL << 7;
+
+  // Helper to emit little-endian integers directly into a byte vector.
+  auto emit_u16 = [](std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFFU));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFU));
+  };
+  auto emit_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+    for (int i = 0; i < 4; ++i) {
+      v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFU));
+    }
+  };
+  auto emit_u64 = [](std::vector<uint8_t>& v, uint64_t x) {
+    for (int i = 0; i < 8; ++i) {
+      v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFU));
+    }
+  };
+
+  for (const bool use_jit : {false, true}) {
+    AddressSpace bus(kDramBase, kDramSize);
+
+    // Build GDT (`0x08` = 32-bit flat code, `0x10` = 64-bit code, `0x18` = 32-bit flat data).
+    WriteU64Phys(bus, kGdtBase + 0x00ULL, 0ULL);
+    WriteU64Phys(bus, kGdtBase + 0x08ULL, 0x00CF'9A00'0000'FFFFULL);
+    WriteU64Phys(bus, kGdtBase + 0x10ULL, 0x00AF'9A00'0000'FFFFULL);
+    WriteU64Phys(bus, kGdtBase + 0x18ULL, 0x00CF'9200'0000'FFFFULL);
+
+    // Build 6-byte `lgdtl` pseudo-descriptor at `kGdtPtrPa` and `m16:32` far pointer at
+    // `kFarPtrPa`.
+    std::vector<uint8_t> gdt_ptr;
+    emit_u16(gdt_ptr, 0x001FU);
+    emit_u32(gdt_ptr, static_cast<uint32_t>(kGdtBase));
+    WriteBytesPhys(bus, kGdtPtrPa, gdt_ptr);
+
+    std::vector<uint8_t> far_ptr;
+    emit_u32(far_ptr, static_cast<uint32_t>(kLm64Entry));
+    emit_u16(far_ptr, 0x0010U);
+    WriteBytesPhys(bus, kFarPtrPa, far_ptr);
+
+    // Build 4-level page tables: identity-map `[0, 2 MiB)` and map `0x400000 -> 0x30000`.
+    WriteU64Phys(bus, kPml4Pa, kPdptPa | kPteP | kPteW | kPteA);
+    WriteU64Phys(bus, kPdptPa, kPdPa | kPteP | kPteW | kPteA);
+    WriteU64Phys(bus, kPdPa + 0U, kPteP | kPteW | kPteA | kPteD | kPtePs);
+    WriteU64Phys(bus, kPdPa + 16U, kPtPa | kPteP | kPteW | kPteA);
+    WriteU64Phys(bus, kPtPa + 0U, kResultPa | kPteP | kPteW | kPteA | kPteD);
+
+    // Part A: 16-bit Real Mode trampoline (`CS = 0x0800`, linear `0x8000`).
+    std::vector<uint8_t> rm_code = {
+        0xFA, 0xFC,        // cli; cld
+        0x0F, 0x09,        // wbinvd
+        0x8C, 0xC8,        // mov %cs, %ax
+        0x8E, 0xD8,        // mov %ax, %ds
+        0x8E, 0xD0,        // mov %ax, %ss
+        0xBC, 0x00, 0x0F,  // mov $0x0F00, %sp
+        0xB8, 0x5A, 0xA5,  // mov $0xA55A, %ax
+        0x50,              // push %ax (to 0x8000 + 0x0EFE)
+        0x31, 0xC0,        // xor %ax, %ax
+        0x5E,              // pop %si (expects 0xA55A)
+        0xBB,              // mov $kDataOff, %bx
+    };
+    emit_u16(rm_code, static_cast<uint16_t>(kDataOff));
+    rm_code.insert(rm_code.end(), {
+                                      0x66,
+                                      0x0F,
+                                      0x01,
+                                      0x17,  // 66 lgdtl (%bx)
+                                      0x0F,
+                                      0x01,
+                                      0xE0,  // smsw %ax
+                                      0x0C,
+                                      0x01,  // or $1, %al
+                                      0x0F,
+                                      0x01,
+                                      0xF0,  // lmsw %ax (CR0.PE = 1)
+                                      0x66,
+                                      0xEA,  // ljmpl $0x0008, $kPm32Entry
+                                  });
+    emit_u32(rm_code, static_cast<uint32_t>(kPm32Entry));
+    emit_u16(rm_code, 0x0008U);
+    WriteBytesPhys(bus, kRmBase, rm_code);
+
+    // 32-bit Protected Mode -> IA-32e Compatibility Mode -> far jump to 64-bit Long Mode.
+    std::vector<uint8_t> pm32_code = {
+        0x66, 0xB8, 0x18, 0x00,  // mov $0x18, %ax
+        0x8E, 0xD8,              // mov %ax, %ds
+        0x8E, 0xC0,              // mov %ax, %es
+        0x8E, 0xD0,              // mov %ax, %ss
+        0xBC,                    // mov $0x0000E000, %esp
+    };
+    emit_u32(pm32_code, 0x0000'E000U);
+    pm32_code.insert(pm32_code.end(), {
+                                          0x0F,
+                                          0x20,
+                                          0xE0,  // mov %cr4, %eax
+                                          0x0C,
+                                          0x20,  // or $0x20, %al (PAE)
+                                          0x0F,
+                                          0x22,
+                                          0xE0,  // mov %eax, %cr4
+                                          0xB8,  // mov $kPml4Pa, %eax
+                                      });
+    emit_u32(pm32_code, static_cast<uint32_t>(kPml4Pa));
+    pm32_code.insert(pm32_code.end(),
+                     {
+                         0x0F, 0x22, 0xD8,              // mov %eax, %cr3
+                         0xB9, 0x80, 0x00, 0x00, 0xC0,  // mov $0xC0000080, %ecx
+                         0x0F, 0x32,                    // rdmsr
+                         0x0D, 0x00, 0x09, 0x00, 0x00,  // or $0x900, %eax (LME|NXE)
+                         0x0F, 0x30,                    // wrmsr
+                         0x0F, 0x20, 0xC0,              // mov %cr0, %eax
+                         0x0D, 0x01, 0x00, 0x00, 0x80,  // or $0x80000001, %eax
+                         0x0F, 0x22, 0xC0,              // mov %eax, %cr0 (PG|PE)
+                         0xFF, 0x2D,                    // ljmpl *kFarPtrPa
+                     });
+    emit_u32(pm32_code, static_cast<uint32_t>(kFarPtrPa));
+    WriteBytesPhys(bus, kPm32Entry, pm32_code);
+
+    // 64-bit Long Mode target: 64-bit arithmetic, stack round-trip, paged store, `HLT`.
+    std::vector<uint8_t> lm64_code = {0x48, 0xB8};    // movabs $0x1122334455667788, %rax
+    emit_u64(lm64_code, 0x1122'3344'5566'7788ULL);
+    lm64_code.insert(lm64_code.end(), {0x48, 0xBA});  // movabs $0x1111111111111111, %rdx
+    emit_u64(lm64_code, 0x1111'1111'1111'1111ULL);
+    lm64_code.insert(lm64_code.end(), {
+                                          0x48,
+                                          0x01,
+                                          0xD0,  // add %rdx, %rax
+                                          0x50,  // push %rax
+                                          0x5B,  // pop %rbx
+                                          0xBF,  // mov $kResultVa, %edi
+                                      });
+    emit_u32(lm64_code, static_cast<uint32_t>(kResultVa));
+    lm64_code.insert(lm64_code.end(), {
+                                          0x48,
+                                          0x89,
+                                          0x1F,  // mov %rbx, (%rdi)
+                                          0xF4,  // hlt
+                                      });
+    WriteBytesPhys(bus, kLm64Entry, lm64_code);
+
+    // Run trampoline starting in 16-bit Real Mode via `ResetToRealMode`.
+    X86TestHarness h(bus, /*io=*/nullptr, use_jit, /*cpu_id=*/1U);
+    std::vector<uint8_t> priv_banks;
+    auto orig_priv_cb = h.x86->Env().on_priv_change;
+    h.x86->Env().on_priv_change = [&](uint8_t bank) {
+      priv_banks.push_back(bank);
+      if (orig_priv_cb) {
+        orig_priv_cb(bank);
+      }
+    };
+    CpuBootParams boot{};
+    boot.entry_pc = 0x1000ULL;
+    boot.secondary_start_off = true;
+    h.Boot(boot);
+    ASSERT_TRUE(h.x86->RequestSipi(0x08U));
+    ASSERT_TRUE(h.x86->ConsumePendingPowerOn(h.ctx));
+    ASSERT_EQ(h.ctx.cpu.pc, kRmBase);
+    h.RunUntilHlt(/*max_slices=*/64, /*slice_budget=*/1000U);
+
+    EXPECT_TRUE(h.x86->IsWfiRequested()) << "use_jit=" << use_jit;
+    EXPECT_EQ(h.x86->SysRegs().ExecMode(), prism::X86ExecMode::LONG_64) << "use_jit=" << use_jit;
+    EXPECT_EQ(h.x86->SysRegs().Seg(prism::X86Seg::CS).selector, 0x0010U);
+    EXPECT_NE(h.x86->SysRegs().Cr0() & prism::kX86Cr0Pg, 0ULL);
+    EXPECT_NE(h.x86->SysRegs().Efer() & prism::kX86EferLma, 0ULL);
+    EXPECT_EQ(h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSI)] & 0xFFFFULL, 0xA55AULL);
+    EXPECT_EQ(h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RBX)], 0x2233'4455'6677'8899ULL);
+    EXPECT_EQ(ReadU64Phys(bus, kResultPa), 0x2233'4455'6677'8899ULL);
+    // `CR0.PG` 0 -> 1 in IA-32e Compatibility Mode must switch engine priv bank to supervisor (1).
+    ASSERT_FALSE(priv_banks.empty());
+    EXPECT_EQ(priv_banks.front(), prism::kPrivBankSupervisor);
+
+    // Part B: Real Mode `CALL FAR` (`0x9A`) + `RETF` (`0xCB`) round-trip across segments.
+    std::vector<uint8_t> caller = {
+        0x8C, 0xC8,        // mov %cs, %ax
+        0x8E, 0xD0,        // mov %ax, %ss
+        0xBC, 0x00, 0x0E,  // mov $0x0E00, %sp
+        0x9A,              // lcall $0x0900, $0x0020
+    };
+    emit_u16(caller, static_cast<uint16_t>(kRmCallTargetOff));
+    emit_u16(caller, static_cast<uint16_t>(kRmCallTargetSeg));
+    caller.push_back(0xF4);  // hlt
+    WriteBytesPhys(bus, kRmBase, caller);
+    WriteBytesPhys(bus, kRmCallTargetPa,
+                   std::vector<uint8_t>{0xB8, 0x34, 0x12, 0xCB});  // mov $0x1234, %ax; retf
+
+    X86TestHarness h2(bus, /*io=*/nullptr, use_jit, /*cpu_id=*/2U);
+    h2.Boot(boot);
+    ASSERT_TRUE(h2.x86->RequestSipi(0x08U));
+    ASSERT_TRUE(h2.x86->ConsumePendingPowerOn(h2.ctx));
+    h2.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)] = 0xDEAD'BEEF'0000'0000ULL;
+    h2.RunUntilHlt(/*max_slices=*/32, /*slice_budget=*/1000U);
+
+    EXPECT_TRUE(h2.x86->IsWfiRequested()) << "use_jit=" << use_jit;
+    EXPECT_EQ(h2.x86->SysRegs().Seg(prism::X86Seg::CS).selector, 0x0800U);
+    EXPECT_EQ(h2.x86->SysRegs().Seg(prism::X86Seg::CS).base, kRmBase);
+    EXPECT_EQ(h2.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RAX)] & 0xFFFFULL, 0x1234ULL);
+    // Upper 48 bits of `RSP` remain preserved across 16-bit real-mode `MOV SP`, `CALL FAR`, and
+    // `RETF`.
+    EXPECT_EQ(h2.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)], 0xDEAD'BEEF'0000'0E00ULL);
+    EXPECT_EQ(h2.ctx.cpu.pc, kRmBase + caller.size());
   }
 }
 

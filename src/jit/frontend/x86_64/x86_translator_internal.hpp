@@ -465,6 +465,30 @@ struct X86TransCtx {
   }
 
   // ---------------------------------------------------------------------------
+  // Non-64 Mode Stack Width & Segment Base Helpers (zero cost in `LONG_64`)
+  // ---------------------------------------------------------------------------
+
+  uint8_t StackWidth() const noexcept {
+    if (spec.mode == X86ExecMode::LONG_64) {
+      return 8U;
+    }
+    return (spec.mode == X86ExecMode::PROT_32) ? 4U : 2U;
+  }
+
+  IrTemp EmitReadSegBase(X86Seg seg) const {
+    const IrTemp seg_arg = builder.EmitConst(static_cast<uint64_t>(seg));
+    return builder.EmitCallHelper(reinterpret_cast<void*>(helpers.read_seg_base), &seg_arg, 1U,
+                                  /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
+  }
+
+  IrTemp EmitStackLinear(IrTemp sp_offset) const {
+    if (spec.mode == X86ExecMode::LONG_64) {
+      return sp_offset;
+    }
+    return builder.EmitAlu(IrOp::ADD, sp_offset, EmitReadSegBase(X86Seg::SS));
+  }
+
+  // ---------------------------------------------------------------------------
   // Effective Address Calculation & Memory Access Helpers
   // ---------------------------------------------------------------------------
 
@@ -530,6 +554,11 @@ struct X86TransCtx {
         ea = builder.EmitAlu(IrOp::ADD, ea, builder.EmitReadCpuU64(x86_slot::kFsBase));
       } else if (seg == static_cast<uint8_t>(X86Seg::GS)) {
         ea = builder.EmitAlu(IrOp::ADD, ea, builder.EmitReadCpuU64(x86_slot::kGsBase));
+      } else if (spec.mode != X86ExecMode::LONG_64) {
+        const X86Seg eff_seg = (seg != kX86NoSegOverride)
+                                   ? static_cast<X86Seg>(seg)
+                                   : (is_ss_seg_out ? X86Seg::SS : X86Seg::DS);
+        ea = builder.EmitAlu(IrOp::ADD, ea, EmitReadSegBase(eff_seg));
       }
     }
     return ea;
@@ -539,11 +568,20 @@ struct X86TransCtx {
   IrTemp ComputeMoffsEa(const X86DecodedInsn& insn, bool& is_ss_seg_out) const {
     const uint8_t seg = insn.prefixes.seg_override;
     is_ss_seg_out = (seg == static_cast<uint8_t>(X86Seg::SS));
-    IrTemp ea = builder.EmitConst(insn.imm);
+    uint64_t offset = insn.imm;
+    if (insn.addr_size == 2U) {
+      offset &= 0xFFFFULL;
+    } else if (insn.addr_size == 4U) {
+      offset &= 0xFFFF'FFFFULL;
+    }
+    IrTemp ea = builder.EmitConst(offset);
     if (seg == static_cast<uint8_t>(X86Seg::FS)) {
       ea = builder.EmitAlu(IrOp::ADD, ea, builder.EmitReadCpuU64(x86_slot::kFsBase));
     } else if (seg == static_cast<uint8_t>(X86Seg::GS)) {
       ea = builder.EmitAlu(IrOp::ADD, ea, builder.EmitReadCpuU64(x86_slot::kGsBase));
+    } else if (spec.mode != X86ExecMode::LONG_64) {
+      const X86Seg eff_seg = (seg != kX86NoSegOverride) ? static_cast<X86Seg>(seg) : X86Seg::DS;
+      ea = builder.EmitAlu(IrOp::ADD, ea, EmitReadSegBase(eff_seg));
     }
     return ea;
   }

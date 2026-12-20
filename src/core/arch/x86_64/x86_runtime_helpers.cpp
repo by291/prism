@@ -48,6 +48,19 @@ void RaiseAndExit(CpuState* cpu, const TrapCause& trap, uint64_t pc, uint64_t in
   RecordTrapOrWatchExit(cpu, pc, insns);
 }
 
+// Mirrors `jit/backend/tb_types.hpp` (`kPrivBankUser = 0`, `kPrivBankSupervisor = 1`,
+// `kPrivBankMachine = 2`) and `X86Cpu::ActivePrivBank` without crossing the Layer 0 DAG.
+constexpr uint8_t kX86PrivBankUser = 0U;
+constexpr uint8_t kX86PrivBankSupervisor = 1U;
+constexpr uint8_t kX86PrivBankMachine = 2U;
+
+uint8_t ComputeX86PrivBank(const X86SysRegBank& sysregs) noexcept {
+  if ((sysregs.Cr0() & kX86Cr0Pg) == 0ULL) {
+    return kX86PrivBankMachine;
+  }
+  return (sysregs.Cpl() == 3U) ? kX86PrivBankUser : kX86PrivBankSupervisor;
+}
+
 void ApplySysRegChanges(CpuState* cpu, X86RuntimeEnv* env, uint32_t change_flags) noexcept {
   if (change_flags == x86_sysreg_change::kNone) {
     return;
@@ -73,6 +86,9 @@ void ApplySysRegChanges(CpuState* cpu, X86RuntimeEnv* env, uint32_t change_flags
 
   if ((change_flags & x86_sysreg_change::kTlbBankSwitch) != 0U) {
     env->mmu->SyncActiveTlb(*cpu, *env->sysregs);
+    if (env->on_priv_change) {
+      env->on_priv_change(ComputeX86PrivBank(*env->sysregs));
+    }
     cpu->exec_budget = 0;
   }
 
@@ -334,17 +350,36 @@ void UpdateAtomicRmwFlags(CpuState& cpu, uint8_t size, X86AtomicOp op, uint64_t 
   }
 }
 
-uint64_t ReadIndexReg(const CpuState& cpu, size_t idx, bool addr32) noexcept {
-  return addr32 ? (cpu.gpr[idx] & 0xFFFF'FFFFULL) : cpu.gpr[idx];
+uint64_t ReadIndexReg(const CpuState& cpu, size_t idx, uint8_t addr_size) noexcept {
+  if (addr_size == 2U) {
+    return cpu.gpr[idx] & 0xFFFFULL;
+  }
+  if (addr_size == 4U) {
+    return cpu.gpr[idx] & 0xFFFF'FFFFULL;
+  }
+  return cpu.gpr[idx];
 }
 
-void WriteIndexReg(CpuState& cpu, size_t idx, uint64_t val, bool addr32) noexcept {
-  cpu.gpr[idx] = addr32 ? (val & 0xFFFF'FFFFULL) : val;
+void WriteIndexReg(CpuState& cpu, size_t idx, uint64_t val, uint8_t addr_size) noexcept {
+  if (addr_size == 2U) {
+    // 16-bit string addressing updates CX/SI/DI while preserving bits [63:16].
+    cpu.gpr[idx] = (cpu.gpr[idx] & ~0xFFFFULL) | (val & 0xFFFFULL);
+  } else if (addr_size == 4U) {
+    cpu.gpr[idx] = val & 0xFFFF'FFFFULL;
+  } else {
+    cpu.gpr[idx] = val;
+  }
 }
 
-uint64_t StepAddr(uint64_t addr, int64_t step, bool addr32) noexcept {
+uint64_t StepAddr(uint64_t addr, int64_t step, uint8_t addr_size) noexcept {
   const uint64_t next = addr + static_cast<uint64_t>(step);
-  return addr32 ? (next & 0xFFFF'FFFFULL) : next;
+  if (addr_size == 2U) {
+    return next & 0xFFFFULL;
+  }
+  if (addr_size == 4U) {
+    return next & 0xFFFF'FFFFULL;
+  }
+  return next;
 }
 
 }  // namespace
@@ -400,6 +435,10 @@ X86HelperTable MakeDefaultX86Helpers() noexcept {
   t.fxsave_fxrstor = &HelperX86FxsaveFxrstor;
   t.crc32 = &HelperX86Crc32;
   t.clts = &HelperX86Clts;
+  t.read_seg_base = &HelperX86ReadSegBase;
+  t.far_jmp_call = &HelperX86FarJumpCall;
+  t.lmsw = &HelperX86Lmsw;
+  t.smsw = &HelperX86Smsw;
   return t;
 }
 
@@ -812,8 +851,9 @@ uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_
   const auto op = static_cast<X86StringOp>(packed & 0xFULL);
   const uint8_t width = static_cast<uint8_t>((packed >> 4) & 0xFULL);
   const auto rep = static_cast<X86RepPrefix>((packed >> 8) & 0xFULL);
-  const uint8_t addr_size = static_cast<uint8_t>((packed >> 12) & 0xFULL);
+  const uint8_t raw_addr_size = static_cast<uint8_t>((packed >> 12) & 0xFULL);
   const uint16_t insns = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
+  const uint8_t raw_seg = static_cast<uint8_t>((packed >> 32) & 0xFULL);
 
   MemWidth mw = MemWidth::U8;
   if (!WidthToMemWidth(width, mw)) {
@@ -821,19 +861,35 @@ uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_
     return 0ULL;
   }
 
-  const bool addr32 = (addr_size == 4U);
+  const uint8_t addr_size = (raw_addr_size == 2U || raw_addr_size == 4U) ? raw_addr_size : 8U;
   const bool has_rep = (rep != X86RepPrefix::NONE);
-  uint64_t count = has_rep ? ReadIndexReg(*cpu, kRcx, addr32) : 1ULL;
+  uint64_t count = has_rep ? ReadIndexReg(*cpu, kRcx, addr_size) : 1ULL;
   if (count == 0ULL) {
     return 0ULL;
   }
+
+  // Resolve effective source (`DS` or override) and destination (`ES`) bases.
+  // In `LONG_64`, `ES`/`CS`/`SS`/`DS` bases are architecturally zero; only `FS`/`GS` apply.
+  const bool is_long64 = (env->sysregs->ExecMode() == X86ExecMode::LONG_64);
+  const X86Seg src_seg =
+      (raw_seg <= static_cast<uint8_t>(X86Seg::GS)) ? static_cast<X86Seg>(raw_seg) : X86Seg::DS;
+  const bool src_is_ss = !is_long64 && (src_seg == X86Seg::SS);
+  uint64_t src_base = 0ULL;
+  if (src_seg == X86Seg::FS) {
+    src_base = X86FsBase(*cpu);
+  } else if (src_seg == X86Seg::GS) {
+    src_base = X86GsBase(*cpu);
+  } else if (!is_long64) {
+    src_base = env->sysregs->Seg(src_seg).base;
+  }
+  const uint64_t dst_base = is_long64 ? 0ULL : env->sysregs->Seg(X86Seg::ES).base;
 
   const bool df = (X86Rflags(*cpu) & kX86RflagsDf) != 0ULL;
   const int64_t step = df ? -static_cast<int64_t>(width) : static_cast<int64_t>(width);
   const uint64_t mask = WidthMask(width);
 
-  uint64_t rsi = ReadIndexReg(*cpu, kRsi, addr32);
-  uint64_t rdi = ReadIndexReg(*cpu, kRdi, addr32);
+  uint64_t rsi = ReadIndexReg(*cpu, kRsi, addr_size);
+  uint64_t rdi = ReadIndexReg(*cpu, kRdi, addr_size);
   auto should_yield = [&]() noexcept -> bool {
     if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
       if (count > 0ULL) {
@@ -849,55 +905,60 @@ uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_
     switch (op) {
       case X86StringOp::MOVS: {
         uint64_t val = 0ULL;
-        if (!env->mmu->Load(*cpu, *env->sysregs, rsi, mw, val, false, &env->gdb_watch_info) ||
-            !env->mmu->Store(*cpu, *env->sysregs, rdi, mw, val, false, &env->gdb_watch_info)) {
-          RecordTrapOrWatchExit(cpu, pc, insns);
-          return 0ULL;
-        }
-        rsi = StepAddr(rsi, step, addr32);
-        rdi = StepAddr(rdi, step, addr32);
-        WriteIndexReg(*cpu, kRsi, rsi, addr32);
-        WriteIndexReg(*cpu, kRdi, rdi, addr32);
-        break;
-      }
-      case X86StringOp::STOS: {
-        if (!env->mmu->Store(*cpu, *env->sysregs, rdi, mw, cpu->gpr[kRax] & mask, false,
+        if (!env->mmu->Load(*cpu, *env->sysregs, src_base + rsi, mw, val, src_is_ss,
+                            &env->gdb_watch_info) ||
+            !env->mmu->Store(*cpu, *env->sysregs, dst_base + rdi, mw, val, false,
                              &env->gdb_watch_info)) {
           RecordTrapOrWatchExit(cpu, pc, insns);
           return 0ULL;
         }
-        rdi = StepAddr(rdi, step, addr32);
-        WriteIndexReg(*cpu, kRdi, rdi, addr32);
+        rsi = StepAddr(rsi, step, addr_size);
+        rdi = StepAddr(rdi, step, addr_size);
+        WriteIndexReg(*cpu, kRsi, rsi, addr_size);
+        WriteIndexReg(*cpu, kRdi, rdi, addr_size);
+        break;
+      }
+      case X86StringOp::STOS: {
+        if (!env->mmu->Store(*cpu, *env->sysregs, dst_base + rdi, mw, cpu->gpr[kRax] & mask, false,
+                             &env->gdb_watch_info)) {
+          RecordTrapOrWatchExit(cpu, pc, insns);
+          return 0ULL;
+        }
+        rdi = StepAddr(rdi, step, addr_size);
+        WriteIndexReg(*cpu, kRdi, rdi, addr_size);
         break;
       }
       case X86StringOp::LODS: {
         uint64_t val = 0ULL;
-        if (!env->mmu->Load(*cpu, *env->sysregs, rsi, mw, val, false, &env->gdb_watch_info)) {
+        if (!env->mmu->Load(*cpu, *env->sysregs, src_base + rsi, mw, val, src_is_ss,
+                            &env->gdb_watch_info)) {
           RecordTrapOrWatchExit(cpu, pc, insns);
           return 0ULL;
         }
         WriteSizedGpr(cpu->gpr[kRax], width, val);
-        rsi = StepAddr(rsi, step, addr32);
-        WriteIndexReg(*cpu, kRsi, rsi, addr32);
+        rsi = StepAddr(rsi, step, addr_size);
+        WriteIndexReg(*cpu, kRsi, rsi, addr_size);
         break;
       }
       case X86StringOp::CMPS: {
         uint64_t lhs = 0ULL;
         uint64_t rhs = 0ULL;
-        if (!env->mmu->Load(*cpu, *env->sysregs, rsi, mw, lhs, false, &env->gdb_watch_info) ||
-            !env->mmu->Load(*cpu, *env->sysregs, rdi, mw, rhs, false, &env->gdb_watch_info)) {
+        if (!env->mmu->Load(*cpu, *env->sysregs, src_base + rsi, mw, lhs, src_is_ss,
+                            &env->gdb_watch_info) ||
+            !env->mmu->Load(*cpu, *env->sysregs, dst_base + rdi, mw, rhs, false,
+                            &env->gdb_watch_info)) {
           RecordTrapOrWatchExit(cpu, pc, insns);
           return 0ULL;
         }
         const uint64_t diff = (lhs - rhs) & mask;
         SetLazyCc(*cpu, SelectCcOp(X86CcOp::SUB8, width), diff, lhs, rhs);
-        rsi = StepAddr(rsi, step, addr32);
-        rdi = StepAddr(rdi, step, addr32);
-        WriteIndexReg(*cpu, kRsi, rsi, addr32);
-        WriteIndexReg(*cpu, kRdi, rdi, addr32);
+        rsi = StepAddr(rsi, step, addr_size);
+        rdi = StepAddr(rdi, step, addr_size);
+        WriteIndexReg(*cpu, kRsi, rsi, addr_size);
+        WriteIndexReg(*cpu, kRdi, rdi, addr_size);
         --count;
         if (has_rep) {
-          WriteIndexReg(*cpu, kRcx, count, addr32);
+          WriteIndexReg(*cpu, kRcx, count, addr_size);
           const bool zf = (diff == 0ULL);
           if ((rep == X86RepPrefix::REPE && !zf) || (rep == X86RepPrefix::REPNE && zf)) {
             return 0ULL;
@@ -910,18 +971,19 @@ uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_
       }
       case X86StringOp::SCAS: {
         uint64_t rhs = 0ULL;
-        if (!env->mmu->Load(*cpu, *env->sysregs, rdi, mw, rhs, false, &env->gdb_watch_info)) {
+        if (!env->mmu->Load(*cpu, *env->sysregs, dst_base + rdi, mw, rhs, false,
+                            &env->gdb_watch_info)) {
           RecordTrapOrWatchExit(cpu, pc, insns);
           return 0ULL;
         }
         const uint64_t lhs = cpu->gpr[kRax] & mask;
         const uint64_t diff = (lhs - rhs) & mask;
         SetLazyCc(*cpu, SelectCcOp(X86CcOp::SUB8, width), diff, lhs, rhs);
-        rdi = StepAddr(rdi, step, addr32);
-        WriteIndexReg(*cpu, kRdi, rdi, addr32);
+        rdi = StepAddr(rdi, step, addr_size);
+        WriteIndexReg(*cpu, kRdi, rdi, addr_size);
         --count;
         if (has_rep) {
-          WriteIndexReg(*cpu, kRcx, count, addr32);
+          WriteIndexReg(*cpu, kRcx, count, addr_size);
           const bool zf = (diff == 0ULL);
           if ((rep == X86RepPrefix::REPE && !zf) || (rep == X86RepPrefix::REPNE && zf)) {
             return 0ULL;
@@ -936,7 +998,7 @@ uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_
 
     --count;
     if (has_rep) {
-      WriteIndexReg(*cpu, kRcx, count, addr32);
+      WriteIndexReg(*cpu, kRcx, count, addr_size);
     }
     if (should_yield()) {
       return 1ULL;
@@ -1205,13 +1267,21 @@ uint64_t HelperX86Retf(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_t ins
   }
   const uint8_t op_size = static_cast<uint8_t>(packed & 0xFFULL);
   const uint16_t imm16 = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
-  const uint8_t old_cpl = env->sysregs->Cpl();
+  const uint8_t old_bank = ComputeX86PrivBank(*env->sysregs);
+  const X86ExecMode old_mode = env->sysregs->ExecMode();
+  const uint64_t old_cs_base = env->sysregs->Seg(X86Seg::CS).base;
   if (!ExecuteX86Retf(*cpu, *env->sysregs, *env->mmu, op_size, imm16)) {
     RecordTrapOrWatchExit(cpu, pc, insns);
     return 0ULL;
   }
-  if (old_cpl != env->sysregs->Cpl() && env->on_priv_change) {
-    env->on_priv_change((env->sysregs->Cpl() == 3U) ? 0U : 1U);
+  const X86ExecMode new_mode = env->sysregs->ExecMode();
+  const uint64_t new_cs_base = env->sysregs->Seg(X86Seg::CS).base;
+  if ((old_mode != new_mode || old_cs_base != new_cs_base) && env->on_flush_vaddr_cache) {
+    env->on_flush_vaddr_cache();
+  }
+  const uint8_t new_bank = ComputeX86PrivBank(*env->sysregs);
+  if (old_bank != new_bank && env->on_priv_change) {
+    env->on_priv_change(new_bank);
   }
   cpu->exec_budget = 0;
   return cpu->pc;
@@ -1242,7 +1312,10 @@ uint64_t HelperX86LgdtLidt(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint6
     return 0ULL;
   }
   const bool is_lidt = (packed & 1ULL) != 0ULL;
-  const bool is_64 = (packed & 2ULL) != 0ULL;
+  const bool is_64_flag = (packed & 2ULL) != 0ULL;
+  const uint8_t raw_op_size = static_cast<uint8_t>((packed >> 8) & 0xFFULL);
+  const uint8_t op_size = (raw_op_size != 0U) ? raw_op_size : (is_64_flag ? 8U : 4U);
+  const bool is_64 = (op_size == 8U);
   const uint16_t insns = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
 
   if (env->sysregs->Cpl() != 0U) {
@@ -1266,6 +1339,10 @@ uint64_t HelperX86LgdtLidt(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint6
   } else {
     uint32_t base32 = 0U;
     std::memcpy(&base32, buf.data() + 2U, 4U);
+    if (op_size == 2U) {
+      // 16-bit operand-size LGDT/LIDT clears base bits [31:24] per Intel SDM.
+      base32 &= 0x00FF'FFFFU;
+    }
     base = base32;
   }
 
@@ -1492,7 +1569,10 @@ uint64_t HelperX86SgdtSidt(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint6
     return 0ULL;
   }
   const bool is_sidt = (packed & 1ULL) != 0ULL;
-  const bool is_64 = (packed & 2ULL) != 0ULL;
+  const bool is_64_flag = (packed & 2ULL) != 0ULL;
+  const uint8_t raw_op_size = static_cast<uint8_t>((packed >> 8) & 0xFFULL);
+  const uint8_t op_size = (raw_op_size != 0U) ? raw_op_size : (is_64_flag ? 8U : 4U);
+  const bool is_64 = (op_size == 8U);
   const uint16_t insns = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
 
   const X86DescTable& dt = is_sidt ? env->sysregs->Idtr() : env->sysregs->Gdtr();
@@ -1502,7 +1582,11 @@ uint64_t HelperX86SgdtSidt(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint6
   if (is_64) {
     std::memcpy(buf.data() + 2U, &dt.base, 8U);
   } else {
-    const uint32_t base32 = static_cast<uint32_t>(dt.base);
+    uint32_t base32 = static_cast<uint32_t>(dt.base);
+    if (op_size == 2U) {
+      // 16-bit operand-size SGDT/SIDT clears base bits [31:24] per Intel SDM.
+      base32 &= 0x00FF'FFFFU;
+    }
     std::memcpy(buf.data() + 2U, &base32, 4U);
   }
 
@@ -1530,6 +1614,87 @@ uint64_t HelperX86ReadSeg(CpuState* cpu, uint64_t seg_idx, uint64_t /*unused1*/,
     return 0ULL;
   }
   return static_cast<uint64_t>(env->sysregs->Seg(static_cast<X86Seg>(seg_idx)).selector);
+}
+
+uint64_t HelperX86ReadSegBase(CpuState* cpu, uint64_t seg_idx, uint64_t /*unused1*/,
+                              uint64_t /*unused2*/, uint64_t /*unused3*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr || seg_idx > static_cast<uint64_t>(X86Seg::GS)) {
+    return 0ULL;
+  }
+  const auto seg = static_cast<X86Seg>(seg_idx);
+  if (seg == X86Seg::FS) {
+    return X86FsBase(*cpu);
+  }
+  if (seg == X86Seg::GS) {
+    return X86GsBase(*cpu);
+  }
+  return env->sysregs->Seg(seg).base;
+}
+
+uint64_t HelperX86FarJumpCall(CpuState* cpu, uint64_t new_off, uint64_t sel_and_meta, uint64_t pc,
+                              uint64_t next_linear) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr || env->mmu == nullptr) {
+    return 0ULL;
+  }
+  const uint16_t new_sel = static_cast<uint16_t>(sel_and_meta & 0xFFFFULL);
+  const uint8_t op_size = static_cast<uint8_t>((sel_and_meta >> 16) & 0xFFULL);
+  const bool is_call = ((sel_and_meta >> 24) & 1ULL) != 0ULL;
+  const uint16_t insns = static_cast<uint16_t>((sel_and_meta >> 32) & 0xFFFFULL);
+
+  const uint8_t old_bank = ComputeX86PrivBank(*env->sysregs);
+  const X86ExecMode old_mode = env->sysregs->ExecMode();
+  const uint64_t old_cs_base = env->sysregs->Seg(X86Seg::CS).base;
+  if (!ExecuteX86FarJumpCall(*cpu, *env->sysregs, *env->mmu, is_call, op_size, new_sel, new_off,
+                             next_linear)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+  const X86ExecMode new_mode = env->sysregs->ExecMode();
+  const uint64_t new_cs_base = env->sysregs->Seg(X86Seg::CS).base;
+  // Flush local vaddr TB cache whenever decode mode or `CS.base` changes so
+  // non-64 TBs built under a different `CS.base` can never be reused.
+  if ((old_mode != new_mode || old_cs_base != new_cs_base) && env->on_flush_vaddr_cache) {
+    env->on_flush_vaddr_cache();
+  }
+  const uint8_t new_bank = ComputeX86PrivBank(*env->sysregs);
+  if (old_bank != new_bank && env->on_priv_change) {
+    env->on_priv_change(new_bank);
+  }
+  cpu->exec_budget = 0;
+  return cpu->pc;
+}
+
+uint64_t HelperX86Lmsw(CpuState* cpu, uint64_t val, uint64_t pc, uint64_t insns,
+                       uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  if (env->sysregs->Cpl() != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+  // `LMSW` loads `CR0[3:0]` without ever clearing `CR0.PE`.
+  const uint64_t old_cr0 = env->sysregs->Cr0();
+  const uint64_t new_cr0 = (old_cr0 & ~0x0EULL) | (val & 0x0FULL) | (old_cr0 & kX86Cr0Pe);
+  const X86SysRegWriteResult res = env->sysregs->WriteCr0(new_cr0);
+  if (!res.ok) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+  ApplySysRegChanges(cpu, env, res.change_flags);
+  return 0ULL;
+}
+
+uint64_t HelperX86Smsw(CpuState* cpu, uint64_t /*unused1*/, uint64_t /*unused2*/,
+                       uint64_t /*unused3*/, uint64_t /*unused4*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  return env->sysregs->Cr0() & 0xFFFFULL;
 }
 
 uint64_t HelperX86SegQuery(CpuState* cpu, uint64_t selector, uint64_t packed, uint64_t pc,
