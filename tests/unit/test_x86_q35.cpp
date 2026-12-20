@@ -5,6 +5,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -12,20 +15,29 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <elfio/elfio.hpp>
 
+#include "common/x86_asm.hpp"
+#include "core/arch/x86_64/x86_defs.hpp"
 #include "core/arch/x86_64/x86_page_table_walker.hpp"
 #include "core/arch/x86_64/x86_sysregs.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/mmu/address_space.hpp"
+#include "hw/misc/console_device.hpp"
+#include "hw/pci/pci_host.hpp"
+#include "jit/backend/jit_target.hpp"
 #include "machine/boards/x86_q35/x86_acpi.hpp"
 #include "machine/boards/x86_q35/x86_boot_loader.hpp"
+#include "machine/boards/x86_q35/x86_q35_board.hpp"
 #include "machine/boards/x86_q35/x86_q35_map.hpp"
 #include "machine/boot/acpi_builder.hpp"
+#include "machine/machine.hpp"
 
 namespace {
 
@@ -1683,6 +1695,524 @@ TEST(X86BootLoaderTest, AutoDetectsValidX86Elf64AndRejectsWrongMachineOrInitrd) 
 
   // Non-EM_X86_64 ELF64 is rejected.
   EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = rv_elf}, bus).IsOk());
+}
+
+// =============================================================================
+// X86Q35MachineTest — Full-Machine End-to-End Q35 Integration Tests
+// =============================================================================
+
+namespace {
+
+using prism::Machine;
+using prism::MachineConfig;
+using prism::X86Gpr;
+using prism::test_asm::X86Asm;
+
+constexpr uint64_t kTestResultAddr = 0x0003'0000ULL;
+constexpr uint64_t kTestIdtrAddr = 0x0003'0100ULL;
+constexpr uint64_t kTestIdtBase = 0x0003'1000ULL;
+constexpr uint64_t kTestPayloadStartupOff = 0x0200ULL;
+constexpr uint64_t kTestStartup64Addr = q35_map::kKernelLoadBase + kTestPayloadStartupOff;
+constexpr uint8_t kTestCom1Vec = 0x24U;
+constexpr uint8_t kTestTimerVec = 0x40U;
+constexpr uint64_t kTestStageDone = 0xCAFE'BABE'1234'5678ULL;
+
+std::vector<MachineConfig::ExecMode> ActiveX86ExecModes() {
+  std::vector<MachineConfig::ExecMode> modes = {MachineConfig::ExecMode::IR_INTERP};
+  if (prism::HostHasJitBackend()) {
+    modes.push_back(MachineConfig::ExecMode::JIT);
+  }
+  return modes;
+}
+
+const char* ExecModeName(MachineConfig::ExecMode mode) {
+  return (mode == MachineConfig::ExecMode::JIT) ? "jit" : "ir-interp";
+}
+
+void EmitWriteIdtGate64(X86Asm& a, uint8_t vec, uint64_t handler_addr) {
+  a.MovRegImm64(X86Gpr::RDI, kTestIdtBase + static_cast<uint64_t>(vec) * 16ULL);
+  const uint32_t dw0 = static_cast<uint32_t>(handler_addr & 0xFFFFULL) | (0x10U << 16U);
+  const uint32_t dw1 = static_cast<uint32_t>(handler_addr & 0xFFFF'0000ULL) | 0x8E00U;
+  const uint32_t dw2 = static_cast<uint32_t>(handler_addr >> 32U);
+  a.MovRegImm32(X86Gpr::RAX, dw0).StoreMem(4U, X86Gpr::RDI, 0, X86Gpr::RAX);
+  a.MovRegImm32(X86Gpr::RAX, dw1).StoreMem(4U, X86Gpr::RDI, 4, X86Gpr::RAX);
+  a.MovRegImm32(X86Gpr::RAX, dw2).StoreMem(4U, X86Gpr::RDI, 8, X86Gpr::RAX);
+  a.Xor(4U, X86Gpr::RAX, X86Gpr::RAX).StoreMem(4U, X86Gpr::RDI, 12, X86Gpr::RAX);
+}
+
+// Emits `LIDT [RAX]` (`0F 01 18`).
+void EmitLidtRax(X86Asm& a) {
+  a.EmitByte(0x0FU).EmitByte(0x01U).EmitByte(0x18U);
+}
+
+// Builds the synthetic 64-bit `bzImage` payload verifying ACPI, IDT/IOAPIC/COM1
+// RX IRQ, CMOS RTC, `PM_TMR`, LAPIC TSC-Deadline `HLT` wake, legacy+ECAM PCI
+// `00:00.0` ID match, and ACPI S5 poweroff (`OUT 0x604, 0x3400`).
+std::vector<uint8_t> BuildEndToEndQ35Payload() {
+  // Emit a first pass to measure exact ISR offsets relative to `startup_64`.
+  auto build_pass = [](uint64_t com1_isr_addr, uint64_t timer_isr_addr, size_t& out_com1_off,
+                       size_t& out_timer_off) {
+    X86Asm a;
+    const auto patch_rel8 = [&](size_t jcc_off, size_t target_off) {
+      const int8_t rel =
+          static_cast<int8_t>(static_cast<int>(target_off) - static_cast<int>(jcc_off + 2U));
+      const_cast<std::vector<uint8_t>&>(a.Bytes())[jcc_off + 1U] = static_cast<uint8_t>(rel);
+    };
+
+    a.Cli();
+    a.MovRegImm64(X86Gpr::R15, kTestResultAddr);
+    a.StoreMem(8U, X86Gpr::R15, 0x00, X86Gpr::RSI);
+
+    // 1. Walk `boot_params.acpi_rsdp_addr` -> RSDP -> XSDT -> FADT/MADT/MCFG.
+    a.LoadMem(8U, X86Gpr::RAX, X86Gpr::RSI, 0x70);
+    a.LoadMem(8U, X86Gpr::RCX, X86Gpr::RAX, 0x00).StoreMem(8U, X86Gpr::R15, 0x08, X86Gpr::RCX);
+    a.LoadMem(8U, X86Gpr::RBX, X86Gpr::RAX, 24);
+    a.LoadMem(4U, X86Gpr::RCX, X86Gpr::RBX, 0).StoreMem(4U, X86Gpr::R15, 0x10, X86Gpr::RCX);
+    a.LoadMem(8U, X86Gpr::RCX, X86Gpr::RBX, 36)
+        .LoadMem(4U, X86Gpr::RCX, X86Gpr::RCX, 0)
+        .StoreMem(4U, X86Gpr::R15, 0x14, X86Gpr::RCX);
+    a.LoadMem(8U, X86Gpr::RCX, X86Gpr::RBX, 44)
+        .LoadMem(4U, X86Gpr::RCX, X86Gpr::RCX, 0)
+        .StoreMem(4U, X86Gpr::R15, 0x18, X86Gpr::RCX);
+    a.LoadMem(8U, X86Gpr::RCX, X86Gpr::RBX, 52)
+        .LoadMem(4U, X86Gpr::RCX, X86Gpr::RCX, 0)
+        .StoreMem(4U, X86Gpr::R15, 0x1C, X86Gpr::RCX);
+
+    // 2. Install minimal 64-bit IDT gates for COM1 (0x24) and LAPIC timer (0x40).
+    EmitWriteIdtGate64(a, kTestCom1Vec, com1_isr_addr);
+    EmitWriteIdtGate64(a, kTestTimerVec, timer_isr_addr);
+    a.MovRegImm64(X86Gpr::RAX, kTestIdtrAddr);
+    a.MovRegImm32(X86Gpr::RCX, 0x0FFFU).StoreMem(2U, X86Gpr::RAX, 0, X86Gpr::RCX);
+    a.MovRegImm64(X86Gpr::RCX, kTestIdtBase).StoreMem(8U, X86Gpr::RAX, 2, X86Gpr::RCX);
+    EmitLidtRax(a);
+
+    // 3. Enable LAPIC (`SVR = 0x1FF`) and program `LVT_TIMER` (TSC-Deadline, vec 0x40).
+    a.MovRegImm64(X86Gpr::R14, q35_map::kLapicBase);
+    a.MovRegImm32(X86Gpr::RAX, 0x1FFU).StoreMem(4U, X86Gpr::R14, 0x0F0, X86Gpr::RAX);
+    a.MovRegImm32(X86Gpr::RAX, (2U << 17U) | kTestTimerVec)
+        .StoreMem(4U, X86Gpr::R14, 0x320, X86Gpr::RAX);
+
+    // 4. Route IOAPIC GSI 4 (COM1, edge-triggered, physical dest CPU 0) -> vec 0x24.
+    a.MovRegImm64(X86Gpr::R13, q35_map::kIoapicBase);
+    a.MovRegImm32(X86Gpr::RAX, 0x10U + q35_map::kGsiCom1 * 2U + 1U)
+        .StoreMem(4U, X86Gpr::R13, 0x00, X86Gpr::RAX);
+    a.Xor(4U, X86Gpr::RAX, X86Gpr::RAX).StoreMem(4U, X86Gpr::R13, 0x10, X86Gpr::RAX);
+    a.MovRegImm32(X86Gpr::RAX, 0x10U + q35_map::kGsiCom1 * 2U)
+        .StoreMem(4U, X86Gpr::R13, 0x00, X86Gpr::RAX);
+    a.MovRegImm32(X86Gpr::RAX, kTestCom1Vec).StoreMem(4U, X86Gpr::R13, 0x10, X86Gpr::RAX);
+
+    // 5. Enable COM1 RX interrupt (`IER = 1`) and emit `"Q35OK\n"` banner.
+    a.MovRegImm32(X86Gpr::RDX, q35_map::kCom1Base + 1U).MovRegImm32(X86Gpr::RAX, 0x01U).OutDx(1U);
+    a.MovRegImm32(X86Gpr::RDX, q35_map::kCom1Base);
+    for (char ch : std::string_view("Q35OK\n")) {
+      a.MovRegImm32(X86Gpr::RAX, static_cast<uint8_t>(ch)).OutDx(1U);
+    }
+
+    // 6. Wait in `STI; HLT` until host injects a byte on COM1 and GSI 4 ISR fires.
+    // Arm a generous 50 ms TSC-Deadline watchdog solely so `SmpCoordinator` keeps
+    // headless `--enable-stdin=false` execution live while the host thread posts
+    // `PushRxByte('Z')`; disarm immediately once `com1_isr` sets `[R15 + 0x38]`.
+    a.Rdtsc();
+    a.ShlImm(8U, X86Gpr::RDX, 32U).Or(8U, X86Gpr::RAX, X86Gpr::RDX);
+    a.AddImm(8U, X86Gpr::RAX, 50'000'000);  // 50 ms at 1,000 MHz TSC
+    a.MovRegReg(8U, X86Gpr::RDX, X86Gpr::RAX).ShrImm(8U, X86Gpr::RDX, 32U);
+    a.MovRegImm32(X86Gpr::RCX, prism::kX86MsrTscDeadline).Wrmsr();
+
+    const size_t com1_loop = a.Size();
+    a.LoadMem(8U, X86Gpr::RAX, X86Gpr::R15, 0x38);
+    a.Test(8U, X86Gpr::RAX, X86Gpr::RAX);
+    const size_t com1_jnz = a.Size();
+    a.JccRel8(5U, 0);  // JNZ done_com1
+    a.Sti().Hlt();
+    a.JmpRel8(static_cast<int8_t>(static_cast<int>(com1_loop) - static_cast<int>(a.Size() + 2U)));
+    const size_t com1_done = a.Size();
+    patch_rel8(com1_jnz, com1_done);
+
+    // Disarm watchdog and reset `timer_irq_count` before the dedicated timer test.
+    a.Cli();
+    a.Xor(4U, X86Gpr::RAX, X86Gpr::RAX)
+        .Xor(4U, X86Gpr::RDX, X86Gpr::RDX)
+        .MovRegImm32(X86Gpr::RCX, prism::kX86MsrTscDeadline)
+        .Wrmsr();
+    a.StoreMem(8U, X86Gpr::R15, 0x48, X86Gpr::RAX);
+
+    // 7. Read CMOS RTC RegD (0x0D) and Century (0x32).
+    a.MovRegImm32(X86Gpr::RDX, q35_map::kCmosBase).MovRegImm32(X86Gpr::RAX, 0x0DU).OutDx(1U);
+    a.MovRegImm32(X86Gpr::RDX, q35_map::kCmosBase + 1U).InDx(1U);
+    a.MovZx(4U, 1U, X86Gpr::RAX, X86Gpr::RAX).StoreMem(4U, X86Gpr::R15, 0x28, X86Gpr::RAX);
+    a.MovRegImm32(X86Gpr::RDX, q35_map::kCmosBase).MovRegImm32(X86Gpr::RAX, 0x32U).OutDx(1U);
+    a.MovRegImm32(X86Gpr::RDX, q35_map::kCmosBase + 1U).InDx(1U);
+    a.MovZx(4U, 1U, X86Gpr::RAX, X86Gpr::RAX).StoreMem(4U, X86Gpr::R15, 0x2C, X86Gpr::RAX);
+
+    // 8. Sample PM_TMR (t1), arm LAPIC TSC-Deadline for +2 ms, wake via `HLT`, sample PM_TMR (t2).
+    a.MovRegImm32(X86Gpr::RDX, q35_map::kAcpiPmTmr).InDx(4U);
+    a.StoreMem(4U, X86Gpr::R15, 0x30, X86Gpr::RAX);
+
+    a.Rdtsc();
+    a.ShlImm(8U, X86Gpr::RDX, 32U).Or(8U, X86Gpr::RAX, X86Gpr::RDX);
+    a.AddImm(8U, X86Gpr::RAX, 2'000'000);  // 2 ms at 1,000 MHz TSC
+    a.MovRegReg(8U, X86Gpr::RDX, X86Gpr::RAX).ShrImm(8U, X86Gpr::RDX, 32U);
+    a.MovRegImm32(X86Gpr::RCX, prism::kX86MsrTscDeadline).Wrmsr();
+
+    const size_t tmr_loop = a.Size();
+    a.LoadMem(8U, X86Gpr::RAX, X86Gpr::R15, 0x48);
+    a.Test(8U, X86Gpr::RAX, X86Gpr::RAX);
+    const size_t tmr_jnz = a.Size();
+    a.JccRel8(5U, 0);
+    a.Sti().Hlt();
+    a.JmpRel8(static_cast<int8_t>(static_cast<int>(tmr_loop) - static_cast<int>(a.Size() + 2U)));
+    const size_t tmr_done = a.Size();
+    patch_rel8(tmr_jnz, tmr_done);
+
+    a.MovRegImm32(X86Gpr::RDX, q35_map::kAcpiPmTmr).InDx(4U);
+    a.StoreMem(4U, X86Gpr::R15, 0x34, X86Gpr::RAX);
+
+    // 9. Probe PCI 00:00.0 Vendor/Device ID via both `0xCF8`/`0xCFC` and ECAM `0xB000'0000`.
+    a.MovRegImm32(X86Gpr::RDX, q35_map::kPciIoBase)
+        .MovRegImm32(X86Gpr::RAX, 0x8000'0000U)
+        .OutDx(4U);
+    a.MovRegImm32(X86Gpr::RDX, q35_map::kPciIoBase + 4U).InDx(4U);
+    a.StoreMem(4U, X86Gpr::R15, 0x20, X86Gpr::RAX);
+
+    a.MovRegImm64(X86Gpr::RAX, q35_map::kPcieEcamBase);
+    a.LoadMem(4U, X86Gpr::RCX, X86Gpr::RAX, 0).StoreMem(4U, X86Gpr::R15, 0x24, X86Gpr::RCX);
+
+    // 10. Mark completion and trigger ACPI S5 poweroff (`OUT 0x604, 0x3400`).
+    a.MovRegImm64(X86Gpr::RAX, kTestStageDone).StoreMem(8U, X86Gpr::R15, 0x50, X86Gpr::RAX);
+    a.MovRegImm32(X86Gpr::RDX, q35_map::kAcpiPm1aCnt).MovRegImm32(X86Gpr::RAX, 0x3400U).OutDx(2U);
+    a.Cli().Hlt().JmpRel8(-3);
+
+    // COM1 RX IRQ handler (vector 0x24).
+    out_com1_off = a.Size();
+    a.Push(X86Gpr::RAX).Push(X86Gpr::RCX).Push(X86Gpr::RDX).Push(X86Gpr::RDI);
+    a.MovRegImm64(X86Gpr::RDI, kTestResultAddr);
+    a.MovRegImm32(X86Gpr::RDX, q35_map::kCom1Base).InDx(1U);
+    a.MovZx(8U, 1U, X86Gpr::RAX, X86Gpr::RAX).StoreMem(8U, X86Gpr::RDI, 0x40, X86Gpr::RAX);
+    a.LoadMem(8U, X86Gpr::RCX, X86Gpr::RDI, 0x38)
+        .AddImm(8U, X86Gpr::RCX, 1)
+        .StoreMem(8U, X86Gpr::RDI, 0x38, X86Gpr::RCX);
+    a.MovRegImm64(X86Gpr::RCX, q35_map::kLapicBase)
+        .Xor(4U, X86Gpr::RAX, X86Gpr::RAX)
+        .StoreMem(4U, X86Gpr::RCX, 0x0B0, X86Gpr::RAX);
+    a.Pop(X86Gpr::RDI).Pop(X86Gpr::RDX).Pop(X86Gpr::RCX).Pop(X86Gpr::RAX).Iretq();
+
+    // LAPIC TSC-Deadline IRQ handler (vector 0x40).
+    out_timer_off = a.Size();
+    a.Push(X86Gpr::RAX).Push(X86Gpr::RCX);
+    a.MovRegImm64(X86Gpr::RCX, kTestResultAddr);
+    a.LoadMem(8U, X86Gpr::RAX, X86Gpr::RCX, 0x48)
+        .AddImm(8U, X86Gpr::RAX, 1)
+        .StoreMem(8U, X86Gpr::RCX, 0x48, X86Gpr::RAX);
+    a.MovRegImm64(X86Gpr::RCX, q35_map::kLapicBase)
+        .Xor(4U, X86Gpr::RAX, X86Gpr::RAX)
+        .StoreMem(4U, X86Gpr::RCX, 0x0B0, X86Gpr::RAX);
+    a.Pop(X86Gpr::RCX).Pop(X86Gpr::RAX).Iretq();
+
+    return a.Bytes();
+  };
+
+  size_t com1_off = 0U;
+  size_t timer_off = 0U;
+  (void)build_pass(kTestStartup64Addr, kTestStartup64Addr, com1_off, timer_off);
+
+  size_t com1_off2 = 0U;
+  size_t timer_off2 = 0U;
+  std::vector<uint8_t> code = build_pass(kTestStartup64Addr + com1_off,
+                                         kTestStartup64Addr + timer_off, com1_off2, timer_off2);
+  EXPECT_EQ(com1_off, com1_off2);
+  EXPECT_EQ(timer_off, timer_off2);
+
+  std::vector<uint8_t> payload(static_cast<size_t>(kTestPayloadStartupOff) + code.size(), 0U);
+  std::memcpy(payload.data() + kTestPayloadStartupOff, code.data(), code.size());
+  return payload;
+}
+
+// Builds a synthetic payload for testing `0x0CF9` reset & DRAM reload:
+//   - Writes `'B'` to COM1, waits for LSR.DR and reads command byte from `0x3F8`.
+//   - `'1'`: dirties `[0x30000] = 0xDEADBEEF`, emits `'R'`, writes `0x06` to `0x0CF9`.
+//   - `'2'`: verifies `[0x30000] == 0` (`'C'` clean, `'F'` dirty), emits `'P'`,
+//            triggers ACPI S5 poweroff (`OUT 0x604, 0x3400`).
+std::vector<uint8_t> BuildRebootTestPayload() {
+  X86Asm a;
+  auto patch_rel8 = [&](size_t jcc_off, size_t target_off) {
+    const int8_t rel =
+        static_cast<int8_t>(static_cast<int>(target_off) - static_cast<int>(jcc_off + 2U));
+    const_cast<std::vector<uint8_t>&>(a.Bytes())[jcc_off + 1U] = static_cast<uint8_t>(rel);
+  };
+
+  // Emit `'B'`.
+  a.MovRegImm32(X86Gpr::RDX, q35_map::kCom1Base).MovRegImm32(X86Gpr::RAX, 'B').OutDx(1U);
+
+  // Poll LSR (`0x3FD`) bit 0 until RX byte arrives.
+  const size_t poll_lsr = a.Size();
+  a.MovRegImm32(X86Gpr::RDX, q35_map::kCom1Base + 5U).InDx(1U);
+  a.AndImm(1U, X86Gpr::RAX, 1);
+  a.JccRel8(4U, 0);  // JZ poll_lsr
+  patch_rel8(a.Size() - 2U, poll_lsr);
+
+  // Read command byte from `0x3F8`.
+  a.MovRegImm32(X86Gpr::RDX, q35_map::kCom1Base).InDx(1U);
+  a.CmpImm(1U, X86Gpr::RAX, '1');
+  const size_t jne_boot2 = a.Size();
+  a.JccRel8(5U, 0);  // JNE boot2
+
+  // Boot 1 path: dirty DRAM sentinel, emit `'R'`, trigger `0x0CF9` reset.
+  a.MovRegImm64(X86Gpr::R15, kTestResultAddr);
+  a.MovRegImm32(X86Gpr::RCX, 0xDEAD'BEEFU).StoreMem(4U, X86Gpr::R15, 0, X86Gpr::RCX);
+  a.MovRegImm32(X86Gpr::RDX, q35_map::kCom1Base).MovRegImm32(X86Gpr::RAX, 'R').OutDx(1U);
+  a.MovRegImm32(X86Gpr::RDX, q35_map::kResetCtrlPort).MovRegImm32(X86Gpr::RAX, 0x06U).OutDx(1U);
+  a.Cli().Hlt().JmpRel8(-3);
+
+  // Boot 2 path: verify DRAM sentinel was cleared by warm reboot reload.
+  const size_t boot2_off = a.Size();
+  patch_rel8(jne_boot2, boot2_off);
+  a.MovRegImm64(X86Gpr::R15, kTestResultAddr);
+  a.LoadMem(4U, X86Gpr::RCX, X86Gpr::R15, 0);
+  a.Test(4U, X86Gpr::RCX, X86Gpr::RCX);
+  const size_t jnz_dirty = a.Size();
+  a.JccRel8(5U, 0);
+  a.MovRegImm32(X86Gpr::RAX, 'C');
+  const size_t jmp_emit = a.Size();
+  a.JmpRel8(0);
+  const size_t dirty_off = a.Size();
+  patch_rel8(jnz_dirty, dirty_off);
+  a.MovRegImm32(X86Gpr::RAX, 'F');
+  const size_t emit_off = a.Size();
+  patch_rel8(jmp_emit, emit_off);
+  a.MovRegImm32(X86Gpr::RDX, q35_map::kCom1Base).OutDx(1U);
+  a.MovRegImm32(X86Gpr::RAX, 'P').OutDx(1U);
+  a.MovRegImm32(X86Gpr::RDX, q35_map::kAcpiPm1aCnt).MovRegImm32(X86Gpr::RAX, 0x3400U).OutDx(2U);
+  a.Cli().Hlt().JmpRel8(-3);
+
+  const std::vector<uint8_t>& code = a.Bytes();
+  std::vector<uint8_t> payload(static_cast<size_t>(kTestPayloadStartupOff) + code.size(), 0U);
+  std::memcpy(payload.data() + kTestPayloadStartupOff, code.data(), code.size());
+  return payload;
+}
+
+}  // namespace
+
+TEST(X86Q35MachineTest, SyntheticBzImageEndToEndIrAndJit) {
+  TempDir dir("q35_e2e");
+  SyntheticBzImageOptions opt;
+  opt.payload = BuildEndToEndQ35Payload();
+  const std::string kernel_path = dir.WriteFile("bzImage", MakeSyntheticBzImage(opt));
+
+  for (MachineConfig::ExecMode mode : ActiveX86ExecModes()) {
+    SCOPED_TRACE(::testing::Message() << "exec_mode=" << ExecModeName(mode));
+
+    std::mutex out_mu;
+    std::condition_variable out_cv;
+    std::string serial_out;
+    bool banner_seen = false;
+    bool done = false;
+
+    MachineConfig cfg{};
+    cfg.platform.arch = prism::GuestArch::X86_64;
+    cfg.platform.board_kind = prism::BoardKind::Q35;
+    cfg.platform.exec_mode = mode;
+    cfg.platform.ram_mb = 32U;
+    cfg.platform.num_cpus = 1U;
+    cfg.boot.kernel_path = kernel_path;
+    cfg.runtime.enable_stdin = false;
+    cfg.runtime.max_insns = 5'000'000ULL;
+    cfg.runtime.uart_tx_callback = [&](uint8_t b) {
+      std::lock_guard<std::mutex> lock(out_mu);
+      serial_out.push_back(static_cast<char>(b));
+      if (!banner_seen && serial_out.find("Q35OK\n") != std::string::npos) {
+        banner_seen = true;
+        out_cv.notify_all();
+      }
+    };
+
+    auto machine_res = Machine::Create(cfg);
+    ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+    Machine& machine = *machine_res.Value();
+
+    // Inject one COM1 RX byte from a sibling host thread strictly outside
+    // `Uart16550::mu_` to test real cross-thread GSI 4 `HLT` wakeup.
+    std::thread rx_injector([&]() {
+      std::unique_lock<std::mutex> lock(out_mu);
+      out_cv.wait(lock, [&]() { return banner_seen || done; });
+      if (!done && machine.PrimaryConsole() != nullptr) {
+        lock.unlock();
+        machine.PrimaryConsole()->PushRxByte('Z');
+      }
+    });
+
+    const auto run_res = machine.Run();
+    {
+      std::lock_guard<std::mutex> lock(out_mu);
+      done = true;
+    }
+    out_cv.notify_all();
+    rx_injector.join();
+
+    ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+    EXPECT_EQ(run_res.Value(), 0);
+    EXPECT_EQ(serial_out, "Q35OK\n");
+
+    const uint8_t* res = machine.Bus().DramHostPtr(kTestResultAddr, 0x60U);
+    ASSERT_NE(res, nullptr);
+    EXPECT_EQ(ReadLe64(res + 0x00U), q35_map::kBootParamsAddr);
+    EXPECT_EQ(ReadAscii(res + 0x08U, 8U), "RSD PTR ");
+    EXPECT_EQ(ReadAscii(res + 0x10U, 4U), "XSDT");
+    EXPECT_EQ(ReadAscii(res + 0x14U, 4U), "FACP");
+    EXPECT_EQ(ReadAscii(res + 0x18U, 4U), "APIC");
+    EXPECT_EQ(ReadAscii(res + 0x1CU, 4U), "MCFG");
+
+    const uint32_t expected_pci_id =
+        static_cast<uint32_t>(prism::PciHostBridge::kRootBridgeVendorId) |
+        (static_cast<uint32_t>(prism::PciHostBridge::kRootBridgeDeviceId) << 16U);
+    EXPECT_EQ(ReadLe32(res + 0x20U), expected_pci_id);
+    EXPECT_EQ(ReadLe32(res + 0x24U), expected_pci_id);
+
+    EXPECT_EQ(ReadLe32(res + 0x28U), 0x80U);                  // CMOS RegD `VRT = 1`
+    EXPECT_GE(ReadLe32(res + 0x2CU), 0x20U);                  // CMOS BCD century
+    EXPECT_GT(ReadLe32(res + 0x34U), ReadLe32(res + 0x30U));  // PM_TMR advanced
+
+    EXPECT_EQ(ReadLe64(res + 0x38U), 1ULL);
+    EXPECT_EQ(ReadLe64(res + 0x40U), static_cast<uint64_t>('Z'));
+    EXPECT_EQ(ReadLe64(res + 0x48U), 1ULL);
+    EXPECT_EQ(ReadLe64(res + 0x50U), kTestStageDone);
+  }
+}
+
+TEST(X86Q35MachineTest, ResetPort0Cf9NoRebootAndWarmRebootCycle) {
+  TempDir dir("q35_reset");
+  SyntheticBzImageOptions opt;
+  opt.payload = BuildRebootTestPayload();
+  const std::string kernel_path = dir.WriteFile("bzImage", MakeSyntheticBzImage(opt));
+
+  for (MachineConfig::ExecMode mode : ActiveX86ExecModes()) {
+    for (bool no_reboot : {true, false}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "exec_mode=" << ExecModeName(mode) << " no_reboot=" << no_reboot);
+
+      std::mutex out_mu;
+      std::condition_variable out_cv;
+      std::string serial_out;
+      int boot_count = 0;
+      int injected_count = 0;
+      bool done = false;
+
+      MachineConfig cfg{};
+      cfg.platform.arch = prism::GuestArch::X86_64;
+      cfg.platform.board_kind = prism::BoardKind::Q35;
+      cfg.platform.exec_mode = mode;
+      cfg.platform.ram_mb = 32U;
+      cfg.platform.num_cpus = 1U;
+      cfg.platform.no_reboot = no_reboot;
+      cfg.boot.kernel_path = kernel_path;
+      cfg.runtime.enable_stdin = false;
+      cfg.runtime.max_insns = 5'000'000ULL;
+      cfg.runtime.uart_tx_callback = [&](uint8_t b) {
+        std::lock_guard<std::mutex> lock(out_mu);
+        serial_out.push_back(static_cast<char>(b));
+        if (b == 'B') {
+          ++boot_count;
+          out_cv.notify_all();
+        }
+      };
+
+      auto machine_res = Machine::Create(cfg);
+      ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+      Machine& machine = *machine_res.Value();
+
+      const int target_boots = no_reboot ? 1 : 2;
+      std::thread rx_injector([&]() {
+        while (injected_count < target_boots) {
+          std::unique_lock<std::mutex> lock(out_mu);
+          out_cv.wait(lock, [&]() { return boot_count > injected_count || done; });
+          if (done) {
+            return;
+          }
+          const uint8_t cmd = (injected_count == 0) ? '1' : '2';
+          ++injected_count;
+          lock.unlock();
+          if (machine.PrimaryConsole() != nullptr) {
+            machine.PrimaryConsole()->PushRxByte(cmd);
+          }
+        }
+      });
+
+      const auto run_res = machine.Run();
+      {
+        std::lock_guard<std::mutex> lock(out_mu);
+        done = true;
+      }
+      out_cv.notify_all();
+      rx_injector.join();
+
+      ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+      EXPECT_EQ(run_res.Value(), 0);
+      EXPECT_EQ(serial_out, no_reboot ? "BR" : "BRBCP");
+    }
+  }
+}
+
+TEST(X86Q35MachineTest, RejectsInvalidBoardConfigAndSupportsSplitDramAboveTwoGiB) {
+  // Reject invalid CPU count, zero RAM, and VirtIO-MMIO transport on Q35.
+  {
+    prism::PlatformBoardConfig bad{};
+    bad.ram_mb = 0U;
+    bad.num_cpus = 1U;
+    EXPECT_FALSE(prism::X86Q35Board::Create(bad).IsOk());
+
+    bad.ram_mb = 32U;
+    bad.num_cpus = 0U;
+    EXPECT_FALSE(prism::X86Q35Board::Create(bad).IsOk());
+
+    bad.num_cpus = 1U;
+    bad.virtio_transport = prism::VirtioTransportMode::MMIO;
+    EXPECT_FALSE(prism::X86Q35Board::Create(bad).IsOk());
+  }
+
+  // `AlignedDramBuffer` uses demand-paged `mmap` outside ASan, so a 2560 MiB
+  // board uses ~0 RSS on default/TSan builds. Under ASan it eagerly `memset`s
+  // the buffer, so guard the live 2.5 GiB allocation cleanly.
+#if !defined(__SANITIZE_ADDRESS__)
+  bool asan_enabled = false;
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+  asan_enabled = true;
+#endif
+#endif
+  if (!asan_enabled) {
+    TempDir dir("q35_split_dram");
+    SyntheticBzImageOptions opt;
+    opt.payload.assign(0x300U, 0x90U);
+    const std::string kernel_path = dir.WriteFile("bzImage", MakeSyntheticBzImage(opt));
+
+    prism::PlatformBoardConfig cfg{};
+    cfg.arch = prism::GuestArch::X86_64;
+    cfg.kind = prism::BoardKind::Q35;
+    cfg.ram_mb = 2560U;  // 2 GiB low DRAM + 512 MiB high DRAM above 4 GiB
+    cfg.num_cpus = 1U;
+    cfg.kernel_path = kernel_path;
+
+    auto board_res = prism::X86Q35Board::Create(cfg);
+    ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+    const prism::X86Q35Board& board = *board_res.Value();
+
+    ASSERT_EQ(board.Bus().DramSegmentCount(), 2U);
+    EXPECT_EQ(board.Bus().DramSegmentAt(0U).base, q35_map::kLowDramBase);
+    EXPECT_EQ(board.Bus().DramSegmentAt(0U).size, q35_map::kLowDramMaxSize);
+    EXPECT_EQ(board.Bus().DramSegmentAt(1U).base, q35_map::kHighDramBase);
+    EXPECT_EQ(board.Bus().DramSegmentAt(1U).size, 512ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(board.PcieMmio64Base(), 0x1'4000'0000ULL);
+    EXPECT_TRUE(board.TimerIsWallClock());
+    EXPECT_EQ(board.TimerFreqHz(), q35_map::kTscFreqHz);
+
+    const uint8_t* bp = board.Bus().DramHostPtr(q35_map::kBootParamsAddr, 0x1000U);
+    ASSERT_NE(bp, nullptr);
+    ASSERT_EQ(bp[0x1E8U], 6U);
+    const E820EntryView high_entry = ReadE820Entry(bp, 5U);
+    EXPECT_EQ(high_entry.addr, q35_map::kHighDramBase);
+    EXPECT_EQ(high_entry.size, 512ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(high_entry.type, 1U);
+  }
+#endif
 }
 
 }  // namespace

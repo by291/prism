@@ -15,6 +15,7 @@
 #include "machine/boards/sifive_u/sifive_u_board.hpp"
 #include "machine/boards/sifive_u/sifive_u_map.hpp"
 #include "machine/boards/virt/virt_board.hpp"
+#include "machine/boards/x86_q35/x86_q35_board.hpp"
 #include "machine/machine.hpp"
 #include "machine/platform_config.hpp"
 
@@ -230,9 +231,13 @@ Result<std::unique_ptr<PlatformBoard>> CreateBoard(const PlatformBoardConfig& cf
       case BoardKind::SIFIVE_U:
         return Status::Error(ErrorCode::INVALID_ARGUMENT,
                              "x86_64: board 'sifive_u' is only supported for --arch riscv64");
-      case BoardKind::Q35:
-        return Status::Error(ErrorCode::UNIMPLEMENTED,
-                             "x86_64: board 'q35' is not implemented yet");
+      case BoardKind::Q35: {
+        auto res = X86Q35Board::Create(cfg);
+        if (!res.IsOk()) {
+          return res.GetStatus();
+        }
+        return std::unique_ptr<PlatformBoard>(std::move(res).Value());
+      }
     }
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unknown board kind ({})",
                           static_cast<int>(cfg.kind));

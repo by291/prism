@@ -2438,15 +2438,19 @@ TEST(MachineComponentsTest, X86Q35BoardDefaultsValidationAndBootArgs) {
   with_kvm.platform.exec_mode = prism::MachineConfig::ExecMode::KVM;
   expect_invalid(with_kvm);
 
-  // 4. `CreateBoard` returns `UNIMPLEMENTED` for `X86_64 + Q35` and
+  // 4. `CreateBoard` instantiates `X86Q35Board` for `X86_64 + Q35` and returns
   //    `INVALID_ARGUMENT` for mismatched `(arch, kind)` pairs.
   prism::PlatformBoardConfig bcfg{};
   bcfg.arch = prism::GuestArch::X86_64;
   bcfg.kind = prism::BoardKind::Q35;
+  bcfg.ram_mb = 4U;
   bcfg.num_cpus = 1U;
   auto q35_res = prism::CreateBoard(bcfg);
-  EXPECT_FALSE(q35_res.IsOk());
-  EXPECT_EQ(q35_res.GetStatus().Code(), prism::ErrorCode::UNIMPLEMENTED);
+  ASSERT_TRUE(q35_res.IsOk()) << q35_res.GetStatus().Message();
+  EXPECT_EQ(q35_res.Value()->Arch(), prism::GuestArch::X86_64);
+  EXPECT_EQ(q35_res.Value()->Kind(), prism::BoardKind::Q35);
+  EXPECT_EQ(q35_res.Value()->Name(), "q35");
+  EXPECT_NE(q35_res.Value()->PrimaryConsole(), nullptr);
 
   auto expect_create_invalid = [](prism::GuestArch arch, prism::BoardKind kind) {
     prism::PlatformBoardConfig cfg{};
