@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "core/cpu/cpu_state.hpp"
+
 namespace prism {
 namespace {
 
@@ -348,6 +350,7 @@ void FoldAndSimplifyPass(IrBlock& block, IrOptScratch& s) {
 // barriers flush only dirty registers via `std::countr_zero`.
 struct RegCacheBank {
   static_assert(kNumGprs == 32U && kNumFprs == 32U, "RegCacheBank bitmask assumes 32 regs");
+  static_assert(kNumArchHotU64 <= 32U, "RegCacheBank bitmask assumes <= 32 arch_u64 slots");
 
   IrOp write_op = IrOp::WRITE_GPR;
   bool skip_reg0 = false;

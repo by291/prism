@@ -31,8 +31,9 @@ namespace prism {
 
 // Sentinel `vaddr` paired with `tb_entry == nullptr` in cleared slots.
 // Unreachable for even instruction PCs (`bit 0 == 0`, including address `0`)
-// and safe for 1-byte-aligned x86_64 PCs because `~0ULL` is non-canonical /
-// invalid as an executable fetch address.
+// on RV64/AArch64, and safe for 1-byte-aligned x86_64 PCs: although `~0ULL` is
+// 48-bit canonical, it is the top byte of the 64-bit address space and invalid
+// as an executable fetch address.
 inline constexpr uint64_t kInvalidJumpVaddr = ~uint64_t{0};
 
 // Fixed capacity of each direct-mapped inline `JumpCache` (must be power of 2

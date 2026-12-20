@@ -5,9 +5,9 @@
 // =============================================================================
 //
 // Loads little-endian ELF64 binaries (`PT_LOAD` segments and `.bss` zero-fill)
-// for supported guest architectures (`GuestArch::RISCV64` / `GuestArch::AARCH64`)
-// into guest physical DRAM (`AddressSpace`) and optionally extracts the `tohost`
-// symbol address from `.symtab` for `riscv-tests` HTIF exit detection.
+// for supported guest architectures (`EM_RISCV` / `EM_AARCH64` / `EM_X86_64`,
+// via `GuestArch`) into guest physical DRAM (`AddressSpace`) and optionally
+// extracts the `tohost` symbol address from `.symtab` for HTIF exit detection.
 // =============================================================================
 
 #include <optional>

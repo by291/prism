@@ -150,7 +150,7 @@ class A64SysRegBank {
   uint64_t csselr_el1_ = 0ULL;
 
   // Shadow `SP_EL1` synchronized with `CpuState::gpr[31]` (`sp_el0`, `tpidr_el0`,
-  // `tpidr_el1`, and `tpidrro_el0` live directly inside `CpuState` for inline JIT).
+  // `tpidr_el1`, and `tpidrro_el0` live in `CpuState::arch_u64` for inline JIT).
   uint64_t sp_el1_ = 0ULL;
 
   // Debug / OS lock / PMU registers.

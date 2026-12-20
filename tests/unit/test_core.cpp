@@ -569,6 +569,18 @@ TEST(CoreTest, X86DefsHotSlotsSpecFlagsAndCanonicalAddr) {
   };
   EXPECT_EQ(prism::X86TbSpecFlags::Unpack(prot32_flags.Pack()), prot32_flags);
 
+  const prism::X86TbSpecFlags real16_flags{
+      .cpl = 0U,
+      .mode = prism::X86ExecMode::REAL_16,
+      .pg = false,
+      .sse_en = false,
+      .fsgsbase_en = false,
+      .pcrel = false,
+      .isa_profile = 0x12U,
+      .straddle = false,
+  };
+  EXPECT_EQ(prism::X86TbSpecFlags::Unpack(real16_flags.Pack()), real16_flags);
+
   prism::X86TbSpecFlags straddle_flags = flags;
   straddle_flags.straddle = true;
   const uint32_t straddle_packed = straddle_flags.Pack();

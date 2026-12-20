@@ -50,8 +50,9 @@ Result<LoadedElf> LoadElf64(const std::string& path, AddressSpace& bus, GuestArc
                           static_cast<int>(expected_arch));
   }
   if (reader.get_machine() != want_machine) {
-    return Status::Errorf(ErrorCode::ELF_ERROR, "LoadElf64: '{}' is not a {} ELF (machine={})",
-                          path, arch_name, reader.get_machine());
+    return Status::Errorf(ErrorCode::ELF_ERROR,
+                          "LoadElf64: '{}' machine ({}) does not match expected {} ELF ({})", path,
+                          reader.get_machine(), arch_name, want_machine);
   }
 
   Addr min_paddr = std::numeric_limits<Addr>::max();
@@ -78,7 +79,7 @@ Result<LoadedElf> LoadElf64(const std::string& path, AddressSpace& bus, GuestArc
                             "LoadElf64: PT_LOAD segment in '{}' exceeds host size_t", path);
     }
 
-    // Prefer `p_paddr` (used by bare-metal/riscv-tests and xv6); fall back to
+    // Prefer `p_paddr` (used by bare-metal and OS kernel images); fall back to
     // `p_vaddr` if `p_paddr == 0`.
     Addr paddr = seg->get_physical_address();
     if (paddr == 0ULL) {
