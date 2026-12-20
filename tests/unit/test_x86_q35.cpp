@@ -1002,6 +1002,16 @@ TEST(X86AcpiTest, BuildsValidatedQ35TablesForOneAndFourCpus) {
     EXPECT_EQ(rtc0_crs[7], 2U);  // Length
     EXPECT_EQ(rtc0_crs[8], 0x22U);
     EXPECT_EQ(ReadLe16(rtc0_crs.data() + 9U), 1U << q35_map::kGsiRtc);
+
+    // `\_SB_.MBRD` (`PNP0C02`) reserves the PCIe ECAM window (`0x86` Memory32Fixed).
+    EXPECT_EQ(aml.names.at("\\_SB_.MBRD._HID"), AmlBuilder::EncodeEisaId("PNP0C02"));
+    const std::vector<uint8_t> mbrd_crs = extract_crs("\\_SB_.MBRD._CRS");
+    ASSERT_EQ(mbrd_crs.size(), 12U + 2U);
+    EXPECT_EQ(mbrd_crs[0], 0x86U);
+    EXPECT_EQ(ReadLe16(mbrd_crs.data() + 1U), 9U);
+    EXPECT_EQ(mbrd_crs[3], 0x01U);  // ReadWrite
+    EXPECT_EQ(ReadLe32(mbrd_crs.data() + 4U), cfg.pcie_ecam_base);
+    EXPECT_EQ(ReadLe32(mbrd_crs.data() + 8U), q35_map::kPcieEcamSize);
   }
 }
 

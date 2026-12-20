@@ -58,6 +58,7 @@ constexpr uint8_t kOscInvalidRevErr = 0x08U;
 constexpr uint8_t kResIrqNoFlags = 0x22U;
 constexpr uint8_t kResIoPort = 0x47U;
 constexpr uint8_t kResEndTag = 0x79U;
+constexpr uint8_t kResMemory32Fixed = 0x86U;
 constexpr uint8_t kResDWordAddrSpace = 0x87U;
 constexpr uint8_t kResWordAddrSpace = 0x88U;
 constexpr uint8_t kResExtendedIrq = 0x89U;
@@ -535,6 +536,14 @@ void AmlResourceBuilder::AddExtendedIrq(uint32_t gsi, bool edge_triggered, bool 
   bytes_.push_back(flags);
   bytes_.push_back(1U);    // 1 interrupt number entry
   AppendLe32(bytes_, gsi);
+}
+
+void AmlResourceBuilder::AddMemory32Fixed(uint32_t base, uint32_t length, bool rw) {
+  bytes_.push_back(kResMemory32Fixed);
+  AppendLe16(bytes_, 9U);  // ACPI 6.4 §6.4.3.4 payload: info (1) + base (4) + length (4)
+  bytes_.push_back(rw ? 0x01U : 0x00U);
+  AppendLe32(bytes_, base);
+  AppendLe32(bytes_, length);
 }
 
 void AmlResourceBuilder::AddWordBusNumber(uint16_t min, uint16_t max) {

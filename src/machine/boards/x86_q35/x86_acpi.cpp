@@ -153,11 +153,28 @@ std::vector<uint8_t> BuildDsdt(const X86Q35AcpiConfig& cfg) {
   rtc0_crs.AddIrqNoFlags(static_cast<uint8_t>(x86_q35_map::kGsiRtc));
   AppendVec(rtc0, AmlBuilder::EncodeName("_CRS", rtc0_crs.Finish()));
 
+  // Build `\_SB.MBRD` (`PNP0C02` Motherboard Resources) reserving the PCIe ECAM
+  // aperture so Linux `pci_mmcfg_check_reserved()` enables MMCONFIG / 4 KiB
+  // extended PCIe configuration space cleanly without firmware warnings.
+  std::vector<uint8_t> mbrd;
+  AppendVec(mbrd, AmlBuilder::EncodeName("_HID", AmlBuilder::EncodeEisaId("PNP0C02")));
+  AppendVec(mbrd, AmlBuilder::EncodeName("_UID", AmlBuilder::EncodeInteger(0ULL)));
+  AmlResourceBuilder mbrd_crs;
+  const uint64_t ecam_end = cfg.pcie_ecam_base + x86_q35_map::kPcieEcamSize - 1ULL;
+  if (ecam_end <= std::numeric_limits<uint32_t>::max()) {
+    mbrd_crs.AddMemory32Fixed(static_cast<uint32_t>(cfg.pcie_ecam_base),
+                              static_cast<uint32_t>(x86_q35_map::kPcieEcamSize), /*rw=*/true);
+  } else {
+    mbrd_crs.AddQWordMemory(cfg.pcie_ecam_base, ecam_end, /*cacheable=*/false, /*rw=*/true);
+  }
+  AppendVec(mbrd, AmlBuilder::EncodeName("_CRS", mbrd_crs.Finish()));
+
   // Wrap all platform devices inside `Scope(\_SB)`.
   std::vector<uint8_t> sb_body;
   AppendVec(sb_body, AmlBuilder::EncodeDevice("PCI0", pci0));
   AppendVec(sb_body, AmlBuilder::EncodeDevice("COM1", com1));
   AppendVec(sb_body, AmlBuilder::EncodeDevice("RTC0", rtc0));
+  AppendVec(sb_body, AmlBuilder::EncodeDevice("MBRD", mbrd));
   AppendVec(dsdt, AmlBuilder::EncodeScope("\\_SB", sb_body));
 
   FinalizeAcpiSdt(dsdt);

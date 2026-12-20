@@ -152,6 +152,9 @@ class AmlResourceBuilder {
   // Appends a large Extended Interrupt Descriptor (`0x89`, consumer bit set).
   void AddExtendedIrq(uint32_t gsi, bool edge_triggered, bool active_low);
 
+  // Appends a large 32-Bit Fixed Memory Range Descriptor (`0x86`, ACPI 6.4 §6.4.3.4).
+  void AddMemory32Fixed(uint32_t base, uint32_t length, bool rw);
+
   // Appends a large Word Bus Number Range Descriptor (`0x88`, Type 2).
   void AddWordBusNumber(uint16_t min, uint16_t max);
 
