@@ -17,6 +17,12 @@
 
 namespace prism {
 
+// Opaque `SnapshotWfiWakeMask` bit flags shared by `X86Cpu` and `X86Q35Board`
+// so `CLI; HLT` (`kX86WfiWakeNmi`), `STI; HLT` (both bits), and triple-fault
+// shutdown (`0ULL`) remain distinct inside `SmpCoordinator`'s lock-free poll.
+inline constexpr uint64_t kX86WfiWakeMaskable = uint64_t{1} << 0;
+inline constexpr uint64_t kX86WfiWakeNmi = uint64_t{1} << 1;
+
 // Per-CPU Local APIC (xAPIC) bridge consumed by `X86SysRegBank` and trap paths.
 class X86ApicTarget {
  public:

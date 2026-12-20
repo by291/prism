@@ -324,13 +324,14 @@ void X86Q35Board::SyncCpuIrqLines(uint32_t cpu_id, ArchCpu& arch_cpu) const noex
 
 bool X86Q35Board::HasPendingWfiIrq(uint32_t cpu_id, uint64_t wake_mask,
                                    uint64_t cpu_timer_deadline) const noexcept {
-  // NMIs are non-maskable and must wake even `CLI; HLT` (`wake_mask == 0`).
-  if (apic_.HasPendingNmiAtomic(cpu_id)) {
+  // NMIs wake `CLI; HLT` (`kX86WfiWakeNmi`) and `STI; HLT`, but NEVER a
+  // triple-faulted vCPU (`wake_mask == 0`).
+  if ((wake_mask & kX86WfiWakeNmi) != 0ULL && apic_.HasPendingNmiAtomic(cpu_id)) {
     return true;
   }
-  // Ignore maskable wake state when `CLI; HLT` latched `IF == 0` (`wake_mask == 0`)
-  // so a pending maskable IRQ never causes `HandleWfiIdle` to spin.
-  if (wake_mask != 0ULL && apic_.HasPendingWake(cpu_id)) {
+  // Gate maskable APIC wakeups on `kX86WfiWakeMaskable` so pending maskable
+  // IRQs never busy-spin `CLI; HLT` or triple-fault shutdown.
+  if ((wake_mask & kX86WfiWakeMaskable) != 0ULL && apic_.HasPendingWake(cpu_id)) {
     return true;
   }
   if (cpu_timer_deadline != std::numeric_limits<uint64_t>::max() &&

@@ -24,10 +24,12 @@
 #include <elfio/elfio.hpp>
 
 #include "common/x86_asm.hpp"
+#include "core/arch/x86_64/x86_apic_interface.hpp"
 #include "core/arch/x86_64/x86_defs.hpp"
 #include "core/arch/x86_64/x86_page_table_walker.hpp"
 #include "core/arch/x86_64/x86_runtime_helpers.hpp"
 #include "core/arch/x86_64/x86_sysregs.hpp"
+#include "core/arch/x86_64/x86_trap.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/mmu/address_space.hpp"
 #include "hw/misc/console_device.hpp"
@@ -2256,14 +2258,25 @@ TEST(X86Q35MachineTest, CliHltGatesMaskableTimersAndWakesOnLockFreeNmi) {
   apic_target->WriteTscDeadline(500ULL);
   EXPECT_EQ(board.Apic().TimerDeadline(0U), 500ULL);
 
-  // Execute `CLI; HLT`: latched `hlt_if_enabled == false` suppresses timers.
+  // `STI; HLT` exposes both NMI and maskable wake bits plus the timer deadline.
+  uint64_t wake_deadline = 0ULL;
+  EXPECT_EQ(ctx.arch->SnapshotWfiWakeMask(wake_deadline),
+            prism::kX86WfiWakeNmi | prism::kX86WfiWakeMaskable);
+  EXPECT_EQ(wake_deadline, 500ULL);
+
+  // Execute `CLI; HLT`: latched `hlt_if_enabled == false` suppresses timers and
+  // maskable wakeups while preserving `kX86WfiWakeNmi`.
   prism::X86Rflags(ctx.cpu) &= ~prism::kX86RflagsIf;
   (void)prism::HelperX86Hlt(&ctx.cpu, 0x1001ULL, 0x1000ULL, 1ULL, 0ULL);
+  const uint64_t cli_wake_mask = ctx.arch->SnapshotWfiWakeMask(wake_deadline);
+  EXPECT_EQ(cli_wake_mask, prism::kX86WfiWakeNmi);
+  EXPECT_EQ(wake_deadline, std::numeric_limits<uint64_t>::max());
+
   uint64_t next_deadline = 0ULL;
   EXPECT_FALSE(ctx.arch->ComputeNextTimerDeadline(1000ULL, 5ULL, true, next_deadline));
   EXPECT_EQ(next_deadline, std::numeric_limits<uint64_t>::max());
 
-  // Assert a maskable IRQ on GSI 4: must NOT wake `CLI; HLT` (`wake_mask == 0`).
+  // Assert a maskable IRQ on GSI 4: must NOT wake `CLI; HLT`.
   board.Apic().WriteIoapic(0x00ULL, 4U, 0x10U + q35_map::kGsiCom1 * 2U + 1U);
   board.Apic().WriteIoapic(0x10ULL, 4U, 0U);
   board.Apic().WriteIoapic(0x00ULL, 4U, 0x10U + q35_map::kGsiCom1 * 2U);
@@ -2271,18 +2284,29 @@ TEST(X86Q35MachineTest, CliHltGatesMaskableTimersAndWakesOnLockFreeNmi) {
   board.Apic().SetIrq(q35_map::kGsiCom1, true);
   EXPECT_TRUE(board.Apic().HasPendingWake(0U));
   EXPECT_FALSE(board.Apic().HasPendingNmiAtomic(0U));
-  EXPECT_FALSE(board.HasPendingWfiIrq(0U, /*wake_mask=*/0ULL, UINT64_MAX));
-  EXPECT_TRUE(board.HasPendingWfiIrq(0U, /*wake_mask=*/1ULL, UINT64_MAX));
+  EXPECT_FALSE(board.HasPendingWfiIrq(0U, cli_wake_mask, UINT64_MAX));
+  EXPECT_TRUE(
+      board.HasPendingWfiIrq(0U, prism::kX86WfiWakeNmi | prism::kX86WfiWakeMaskable, UINT64_MAX));
 
-  // Deliver a self-NMI via ICR: lock-free NMI atomic wakes even `CLI; HLT`.
+  // Deliver a self-NMI via ICR: lock-free NMI atomic wakes `CLI; HLT`.
   board.Apic().WriteLapic(0U, 0x300ULL, 4U, (4ULL << 8U) | (1ULL << 18U));
   EXPECT_TRUE(board.Apic().HasPendingNmiAtomic(0U));
-  EXPECT_TRUE(board.HasPendingWfiIrq(0U, /*wake_mask=*/0ULL, UINT64_MAX));
+  EXPECT_TRUE(board.HasPendingWfiIrq(0U, cli_wake_mask, UINT64_MAX));
+
+  // Triple fault clears the wake mask to `0ULL` so even a pending NMI cannot
+  // busy-spin a shutdown vCPU in SMP.
+  ctx.arch->DeliverPendingTrap(ctx, prism::MakeX86Exception(prism::X86Exception::GP, true, 0U),
+                               /*trace_trap=*/false, /*logger=*/nullptr);
+  ASSERT_TRUE(static_cast<prism::X86Cpu&>(*ctx.arch).IsTripleFaulted());
+  const uint64_t tf_wake_mask = ctx.arch->SnapshotWfiWakeMask(wake_deadline);
+  EXPECT_EQ(tf_wake_mask, 0ULL);
+  EXPECT_EQ(wake_deadline, std::numeric_limits<uint64_t>::max());
+  EXPECT_FALSE(board.HasPendingWfiIrq(0U, tf_wake_mask, UINT64_MAX));
 
   // Consuming the NMI clears `nmi_pending_atomic_` while maskable IRQ stays gated.
   apic_target->ConsumePendingNmi();
   EXPECT_FALSE(board.Apic().HasPendingNmiAtomic(0U));
-  EXPECT_FALSE(board.HasPendingWfiIrq(0U, /*wake_mask=*/0ULL, UINT64_MAX));
+  EXPECT_FALSE(board.HasPendingWfiIrq(0U, cli_wake_mask, UINT64_MAX));
 
   // Resetting devices clears any latched NMI atomic cleanly.
   board.Apic().WriteLapic(0U, 0x300ULL, 4U, (4ULL << 8U) | (1ULL << 18U));

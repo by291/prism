@@ -1025,7 +1025,7 @@ TEST(X86BareMetalTest, HltWakeIrqTripleFaultAndAtomicSipi) {
     apic.has_irq = true;
     EXPECT_FALSE(raw->HasWfiWakeEvent());
     uint64_t snap_deadline = 0ULL;
-    EXPECT_EQ(raw->SnapshotWfiWakeMask(snap_deadline), 0ULL);
+    EXPECT_EQ(raw->SnapshotWfiWakeMask(snap_deadline), prism::kX86WfiWakeNmi);
     EXPECT_EQ(snap_deadline, std::numeric_limits<uint64_t>::max());
     EXPECT_FALSE(raw->DeliverPendingIrq(ctx, false, nullptr));
     EXPECT_TRUE(raw->IsWfiRequested());
@@ -1059,7 +1059,8 @@ TEST(X86BareMetalTest, HltWakeIrqTripleFaultAndAtomicSipi) {
     EXPECT_TRUE(raw->Env().hlt_if_enabled);
 
     uint64_t snap_deadline = 0ULL;
-    EXPECT_EQ(raw->SnapshotWfiWakeMask(snap_deadline), 1ULL);
+    EXPECT_EQ(raw->SnapshotWfiWakeMask(snap_deadline),
+              prism::kX86WfiWakeNmi | prism::kX86WfiWakeMaskable);
     EXPECT_EQ(snap_deadline, kTimerDeadline);
 
     apic.has_irq = true;

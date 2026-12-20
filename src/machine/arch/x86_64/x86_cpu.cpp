@@ -381,12 +381,16 @@ bool X86Cpu::HasWfiWakeEvent() const noexcept {
 }
 
 uint64_t X86Cpu::SnapshotWfiWakeMask(uint64_t& cpu_timer_deadline_out) const noexcept {
-  if (triple_faulted_ || apic_target_ == nullptr || !env_.hlt_if_enabled) {
+  if (triple_faulted_ || apic_target_ == nullptr) {
     cpu_timer_deadline_out = std::numeric_limits<uint64_t>::max();
     return 0ULL;
   }
+  if (!env_.hlt_if_enabled) {
+    cpu_timer_deadline_out = std::numeric_limits<uint64_t>::max();
+    return kX86WfiWakeNmi;
+  }
   cpu_timer_deadline_out = apic_target_->TimerDeadline();
-  return 1ULL;
+  return kX86WfiWakeNmi | kX86WfiWakeMaskable;
 }
 
 bool X86Cpu::ComputeNextTimerDeadline(uint64_t timer_now, uint64_t board_timer_cmp,
