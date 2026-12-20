@@ -1346,6 +1346,31 @@ TEST(X86TranslatorAluTest, PartialRegsLazyCcDceShiftsMulDivBitOpsAndLockAtomics)
     EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0xFFFF'0000'1111'1111ULL);
     EXPECT_EQ(h.Gpr(X86Gpr::RDX), 0xFFFF'0000'2222'2222ULL);
     EXPECT_EQ(h.Rflags(), pre_flags);
+
+    // 8/16-bit ADC/SBB targeting a present read-only page must leave RFLAGS untouched on #PF(P|W).
+    h.WriteU64(kX86DataBase, 0x00FFULL);
+    h.SetGpr(X86Gpr::RDI, ro_va);
+    h.SetGpr(X86Gpr::RAX, 0x0001ULL);
+    const uint64_t adc_pre_flags = prism::kX86RflagsCf | prism::kX86RflagsOf | prism::kX86RflagsSf |
+                                   prism::kX86RflagsReserved1;
+    h.SetRflags(adc_pre_flags);
+    h.WriteBytes(kX86CodeBase, {0x10, 0x07});  // ADC byte ptr [RDI], AL (0xFF + 1 + CF -> CF/ZF)
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::PF));
+    EXPECT_EQ(prism::UnpackX86TrapErrorCode(h.cpu.pending_trap.code), 0x3U);
+    EXPECT_EQ(h.Rflags(), adc_pre_flags);
+
+    h.WriteBytes(kX86CodeBase, {0x66, 0x19, 0x07});  // SBB word ptr [RDI], AX
+    h.SetRflags(adc_pre_flags);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::PF));
+    EXPECT_EQ(prism::UnpackX86TrapErrorCode(h.cpu.pending_trap.code), 0x3U);
+    EXPECT_EQ(h.Rflags(), adc_pre_flags);
+
     h.SetGpr(X86Gpr::RDI, kX86DataBase);
 
     // LOCK ADD, LOCK INC (preserves CF), and LOCK BTS on memory.

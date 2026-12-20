@@ -117,10 +117,17 @@ IrTemp ComputeParityBit(IrBuilder& b, IrTemp val) {
   return b.EmitAlu(IrOp::SHL, even, b.EmitConst(2ULL));
 }
 
-// Emits full materialized `CF|PF|AF|ZF|SF|OF` flags for 8/16-bit `ADC`/`SBB`
-// (since `X86CcOp` carries lazy tags for 32/64-bit `ADC`/`SBB` only).
-void EmitSmallAdcSbb(X86TransCtx& ctx, uint8_t size, bool is_sub, IrTemp lhs, IrTemp rhs,
-                     IrTemp& res_out) {
+struct SmallAdcSbbResult {
+  IrTemp res = kInvalidTemp;
+  IrTemp rflags = kInvalidTemp;
+};
+
+// Computes result and full materialized `CF|PF|AF|ZF|SF|OF` flags for 8/16-bit
+// `ADC`/`SBB` (since `X86CcOp` carries lazy tags for 32/64-bit `ADC`/`SBB` only).
+// Returns the post-instruction `RFLAGS` temp without writing `x86_slot::kRflags`
+// so callers commit flags strictly after any potentially faulting `GUEST_STORE`.
+SmallAdcSbbResult EmitSmallAdcSbb(X86TransCtx& ctx, uint8_t size, bool is_sub, IrTemp lhs,
+                                  IrTemp rhs) {
   IrBuilder& b = ctx.builder;
   const uint64_t bits = static_cast<uint64_t>(size) * 8ULL;
   const uint64_t mask = WidthMaskU64(size);
@@ -130,44 +137,45 @@ void EmitSmallAdcSbb(X86TransCtx& ctx, uint8_t size, bool is_sub, IrTemp lhs, Ir
   const IrTemp brhs = ctx.MaskToWidth(rhs, size);
 
   IrTemp raw_res = kInvalidTemp;
+  IrTemp res = kInvalidTemp;
   IrTemp cf = kInvalidTemp;
   IrTemp of = kInvalidTemp;
   if (is_sub) {
     raw_res = b.EmitAlu(IrOp::SUB, b.EmitAlu(IrOp::SUB, a, brhs), cin);
-    res_out = ctx.MaskToWidth(raw_res, size);
+    res = ctx.MaskToWidth(raw_res, size);
     const IrTemp rhs_plus_cin = b.EmitAlu(IrOp::ADD, brhs, cin);
     cf = b.EmitSetCond(CondCode::LT_U, a, rhs_plus_cin);
     const IrTemp of_raw =
-        b.EmitAlu(IrOp::AND, b.EmitAlu(IrOp::XOR, a, brhs), b.EmitAlu(IrOp::XOR, a, res_out));
+        b.EmitAlu(IrOp::AND, b.EmitAlu(IrOp::XOR, a, brhs), b.EmitAlu(IrOp::XOR, a, res));
     of = b.EmitAlu(IrOp::AND, b.EmitAlu(IrOp::SHR_U, of_raw, b.EmitConst(bits - 1ULL)),
                    b.EmitConst(1ULL));
   } else {
     raw_res = b.EmitAlu(IrOp::ADD, b.EmitAlu(IrOp::ADD, a, brhs), cin);
-    res_out = ctx.MaskToWidth(raw_res, size);
+    res = ctx.MaskToWidth(raw_res, size);
     cf = b.EmitSetCond(CondCode::LT_U, b.EmitConst(mask), raw_res);
     const IrTemp not_xor = b.EmitAlu(IrOp::XOR, b.EmitAlu(IrOp::XOR, a, brhs), b.EmitConst(mask));
-    const IrTemp of_raw = b.EmitAlu(IrOp::AND, not_xor, b.EmitAlu(IrOp::XOR, a, res_out));
+    const IrTemp of_raw = b.EmitAlu(IrOp::AND, not_xor, b.EmitAlu(IrOp::XOR, a, res));
     of = b.EmitAlu(IrOp::AND, b.EmitAlu(IrOp::SHR_U, of_raw, b.EmitConst(bits - 1ULL)),
                    b.EmitConst(1ULL));
   }
 
-  const IrTemp af_raw = b.EmitAlu(IrOp::XOR, b.EmitAlu(IrOp::XOR, a, brhs), res_out);
+  const IrTemp af_raw = b.EmitAlu(IrOp::XOR, b.EmitAlu(IrOp::XOR, a, brhs), res);
   const IrTemp af = b.EmitAlu(IrOp::AND, af_raw, b.EmitConst(kX86RflagsAf));
-  const IrTemp zf = b.EmitAlu(IrOp::SHL, b.EmitSetCond(CondCode::EQ, res_out, b.EmitConst(0ULL)),
-                              b.EmitConst(6ULL));
+  const IrTemp zf =
+      b.EmitAlu(IrOp::SHL, b.EmitSetCond(CondCode::EQ, res, b.EmitConst(0ULL)), b.EmitConst(6ULL));
   const IrTemp sf =
       b.EmitAlu(IrOp::SHL,
-                b.EmitAlu(IrOp::AND, b.EmitAlu(IrOp::SHR_U, res_out, b.EmitConst(bits - 1ULL)),
+                b.EmitAlu(IrOp::AND, b.EmitAlu(IrOp::SHR_U, res, b.EmitConst(bits - 1ULL)),
                           b.EmitConst(1ULL)),
                 b.EmitConst(7ULL));
-  const IrTemp pf = ComputeParityBit(b, res_out);
+  const IrTemp pf = ComputeParityBit(b, res);
   const IrTemp of_bit = b.EmitAlu(IrOp::SHL, of, b.EmitConst(11ULL));
 
   const IrTemp flags = b.EmitAlu(
       IrOp::OR, b.EmitAlu(IrOp::OR, b.EmitAlu(IrOp::OR, cf, pf), b.EmitAlu(IrOp::OR, af, zf)),
       b.EmitAlu(IrOp::OR, sf, of_bit));
   const IrTemp sys_bits = b.EmitAlu(IrOp::AND, mat_rflags, b.EmitConst(~kX86RflagsArithMask));
-  b.EmitWriteCpuU64(x86_slot::kRflags, b.EmitAlu(IrOp::OR, sys_bits, flags));
+  return SmallAdcSbbResult{res, b.EmitAlu(IrOp::OR, sys_bits, flags)};
 }
 
 // -----------------------------------------------------------------------------
@@ -516,9 +524,10 @@ void TranslateAlu(X86TransCtx& ctx, const X86DecodedInsn& insn) {
                                      : ((sz == 4U) ? X86CcOp::ADC32 : X86CcOp::ADC64);
         ctx.SetLazyCc(cc_op, res, lhs, cf);
       } else {
-        IrTemp res = kInvalidTemp;
-        EmitSmallAdcSbb(ctx, sz, is_sub, lhs, rhs, res);
-        write_dst(res);
+        const SmallAdcSbbResult out = EmitSmallAdcSbb(ctx, sz, is_sub, lhs, rhs);
+        write_dst(out.res);
+        b.EmitWriteCpuU64(x86_slot::kRflags, out.rflags);
+        ctx.InvalidateLazyCc();
       }
       break;
     }
