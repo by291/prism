@@ -197,9 +197,15 @@ void WriteBytesPhys(AddressSpace& bus, Addr paddr, const void* data, size_t len)
 }
 
 void ReadBytesPhys(const AddressSpace& bus, Addr paddr, void* dst, size_t len) {
-  const uint8_t* src = const_cast<AddressSpace&>(bus).DramHostPtr(paddr, len);
+  const uint8_t* src = bus.DramHostPtr(paddr, len);
   ASSERT_NE(src, nullptr);
   std::memcpy(dst, src, len);
+}
+
+uint8_t ReadU8Phys(const AddressSpace& bus, Addr paddr) {
+  uint8_t val = 0U;
+  ReadBytesPhys(bus, paddr, &val, sizeof(val));
+  return val;
 }
 
 void WriteU64Phys(AddressSpace& bus, Addr paddr, uint64_t val) {
@@ -1173,6 +1179,7 @@ X87FxsaveResult RunX87LongDoubleAndFxsave64(bool use_jit) {
   constexpr int32_t kOffClobberMxcsr = 0x054;  // 0x5F80 (RC=RUP, all masked)
   constexpr int32_t kOffSavedFcw = 0x058;      // 0x077F (PC=64b, RC=RDN, all masked)
   constexpr int32_t kOffXmmInit = 0x060;       // 4 * 16 bytes
+  constexpr int32_t kOffOddF80 = 0x0A0;        // 1 + 3*2^-63 (breaks RDN vs RNE tie with sqrt(2))
   constexpr int32_t kOffFxsaveBuf = 0x100;     // 512 bytes, 16-byte aligned
 
   // Output offsets relative to `kDataBase`.
@@ -1193,6 +1200,7 @@ X87FxsaveResult RunX87LongDoubleAndFxsave64(bool use_jit) {
 
   constexpr prism::softfp::Float80 kValA{0x8000'0000'0000'0008ULL, 0x3FFFU};  // 1 + 2^-60
   constexpr prism::softfp::Float80 kValB{0x8000'0000'0000'0000ULL, 0x403BU};  // 2^60
+  constexpr prism::softfp::Float80 kValOdd{0x8000'0000'0000'0003ULL, 0x3FFFU};
   constexpr uint32_t kSavedMxcsr = 0x3F80U;
   constexpr uint32_t kClobberMxcsr = 0x5F80U;
   constexpr uint16_t kSavedFcw = 0x077FU;
@@ -1206,6 +1214,7 @@ X87FxsaveResult RunX87LongDoubleAndFxsave64(bool use_jit) {
   AddressSpace bus(kDramBase, kDramSize);
   WriteF80Phys(bus, kDataBase + kOffAF80, kValA);
   WriteF80Phys(bus, kDataBase + kOffBF80, kValB);
+  WriteF80Phys(bus, kDataBase + kOffOddF80, kValOdd);
   WriteF64Phys(bus, kDataBase + kOffTwoF64, 2.0);
   WriteF64Phys(bus, kDataBase + kOffHalfF64, 0.5);
   WriteF64Phys(bus, kDataBase + kOffThreeF64, 3.0);
@@ -1270,15 +1279,18 @@ X87FxsaveResult RunX87LongDoubleAndFxsave64(bool use_jit) {
   a.FnstswMem(X86Gpr::RBX, kOffOutFswPre);
   a.Fxsave(X86Gpr::RBX, kOffFxsaveBuf, /*is_64=*/true);
 
-  // 4. Clobber `XMM0..XMM3`, x87 state, and `MXCSR`.
+  // 4. Clobber `XMM0..XMM3`, x87 control/status/tags, physical `R7`/`R6`
+  //    slots (`FNINIT` alone leaves `st_phys[0..7]` untouched), and `MXCSR`.
   for (uint8_t i = 0U; i < 4U; ++i) {
     a.Pxor(i, i);
   }
   a.Fninit();
+  a.Fldz();  // Overwrites physical R7 (`ST(1)` in saved image).
+  a.Fldz();  // Overwrites physical R6 (`ST(0)` in saved image).
   a.Ldmxcsr(X86Gpr::RBX, kOffClobberMxcsr);
 
   // 5. Restore full 512-byte state with `FXRSTOR64` and verify live state +
-  //    subsequent 80-bit `FADD` using the restored `FCW.RC = RDN`.
+  //    a tie-breaking 80-bit `FADD` where `FCW.RC = RDN` differs from `TIE_EVEN`.
   a.Fxrstor(X86Gpr::RBX, kOffFxsaveBuf, /*is_64=*/true);
   a.Fnstcw(X86Gpr::RBX, kOffOutFcwAfter);
   a.FnstswMem(X86Gpr::RBX, kOffOutFswAfter);
@@ -1286,8 +1298,8 @@ X87FxsaveResult RunX87LongDoubleAndFxsave64(bool use_jit) {
   for (uint8_t i = 0U; i < 4U; ++i) {
     a.MovdqaStore(X86Gpr::RBX, kOffOutXmmAfter + static_cast<int32_t>(i) * 16, i);
   }
-  a.FldSt(1U);    // ST(0) = 1 + 2^-60, ST(1) = sqrt(2), ST(2) = 1 + 2^-60
-  a.FaddSt0(1U);  // ST(0) = (1 + 2^-60) + sqrt(2) rounded down (`FCW = 0x077F`)
+  a.FldMem80(X86Gpr::RBX, kOffOddF80);  // ST(0) = 1 + 3*2^-63, ST(1) = sqrt(2), ST(2) = kValA
+  a.FaddSt0(1U);  // Exact halfway tie -> RDN yields ...3243, TIE_EVEN yields ...3244.
   a.FstpMem80(X86Gpr::RBX, kOffOutFinalSum);
   a.FstpMem80(X86Gpr::RBX, kOffOutSt0Restored);
   a.FstpMem80(X86Gpr::RBX, kOffOutSt1Restored);
@@ -1332,7 +1344,7 @@ X87FxsaveResult RunX87LongDoubleAndFxsave64(bool use_jit) {
   const Addr fx = kDataBase + kOffFxsaveBuf;
   out.fxsave_fcw = ReadU16Phys(bus, fx + 0U);
   out.fxsave_fsw = ReadU16Phys(bus, fx + 2U);
-  out.fxsave_ftw_abridged = bus.DramHostPtr(fx + 4U, 1U)[0];
+  out.fxsave_ftw_abridged = ReadU8Phys(bus, fx + 4U);
   out.fxsave_mxcsr = ReadU32Phys(bus, fx + 24U);
   out.fxsave_st0 = ReadF80Phys(bus, fx + 32U);
   out.fxsave_st1 = ReadF80Phys(bus, fx + 48U);
@@ -1361,13 +1373,14 @@ TEST(X86BareMetalTest, X87LongDoubleAndFxsave64ContextSwitch) {
       {0xAAAA'BBBB'CCCC'DDDDULL, 0xDEAD'BEEF'CAFE'BABEULL},
       {0x3FF0'0000'0000'0000ULL, 0x4008'0000'0000'0000ULL},
   }};
-  uint32_t ref_flags = 0U;
-  const prism::softfp::Float80 kTwoF80 = prism::softfp::Int64ToF80(2);
-  const prism::softfp::Float80 kRefSqrt2 = prism::softfp::F80Sqrt(
-      kTwoF80, prism::softfp::RoundMode::TIE_EVEN, prism::softfp::F80Precision::PC_64, ref_flags);
-  const prism::softfp::Float80 kRefSum =
-      prism::softfp::F80Add(kValA, kRefSqrt2, prism::softfp::RoundMode::NEG_INF,
-                            prism::softfp::F80Precision::PC_64, ref_flags);
+  // Independent 80-bit literals:
+  //   sqrt(2) = 0xB504F333F9DE6484 * 2^-63
+  //   (1 + 3*2^-63) + sqrt(2) = 0x1.3504F333F9DE6487 * 2^0 (exact halfway tie)
+  //     -> RDN (FCW=0x077F) = 0x9A827999FCEF3243 * 2^-62
+  //     -> TIE_EVEN         = 0x9A827999FCEF3244 * 2^-62
+  constexpr prism::softfp::Float80 kRefSqrt2{0xB504'F333'F9DE'6484ULL, 0x3FFFU};
+  constexpr prism::softfp::Float80 kRefSumRdn{0x9A82'7999'FCEF'3243ULL, 0x4000U};
+  constexpr prism::softfp::Float80 kRefSumRne{0x9A82'7999'FCEF'3244ULL, 0x4000U};
 
   const X87FxsaveResult ir = RunX87LongDoubleAndFxsave64(/*use_jit=*/false);
   const X87FxsaveResult jit = RunX87LongDoubleAndFxsave64(/*use_jit=*/true);
@@ -1399,7 +1412,8 @@ TEST(X86BareMetalTest, X87LongDoubleAndFxsave64ContextSwitch) {
   EXPECT_EQ(ir.mxcsr_after, 0x3F80U);
   EXPECT_EQ(ir.st0_restored, kRefSqrt2);
   EXPECT_EQ(ir.st1_restored, kValA);
-  EXPECT_EQ(ir.final_sum, kRefSum);
+  EXPECT_EQ(ir.final_sum, kRefSumRdn);
+  EXPECT_NE(ir.final_sum, kRefSumRne);
   for (size_t i = 0U; i < 4U; ++i) {
     EXPECT_EQ(ir.fxsave_xmm[i], kXmmInit[i]) << "FXSAVE XMM mismatch at " << i;
     EXPECT_EQ(ir.xmm_after[i], kXmmInit[i]) << "FXRSTOR XMM mismatch at " << i;
@@ -1806,7 +1820,7 @@ MmxSse42Result RunMmxAliasingAndSse42Kernel(bool use_jit) {
   out.mm_paddd = ReadU64Phys(bus, kDataBase + kOffOutPaddd);
   out.mm_pmullw = ReadU64Phys(bus, kDataBase + kOffOutPmullw);
   out.fxsave_fsw = ReadU16Phys(bus, kDataBase + kOffOutFxsave + 2U);
-  out.fxsave_ftw_abridged = bus.DramHostPtr(kDataBase + kOffOutFxsave + 4U, 1U)[0];
+  out.fxsave_ftw_abridged = ReadU8Phys(bus, kDataBase + kOffOutFxsave + 4U);
   out.alias_st0 = ReadF80Phys(bus, kDataBase + kOffOutFxsave + 32U);
   out.alias_st1 = ReadF80Phys(bus, kDataBase + kOffOutFxsave + 48U);
   out.alias_st2 = ReadF80Phys(bus, kDataBase + kOffOutFxsave + 64U);
