@@ -270,6 +270,7 @@ void X86ApicController::ResetLapicLocked(uint32_t cpu_id) noexcept {
   lapic = LapicState{};
   lapic.apic_id = cpu_id << 24;
   lapic.apic_base = lapic_base_ | kApicBaseEnableBit | ((cpu_id == 0U) ? kApicBaseBspBit : 0ULL);
+  nmi_pending_atomic_[cpu_id].store(false, std::memory_order_release);
   wake_pending_[cpu_id].store(false, std::memory_order_release);
   timer_deadline_[cpu_id].store(UINT64_MAX, std::memory_order_release);
 }
@@ -459,6 +460,7 @@ bool X86ApicController::DeliverMessageLocked(uint32_t target_mask, uint32_t deli
         }
         const bool was_nmi = lapics_[c].nmi_pending;
         lapics_[c].nmi_pending = true;
+        nmi_pending_atomic_[c].store(true, std::memory_order_release);
         UpdateWakeAtomicLocked(c, events);
         if (!was_nmi) {
           // Ensure an NMI wakes a halted CPU even if a maskable IRQ was already latched.
@@ -481,6 +483,7 @@ bool X86ApicController::DeliverMessageLocked(uint32_t target_mask, uint32_t deli
         lapic.active_deadline = UINT64_MAX;
         lapic.tsc_deadline = 0ULL;
         lapic.nmi_pending = false;
+        nmi_pending_atomic_[c].store(false, std::memory_order_release);
         timer_deadline_[c].store(UINT64_MAX, std::memory_order_release);
         wake_pending_[c].store(false, std::memory_order_release);
       }
@@ -1166,6 +1169,7 @@ void X86ApicController::ConsumePendingNmi(uint32_t cpu_id) noexcept {
   std::lock_guard<std::mutex> lock(mu_);
   LapicState& lapic = lapics_[cpu_id];
   lapic.nmi_pending = false;
+  nmi_pending_atomic_[cpu_id].store(false, std::memory_order_release);
   const bool still_wake = HasDeliverableIrqLocked(lapic);
   wake_pending_[cpu_id].store(still_wake, std::memory_order_release);
 }

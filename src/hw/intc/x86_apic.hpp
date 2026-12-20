@@ -80,9 +80,12 @@ class X86ApicController final : public PlatformIrqController {
     return (cpu_id < num_cpus_) ? &cpu_targets_[cpu_id] : nullptr;
   }
 
-  // Lock-free wake and timer-deadline queries for `SmpCoordinator` / `HLT` polling.
+  // Lock-free wake, NMI, and timer-deadline queries for `SmpCoordinator` / `HLT` polling.
   bool HasPendingWake(uint32_t cpu_id) const noexcept {
     return cpu_id < num_cpus_ && wake_pending_[cpu_id].load(std::memory_order_acquire);
+  }
+  bool HasPendingNmiAtomic(uint32_t cpu_id) const noexcept {
+    return cpu_id < num_cpus_ && nmi_pending_atomic_[cpu_id].load(std::memory_order_acquire);
   }
   uint64_t TimerDeadline(uint32_t cpu_id) const noexcept {
     return (cpu_id < num_cpus_) ? timer_deadline_[cpu_id].load(std::memory_order_acquire)
@@ -264,6 +267,7 @@ class X86ApicController final : public PlatformIrqController {
   // Per-CPU LAPIC banks and lock-free coordinator mirrors.
   std::array<LapicState, kMaxCpus> lapics_{};
   std::array<std::atomic<bool>, kMaxCpus> wake_pending_{};
+  std::array<std::atomic<bool>, kMaxCpus> nmi_pending_atomic_{};
   std::array<std::atomic<uint64_t>, kMaxCpus> timer_deadline_{};
 
   // External callbacks (always copied under `mu_` and called outside `mu_`).

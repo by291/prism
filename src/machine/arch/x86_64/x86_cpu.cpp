@@ -392,7 +392,7 @@ uint64_t X86Cpu::SnapshotWfiWakeMask(uint64_t& cpu_timer_deadline_out) const noe
 bool X86Cpu::ComputeNextTimerDeadline(uint64_t timer_now, uint64_t board_timer_cmp,
                                       bool board_timer_cmp_valid,
                                       uint64_t& next_deadline_out) const noexcept {
-  if (triple_faulted_) {
+  if (triple_faulted_ || !env_.hlt_if_enabled) {
     next_deadline_out = std::numeric_limits<uint64_t>::max();
     return false;
   }

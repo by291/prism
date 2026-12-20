@@ -14,6 +14,7 @@
 #include <string>
 #include <utility>
 
+#include "core/arch/x86_64/x86_sysregs.hpp"
 #include "host/io/io_event_loop.hpp"
 #include "machine/arch/x86_64/x86_cpu.hpp"
 #include "machine/boards/x86_q35/x86_boot_loader.hpp"
@@ -162,6 +163,24 @@ Result<std::unique_ptr<X86Q35Board>> X86Q35Board::Create(const PlatformBoardConf
                                       ? (total_ram_bytes - x86_q35_map::kLowDramMaxSize)
                                       : 0ULL;
 
+  // Validate overflow and guest physical address bounds (`kPhysAddrBits` = 40)
+  // before allocating guest DRAM so oversized `--ram-mb` values fail fast.
+  constexpr uint64_t kMaxPhysAddr = uint64_t{1} << X86SysRegBank::kPhysAddrBits;
+  if (high_ram_bytes > std::numeric_limits<uint64_t>::max() - x86_q35_map::kHighDramBase) {
+    return Status::Error(ErrorCode::OUT_OF_RANGE,
+                         "X86Q35Board: high DRAM range overflows 64-bit physical space");
+  }
+  const uint64_t high_ram_end = (high_ram_bytes > 0ULL)
+                                    ? (x86_q35_map::kHighDramBase + high_ram_bytes)
+                                    : x86_q35_map::kHighDramBase;
+  const uint64_t pcie_mmio64_base = x86_q35_map::ComputePcieMmio64Base(high_ram_end);
+  if (pcie_mmio64_base < high_ram_end || pcie_mmio64_base > kMaxPhysAddr ||
+      x86_q35_map::kPcieMmio64Size > kMaxPhysAddr - pcie_mmio64_base) {
+    return Status::Errorf(ErrorCode::OUT_OF_RANGE,
+                          "X86Q35Board: --ram-mb {} pushes PCIe MMIO64 past {}-bit guest PA limit",
+                          cfg.ram_mb, X86SysRegBank::kPhysAddrBits);
+  }
+
   // Map Low DRAM `[0, min(ram, 2 GiB))` and optional High DRAM `[4 GiB, ...)`
   // around the Q35 PCIe/APIC hole.
   auto bus_res =
@@ -177,11 +196,6 @@ Result<std::unique_ptr<X86Q35Board>> X86Q35Board::Create(const PlatformBoardConf
       return st;
     }
   }
-
-  const uint64_t high_ram_end = (high_ram_bytes > 0ULL)
-                                    ? (x86_q35_map::kHighDramBase + high_ram_bytes)
-                                    : x86_q35_map::kHighDramBase;
-  const uint64_t pcie_mmio64_base = x86_q35_map::ComputePcieMmio64Base(high_ram_end);
 
   std::unique_ptr<X86Q35Board> board(new X86Q35Board(std::move(bus), pcie_mmio64_base, cfg));
 
@@ -310,6 +324,10 @@ void X86Q35Board::SyncCpuIrqLines(uint32_t cpu_id, ArchCpu& arch_cpu) const noex
 
 bool X86Q35Board::HasPendingWfiIrq(uint32_t cpu_id, uint64_t wake_mask,
                                    uint64_t cpu_timer_deadline) const noexcept {
+  // NMIs are non-maskable and must wake even `CLI; HLT` (`wake_mask == 0`).
+  if (apic_.HasPendingNmiAtomic(cpu_id)) {
+    return true;
+  }
   // Ignore maskable wake state when `CLI; HLT` latched `IF == 0` (`wake_mask == 0`)
   // so a pending maskable IRQ never causes `HandleWfiIdle` to spin.
   if (wake_mask != 0ULL && apic_.HasPendingWake(cpu_id)) {

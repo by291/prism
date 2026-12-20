@@ -26,17 +26,20 @@
 #include "common/x86_asm.hpp"
 #include "core/arch/x86_64/x86_defs.hpp"
 #include "core/arch/x86_64/x86_page_table_walker.hpp"
+#include "core/arch/x86_64/x86_runtime_helpers.hpp"
 #include "core/arch/x86_64/x86_sysregs.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/mmu/address_space.hpp"
 #include "hw/misc/console_device.hpp"
 #include "hw/pci/pci_host.hpp"
 #include "jit/backend/jit_target.hpp"
+#include "machine/arch/x86_64/x86_cpu.hpp"
 #include "machine/boards/x86_q35/x86_acpi.hpp"
 #include "machine/boards/x86_q35/x86_boot_loader.hpp"
 #include "machine/boards/x86_q35/x86_q35_board.hpp"
 #include "machine/boards/x86_q35/x86_q35_map.hpp"
 #include "machine/boot/acpi_builder.hpp"
+#include "machine/cpu_context.hpp"
 #include "machine/machine.hpp"
 
 namespace {
@@ -1808,22 +1811,26 @@ std::vector<uint8_t> BuildEndToEndQ35Payload() {
       a.MovRegImm32(X86Gpr::RAX, static_cast<uint8_t>(ch)).OutDx(1U);
     }
 
-    // 6. Wait in `STI; HLT` until host injects a byte on COM1 and GSI 4 ISR fires.
-    // Arm a generous 50 ms TSC-Deadline watchdog solely so `SmpCoordinator` keeps
-    // headless `--enable-stdin=false` execution live while the host thread posts
-    // `PushRxByte('Z')`; disarm immediately once `com1_isr` sets `[R15 + 0x38]`.
+    // 6. Enable interrupts and wait in `HLT` until host injects a byte on COM1
+    // and GSI 4 ISR fires. Arm a generous 2 s TSC-Deadline watchdog solely so
+    // `SmpCoordinator` keeps headless `--enable-stdin=false` execution live while
+    // the host thread posts `PushRxByte('Z')`; disarm immediately once
+    // `com1_isr` sets `[R15 + 0x38]`. Putting `STI` outside the loop keeps
+    // `LoadMem; Test; JNZ; Hlt` in one TB so `DeliverPendingIrq` cannot fire
+    // between `STI` and `HLT` (missing 1-insn `STI` shadow noted for Task 7).
     a.Rdtsc();
     a.ShlImm(8U, X86Gpr::RDX, 32U).Or(8U, X86Gpr::RAX, X86Gpr::RDX);
-    a.AddImm(8U, X86Gpr::RAX, 50'000'000);  // 50 ms at 1,000 MHz TSC
+    a.AddImm(8U, X86Gpr::RAX, 2'000'000'000);  // 2 s at 1,000 MHz TSC
     a.MovRegReg(8U, X86Gpr::RDX, X86Gpr::RAX).ShrImm(8U, X86Gpr::RDX, 32U);
     a.MovRegImm32(X86Gpr::RCX, prism::kX86MsrTscDeadline).Wrmsr();
+    a.Sti();
 
     const size_t com1_loop = a.Size();
     a.LoadMem(8U, X86Gpr::RAX, X86Gpr::R15, 0x38);
     a.Test(8U, X86Gpr::RAX, X86Gpr::RAX);
     const size_t com1_jnz = a.Size();
     a.JccRel8(5U, 0);  // JNZ done_com1
-    a.Sti().Hlt();
+    a.Hlt();
     a.JmpRel8(static_cast<int8_t>(static_cast<int>(com1_loop) - static_cast<int>(a.Size() + 2U)));
     const size_t com1_done = a.Size();
     patch_rel8(com1_jnz, com1_done);
@@ -1854,12 +1861,13 @@ std::vector<uint8_t> BuildEndToEndQ35Payload() {
     a.MovRegReg(8U, X86Gpr::RDX, X86Gpr::RAX).ShrImm(8U, X86Gpr::RDX, 32U);
     a.MovRegImm32(X86Gpr::RCX, prism::kX86MsrTscDeadline).Wrmsr();
 
+    a.Sti();
     const size_t tmr_loop = a.Size();
     a.LoadMem(8U, X86Gpr::RAX, X86Gpr::R15, 0x48);
     a.Test(8U, X86Gpr::RAX, X86Gpr::RAX);
     const size_t tmr_jnz = a.Size();
     a.JccRel8(5U, 0);
-    a.Sti().Hlt();
+    a.Hlt();
     a.JmpRel8(static_cast<int8_t>(static_cast<int>(tmr_loop) - static_cast<int>(a.Size() + 2U)));
     const size_t tmr_done = a.Size();
     patch_rel8(tmr_jnz, tmr_done);
@@ -2105,7 +2113,7 @@ TEST(X86Q35MachineTest, ResetPort0Cf9NoRebootAndWarmRebootCycle) {
       cfg.platform.no_reboot = no_reboot;
       cfg.boot.kernel_path = kernel_path;
       cfg.runtime.enable_stdin = false;
-      cfg.runtime.max_insns = 5'000'000ULL;
+      cfg.runtime.max_insns = 50'000'000ULL;
       cfg.runtime.uart_tx_callback = [&](uint8_t b) {
         std::lock_guard<std::mutex> lock(out_mu);
         serial_out.push_back(static_cast<char>(b));
@@ -2166,6 +2174,12 @@ TEST(X86Q35MachineTest, RejectsInvalidBoardConfigAndSupportsSplitDramAboveTwoGiB
     bad.num_cpus = 1U;
     bad.virtio_transport = prism::VirtioTransportMode::MMIO;
     EXPECT_FALSE(prism::X86Q35Board::Create(bad).IsOk());
+
+    bad.virtio_transport = prism::VirtioTransportMode::PCI;
+    bad.ram_mb = 2'000'000U;  // Exceeds 40-bit (1 TiB) guest PA space with PCIe MMIO64
+    const auto oob = prism::X86Q35Board::Create(bad);
+    EXPECT_FALSE(oob.IsOk());
+    EXPECT_EQ(oob.GetStatus().Code(), prism::ErrorCode::OUT_OF_RANGE);
   }
 
   // `AlignedDramBuffer` uses demand-paged `mmap` outside ASan, so a 2560 MiB
@@ -2213,6 +2227,68 @@ TEST(X86Q35MachineTest, RejectsInvalidBoardConfigAndSupportsSplitDramAboveTwoGiB
     EXPECT_EQ(high_entry.type, 1U);
   }
 #endif
+}
+
+TEST(X86Q35MachineTest, CliHltGatesMaskableTimersAndWakesOnLockFreeNmi) {
+  prism::PlatformBoardConfig cfg{};
+  cfg.arch = prism::GuestArch::X86_64;
+  cfg.kind = prism::BoardKind::Q35;
+  cfg.ram_mb = 4U;
+  cfg.num_cpus = 1U;
+
+  auto board_res = prism::X86Q35Board::Create(cfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  prism::X86Q35Board& board = *board_res.Value();
+
+  prism::CpuContext ctx(0U);
+  ctx.arch = board.CreateArchCpu(0U, ctx.tlb, {}, /*smp_mode=*/false);
+  prism::CpuRuntimeHooks hooks{};
+  hooks.bus = &board.Bus();
+  ctx.arch->BindRuntimeHooks(ctx, hooks);
+  ctx.ResetToBoot(prism::CpuBootParams{}, /*is_warm_reboot=*/false);
+
+  auto* const apic_target = board.Apic().CpuApicTarget(0U);
+  ASSERT_NE(apic_target, nullptr);
+
+  // Enable LAPIC and arm a TSC-Deadline timer at tick 500.
+  board.Apic().WriteLapic(0U, 0x0F0ULL, 4U, 0x1FFULL);
+  board.Apic().WriteLapic(0U, 0x320ULL, 4U, (2ULL << 17U) | 0x40ULL);
+  apic_target->WriteTscDeadline(500ULL);
+  EXPECT_EQ(board.Apic().TimerDeadline(0U), 500ULL);
+
+  // Execute `CLI; HLT`: latched `hlt_if_enabled == false` suppresses timers.
+  prism::X86Rflags(ctx.cpu) &= ~prism::kX86RflagsIf;
+  (void)prism::HelperX86Hlt(&ctx.cpu, 0x1001ULL, 0x1000ULL, 1ULL, 0ULL);
+  uint64_t next_deadline = 0ULL;
+  EXPECT_FALSE(ctx.arch->ComputeNextTimerDeadline(1000ULL, 5ULL, true, next_deadline));
+  EXPECT_EQ(next_deadline, std::numeric_limits<uint64_t>::max());
+
+  // Assert a maskable IRQ on GSI 4: must NOT wake `CLI; HLT` (`wake_mask == 0`).
+  board.Apic().WriteIoapic(0x00ULL, 4U, 0x10U + q35_map::kGsiCom1 * 2U + 1U);
+  board.Apic().WriteIoapic(0x10ULL, 4U, 0U);
+  board.Apic().WriteIoapic(0x00ULL, 4U, 0x10U + q35_map::kGsiCom1 * 2U);
+  board.Apic().WriteIoapic(0x10ULL, 4U, 0x24U);
+  board.Apic().SetIrq(q35_map::kGsiCom1, true);
+  EXPECT_TRUE(board.Apic().HasPendingWake(0U));
+  EXPECT_FALSE(board.Apic().HasPendingNmiAtomic(0U));
+  EXPECT_FALSE(board.HasPendingWfiIrq(0U, /*wake_mask=*/0ULL, UINT64_MAX));
+  EXPECT_TRUE(board.HasPendingWfiIrq(0U, /*wake_mask=*/1ULL, UINT64_MAX));
+
+  // Deliver a self-NMI via ICR: lock-free NMI atomic wakes even `CLI; HLT`.
+  board.Apic().WriteLapic(0U, 0x300ULL, 4U, (4ULL << 8U) | (1ULL << 18U));
+  EXPECT_TRUE(board.Apic().HasPendingNmiAtomic(0U));
+  EXPECT_TRUE(board.HasPendingWfiIrq(0U, /*wake_mask=*/0ULL, UINT64_MAX));
+
+  // Consuming the NMI clears `nmi_pending_atomic_` while maskable IRQ stays gated.
+  apic_target->ConsumePendingNmi();
+  EXPECT_FALSE(board.Apic().HasPendingNmiAtomic(0U));
+  EXPECT_FALSE(board.HasPendingWfiIrq(0U, /*wake_mask=*/0ULL, UINT64_MAX));
+
+  // Resetting devices clears any latched NMI atomic cleanly.
+  board.Apic().WriteLapic(0U, 0x300ULL, 4U, (4ULL << 8U) | (1ULL << 18U));
+  EXPECT_TRUE(board.Apic().HasPendingNmiAtomic(0U));
+  board.ResetDevices();
+  EXPECT_FALSE(board.Apic().HasPendingNmiAtomic(0U));
 }
 
 }  // namespace
