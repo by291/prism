@@ -189,6 +189,8 @@ class X86Mmu {
   TlbBank SelectBank(const CpuState& cpu, const X86SysRegBank& sysregs) const noexcept;
   bool CheckLinearAddr(const X86SysRegBank& sysregs, Addr vaddr, bool is_ss_seg,
                        TrapCause& fault_out) const noexcept;
+  bool CheckLinearRange(const X86SysRegBank& sysregs, Addr vaddr, size_t len, bool is_ss_seg,
+                        TrapCause& fault_out) const noexcept;
   bool CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write, WatchpointHit* wp_out) noexcept;
   void InstallTlbSlot(TlbBank bank, Addr page_va, Addr page_pa, uint8_t* host_ptr, uint8_t tag_mask,
                       bool is_global, bool is_super, uint8_t super_shift) noexcept;

@@ -127,6 +127,49 @@ bool AtomicDramCas(uint8_t* ptr, uint64_t expected_val, uint64_t desired_val,
   return matched;
 }
 
+bool AtomicDramCas128(uint8_t* ptr, uint64_t expected_lo, uint64_t expected_hi, uint64_t desired_lo,
+                      uint64_t desired_hi, uint64_t& old_lo_out, uint64_t& old_hi_out,
+                      bool& matched_out) noexcept {
+#if defined(__SIZEOF_INT128__) && (defined(__aarch64__) || defined(__x86_64__))
+  if (__atomic_is_lock_free(16U, nullptr)) {
+    __extension__ using u128 = unsigned __int128;
+    const u128 desired = static_cast<u128>(desired_lo) | (static_cast<u128>(desired_hi) << 64U);
+    u128 expected = static_cast<u128>(expected_lo) | (static_cast<u128>(expected_hi) << 64U);
+    auto* const cell = reinterpret_cast<u128*>(ptr);
+    matched_out = __atomic_compare_exchange_n(cell, &expected, desired, /*weak=*/false,
+                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    old_lo_out = static_cast<uint64_t>(expected);
+    old_hi_out = static_cast<uint64_t>(expected >> 64U);
+    return true;
+  }
+#else
+  (void)ptr;
+  (void)expected_lo;
+  (void)expected_hi;
+  (void)desired_lo;
+  (void)desired_hi;
+  (void)old_lo_out;
+  (void)old_hi_out;
+  (void)matched_out;
+#endif
+  return false;
+}
+
+// Byte-wise atomic DRAM helpers for unaligned / split-lock fallbacks so
+// concurrent accesses through `std::atomic_ref` or `AddressSpace::ReadPhys`/
+// `WritePhys` remain data-race-free under C++20 and TSan.
+void AtomicLoadDramBytes(uint8_t* ptr, uint8_t* dst, size_t n) noexcept {
+  for (size_t i = 0U; i < n; ++i) {
+    dst[i] = std::atomic_ref<uint8_t>(ptr[i]).load(std::memory_order_acquire);
+  }
+}
+
+void AtomicStoreDramBytes(uint8_t* ptr, const uint8_t* src, size_t n) noexcept {
+  for (size_t i = 0U; i < n; ++i) {
+    std::atomic_ref<uint8_t>(ptr[i]).store(src[i], std::memory_order_release);
+  }
+}
+
 bool IsValidAtomicSize(uint8_t size) noexcept {
   return size == 1U || size == 2U || size == 4U || size == 8U;
 }
@@ -235,22 +278,53 @@ bool X86Mmu::CheckLinearAddr(const X86SysRegBank& sysregs, Addr vaddr, bool is_s
   return true;
 }
 
+bool X86Mmu::CheckLinearRange(const X86SysRegBank& sysregs, Addr vaddr, size_t len, bool is_ss_seg,
+                              TrapCause& fault_out) const noexcept {
+  if (len == 0U) {
+    return true;
+  }
+  const Addr last = vaddr + (len - 1U);
+  if (last < vaddr) {
+    fault_out = MakeCanonicalFault(is_ss_seg);
+    return false;
+  }
+  if (!CheckLinearAddr(sysregs, vaddr, is_ss_seg, fault_out) ||
+      !CheckLinearAddr(sysregs, last, is_ss_seg, fault_out)) {
+    return false;
+  }
+  // A non-wrapping range cannot span across the 48-bit non-canonical hole
+  // (`[0x0000'8000'0000'0000, 0xFFFF'7FFF'FFFF'FFFF]`) without changing bits [63:47].
+  const bool check_canonical =
+      ((sysregs.Cr0() & kX86Cr0Pg) != 0ULL) || (sysregs.ExecMode() == X86ExecMode::LONG_64);
+  if (check_canonical && ((vaddr >> 47) != (last >> 47))) {
+    fault_out = MakeCanonicalFault(is_ss_seg);
+    return false;
+  }
+  return true;
+}
+
 bool X86Mmu::CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write,
                              WatchpointHit* wp_out) noexcept {
-  if (watchpoints_ == nullptr || watchpoints_->empty() || suppress_watchpoints_once_) {
+  if (len == 0U || watchpoints_ == nullptr || watchpoints_->empty() || suppress_watchpoints_once_) {
     return false;
   }
 
-  const Addr end = vaddr + len;
+  // Compare inclusive endpoints to avoid unsigned wraparound at `UINT64_MAX`.
+  const Addr raw_last = vaddr + (len - 1U);
+  const Addr last = (raw_last < vaddr) ? ~Addr{0} : raw_last;
   for (const Watchpoint& wp : *watchpoints_) {
+    if (wp.len == 0U) {
+      continue;
+    }
     const bool type_matches =
         (wp.type == WatchpointType::ACCESS) ||
         (is_write ? (wp.type == WatchpointType::WRITE) : (wp.type == WatchpointType::READ));
     if (!type_matches) {
       continue;
     }
-    const Addr wp_end = wp.addr + wp.len;
-    if (vaddr < wp_end && wp.addr < end) {
+    const Addr wp_raw_last = wp.addr + (wp.len - 1U);
+    const Addr wp_last = (wp_raw_last < wp.addr) ? ~Addr{0} : wp_raw_last;
+    if (vaddr <= wp_last && wp.addr <= last) {
       if (wp_out != nullptr) {
         wp_out->addr = wp.addr;
         wp_out->type = wp.type;
@@ -504,13 +578,8 @@ bool X86Mmu::FetchBytes(const CpuState& cpu, const X86SysRegBank& sysregs, Addr 
 bool X86Mmu::Load(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, MemWidth width,
                   uint64_t& val_out, bool is_ss_seg, WatchpointHit* wp_out) noexcept {
   const uint8_t bytes = MemWidthBytes(width);
-  if (bytes > 1U && (vaddr + (bytes - 1U)) < vaddr) {
-    RaiseTrap(cpu, MakeCanonicalFault(is_ss_seg));
-    return false;
-  }
-
   TrapCause fault{};
-  if (!CheckLinearAddr(sysregs, vaddr, is_ss_seg, fault)) {
+  if (!CheckLinearRange(sysregs, vaddr, bytes, is_ss_seg, fault)) {
     RaiseTrap(cpu, fault);
     return false;
   }
@@ -564,13 +633,8 @@ bool X86Mmu::Load(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, MemWi
 bool X86Mmu::Store(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, MemWidth width,
                    uint64_t val, bool is_ss_seg, WatchpointHit* wp_out) noexcept {
   const uint8_t bytes = MemWidthBytes(width);
-  if (bytes > 1U && (vaddr + (bytes - 1U)) < vaddr) {
-    RaiseTrap(cpu, MakeCanonicalFault(is_ss_seg));
-    return false;
-  }
-
   TrapCause fault{};
-  if (!CheckLinearAddr(sysregs, vaddr, is_ss_seg, fault)) {
+  if (!CheckLinearRange(sysregs, vaddr, bytes, is_ss_seg, fault)) {
     RaiseTrap(cpu, fault);
     return false;
   }
@@ -621,13 +685,8 @@ bool X86Mmu::LoadBytes(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
   if (len == 0U) {
     return true;
   }
-  if ((vaddr + (len - 1U)) < vaddr) {
-    RaiseTrap(cpu, MakeCanonicalFault(is_ss_seg));
-    return false;
-  }
-
   TrapCause fault{};
-  if (!CheckLinearAddr(sysregs, vaddr, is_ss_seg, fault)) {
+  if (!CheckLinearRange(sysregs, vaddr, len, is_ss_seg, fault)) {
     RaiseTrap(cpu, fault);
     return false;
   }
@@ -730,13 +789,8 @@ bool X86Mmu::StoreBytes(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
   if (len == 0U) {
     return true;
   }
-  if ((vaddr + (len - 1U)) < vaddr) {
-    RaiseTrap(cpu, MakeCanonicalFault(is_ss_seg));
-    return false;
-  }
-
   TrapCause fault{};
-  if (!CheckLinearAddr(sysregs, vaddr, is_ss_seg, fault)) {
+  if (!CheckLinearRange(sysregs, vaddr, len, is_ss_seg, fault)) {
     RaiseTrap(cpu, fault);
     return false;
   }
@@ -839,13 +893,8 @@ bool X86Mmu::AtomicRmw(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
   if (!IsValidAtomicSize(size)) {
     return false;
   }
-  if (size > 1U && (vaddr + (size - 1U)) < vaddr) {
-    RaiseTrap(cpu, MakeCanonicalFault(is_ss_seg));
-    return false;
-  }
-
   TrapCause fault{};
-  if (!CheckLinearAddr(sysregs, vaddr, is_ss_seg, fault)) {
+  if (!CheckLinearRange(sysregs, vaddr, size, is_ss_seg, fault)) {
     RaiseTrap(cpu, fault);
     return false;
   }
@@ -964,7 +1013,7 @@ bool X86Mmu::AtomicRmw(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
   for (size_t s = 0U; s < span_count; ++s) {
     if (uint8_t* const host_ptr = bus_.DramHostPtr(spans[s].paddr, spans[s].chunk);
         host_ptr != nullptr) {
-      std::memcpy(buf.data() + spans[s].offset, host_ptr, spans[s].chunk);
+      AtomicLoadDramBytes(host_ptr, buf.data() + spans[s].offset, spans[s].chunk);
       continue;
     }
     for (size_t i = 0U; i < spans[s].chunk; ++i) {
@@ -984,7 +1033,7 @@ bool X86Mmu::AtomicRmw(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
   for (size_t s = 0U; s < span_count; ++s) {
     if (uint8_t* const host_ptr = bus_.DramHostPtr(spans[s].paddr, spans[s].chunk);
         host_ptr != nullptr) {
-      std::memcpy(host_ptr, buf.data() + spans[s].offset, spans[s].chunk);
+      AtomicStoreDramBytes(host_ptr, buf.data() + spans[s].offset, spans[s].chunk);
     } else {
       for (size_t i = 0U; i < spans[s].chunk; ++i) {
         if (!bus_.WritePhys(spans[s].paddr + i, 1U, buf[spans[s].offset + i])) {
@@ -993,6 +1042,12 @@ bool X86Mmu::AtomicRmw(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
         }
       }
     }
+  }
+  // Release `mmio_amo_mutex` before invoking SMC callbacks to prevent lock-order inversion.
+  if (lock.owns_lock()) {
+    lock.unlock();
+  }
+  for (size_t s = 0U; s < span_count; ++s) {
     NotifyCodePageWrite(spans[s].paddr);
   }
   return true;
@@ -1006,13 +1061,8 @@ bool X86Mmu::AtomicCmpxchg(CpuState& cpu, const X86SysRegBank& sysregs, Addr vad
   if (!IsValidAtomicSize(size)) {
     return false;
   }
-  if (size > 1U && (vaddr + (size - 1U)) < vaddr) {
-    RaiseTrap(cpu, MakeCanonicalFault(is_ss_seg));
-    return false;
-  }
-
   TrapCause fault{};
-  if (!CheckLinearAddr(sysregs, vaddr, is_ss_seg, fault)) {
+  if (!CheckLinearRange(sysregs, vaddr, size, is_ss_seg, fault)) {
     RaiseTrap(cpu, fault);
     return false;
   }
@@ -1133,7 +1183,7 @@ bool X86Mmu::AtomicCmpxchg(CpuState& cpu, const X86SysRegBank& sysregs, Addr vad
   for (size_t s = 0U; s < span_count; ++s) {
     if (uint8_t* const host_ptr = bus_.DramHostPtr(spans[s].paddr, spans[s].chunk);
         host_ptr != nullptr) {
-      std::memcpy(buf.data() + spans[s].offset, host_ptr, spans[s].chunk);
+      AtomicLoadDramBytes(host_ptr, buf.data() + spans[s].offset, spans[s].chunk);
       continue;
     }
     for (size_t i = 0U; i < spans[s].chunk; ++i) {
@@ -1153,7 +1203,7 @@ bool X86Mmu::AtomicCmpxchg(CpuState& cpu, const X86SysRegBank& sysregs, Addr vad
     for (size_t s = 0U; s < span_count; ++s) {
       if (uint8_t* const host_ptr = bus_.DramHostPtr(spans[s].paddr, spans[s].chunk);
           host_ptr != nullptr) {
-        std::memcpy(host_ptr, buf.data() + spans[s].offset, spans[s].chunk);
+        AtomicStoreDramBytes(host_ptr, buf.data() + spans[s].offset, spans[s].chunk);
       } else {
         for (size_t i = 0U; i < spans[s].chunk; ++i) {
           if (!bus_.WritePhys(spans[s].paddr + i, 1U, buf[spans[s].offset + i])) {
@@ -1162,9 +1212,17 @@ bool X86Mmu::AtomicCmpxchg(CpuState& cpu, const X86SysRegBank& sysregs, Addr vad
           }
         }
       }
-      NotifyCodePageWrite(spans[s].paddr);
     }
     matched_out = true;
+  }
+  // Release `mmio_amo_mutex` before invoking SMC callbacks to prevent lock-order inversion.
+  if (lock.owns_lock()) {
+    lock.unlock();
+  }
+  if (matched_out) {
+    for (size_t s = 0U; s < span_count; ++s) {
+      NotifyCodePageWrite(spans[s].paddr);
+    }
   }
   return true;
 }
@@ -1176,7 +1234,7 @@ bool X86Mmu::AtomicCmpxchg16b(CpuState& cpu, const X86SysRegBank& sysregs, Addr 
                               WatchpointHit* wp_out) noexcept {
   matched_out = false;
   TrapCause fault{};
-  if (!CheckLinearAddr(sysregs, vaddr, is_ss_seg, fault)) {
+  if (!CheckLinearRange(sysregs, vaddr, 16U, is_ss_seg, fault)) {
     RaiseTrap(cpu, fault);
     return false;
   }
@@ -1205,37 +1263,51 @@ bool X86Mmu::AtomicCmpxchg16b(CpuState& cpu, const X86SysRegBank& sysregs, Addr 
     dram = bus_.DramHostPtr(paddr, 16U);
   }
 
-  std::unique_lock<std::mutex> lock;
-  if (mmio_amo_mutex != nullptr) {
-    lock = std::unique_lock<std::mutex>(*mmio_amo_mutex);
+  // Prefer native lock-free 128-bit CAS on aligned DRAM so concurrent 8-byte
+  // `LOCK` ops and stores cannot interleave between the low/high 64-bit halves.
+  if (dram != nullptr && AtomicDramCas128(dram, expected_lo, expected_hi, desired_lo, desired_hi,
+                                          old_lo_out, old_hi_out, matched_out)) {
+    if (matched_out && !tlb_hit) {
+      NotifyCodePageWrite(paddr);
+    }
+    return true;
   }
 
-  if (dram != nullptr) {
-    // Pair `std::atomic_ref<uint64_t>` accesses under `mmio_amo_mutex` so 128-bit
-    // CAS stays portable (no `-latomic`) and TSan-clean against 64-bit accesses.
-    std::atomic_ref<uint64_t> cell_lo(*reinterpret_cast<uint64_t*>(dram));
-    std::atomic_ref<uint64_t> cell_hi(*reinterpret_cast<uint64_t*>(dram + 8U));
-    old_lo_out = cell_lo.load(std::memory_order_acquire);
-    old_hi_out = cell_hi.load(std::memory_order_acquire);
-    if (old_lo_out == expected_lo && old_hi_out == expected_hi) {
-      cell_lo.store(desired_lo, std::memory_order_release);
-      cell_hi.store(desired_hi, std::memory_order_release);
-      matched_out = true;
+  // Non-lock-free target or MMIO fallback serialized via `mmio_amo_mutex`.
+  // Note: when lock-free 128-bit atomics are unavailable, paired 64-bit ops
+  // remain TSan-clean against 64-bit accesses but serialize only among callers
+  // holding `mmio_amo_mutex`.
+  {
+    std::unique_lock<std::mutex> lock;
+    if (mmio_amo_mutex != nullptr) {
+      lock = std::unique_lock<std::mutex>(*mmio_amo_mutex);
     }
-  } else {
-    if (!bus_.ReadPhys(paddr, 8U, old_lo_out) || !bus_.ReadPhys(paddr + 8U, 8U, old_hi_out)) {
-      RaiseTrap(cpu, MakeBusFault(is_ss_seg));
-      return false;
-    }
-    if (old_lo_out == expected_lo && old_hi_out == expected_hi) {
-      if (!bus_.WritePhys(paddr, 8U, desired_lo) || !bus_.WritePhys(paddr + 8U, 8U, desired_hi)) {
+    if (dram != nullptr) {
+      std::atomic_ref<uint64_t> cell_lo(*reinterpret_cast<uint64_t*>(dram));
+      std::atomic_ref<uint64_t> cell_hi(*reinterpret_cast<uint64_t*>(dram + 8U));
+      old_lo_out = cell_lo.load(std::memory_order_acquire);
+      old_hi_out = cell_hi.load(std::memory_order_acquire);
+      if (old_lo_out == expected_lo && old_hi_out == expected_hi) {
+        cell_lo.store(desired_lo, std::memory_order_release);
+        cell_hi.store(desired_hi, std::memory_order_release);
+        matched_out = true;
+      }
+    } else {
+      if (!bus_.ReadPhys(paddr, 8U, old_lo_out) || !bus_.ReadPhys(paddr + 8U, 8U, old_hi_out)) {
         RaiseTrap(cpu, MakeBusFault(is_ss_seg));
         return false;
       }
-      matched_out = true;
+      if (old_lo_out == expected_lo && old_hi_out == expected_hi) {
+        if (!bus_.WritePhys(paddr, 8U, desired_lo) || !bus_.WritePhys(paddr + 8U, 8U, desired_hi)) {
+          RaiseTrap(cpu, MakeBusFault(is_ss_seg));
+          return false;
+        }
+        matched_out = true;
+      }
     }
   }
 
+  // `mmio_amo_mutex` is released before notifying SMC callbacks.
   if (matched_out && !tlb_hit) {
     NotifyCodePageWrite(paddr);
   }

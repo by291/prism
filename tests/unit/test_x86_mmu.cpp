@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "core/arch/x86_64/x86_page_table_walker.hpp"
 #include "core/arch/x86_64/x86_sysregs.hpp"
 #include "core/cpu/cpu_state.hpp"
+#include "core/cpu/watchpoint.hpp"
 #include "core/mmio_device.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/mmu/soft_tlb.hpp"
@@ -29,6 +31,9 @@ using prism::MemWidth;
 using prism::SoftTlb;
 using prism::TlbBank;
 using prism::TrapCause;
+using prism::Watchpoint;
+using prism::WatchpointHit;
+using prism::WatchpointType;
 using prism::X86AccessType;
 using prism::X86AtomicOp;
 using prism::X86CpuFeatures;
@@ -777,6 +782,248 @@ TEST(X86MmuTest, CanonicalChecksSmapBankSwitchInvlpgAndDebug) {
   EXPECT_EQ(dbg_out, dbg_in);
   EXPECT_EQ(ReadEntry(bus, kPtPa, kVaDbg, 12U) & (kPteA | kPteD), 0ULL);
   EXPECT_FALSE(cpu.trap_pending);
+}
+
+// Simulates a paging-structure table where another vCPU clears `P` between the
+// initial walk read and the atomic `A`/`D` read-modify-write.
+class FlappingPteDevice final : public Device {
+ public:
+  explicit FlappingPteDevice(uint64_t live_entry) : live_entry_(live_entry) {}
+
+  uint64_t Read(uint64_t /*offset*/, uint8_t /*size*/) override {
+    return ((reads_++ % 2U) == 0U) ? live_entry_ : 0ULL;
+  }
+
+  void Write(uint64_t /*offset*/, uint8_t /*size*/, uint64_t /*value*/) override { ++writes_; }
+
+  uint64_t Peek(uint64_t /*offset*/, uint8_t /*size*/) override { return live_entry_; }
+
+  uint32_t reads() const noexcept { return reads_; }
+  uint32_t writes() const noexcept { return writes_; }
+
+ private:
+  uint64_t live_entry_ = 0ULL;
+  uint32_t reads_ = 0U;
+  uint32_t writes_ = 0U;
+};
+
+TEST(X86WalkerTest, FailsOrRetriesWhenSetPteAdBitsFails) {
+  AddressSpace bus(kLowDramBase, kLowDramSize);
+  X86SysRegBank sysregs(0U);
+  CpuState cpu{};
+  sysregs.ResetToLongMode(cpu, 0x1000ULL, kPml4Pa, kGdtPa);
+
+  constexpr Addr kVa = 0x0000'0000'0000'7000ULL;
+  constexpr Addr kMmioPtPa = 0x0000'FEE1'0000ULL;
+  FlappingPteDevice flap_pt(0x0002'0000ULL | kPteP | kPteW);
+  ASSERT_TRUE(bus.RegisterMmio(kMmioPtPa, 4096U, &flap_pt).IsOk());
+
+  WriteEntry(bus, kPml4Pa, kVa, 39U, kPdptPa | kPteP | kPteW);
+  WriteEntry(bus, kPdptPa, kVa, 30U, kPdPa | kPteP | kPteW);
+  WriteEntry(bus, kPdPa, kVa, 21U, kMmioPtPa | kPteP | kPteW);
+
+  // Each attempt reads `P=1, A=0` during walk and `P=0` during `SetPteAdBits`.
+  // After bounded retries, the walk must fail with not-present `#PF` instead of
+  // ignoring the `SetPteAdBits` failure.
+  const X86WalkResult res = prism::WalkX86PageTable(bus, sysregs, prism::X86Rflags(cpu), kVa,
+                                                    X86AccessType::WRITE, /*update_ad=*/true);
+  EXPECT_FALSE(res.ok);
+  EXPECT_EQ(res.pf_error_code, kPfW);
+  EXPECT_EQ(flap_pt.reads(), 8U);  // 4 attempts x (walk read + SetPteAdBits read).
+  EXPECT_EQ(flap_pt.writes(), 0U);
+}
+
+TEST(X86MmuTest, CrossPageCanonicalPrecedesPage0PageFault) {
+  AddressSpace bus(kLowDramBase, kLowDramSize);
+  SoftTlb tlb;
+  X86Mmu mmu(bus, tlb);
+  X86SysRegBank sysregs(0U);
+  CpuState cpu{};
+  std::mutex amo_mu;
+
+  sysregs.ResetToLongMode(cpu, 0x1000ULL, kPml4Pa, kGdtPa);
+  mmu.SyncActiveTlb(cpu, sysregs);
+
+  // Page 0 (`0x0000'7FFF'FFFF'F000`) is unmapped, while bytes +4..+7 enter the
+  // non-canonical hole (`0x0000'8000'0000'0000..`). Canonical `#GP`/`#SS` must
+  // win over page-0 `#PF`.
+  constexpr Addr kStraddleNonCanon = 0x0000'7FFF'FFFF'FFFCULL;
+  uint64_t val = 0ULL;
+  uint64_t old_val = 0ULL;
+  uint64_t new_val = 0ULL;
+  bool matched = false;
+  std::array<uint8_t, 8> buf{};
+
+  auto expect_canon_fault = [&](bool is_ss) {
+    ASSERT_TRUE(cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(cpu.pending_trap.code),
+              static_cast<uint8_t>(is_ss ? X86Exception::SS : X86Exception::GP));
+    EXPECT_EQ(prism::UnpackX86TrapErrorCode(cpu.pending_trap.code), 0U);
+    cpu.trap_pending = false;
+  };
+
+  EXPECT_FALSE(mmu.Load(cpu, sysregs, kStraddleNonCanon, MemWidth::U64, val, false));
+  expect_canon_fault(false);
+  EXPECT_FALSE(mmu.Store(cpu, sysregs, kStraddleNonCanon, MemWidth::U64, 1ULL, true));
+  expect_canon_fault(true);
+  EXPECT_FALSE(mmu.LoadBytes(cpu, sysregs, kStraddleNonCanon, buf.data(), buf.size(), false));
+  expect_canon_fault(false);
+  EXPECT_FALSE(mmu.StoreBytes(cpu, sysregs, kStraddleNonCanon, buf.data(), buf.size(), true));
+  expect_canon_fault(true);
+  EXPECT_FALSE(mmu.AtomicRmw(cpu, sysregs, kStraddleNonCanon, 8U, X86AtomicOp::ADD, 1ULL, false,
+                             old_val, new_val, &amo_mu, false));
+  expect_canon_fault(false);
+  EXPECT_FALSE(mmu.AtomicCmpxchg(cpu, sysregs, kStraddleNonCanon, 8U, 0ULL, 1ULL, old_val, matched,
+                                 &amo_mu, true));
+  expect_canon_fault(true);
+}
+
+TEST(X86MmuTest, WatchpointBoundsDoNotWrapAtUint64Max) {
+  AddressSpace bus(kLowDramBase, kLowDramSize);
+  SoftTlb tlb;
+  X86Mmu mmu(bus, tlb);
+  X86SysRegBank sysregs(0U);
+  CpuState cpu{};
+
+  sysregs.ResetToLongMode(cpu, 0x1000ULL, kPml4Pa, kGdtPa);
+  mmu.SyncActiveTlb(cpu, sysregs);
+
+  constexpr Addr kMax = std::numeric_limits<Addr>::max();
+  const std::vector<Watchpoint> wps{
+      Watchpoint{kMax, 1U, WatchpointType::WRITE},
+      Watchpoint{kMax - 7ULL, 8U, WatchpointType::READ},
+      Watchpoint{kMax - 15ULL, 0U, WatchpointType::ACCESS},
+  };
+  mmu.SetWatchpoints(&wps);
+
+  WatchpointHit hit{};
+  uint64_t val = 0ULL;
+
+  // 8-byte store spanning `[UINT64_MAX - 7, UINT64_MAX]` must hit `UINT64_MAX`.
+  EXPECT_FALSE(mmu.Store(cpu, sysregs, kMax - 7ULL, MemWidth::U64, 0x42ULL, false, &hit));
+  EXPECT_TRUE(cpu.debug_exit_pending);
+  EXPECT_EQ(hit.addr, kMax);
+  EXPECT_EQ(hit.type, WatchpointType::WRITE);
+  cpu.debug_exit_pending = false;
+  hit = WatchpointHit{};
+
+  // 1-byte store directly at `UINT64_MAX` must hit.
+  EXPECT_FALSE(mmu.Store(cpu, sysregs, kMax, MemWidth::U8, 0x99ULL, false, &hit));
+  EXPECT_TRUE(cpu.debug_exit_pending);
+  EXPECT_EQ(hit.addr, kMax);
+  cpu.debug_exit_pending = false;
+  hit = WatchpointHit{};
+
+  // 1-byte read at `UINT64_MAX` must hit `[UINT64_MAX - 7, UINT64_MAX]`.
+  EXPECT_FALSE(mmu.Load(cpu, sysregs, kMax, MemWidth::U8, val, false, &hit));
+  EXPECT_TRUE(cpu.debug_exit_pending);
+  EXPECT_EQ(hit.addr, kMax - 7ULL);
+  EXPECT_EQ(hit.type, WatchpointType::READ);
+  cpu.debug_exit_pending = false;
+
+  // 1-byte read at `UINT64_MAX - 8` misses the range above (and hits `#PF`, not WP).
+  EXPECT_FALSE(mmu.Load(cpu, sysregs, kMax - 8ULL, MemWidth::U8, val, false, &hit));
+  EXPECT_FALSE(cpu.debug_exit_pending);
+  EXPECT_TRUE(cpu.trap_pending);
+  cpu.trap_pending = false;
+}
+
+TEST(X86MmuTest, UnalignedAtomicsAndCmpxchg16bReleaseMutexBeforeSmcCallback) {
+  AddressSpace bus(kLowDramBase, kLowDramSize);
+  ASSERT_TRUE(bus.AddDramSegment(kHighDramBase, kHighDramSize).IsOk());
+  SoftTlb tlb;
+  std::mutex amo_mu;
+  std::vector<uint64_t> smc_hits;
+  bool mutex_was_free = true;
+  X86Mmu mmu(bus, tlb, [&](uint64_t pa) {
+    // Must be able to acquire `amo_mu` inside the SMC callback without deadlocking.
+    const bool acquired = amo_mu.try_lock();
+    mutex_was_free = mutex_was_free && acquired;
+    if (acquired) {
+      amo_mu.unlock();
+    }
+    smc_hits.push_back(pa);
+  });
+  X86SysRegBank sysregs(0U);
+  CpuState cpu{};
+
+  sysregs.ResetToLongMode(cpu, 0x1000ULL, kPml4Pa, kGdtPa);
+  mmu.SyncActiveTlb(cpu, sysregs);
+
+  constexpr Addr kVa0 = 0x0000'0000'0001'0000ULL;
+  constexpr Addr kPa0 = 0x0000'0000'0001'0000ULL;
+  constexpr Addr kVa1 = 0x0000'0000'0001'1000ULL;
+  constexpr Addr kPa1 = kHighDramBase + 0x1000ULL;
+  WriteEntry(bus, kPml4Pa, kVa0, 39U, kPdptPa | kPteP | kPteW);
+  WriteEntry(bus, kPdptPa, kVa0, 30U, kPdPa | kPteP | kPteW);
+  WriteEntry(bus, kPdPa, kVa0, 21U, kPtPa | kPteP | kPteW);
+  WriteEntry(bus, kPtPa, kVa0, 12U, kPa0 | kPteP | kPteW);
+  WriteEntry(bus, kPtPa, kVa1, 12U, kPa1 | kPteP | kPteW);
+
+  ASSERT_TRUE(bus.MarkCodePage(kPa0, 0U));
+  ASSERT_TRUE(bus.MarkCodePage(kPa1, 0U));
+
+  // 1. Cross-page unaligned `AtomicRmw` updates DRAM atomically and unlocks `amo_mu` before SMC.
+  constexpr Addr kSplitVa = kVa0 + 0xFFCU;
+  ASSERT_TRUE(mmu.Store(cpu, sysregs, kSplitVa, MemWidth::U64, 0x0000'0001'FFFF'FFFFULL));
+  smc_hits.clear();
+  uint64_t old_val = 0ULL;
+  uint64_t new_val = 0ULL;
+  ASSERT_TRUE(mmu.AtomicRmw(cpu, sysregs, kSplitVa, 8U, X86AtomicOp::ADD, 2ULL, false, old_val,
+                            new_val, &amo_mu));
+  EXPECT_EQ(old_val, 0x0000'0001'FFFF'FFFFULL);
+  EXPECT_EQ(new_val, 0x0000'0002'0000'0001ULL);
+  EXPECT_TRUE(mutex_was_free);
+  ASSERT_EQ(smc_hits.size(), 2U);
+  EXPECT_EQ(smc_hits[0], kPa0 + 0xFFCU);
+  EXPECT_EQ(smc_hits[1], kPa1);
+
+  // 2. Cross-page unaligned `AtomicCmpxchg`: mismatch leaves memory & SMC untouched; match unlocks.
+  smc_hits.clear();
+  bool matched = false;
+  ASSERT_TRUE(mmu.AtomicCmpxchg(cpu, sysregs, kSplitVa, 8U, 0xDEADULL, 0xBEEFULL, old_val, matched,
+                                &amo_mu));
+  EXPECT_FALSE(matched);
+  EXPECT_EQ(old_val, 0x0000'0002'0000'0001ULL);
+  EXPECT_TRUE(smc_hits.empty());
+
+  ASSERT_TRUE(mmu.AtomicCmpxchg(cpu, sysregs, kSplitVa, 8U, 0x0000'0002'0000'0001ULL,
+                                0x1122'3344'5566'7788ULL, old_val, matched, &amo_mu));
+  EXPECT_TRUE(matched);
+  EXPECT_TRUE(mutex_was_free);
+  ASSERT_EQ(smc_hits.size(), 2U);
+  EXPECT_EQ(smc_hits[0], kPa0 + 0xFFCU);
+  EXPECT_EQ(smc_hits[1], kPa1);
+
+  // 3. `AtomicCmpxchg16b` mismatch & match on high DRAM with unlocked SMC callback.
+  constexpr Addr kCas16Va = kVa1 + 0x10ULL;
+  constexpr Addr kCas16Pa = kPa1 + 0x10ULL;
+  ASSERT_TRUE(bus.WritePhys(kCas16Pa, 8U, 0x0102'0304'0506'0708ULL));
+  ASSERT_TRUE(bus.WritePhys(kCas16Pa + 8U, 8U, 0x1112'1314'1516'1718ULL));
+  smc_hits.clear();
+
+  uint64_t old_lo = 0ULL;
+  uint64_t old_hi = 0ULL;
+  ASSERT_TRUE(mmu.AtomicCmpxchg16b(cpu, sysregs, kCas16Va, 0ULL, 0ULL, 0xAAAAULL, 0xBBBBULL, old_lo,
+                                   old_hi, matched, &amo_mu));
+  EXPECT_FALSE(matched);
+  EXPECT_EQ(old_lo, 0x0102'0304'0506'0708ULL);
+  EXPECT_EQ(old_hi, 0x1112'1314'1516'1718ULL);
+  EXPECT_TRUE(smc_hits.empty());
+
+  ASSERT_TRUE(mmu.AtomicCmpxchg16b(cpu, sysregs, kCas16Va, 0x0102'0304'0506'0708ULL,
+                                   0x1112'1314'1516'1718ULL, 0xCAFE'BABEULL, 0xDEAD'BEEFULL, old_lo,
+                                   old_hi, matched, &amo_mu));
+  EXPECT_TRUE(matched);
+  EXPECT_TRUE(mutex_was_free);
+  ASSERT_EQ(smc_hits.size(), 1U);
+  EXPECT_EQ(smc_hits[0], kCas16Pa);
+  uint64_t verify_lo = 0ULL;
+  uint64_t verify_hi = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(kCas16Pa, 8U, verify_lo));
+  ASSERT_TRUE(bus.ReadPhys(kCas16Pa + 8U, 8U, verify_hi));
+  EXPECT_EQ(verify_lo, 0xCAFE'BABEULL);
+  EXPECT_EQ(verify_hi, 0xDEAD'BEEFULL);
 }
 
 }  // namespace

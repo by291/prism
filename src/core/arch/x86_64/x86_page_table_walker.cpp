@@ -137,112 +137,132 @@ X86WalkResult WalkX86PageTable(AddressSpace& bus, const X86SysRegBank& sysregs, 
                             (is_exec ? kX86PfErrExec : 0U);
 
   // Strip PCID ([11:0]) and CR3 no-flush bit (63) to obtain PML4 base address.
-  Addr table_base = sysregs.Cr3() & kValidPhysAddrMask & ~kPageMask;
+  const Addr root_table_base = sysregs.Cr3() & kValidPhysAddrMask & ~kPageMask;
 
-  bool all_writable = true;
-  bool all_user = true;
-  bool any_nx = false;
+  // Retry the walk up to `kMaxAdRetries` times if an atomic `A`/`D` CAS fails
+  // (e.g., a sibling vCPU concurrently cleared `P` or replaced the entry).
+  constexpr unsigned kMaxAdRetries = 4U;
+  for (unsigned attempt = 0U; attempt < kMaxAdRetries; ++attempt) {
+    Addr table_base = root_table_base;
+    bool all_writable = true;
+    bool all_user = true;
+    bool any_nx = false;
 
-  std::array<WalkStep, 4> steps{};
-  size_t step_count = 0U;
+    std::array<WalkStep, 4> steps{};
+    size_t step_count = 0U;
+    bool ad_failed = false;
 
-  for (unsigned level = 4U; level >= 1U; --level) {
-    const unsigned shift = 12U + ((level - 1U) * 9U);
-    const uint64_t idx = (vaddr >> shift) & 0x1FFULL;
-    const Addr entry_addr = table_base + (idx * 8ULL);
+    for (unsigned level = 4U; level >= 1U; --level) {
+      const unsigned shift = 12U + ((level - 1U) * 9U);
+      const uint64_t idx = (vaddr >> shift) & 0x1FFULL;
+      const Addr entry_addr = table_base + (idx * 8ULL);
 
-    uint64_t entry = 0ULL;
-    if (!ReadPte(bus, entry_addr, update_ad, entry)) {
-      return MakePageFault(base_err);
-    }
+      uint64_t entry = 0ULL;
+      if (!ReadPte(bus, entry_addr, update_ad, entry)) {
+        return MakePageFault(base_err);
+      }
 
-    // Absent entry raises `#PF` with `P = 0`.
-    if ((entry & kPteP) == 0ULL) {
-      return MakePageFault(base_err);
-    }
+      // Absent entry raises `#PF` with `P = 0`.
+      if ((entry & kPteP) == 0ULL) {
+        return MakePageFault(base_err);
+      }
 
-    // Reserved-bit violations take precedence over permission checks and must
-    // never set `A`/`D` flags (Intel SDM Vol. 3A §4.7).
-    const bool ps = (entry & kPtePs) != 0ULL;
-    const bool rsvd_pa = (entry & kRsvdPhysMask) != 0ULL;
-    const bool rsvd_nx = !nxe && ((entry & kPteNx) != 0ULL);
-    const bool rsvd_pml4_ps = (level == 4U) && ps;
-    const bool rsvd_pdpt_1g = (level == 3U) && ps &&
-                              (!sysregs.Features().pdpe1gb || ((entry & kPdpte1gRsvdMask) != 0ULL));
-    const bool rsvd_pd_2m = (level == 2U) && ps && ((entry & kPde2mRsvdMask) != 0ULL);
-    if (rsvd_pa || rsvd_nx || rsvd_pml4_ps || rsvd_pdpt_1g || rsvd_pd_2m) {
-      return MakePageFault(base_err | kX86PfErrPresent | kX86PfErrRsvd);
-    }
+      // Reserved-bit violations take precedence over permission checks and must
+      // never set `A`/`D` flags (Intel SDM Vol. 3A §4.7).
+      const bool ps = (entry & kPtePs) != 0ULL;
+      const bool rsvd_pa = (entry & kRsvdPhysMask) != 0ULL;
+      const bool rsvd_nx = !nxe && ((entry & kPteNx) != 0ULL);
+      const bool rsvd_pml4_ps = (level == 4U) && ps;
+      const bool rsvd_pdpt_1g =
+          (level == 3U) && ps &&
+          (!sysregs.Features().pdpe1gb || ((entry & kPdpte1gRsvdMask) != 0ULL));
+      const bool rsvd_pd_2m = (level == 2U) && ps && ((entry & kPde2mRsvdMask) != 0ULL);
+      if (rsvd_pa || rsvd_nx || rsvd_pml4_ps || rsvd_pdpt_1g || rsvd_pd_2m) {
+        return MakePageFault(base_err | kX86PfErrPresent | kX86PfErrRsvd);
+      }
 
-    all_writable = all_writable && ((entry & kPteW) != 0ULL);
-    all_user = all_user && ((entry & kPteU) != 0ULL);
-    if (nxe && ((entry & kPteNx) != 0ULL)) {
-      any_nx = true;
-    }
+      all_writable = all_writable && ((entry & kPteW) != 0ULL);
+      all_user = all_user && ((entry & kPteU) != 0ULL);
+      if (nxe && ((entry & kPteNx) != 0ULL)) {
+        any_nx = true;
+      }
 
-    steps[step_count++] = WalkStep{entry_addr, entry};
+      steps[step_count++] = WalkStep{entry_addr, entry};
 
-    // Non-leaf entry referencing the next paging-structure table.
-    const bool is_leaf = (level == 1U) || (ps && (level == 2U || level == 3U));
-    if (!is_leaf) {
-      table_base = entry & kValidPhysAddrMask & ~kPageMask;
-      continue;
-    }
+      // Non-leaf entry referencing the next paging-structure table.
+      const bool is_leaf = (level == 1U) || (ps && (level == 2U || level == 3U));
+      if (!is_leaf) {
+        table_base = entry & kValidPhysAddrMask & ~kPageMask;
+        continue;
+      }
 
-    // Compute effective permissions for `(CPL, CR0.WP, CR4.SMEP, CR4.SMAP, AC)`
-    // matching Intel SDM Vol. 3A §4.6.1 access-rights rules.
-    bool readable = false;
-    bool writable = false;
-    bool executable = false;
-    if (is_user_cpl) {
-      readable = all_user;
-      writable = all_user && all_writable;
-      executable = all_user && !any_nx;
-    } else {
-      const bool smap_blocked = smap && !ac && all_user;
-      readable = !smap_blocked;
-      writable = !smap_blocked && (all_writable || !wp);
-      executable = !any_nx && (!smep || !all_user);
-    }
+      // Compute effective permissions for `(CPL, CR0.WP, CR4.SMEP, CR4.SMAP, AC)`
+      // matching Intel SDM Vol. 3A §4.6.1 access-rights rules.
+      bool readable = false;
+      bool writable = false;
+      bool executable = false;
+      if (is_user_cpl) {
+        readable = all_user;
+        writable = all_user && all_writable;
+        executable = all_user && !any_nx;
+      } else {
+        const bool smap_blocked = smap && !ac && all_user;
+        readable = !smap_blocked;
+        writable = !smap_blocked && (all_writable || !wp);
+        executable = !any_nx && (!smep || !all_user);
+      }
 
-    const bool perm_ok = is_exec ? executable : (is_write ? writable : readable);
-    if (!perm_ok) {
-      return MakePageFault(base_err | kX86PfErrPresent);
-    }
+      const bool perm_ok = is_exec ? executable : (is_write ? writable : readable);
+      if (!perm_ok) {
+        return MakePageFault(base_err | kX86PfErrPresent);
+      }
 
-    // Commit `A` on all traversed levels and `D` on the leaf for writes only
-    // after every reserved-bit and protection check succeeds.
-    bool leaf_dirty = (entry & kPteD) != 0ULL;
-    if (update_ad) {
-      for (size_t i = 0U; i < step_count; ++i) {
-        const bool is_last = (i + 1U == step_count);
-        const uint64_t add_bits = kPteA | ((is_last && is_write) ? kPteD : 0ULL);
-        if ((steps[i].entry & add_bits) != add_bits) {
-          const bool ok = SetPteAdBits(bus, steps[i].entry_addr, add_bits);
-          if (is_last && is_write && ok) {
-            leaf_dirty = true;
+      // Commit `A` on all traversed levels and `D` on the leaf for writes only
+      // after every reserved-bit and protection check succeeds. If `SetPteAdBits`
+      // fails (concurrent `P=0` clear or bus error), restart the walk instead of
+      // returning success against a stale entry.
+      bool leaf_dirty = (entry & kPteD) != 0ULL;
+      if (update_ad) {
+        for (size_t i = 0U; i < step_count; ++i) {
+          const bool is_last = (i + 1U == step_count);
+          const uint64_t add_bits = kPteA | ((is_last && is_write) ? kPteD : 0ULL);
+          if ((steps[i].entry & add_bits) != add_bits) {
+            if (!SetPteAdBits(bus, steps[i].entry_addr, add_bits)) {
+              ad_failed = true;
+              break;
+            }
+            if (is_last && is_write) {
+              leaf_dirty = true;
+            }
           }
         }
+        if (ad_failed) {
+          break;
+        }
       }
+
+      const uint8_t page_shift = static_cast<uint8_t>(shift);
+      const uint64_t offset_mask = (uint64_t{1} << page_shift) - 1ULL;
+      const Addr page_pa = entry & kValidPhysAddrMask & ~offset_mask;
+
+      X86WalkResult ok_res{};
+      ok_res.ok = true;
+      ok_res.paddr = page_pa | (vaddr & offset_mask);
+      ok_res.writable = writable;
+      ok_res.executable = executable;
+      ok_res.user = all_user;
+      // `G` applies strictly to leaf entries when `CR4.PGE == 1`.
+      ok_res.global = ((cr4 & kX86Cr4Pge) != 0ULL) && ((entry & kPteG) != 0ULL);
+      ok_res.page_shift = page_shift;
+      ok_res.pf_error_code = 0U;
+      ok_res.readable = readable;
+      ok_res.dirty = leaf_dirty;
+      return ok_res;
     }
 
-    const uint8_t page_shift = static_cast<uint8_t>(shift);
-    const uint64_t offset_mask = (uint64_t{1} << page_shift) - 1ULL;
-    const Addr page_pa = entry & kValidPhysAddrMask & ~offset_mask;
-
-    X86WalkResult ok_res{};
-    ok_res.ok = true;
-    ok_res.paddr = page_pa | (vaddr & offset_mask);
-    ok_res.writable = writable;
-    ok_res.executable = executable;
-    ok_res.user = all_user;
-    // `G` applies strictly to leaf entries when `CR4.PGE == 1`.
-    ok_res.global = ((cr4 & kX86Cr4Pge) != 0ULL) && ((entry & kPteG) != 0ULL);
-    ok_res.page_shift = page_shift;
-    ok_res.pf_error_code = 0U;
-    ok_res.readable = readable;
-    ok_res.dirty = leaf_dirty;
-    return ok_res;
+    if (!ad_failed) {
+      break;
+    }
   }
 
   return MakePageFault(base_err);
