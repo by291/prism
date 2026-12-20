@@ -120,15 +120,107 @@ TEST(X86DecoderTest, PrefixesRexModRmSibRipRelLimitsAndOpcodeMaps) {
     EXPECT_EQ(d.length, 10U);
   }
   {
-    // MOV RAX, moffs64 (A1)
+    // MOV AL, moffs64 (A0) and 0x67 32-bit moffs32 variant.
+    const auto d64 = Decode({0xA0, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11});
+    EXPECT_EQ(d64.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d64.op, X86OpKind::MOV);
+    EXPECT_EQ(d64.operand_form, X86OperandForm::MOFFS_TO_ACC);
+    EXPECT_FALSE(d64.has_modrm);
+    EXPECT_FALSE(d64.dst_is_mem);
+    EXPECT_EQ(d64.op_size, 1U);
+    EXPECT_EQ(d64.addr_size, 8U);
+    EXPECT_EQ(d64.imm_size, 8U);
+    EXPECT_EQ(d64.imm, 0x1122'3344'5566'7788ULL);
+    EXPECT_EQ(d64.length, 9U);
+
+    const auto d32 = Decode({0x67, 0xA0, 0x44, 0x33, 0x22, 0x11});
+    EXPECT_EQ(d32.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d32.op, X86OpKind::MOV);
+    EXPECT_EQ(d32.operand_form, X86OperandForm::MOFFS_TO_ACC);
+    EXPECT_FALSE(d32.dst_is_mem);
+    EXPECT_TRUE(d32.prefixes.p67);
+    EXPECT_EQ(d32.op_size, 1U);
+    EXPECT_EQ(d32.addr_size, 4U);
+    EXPECT_EQ(d32.imm_size, 4U);
+    EXPECT_EQ(d32.imm, 0x1122'3344ULL);
+    EXPECT_EQ(d32.length, 6U);
+  }
+  {
+    // MOV RAX, moffs64 (A1) and 0x67 32-bit moffs32 variant.
     const auto d = Decode({0x48, 0xA1, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11});
     EXPECT_EQ(d.status, X86DecodeStatus::OK);
     EXPECT_EQ(d.op, X86OpKind::MOV);
     EXPECT_EQ(d.operand_form, X86OperandForm::MOFFS_TO_ACC);
+    EXPECT_FALSE(d.dst_is_mem);
     EXPECT_EQ(d.op_size, 8U);
+    EXPECT_EQ(d.addr_size, 8U);
     EXPECT_EQ(d.imm_size, 8U);
     EXPECT_EQ(d.imm, 0x1122'3344'5566'7788ULL);
     EXPECT_EQ(d.length, 10U);
+
+    const auto d32 = Decode({0x67, 0xA1, 0x78, 0x56, 0x34, 0x12});
+    EXPECT_EQ(d32.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d32.op, X86OpKind::MOV);
+    EXPECT_EQ(d32.operand_form, X86OperandForm::MOFFS_TO_ACC);
+    EXPECT_FALSE(d32.dst_is_mem);
+    EXPECT_TRUE(d32.prefixes.p67);
+    EXPECT_EQ(d32.op_size, 4U);
+    EXPECT_EQ(d32.addr_size, 4U);
+    EXPECT_EQ(d32.imm_size, 4U);
+    EXPECT_EQ(d32.imm, 0x1234'5678ULL);
+    EXPECT_EQ(d32.length, 6U);
+  }
+  {
+    // MOV moffs64, AL (A2) and 0x67 moffs32, AL: non-ModRM store must preserve `dst_is_mem`.
+    const auto d64 = Decode({0xA2, 0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01});
+    EXPECT_EQ(d64.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d64.op, X86OpKind::MOV);
+    EXPECT_EQ(d64.operand_form, X86OperandForm::ACC_TO_MOFFS);
+    EXPECT_FALSE(d64.has_modrm);
+    EXPECT_TRUE(d64.dst_is_mem);
+    EXPECT_EQ(d64.op_size, 1U);
+    EXPECT_EQ(d64.addr_size, 8U);
+    EXPECT_EQ(d64.imm_size, 8U);
+    EXPECT_EQ(d64.imm, 0x0123'4567'89AB'CDEFULL);
+    EXPECT_EQ(d64.length, 9U);
+
+    const auto d32 = Decode({0x67, 0xA2, 0xDD, 0xCC, 0xBB, 0xAA});
+    EXPECT_EQ(d32.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d32.op, X86OpKind::MOV);
+    EXPECT_EQ(d32.operand_form, X86OperandForm::ACC_TO_MOFFS);
+    EXPECT_TRUE(d32.dst_is_mem);
+    EXPECT_TRUE(d32.prefixes.p67);
+    EXPECT_EQ(d32.op_size, 1U);
+    EXPECT_EQ(d32.addr_size, 4U);
+    EXPECT_EQ(d32.imm_size, 4U);
+    EXPECT_EQ(d32.imm, 0xAABB'CCDDULL);
+    EXPECT_EQ(d32.length, 6U);
+  }
+  {
+    // MOV moffs64, RAX (A3) and 0x67 moffs32, RAX: non-ModRM store must preserve `dst_is_mem`.
+    const auto d64 = Decode({0x48, 0xA3, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11});
+    EXPECT_EQ(d64.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d64.op, X86OpKind::MOV);
+    EXPECT_EQ(d64.operand_form, X86OperandForm::ACC_TO_MOFFS);
+    EXPECT_FALSE(d64.has_modrm);
+    EXPECT_TRUE(d64.dst_is_mem);
+    EXPECT_EQ(d64.op_size, 8U);
+    EXPECT_EQ(d64.addr_size, 8U);
+    EXPECT_EQ(d64.imm_size, 8U);
+    EXPECT_EQ(d64.imm, 0x1122'3344'5566'7788ULL);
+    EXPECT_EQ(d64.length, 10U);
+
+    const auto d32 = Decode({0x67, 0x48, 0xA3, 0x04, 0x03, 0x02, 0x01});
+    EXPECT_EQ(d32.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d32.op, X86OpKind::MOV);
+    EXPECT_EQ(d32.operand_form, X86OperandForm::ACC_TO_MOFFS);
+    EXPECT_TRUE(d32.dst_is_mem);
+    EXPECT_TRUE(d32.prefixes.p67);
+    EXPECT_EQ(d32.op_size, 8U);
+    EXPECT_EQ(d32.addr_size, 4U);
+    EXPECT_EQ(d32.imm_size, 4U);
+    EXPECT_EQ(d32.imm, 0x0102'0304ULL);
+    EXPECT_EQ(d32.length, 7U);
   }
 
   // --- 2-byte 0F opcode map ---

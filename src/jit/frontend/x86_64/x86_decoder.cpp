@@ -988,7 +988,7 @@ X86DecodedInsn DecodeX86Insn(const uint8_t* bytes, size_t max_len, X86ExecMode m
   ImmRule imm_rule = entry.imm;
   out.op = entry.op;
   out.operand_form = entry.form;
-  out.dst_is_mem = entry.dst_is_mem && out.is_mem;
+  out.dst_is_mem = entry.dst_is_mem && (!entry.has_modrm || out.is_mem);
 
   switch (entry.kind) {
     case EntryKind::INVALID:
