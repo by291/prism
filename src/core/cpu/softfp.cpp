@@ -318,6 +318,20 @@ uint16_t RoundPackF16(bool sign, int32_t exp, uint64_t shifted, const Policy& po
 // Generic IEEE 754-2008 Arithmetic Core (`f32` / `f64`)
 // -----------------------------------------------------------------------------
 
+// Flushes a subnormal result returned directly by a zero-operand fast path
+// under x86 `MXCSR.FTZ` (`flush_to_zero && x86_nan_policy`), raising both
+// `UE` and `PE`. RISC-V and AArch64 paths remain untouched.
+template <typename Bits>
+constexpr Bits FlushSubnormalResultIfX86Ftz(Bits res, const Policy& policy,
+                                            uint32_t& flags) noexcept {
+  using T = FormatTraits<Bits>;
+  if (policy.flush_to_zero && policy.x86_nan_policy && IsSubnormal(res)) {
+    flags |= flag::kUnderflow | flag::kInexact;
+    return res & T::kSignBit;
+  }
+  return res;
+}
+
 template <typename Bits>
 Bits FpAddSub(Bits a, Bits b, bool b_neg, const Policy& policy, uint32_t& flags) noexcept {
   using T = FormatTraits<Bits>;
@@ -344,10 +358,11 @@ Bits FpAddSub(Bits a, Bits b, bool b_neg, const Policy& policy, uint32_t& flags)
     return PackFp<Bits>(sign, 0, 0ULL);
   }
   if (IsZero(a)) {
-    return (b & ~T::kSignBit) | (sb ? T::kSignBit : Bits{0});
+    const Bits res = (b & ~T::kSignBit) | (sb ? T::kSignBit : Bits{0});
+    return FlushSubnormalResultIfX86Ftz(res, policy, flags);
   }
   if (IsZero(b)) {
-    return a;
+    return FlushSubnormalResultIfX86Ftz(a, policy, flags);
   }
 
   bool s1 = false;
@@ -463,7 +478,7 @@ Bits FpFma(Bits a, Bits b, Bits c, const Policy& policy, uint32_t& flags) noexce
           (prod_sign == c_sign) ? prod_sign : (policy.round_mode == RoundMode::NEG_INF);
       return PackFp<Bits>(sign, 0, 0ULL);
     }
-    return c;
+    return FlushSubnormalResultIfX86Ftz(c, policy, flags);
   }
   if (IsZero(c)) {
     return FpMul(a, b, /*mulx=*/false, policy, flags);

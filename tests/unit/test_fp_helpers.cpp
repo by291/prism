@@ -884,6 +884,24 @@ TEST(FpHelpersTest, X86SoftFpPolicyDazFtzDeNanAndIntIndefinite) {
   EXPECT_EQ(sf::F32Mul(kF32NegMinSub, std::bit_cast<uint32_t>(1.0f), x86_ftz, flags), 0x8000'0000U);
   EXPECT_EQ(flags, sf::flag::kInputDenormal | sf::flag::kUnderflow | sf::flag::kInexact);
 
+  // Zero-operand fast paths in `Add`/`Sub`/`Fma` must also flush subnormal results under x86 `FTZ`.
+  flags = 0U;
+  EXPECT_EQ(sf::F32Add(0U, kF32MinSub, x86_ftz, flags), 0U);
+  EXPECT_EQ(flags, sf::flag::kInputDenormal | sf::flag::kUnderflow | sf::flag::kInexact);
+
+  flags = 0U;
+  EXPECT_EQ(sf::F32Sub(0U, kF32MinSub, x86_ftz, flags), 0x8000'0000U);
+  EXPECT_EQ(flags, sf::flag::kInputDenormal | sf::flag::kUnderflow | sf::flag::kInexact);
+
+  flags = 0U;
+  EXPECT_EQ(sf::F32Sub(kF32NegMinSub, 0U, x86_ftz, flags), 0x8000'0000U);
+  EXPECT_EQ(flags, sf::flag::kInputDenormal | sf::flag::kUnderflow | sf::flag::kInexact);
+
+  flags = 0U;
+  EXPECT_EQ(sf::F32Fma(0U, std::bit_cast<uint32_t>(1.0f), kF32NegMinSub, x86_ftz, flags),
+            0x8000'0000U);
+  EXPECT_EQ(flags, sf::flag::kInputDenormal | sf::flag::kUnderflow | sf::flag::kInexact);
+
   // ARMv8 `FTZ` (`x86_nan_policy == false`) keeps raising `kUnderflow` only.
   sf::Policy arm_ftz{};
   arm_ftz.flush_to_zero = true;
@@ -1022,6 +1040,18 @@ TEST(FpHelpersTest, Float80PrecisionExponentRangeAndClassification) {
             (Float80{sf::kF80IntBit, static_cast<uint16_t>(sf::kF80ExpBias + 15000)}));
   EXPECT_EQ(flags, 0U);
 
+  // Overflow under `PC_24` / `PC_53` (`ZERO`) returns the precision-masked max finite value.
+  const Float80 max_pc64{0xFFFF'FFFF'FFFF'FFFFULL, static_cast<uint16_t>(sf::kF80ExpMax - 1)};
+  flags = 0U;
+  EXPECT_EQ(sf::F80Add(max_pc64, max_pc64, RoundMode::ZERO, F80Precision::PC_24, flags),
+            (Float80{0xFFFF'FF00'0000'0000ULL, static_cast<uint16_t>(sf::kF80ExpMax - 1)}));
+  EXPECT_EQ(flags, sf::flag::kOverflow | sf::flag::kInexact);
+
+  flags = 0U;
+  EXPECT_EQ(sf::F80Add(max_pc64, max_pc64, RoundMode::ZERO, F80Precision::PC_53, flags),
+            (Float80{0xFFFF'FFFF'FFFF'F800ULL, static_cast<uint16_t>(sf::kF80ExpMax - 1)}));
+  EXPECT_EQ(flags, sf::flag::kOverflow | sf::flag::kInexact);
+
   // After-rounding tininess at `min_normal_f80 = 2^-16382`:
   //   - `2^-8191*(1 + 2^-33) * 2^-8191*(1 - 2^-33) = 2^-16382*(1 - 2^-66)` rounds up
   //     to `min_normal` even in unbounded 64-bit RNE -> `kInexact` only (not tiny!).
@@ -1151,6 +1181,23 @@ TEST(FpHelpersTest, Float80CompareRemScaleExtractAndConversions) {
   flags = 0U;
   EXPECT_EQ(sf::F80ToF64(sf::kF80Indefinite, RoundMode::TIE_EVEN, flags), 0xFFF8'0000'0000'0000ULL);
   EXPECT_EQ(flags, 0U);
+
+  // `F80ToF32` / `F80ToF64` on sNaN and unsupported encodings.
+  const Float80 f80_snan{sf::kF80IntBit | (uint64_t{0x123} << 40), 0x7FFFU};
+  const Float80 f80_unnormal{0x4000'0000'0000'0000ULL, 0x3FFFU};
+  flags = 0U;
+  EXPECT_EQ(sf::F80ToF32(f80_snan, RoundMode::TIE_EVEN, flags), 0x7FC0'0123U);
+  EXPECT_EQ(flags, sf::flag::kInvalid);
+  flags = 0U;
+  EXPECT_EQ(sf::F80ToF64(f80_snan, RoundMode::TIE_EVEN, flags),
+            0x7FF8'0000'0000'0000ULL | (uint64_t{0x123} << 29));
+  EXPECT_EQ(flags, sf::flag::kInvalid);
+  flags = 0U;
+  EXPECT_EQ(sf::F80ToF32(f80_unnormal, RoundMode::TIE_EVEN, flags), 0xFFC0'0000U);
+  EXPECT_EQ(flags, sf::flag::kInvalid);
+  flags = 0U;
+  EXPECT_EQ(sf::F80ToF64(f80_unnormal, RoundMode::TIE_EVEN, flags), 0xFFF8'0000'0000'0000ULL);
+  EXPECT_EQ(flags, sf::flag::kInvalid);
 
   // Integer conversions & indefinite on invalid/overflow.
   flags = 0U;
