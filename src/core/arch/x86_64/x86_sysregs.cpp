@@ -634,7 +634,8 @@ X86CpuidResult X86SysRegBank::ExecuteCpuid(uint32_t leaf, uint32_t subleaf) cons
     case 0x01U: {
       // Family 6, Model 0x8E, Stepping 9; CLFLUSH line = 64 B (`8 * 8`).
       res.eax = 0x0008'06E9U;
-      const uint32_t max_logical_ids = (num_cpus_ > 1U) ? (std::bit_ceil(num_cpus_) & 0xFFU) : 1U;
+      const uint32_t max_logical_ids =
+          (num_cpus_ > 1U) ? std::bit_ceil(std::min<uint32_t>(num_cpus_, 128U)) : 1U;
       res.ebx = ((cpu_id_ & 0xFFU) << 24) | (max_logical_ids << 16) | (8U << 8);
       if (features_.sse3) {
         res.ecx |= uint32_t{1} << 0;
@@ -705,7 +706,10 @@ X86CpuidResult X86SysRegBank::ExecuteCpuid(uint32_t leaf, uint32_t subleaf) cons
         res.ebx = 1U;
         res.ecx = (1U << 8) | 0U;  // Level type 1 = SMT.
       } else if (subleaf == 1U) {
-        res.ebx = std::max(1U, num_cpus_);
+        const uint32_t logical_count = std::max(1U, num_cpus_);
+        // Bit shift to extract the package ID from the APIC ID (`ceil(log2(logical_count))`).
+        res.eax = static_cast<uint32_t>(std::bit_width(logical_count - 1U));
+        res.ebx = logical_count;
         res.ecx = (2U << 8) | 1U;  // Level type 2 = Core.
       } else {
         res.ecx = subleaf & 0xFFU;

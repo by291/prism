@@ -1290,14 +1290,16 @@ TEST(X86SysRegsTest, PseTopologyCpuidLinuxBootMsrsAndApicBaseRelocationFlush) {
   EXPECT_NE(s1.edx & (1U << 3), 0U);   // PSE
   EXPECT_EQ(s1.edx & (1U << 28), 0U);  // HTT clear for single CPU
   EXPECT_EQ((s1.ebx >> 16) & 0xFFU, 1U);
-  EXPECT_EQ(single.ExecuteCpuid(0x0BU, 1U).ebx, 1U);
+  const auto s0b = single.ExecuteCpuid(0x0BU, 1U);
+  EXPECT_EQ(s0b.eax, 0U);
+  EXPECT_EQ(s0b.ebx, 1U);
 
   // SetNumCpus(0) clamps to 1.
   single.SetNumCpus(0U);
   EXPECT_EQ(single.NumCpus(), 1U);
 
   // 2. Multi-CPU topology: non-power-of-two num_cpus rounds EBX[23:16] via bit_ceil,
-  //    sets HTT, and publishes exact count in CPUID.0BH subleaf 1.
+  //    sets HTT, and publishes exact count + package APIC-ID shift in CPUID.0BH subleaf 1.
   X86SysRegBank smp3(/*cpu_id=*/2U, X86CpuFeatures::X86_64V2(), /*num_cpus=*/3U);
   EXPECT_EQ(smp3.NumCpus(), 3U);
   const auto m1 = smp3.ExecuteCpuid(0x01U, 0x00U);
@@ -1305,11 +1307,25 @@ TEST(X86SysRegsTest, PseTopologyCpuidLinuxBootMsrsAndApicBaseRelocationFlush) {
   EXPECT_EQ((m1.ebx >> 16) & 0xFFU, 4U);  // bit_ceil(3) = 4
   EXPECT_NE(m1.edx & (1U << 3), 0U);      // PSE
   EXPECT_NE(m1.edx & (1U << 28), 0U);     // HTT
-  EXPECT_EQ(smp3.ExecuteCpuid(0x0BU, 1U).ebx, 3U);
+  const auto m3_0b = smp3.ExecuteCpuid(0x0BU, 1U);
+  EXPECT_EQ(m3_0b.eax, 2U);
+  EXPECT_EQ(m3_0b.ebx, 3U);
 
   X86SysRegBank smp4(/*cpu_id=*/1U, X86CpuFeatures::X86_64V2(), /*num_cpus=*/4U);
   EXPECT_EQ((smp4.ExecuteCpuid(0x01U, 0x00U).ebx >> 16) & 0xFFU, 4U);
-  EXPECT_EQ(smp4.ExecuteCpuid(0x0BU, 1U).ebx, 4U);
+  const auto m4_0b = smp4.ExecuteCpuid(0x0BU, 1U);
+  EXPECT_EQ(m4_0b.eax, 2U);
+  EXPECT_EQ(m4_0b.ebx, 4U);
+
+  X86SysRegBank smp8(/*cpu_id=*/7U, X86CpuFeatures::X86_64V2(), /*num_cpus=*/8U);
+  EXPECT_EQ((smp8.ExecuteCpuid(0x01U, 0x00U).ebx >> 16) & 0xFFU, 8U);
+  const auto m8_0b = smp8.ExecuteCpuid(0x0BU, 1U);
+  EXPECT_EQ(m8_0b.eax, 3U);
+  EXPECT_EQ(m8_0b.ebx, 8U);
+
+  // Values above 128 clamp CPUID.01H:EBX[23:16] to 128 instead of wrapping to 0.
+  X86SysRegBank smp129(/*cpu_id=*/0U, X86CpuFeatures::X86_64V2(), /*num_cpus=*/129U);
+  EXPECT_EQ((smp129.ExecuteCpuid(0x01U, 0x00U).ebx >> 16) & 0xFFU, 128U);
 
   // 3. IA32_MTRRCAP (0xFE): read-only 0.
   ASSERT_TRUE(single.ReadMsr(prism::kX86MsrMtrrCap, cpu, val));
