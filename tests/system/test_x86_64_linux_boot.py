@@ -520,7 +520,9 @@ def test_x86_64_q35_virtio_fs_pci_dax_multi_queue(
             )
         assert "PCI-MSIX" in boot1_out, boot1_out
         mount_lines = [
-            ln for ln in boot1_out.splitlines() if " virtiofs " in ln and "/mnt/host" in ln
+            ln.strip()
+            for ln in boot1_out.splitlines()
+            if ln.strip().startswith("hostshare /mnt/host virtiofs ")
         ]
         assert mount_lines and "dax" in mount_lines[0], (
             f"Expected virtiofs mount with DAX enabled in /proc/mounts:\n{boot1_out}"
