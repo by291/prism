@@ -383,6 +383,11 @@ bool X86SysRegBank::ReadMsr(uint32_t msr, const CpuState& cpu, uint64_t& val_out
     case kX86MsrTscAdjust:
       val_out = tsc_adjust_;
       return true;
+    case kX86MsrBiosSignId:
+      // Report a clean synthetic microcode revision (`0xF0` in EDX, `>= 0x52`)
+      // so Linux does not disable `TSC_DEADLINE` due to Kaby Lake errata.
+      val_out = uint64_t{0xF0U} << 32;
+      return true;
     case kX86MsrMtrrCap:
       // Advertise 0 variable MTRR ranges and no fixed-range MTRRs.
       val_out = 0ULL;
@@ -474,6 +479,11 @@ bool X86SysRegBank::WriteMsr(uint32_t msr, uint64_t val, CpuState& cpu,
     case kX86MsrTscAdjust:
       tsc_adjust_ = val;
       change_out = x86_sysreg_change::kTimerChanged;
+      return true;
+
+    case kX86MsrBiosSignId:
+      // Writing `0` (or any value) before `CPUID` clears the hardware buffer on
+      // Intel CPUs; accept silently as a no-op.
       return true;
 
     case kX86MsrMtrrCap:
@@ -717,17 +727,19 @@ X86CpuidResult X86SysRegBank::ExecuteCpuid(uint32_t leaf, uint32_t subleaf) cons
       return res;
 
     case 0x15U:
-      // 100 MHz crystal * 10 / 1 = 1,000 MHz invariant TSC.
+      // 1,000 MHz core crystal clock * 1 / 1 = 1,000 MHz invariant TSC, aligned
+      // 1:1 with `X86ApicController`'s 1,000 MHz legacy LAPIC timer counter so
+      // TSC, APIC timer, and `acpi_pm` never exhibit clocksource watchdog skew.
       res.eax = 1U;
-      res.ebx = 10U;
-      res.ecx = 100'000'000U;
+      res.ebx = 1U;
+      res.ecx = 1'000'000'000U;
       res.edx = 0U;
       return res;
 
     case 0x16U:
       res.eax = 1000U;  // Base frequency (MHz).
       res.ebx = 1000U;  // Max frequency (MHz).
-      res.ecx = 100U;   // Bus frequency (MHz).
+      res.ecx = 1000U;  // Bus frequency (MHz, matches crystal clock).
       res.edx = 0U;
       return res;
 

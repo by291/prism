@@ -347,6 +347,7 @@ inline constexpr uint64_t kX86EferNxe = uint64_t{1} << 11;  // No-Execute Enable
 
 inline constexpr uint32_t kX86MsrApicBase = 0x0000'001BU;      // IA32_APIC_BASE.
 inline constexpr uint32_t kX86MsrTscAdjust = 0x0000'003BU;     // IA32_TSC_ADJUST.
+inline constexpr uint32_t kX86MsrBiosSignId = 0x0000'008BU;    // IA32_BIOS_SIGN_ID (ucode rev).
 inline constexpr uint32_t kX86MsrMtrrCap = 0x0000'00FEU;       // IA32_MTRRCAP.
 inline constexpr uint32_t kX86MsrSysenterCs = 0x0000'0174U;    // IA32_SYSENTER_CS.
 inline constexpr uint32_t kX86MsrSysenterEsp = 0x0000'0175U;   // IA32_SYSENTER_ESP.

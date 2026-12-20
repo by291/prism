@@ -375,9 +375,19 @@ TEST(X86SysRegsTest, ControlRegsMsrsSwapGsCpuidAndSpecFlags) {
 
   const auto l15 = sys.ExecuteCpuid(0x15U, 0x00U);
   ASSERT_NE(l15.eax, 0U);
+  EXPECT_EQ(l15.ecx, 1'000'000'000U);
   EXPECT_EQ((static_cast<uint64_t>(l15.ecx) * l15.ebx) / l15.eax, 1'000'000'000ULL);
   const auto l16 = sys.ExecuteCpuid(0x16U, 0x00U);
   EXPECT_EQ(l16.eax, 1000U);
+  EXPECT_EQ(l16.ecx, 1000U);
+
+  // `IA32_BIOS_SIGN_ID` (`0x8B`): write is a no-op; read returns microcode rev `>= 0x52` in EDX.
+  uint32_t bios_changes = 0U;
+  uint64_t bios_sig = 0ULL;
+  EXPECT_TRUE(sys.WriteMsr(prism::kX86MsrBiosSignId, 0ULL, cpu, bios_changes));
+  EXPECT_TRUE(sys.ReadMsr(prism::kX86MsrBiosSignId, cpu, bios_sig));
+  EXPECT_GE(bios_sig >> 32, 0x52ULL);
+  EXPECT_EQ(bios_sig & 0xFFFF'FFFFULL, 0ULL);
 
   const auto lext1 = sys.ExecuteCpuid(0x8000'0001U, 0x00U);
   EXPECT_NE(lext1.ecx & (1U << 0), 0U);                                  // LAHF_LM
