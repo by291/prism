@@ -3139,4 +3139,161 @@ TEST(FuseServerTest, FuseDaxOpcodesMapAlignmentFhFallbackReadOnlyAndFallocate) {
   }
 }
 
+// Regression test for multi-queue `VirtioFsBackend` + `VirtioAsyncDispatcher`:
+// verifies that request queues at index `>= 4` (such as `requests.3` on 4-vCPU
+// SMP where total queues = `1` hiprio + `4` request = `5`, and `requests.15` at
+// `kMaxRequestQueues = 16`) are never silently dropped and properly re-drain
+// under `AsyncIoPool` backpressure.
+TEST(VirtioFsTest, AsyncMultiQueueAboveFourQueuesCompletesAndRedrains) {
+  TempDir share("prism_fs_async_mq");
+  WriteHostFile(share.Path() / "mq.txt", "multi-queue-ok");
+
+  // 1. 4 request queues (5 total: queue 0 = hiprio, queues 1..4 = requests.0..3)
+  //    on a 1-slot bounded `AsyncIoPool` to exercise both queue index 4 dispatch
+  //    and backpressure re-drain across batched LOOKUP requests.
+  {
+    auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "mq4", false});
+    ASSERT_TRUE(srv_res.IsOk());
+
+    AddressSpace bus(kTestDramBase, 4ULL * 1024ULL * 1024ULL);
+    Plic plic(1U);
+    plic.Write(static_cast<uint64_t>(kTestFsIrq) * 4ULL, 4U, 1ULL);
+    plic.Write(Plic::kEnableBase + 1ULL * Plic::kEnableStride, 4U, 1ULL << kTestFsIrq);
+    plic.Write(Plic::kContextBase + 1ULL * Plic::kContextStride, 4U, 0ULL);
+
+    constexpr uint32_t kNumReqQueues = 4U;
+    constexpr uint32_t kLastQueueIdx = kNumReqQueues;  // `requests.3` (queue index 4).
+
+    auto backend = std::make_unique<VirtioFsBackend>(std::move(srv_res).Value(), kNumReqQueues);
+    VirtioFsBackend* const fs_raw = backend.get();
+    VirtioMmioDevice dev(bus, plic, kTestFsIrq, std::move(backend));
+
+    AsyncIoPool tiny_pool(/*num_workers=*/1U, /*max_queue_depth=*/1U);
+    fs_raw->AttachAsyncIo(&tiny_pool, &dev.Transport());
+
+    // Configure queue 4 (`requests.3`) and batch 4 LOOKUP requests through it.
+    constexpr uint64_t kQ4Desc = kTestDramBase + 0x10000ULL;
+    constexpr uint64_t kQ4Avail = kTestDramBase + 0x11000ULL;
+    constexpr uint64_t kQ4Used = kTestDramBase + 0x12000ULL;
+
+    dev.Write(VirtioMmioDevice::kRegQueueSel, 4U, kLastQueueIdx);
+    dev.Write(VirtioMmioDevice::kRegQueueNum, 4U, 16U);
+    dev.Write(VirtioMmioDevice::kRegQueueDescLow, 4U, static_cast<uint32_t>(kQ4Desc));
+    dev.Write(VirtioMmioDevice::kRegQueueDescHigh, 4U, static_cast<uint32_t>(kQ4Desc >> 32));
+    dev.Write(VirtioMmioDevice::kRegQueueDriverLow, 4U, static_cast<uint32_t>(kQ4Avail));
+    dev.Write(VirtioMmioDevice::kRegQueueDriverHigh, 4U, static_cast<uint32_t>(kQ4Avail >> 32));
+    dev.Write(VirtioMmioDevice::kRegQueueDeviceLow, 4U, static_cast<uint32_t>(kQ4Used));
+    dev.Write(VirtioMmioDevice::kRegQueueDeviceHigh, 4U, static_cast<uint32_t>(kQ4Used >> 32));
+    dev.Write(VirtioMmioDevice::kRegQueueReady, 4U, 1U);
+    dev.Write(VirtioMmioDevice::kRegStatus, 4U, VirtioMmioDevice::kStatusDriverOk);
+
+    constexpr uint16_t kBatch = 4U;
+    constexpr uint64_t kInBase = kTestDramBase + 0x40000ULL;
+    constexpr uint64_t kOutBase = kTestDramBase + 0x50000ULL;
+    for (uint16_t i = 0U; i < kBatch; ++i) {
+      std::vector<uint8_t> body;
+      AppendCString(body, "mq.txt");
+      const auto req = BuildFuseReq(fuse::kOpLookup, 100U + i, fuse::kRootNodeId, body);
+      const uint64_t in_pa = kInBase + static_cast<uint64_t>(i) * 4096ULL;
+      const uint64_t out_pa = kOutBase + static_cast<uint64_t>(i) * 4096ULL;
+      std::memcpy(bus.DramHostPtr(in_pa, req.size()), req.data(), req.size());
+
+      const uint16_t d0 = static_cast<uint16_t>(i * 2U);
+      VirtqDesc desc_in{in_pa, static_cast<uint32_t>(req.size()), VirtioMmioDevice::kDescFlagNext,
+                        static_cast<uint16_t>(d0 + 1U)};
+      VirtqDesc desc_out{out_pa, 256U, VirtioMmioDevice::kDescFlagWrite, 0U};
+      std::memcpy(bus.DramHostPtr(kQ4Desc + d0 * sizeof(VirtqDesc), sizeof(desc_in)), &desc_in,
+                  sizeof(desc_in));
+      std::memcpy(bus.DramHostPtr(kQ4Desc + (d0 + 1U) * sizeof(VirtqDesc), sizeof(desc_out)),
+                  &desc_out, sizeof(desc_out));
+      std::memcpy(bus.DramHostPtr(kQ4Avail + 4ULL + i * 2U, 2U), &d0, 2U);
+    }
+    std::memcpy(bus.DramHostPtr(kQ4Avail + 2ULL, 2U), &kBatch, 2U);
+    dev.Write(VirtioMmioDevice::kRegQueueNotify, 4U, kLastQueueIdx);
+
+    ASSERT_TRUE(prism::test::WaitUntil([&]() {
+      return prism::test::AtomicLoadU16Acquire(bus.DramHostPtr(kQ4Used + 2ULL, 2U)) == kBatch;
+    }));
+    EXPECT_TRUE(plic.SeipPending());
+
+    for (uint16_t i = 0U; i < kBatch; ++i) {
+      fuse::FuseOutHeader oh{};
+      std::memcpy(&oh, bus.DramHostPtr(kOutBase + static_cast<uint64_t>(i) * 4096ULL, sizeof(oh)),
+                  sizeof(oh));
+      EXPECT_EQ(oh.error, 0);
+      EXPECT_EQ(oh.unique, 100ULL + i);
+    }
+
+    fs_raw->AttachAsyncIo(nullptr, nullptr);
+  }
+
+  // 2. Maximum configured request queues (`kMaxRequestQueues = 16`, total `17`
+  //    queues) exercising the highest request queue index (`16`, `requests.15`).
+  {
+    auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "mq16", false});
+    ASSERT_TRUE(srv_res.IsOk());
+
+    AddressSpace bus(kTestDramBase, 4ULL * 1024ULL * 1024ULL);
+    Plic plic(1U);
+    plic.Write(static_cast<uint64_t>(kTestFsIrq) * 4ULL, 4U, 1ULL);
+    plic.Write(Plic::kEnableBase + 1ULL * Plic::kEnableStride, 4U, 1ULL << kTestFsIrq);
+    plic.Write(Plic::kContextBase + 1ULL * Plic::kContextStride, 4U, 0ULL);
+
+    constexpr uint32_t kMaxReq = VirtioFsBackend::kMaxRequestQueues;
+    constexpr uint32_t kHighestQueueIdx = kMaxReq;
+
+    auto backend = std::make_unique<VirtioFsBackend>(std::move(srv_res).Value(), kMaxReq);
+    VirtioFsBackend* const fs_raw = backend.get();
+    VirtioMmioDevice dev(bus, plic, kTestFsIrq, std::move(backend));
+
+    AsyncIoPool pool(/*num_workers=*/2U);
+    fs_raw->AttachAsyncIo(&pool, &dev.Transport());
+
+    constexpr uint64_t kQDesc = kTestDramBase + 0x10000ULL;
+    constexpr uint64_t kQAvail = kTestDramBase + 0x11000ULL;
+    constexpr uint64_t kQUsed = kTestDramBase + 0x12000ULL;
+    constexpr uint64_t kInPa = kTestDramBase + 0x20000ULL;
+    constexpr uint64_t kOutPa = kTestDramBase + 0x21000ULL;
+
+    dev.Write(VirtioMmioDevice::kRegQueueSel, 4U, kHighestQueueIdx);
+    dev.Write(VirtioMmioDevice::kRegQueueNum, 4U, 16U);
+    dev.Write(VirtioMmioDevice::kRegQueueDescLow, 4U, static_cast<uint32_t>(kQDesc));
+    dev.Write(VirtioMmioDevice::kRegQueueDescHigh, 4U, static_cast<uint32_t>(kQDesc >> 32));
+    dev.Write(VirtioMmioDevice::kRegQueueDriverLow, 4U, static_cast<uint32_t>(kQAvail));
+    dev.Write(VirtioMmioDevice::kRegQueueDriverHigh, 4U, static_cast<uint32_t>(kQAvail >> 32));
+    dev.Write(VirtioMmioDevice::kRegQueueDeviceLow, 4U, static_cast<uint32_t>(kQUsed));
+    dev.Write(VirtioMmioDevice::kRegQueueDeviceHigh, 4U, static_cast<uint32_t>(kQUsed >> 32));
+    dev.Write(VirtioMmioDevice::kRegQueueReady, 4U, 1U);
+    dev.Write(VirtioMmioDevice::kRegStatus, 4U, VirtioMmioDevice::kStatusDriverOk);
+
+    std::vector<uint8_t> body;
+    AppendCString(body, "mq.txt");
+    const auto req = BuildFuseReq(fuse::kOpLookup, 555U, fuse::kRootNodeId, body);
+    std::memcpy(bus.DramHostPtr(kInPa, req.size()), req.data(), req.size());
+
+    VirtqDesc desc_in{kInPa, static_cast<uint32_t>(req.size()), VirtioMmioDevice::kDescFlagNext,
+                      1U};
+    VirtqDesc desc_out{kOutPa, 256U, VirtioMmioDevice::kDescFlagWrite, 0U};
+    std::memcpy(bus.DramHostPtr(kQDesc, sizeof(desc_in)), &desc_in, sizeof(desc_in));
+    std::memcpy(bus.DramHostPtr(kQDesc + sizeof(VirtqDesc), sizeof(desc_out)), &desc_out,
+                sizeof(desc_out));
+    const uint16_t head = 0U;
+    const uint16_t avail_idx = 1U;
+    std::memcpy(bus.DramHostPtr(kQAvail + 4ULL, 2U), &head, 2U);
+    std::memcpy(bus.DramHostPtr(kQAvail + 2ULL, 2U), &avail_idx, 2U);
+    dev.Write(VirtioMmioDevice::kRegQueueNotify, 4U, kHighestQueueIdx);
+
+    ASSERT_TRUE(prism::test::WaitUntil([&]() {
+      return prism::test::AtomicLoadU16Acquire(bus.DramHostPtr(kQUsed + 2ULL, 2U)) == 1U;
+    }));
+
+    fuse::FuseOutHeader oh{};
+    std::memcpy(&oh, bus.DramHostPtr(kOutPa, sizeof(oh)), sizeof(oh));
+    EXPECT_EQ(oh.error, 0);
+    EXPECT_EQ(oh.unique, 555ULL);
+
+    fs_raw->AttachAsyncIo(nullptr, nullptr);
+  }
+}
+
 }  // namespace prism

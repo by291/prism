@@ -22,6 +22,12 @@ constexpr size_t kMaxRetainedScratchBytes = 4U * 1024U * 1024U;
 
 }  // namespace
 
+// Compile-time guard ensuring `VirtioAsyncDispatcher` never silently clamps
+// multi-queue `VirtioFsBackend` instances (`1` hiprio + `kMaxRequestQueues`).
+static_assert(VirtioAsyncDispatcher::kMaxQueues >=
+                  1U + static_cast<size_t>(VirtioFsBackend::kMaxRequestQueues),
+              "VirtioAsyncDispatcher::kMaxQueues must cover hiprio + all VirtioFs request queues");
+
 VirtioFsBackend::VirtioFsBackend(std::unique_ptr<FuseServer> server, uint32_t num_request_queues)
     : server_(std::move(server)),
       dax_window_(server_ != nullptr ? server_->Dax() : nullptr),

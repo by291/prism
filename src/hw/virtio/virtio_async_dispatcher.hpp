@@ -45,7 +45,10 @@ namespace prism {
 class VirtioAsyncDispatcher {
  public:
   // Upper bound on per-device virtqueues tracked for backpressure re-draining.
-  static constexpr size_t kMaxQueues = 4U;
+  // Matches `VirtioTransport`'s 64-bit `dirty_queue_mask` and comfortably covers
+  // multi-queue backends such as `VirtioFsBackend` (`1` hiprio + up to `16`
+  // request queues = `17` queues).
+  static constexpr size_t kMaxQueues = 64U;
 
   // Outcome returned by a backend's `prepare_fn` inside `DrainQueue`.
   enum class PrepareOutcome : uint8_t {
