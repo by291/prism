@@ -127,22 +127,22 @@ void Mmu::SyncActiveTlb(CpuState& cpu, const CsrBank& csrs) noexcept {
 }
 
 void Mmu::FlushSv39Tlb() noexcept {
-  tlb_.FlushSv39();
-  for (size_t b = 0U; b < SoftTlb::kSv39BankCount; ++b) {
+  tlb_.FlushPaged();
+  for (size_t b = 0U; b < SoftTlb::kPagedBankCount; ++b) {
     bank_ctx_[b].valid = false;
   }
   has_napot_tlb_entry_ = false;
 }
 
 void Mmu::FlushNonGlobalSv39Tlb(const CsrBank& csrs) noexcept {
-  tlb_.FlushNonGlobalSv39();
+  tlb_.FlushNonGlobalPaged();
   const uint64_t satp = csrs.Satp();
   const uint64_t mode = satp >> csr::kSatpModeShift;
   const bool mxr = (csrs.Sstatus() & csr::kSstatusMxr) != 0ULL;
 
   // Stamp already-compatible paged bank contexts with the new `satp` so the
   // following `SyncActiveTlb` does not redundantly re-scan non-global slots.
-  for (size_t b = 0U; b < SoftTlb::kSv39BankCount; ++b) {
+  for (size_t b = 0U; b < SoftTlb::kPagedBankCount; ++b) {
     BankContext& ctx = bank_ctx_[b];
     if (ctx.valid && ctx.satp_mode == mode && ctx.mxr == mxr && mode != csr::kSatpModeBare) {
       ctx.satp = satp;

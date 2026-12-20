@@ -80,7 +80,7 @@ class SoftTlb {
   static constexpr size_t kSize = 1024;
   static constexpr size_t kIndexMask = kSize - 1U;
   static constexpr size_t kNumBanks = 4;
-  static constexpr size_t kSv39BankCount = 3;
+  static constexpr size_t kPagedBankCount = 3;
   static constexpr size_t kBitmapWords = kSize / 64U;
 
   // Permission-tag bitmask accepted by `InstallTags`.
@@ -101,12 +101,12 @@ class SoftTlb {
   // global kernel mappings across `csrw satp` / `sfence.vma x0, asid`.
   void FlushNonGlobalBank(TlbBank bank) noexcept;
 
-  // Invalidates all three Sv39 banks (`USER`, `SUPERVISOR`, `SUPERVISOR_SUM`)
-  // while keeping the bare `MACHINE` bank warm across `satp`/`sfence.vma`.
-  void FlushSv39() noexcept;
+  // Invalidates all three paged banks (`USER`, `SUPERVISOR`, `SUPERVISOR_SUM`)
+  // while keeping the bare `MACHINE` bank warm across translation switches/flushes.
+  void FlushPaged() noexcept;
 
   // Invalidates only non-global entries across all three paged banks.
-  void FlushNonGlobalSv39() noexcept;
+  void FlushNonGlobalPaged() noexcept;
 
   // Invalidates all entries belonging to the low virtual address half
   // (`bit[55] == 0`, AArch64 `TTBR0_EL1`) across a single bank or all three
@@ -120,7 +120,7 @@ class SoftTlb {
   void FlushAll() noexcept;
 
   // Invalidates any cached entry matching the 4 KiB virtual page containing
-  // `vaddr` across the Sv39 banks (and the `MACHINE` bank if currently active).
+  // `vaddr` across the paged banks (and the `MACHINE` bank if currently active).
   void FlushVaddr(uint64_t vaddr) noexcept;
 
   // Unconditionally stores `kInvalidTlbTag` into the `write_tag` slot indexed

@@ -1289,9 +1289,9 @@ TEST(ChainingTest, StraddleMultiVaAliasesInvalidateIndependentlyAcrossPageAndVad
   constexpr uint64_t kVa1 = 0x10FFEULL;
   constexpr uint64_t kVa2 = 0x20FFEULL;
   const TbKey key1{kP0 + 0xFFEULL, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER),
-                   3U, kP1};
+                   1U | prism::kTbSpecFlagStraddle, kP1};
   const TbKey key2{kP0 + 0xFFEULL, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER),
-                   3U, kP2};
+                   1U | prism::kTbSpecFlagStraddle, kP2};
 
   uint8_t code1[16]{};
   uint8_t code2[16]{};
@@ -1582,8 +1582,10 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::CROSS_PAGE);
 
     b.code.start_pc = 0x10FFEULL;
+    b.phys_page1 = kDramBase + 0x1000ULL;
     EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::CROSS_PAGE);
 
+    b.phys_page1 = prism::kInvalidPhysPage;
     a.code.pcrel = true;
     b.code.pcrel = false;
     EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::DISALLOWED);
@@ -1610,11 +1612,11 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     constexpr uint64_t kVa1 = 0x10FFEULL;
     constexpr uint64_t kVa2 = 0x20FFEULL;
     const TbKey base_key{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
-                         prism::PrivBankIndex(PrivMode::USER), 3U};
+                         prism::PrivBankIndex(PrivMode::USER), 1U | prism::kTbSpecFlagStraddle};
     const TbKey key1{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
-                     prism::PrivBankIndex(PrivMode::USER), 3U, kP1};
+                     prism::PrivBankIndex(PrivMode::USER), 1U | prism::kTbSpecFlagStraddle, kP1};
     const TbKey key2{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
-                     prism::PrivBankIndex(PrivMode::USER), 3U, kP2};
+                     prism::PrivBankIndex(PrivMode::USER), 1U | prism::kTbSpecFlagStraddle, kP2};
 
     alignas(4) uint8_t code1[16]{};
     alignas(4) uint8_t code2[16]{};
@@ -2027,11 +2029,12 @@ TEST(PhysTbIndexTest, InsertIdempotencyAndCowStraddleIsolation) {
   // pages (`kP1` vs `kP2`), simulating COW or separate address spaces. Pass an
   // unaligned `kP1 + 0x345` to verify `NormalizeTbKey` canonicalization.
   const TbKey key1_unaligned{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
-                             prism::PrivBankIndex(PrivMode::USER), 3U, kP1 + 0x345ULL};
+                             prism::PrivBankIndex(PrivMode::USER), 1U | prism::kTbSpecFlagStraddle,
+                             kP1 + 0x345ULL};
   const TbKey key1_norm{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
-                        prism::PrivBankIndex(PrivMode::USER), 3U, kP1};
+                        prism::PrivBankIndex(PrivMode::USER), 1U | prism::kTbSpecFlagStraddle, kP1};
   const TbKey key2{kP0 + 0xFFEULL, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER),
-                   3U, kP2};
+                   1U | prism::kTbSpecFlagStraddle, kP2};
 
   CachedTb* const s1 = index.Insert(key1_unaligned, tb1);
   ASSERT_NE(s1, nullptr);
@@ -2259,12 +2262,14 @@ TEST(PhysTbIndexTest, VaAliasCoexistenceAndPatchGraphChurn) {
     (void)words_old;
     (void)words_new;
 
-    CachedTb* const older = index.Insert(TbKey{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
-                                               prism::PrivBankIndex(PrivMode::USER), 3U, kP1},
-                                         tb_old);
-    CachedTb* const newer = index.Insert(TbKey{kP0 + 0xFFEULL, prism::GuestArch::RISCV64,
-                                               prism::PrivBankIndex(PrivMode::USER), 3U, kP2},
-                                         tb_new);
+    CachedTb* const older = index.Insert(
+        TbKey{kP0 + 0xFFEULL, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER),
+              1U | prism::kTbSpecFlagStraddle, kP1},
+        tb_old);
+    CachedTb* const newer = index.Insert(
+        TbKey{kP0 + 0xFFEULL, prism::GuestArch::RISCV64, prism::PrivBankIndex(PrivMode::USER),
+              1U | prism::kTbSpecFlagStraddle, kP2},
+        tb_new);
     ASSERT_NE(older, nullptr);
     ASSERT_NE(newer, nullptr);
     EXPECT_EQ(index.LiveTbCount(), 2U);
@@ -2331,9 +2336,10 @@ TEST(PhysTbIndexTest, VaAliasCoexistenceAndPatchGraphChurn) {
       CachedTb* const b0 = index.Insert(TbKey{page_b + 0x00ULL, prism::GuestArch::RISCV64,
                                               prism::PrivBankIndex(PrivMode::MACHINE), 0U},
                                         c_b0);
-      CachedTb* const str = index.Insert(TbKey{page_c + 0xFFEULL, prism::GuestArch::RISCV64,
-                                               prism::PrivBankIndex(PrivMode::MACHINE), 2U, page_d},
-                                         c_str);
+      CachedTb* const str = index.Insert(
+          TbKey{page_c + 0xFFEULL, prism::GuestArch::RISCV64,
+                prism::PrivBankIndex(PrivMode::MACHINE), prism::kTbSpecFlagStraddle, page_d},
+          c_str);
       ASSERT_NE(a0, nullptr);
       ASSERT_NE(a1, nullptr);
       ASSERT_NE(b0, nullptr);
@@ -2469,6 +2475,109 @@ TEST(ChainingTest, SurgicalVaddrFlushBloomFilterAsidScopedAndInvalidatePhysPageS
       lvc.FlushPageBanks(kSupExecVa + 0x2000ULL, /*napot_active=*/false, /*asid_scoped=*/false);
   EXPECT_NE(flushed & (1U << prism::PrivBankIndex(PrivMode::SUPERVISOR)), 0U);
   EXPECT_EQ(lvc.LookupVaddr(kSupExecVa), nullptr);
+}
+
+TEST(ChainingTest, ArchNeutralStraddleClassifyChainAndOddPcJumpCache) {
+  static_assert(prism::kTbSpecFlagStraddle == (uint32_t{1} << 31));
+  EXPECT_EQ(prism::kTbSpecFlagStraddle, uint32_t{1} << 31);
+
+  // 1. Zero-arch-branch `ClassifyTbChain` handles variable-length x86_64
+  //    straddles, `pcrel` straddles, old RV64 bit-1 independence, and
+  //    cross-arch rejection purely through `phys_page1` and `kTbSpecFlagStraddle`.
+  prism::PhysTbIndex index;
+  uint8_t dummy_entries[8]{};
+  auto make_compiled = [&](uint64_t start_pc, size_t entry_idx, bool pcrel) {
+    CompiledTb tb{};
+    tb.entry = &dummy_entries[entry_idx];
+    tb.start_pc = start_pc;
+    tb.pcrel = pcrel;
+    return tb;
+  };
+
+  const uint64_t kPage0 = kDramBase;
+  const uint64_t kPage1 = kDramBase + prism::kPageSize;
+
+  CachedTb* const x86_base =
+      index.Insert(TbKey{kPage0, prism::GuestArch::X86_64, prism::kPrivBankUser, 0U},
+                   make_compiled(0x10000ULL, 0U, /*pcrel=*/false));
+  CachedTb* const x86_same_end =
+      index.Insert(TbKey{kPage0 + 0xFF3ULL, prism::GuestArch::X86_64, prism::kPrivBankUser, 0U},
+                   make_compiled(0x10FF3ULL, 1U, /*pcrel=*/false));
+  CachedTb* const x86_straddle =
+      index.Insert(TbKey{kPage0 + 0xFF5ULL, prism::GuestArch::X86_64, prism::kPrivBankUser,
+                         prism::kTbSpecFlagStraddle, kPage1},
+                   make_compiled(0x10FF5ULL, 2U, /*pcrel=*/false));
+  CachedTb* const x86_same_40 =
+      index.Insert(TbKey{kPage0 + 0x40ULL, prism::GuestArch::X86_64, prism::kPrivBankUser, 0U},
+                   make_compiled(0x10040ULL, 3U, /*pcrel=*/false));
+  CachedTb* const x86_pcrel_base =
+      index.Insert(TbKey{kPage0 + 0x10ULL, prism::GuestArch::X86_64, prism::kPrivBankUser, 0U},
+                   make_compiled(0x10010ULL, 4U, /*pcrel=*/true));
+  CachedTb* const x86_pcrel_straddle =
+      index.Insert(TbKey{kPage0 + 0xFF5ULL, prism::GuestArch::X86_64, prism::kPrivBankUser,
+                         prism::kTbSpecFlagStraddle, kPage1},
+                   make_compiled(0x10FF5ULL, 5U, /*pcrel=*/true));
+  CachedTb* const rv_base =
+      index.Insert(TbKey{kPage0, prism::GuestArch::RISCV64, prism::kPrivBankUser, 0U},
+                   make_compiled(0x10000ULL, 6U, /*pcrel=*/false));
+  CachedTb* const rv_bit1 = index.Insert(
+      TbKey{kPage0 + 0x40ULL, prism::GuestArch::RISCV64, prism::kPrivBankUser, 1U << 1},
+      make_compiled(0x10040ULL, 7U, /*pcrel=*/false));
+
+  ASSERT_NE(x86_base, nullptr);
+  ASSERT_NE(x86_same_end, nullptr);
+  ASSERT_NE(x86_straddle, nullptr);
+  ASSERT_NE(x86_same_40, nullptr);
+  ASSERT_NE(x86_pcrel_base, nullptr);
+  ASSERT_NE(x86_pcrel_straddle, nullptr);
+  ASSERT_NE(rv_base, nullptr);
+  ASSERT_NE(rv_bit1, nullptr);
+
+  EXPECT_EQ(prism::ClassifyTbChain(*x86_base, *x86_same_end), prism::TbChainKind::SAME_PAGE);
+  EXPECT_EQ(prism::ClassifyTbChain(*x86_base, *x86_straddle), prism::TbChainKind::CROSS_PAGE);
+  EXPECT_EQ(prism::ClassifyTbChain(*x86_straddle, *x86_same_40), prism::TbChainKind::CROSS_PAGE);
+  EXPECT_EQ(prism::ClassifyTbChain(*x86_pcrel_base, *x86_pcrel_straddle),
+            prism::TbChainKind::CROSS_PAGE);
+  EXPECT_EQ(prism::ClassifyTbChain(*x86_pcrel_straddle, *x86_pcrel_base),
+            prism::TbChainKind::CROSS_PAGE);
+  EXPECT_EQ(prism::ClassifyTbChain(*rv_base, *x86_base), prism::TbChainKind::DISALLOWED);
+  EXPECT_EQ(prism::ClassifyTbChain(*x86_base, *rv_base), prism::TbChainKind::DISALLOWED);
+  // Bit 1 is no longer an RV64-only masked straddle bit, so differing bit 1 blocks chaining.
+  EXPECT_EQ(prism::ClassifyTbChain(*rv_base, *rv_bit1), prism::TbChainKind::DISALLOWED);
+
+  // 2. `LocalVaddrCache` keeps adjacent 1-byte-aligned odd/even PCs distinct in
+  //    `vaddr_slots`, compares full 64-bit `vaddr` in `JumpCache`, and clears
+  //    slots to `{kInvalidJumpVaddr, nullptr}`.
+  prism::LocalVaddrCache lvc;
+  lvc.SetActivePriv(prism::kPrivBankUser);
+
+  CachedTb tb_even{};
+  tb_even.code.entry = &dummy_entries[0];
+  tb_even.code.start_pc = 0x1000ULL;
+  CachedTb tb_odd{};
+  tb_odd.code.entry = &dummy_entries[1];
+  tb_odd.code.start_pc = 0x1001ULL;
+
+  const size_t idx_even = prism::JumpCacheIndex(0x1000ULL);
+  const size_t idx_odd = prism::JumpCacheIndex(0x1001ULL);
+  EXPECT_EQ(idx_even, idx_odd);
+
+  lvc.BindVaddr(0x1000ULL, tb_even);
+  lvc.BindVaddr(0x1001ULL, tb_odd);
+  EXPECT_EQ(lvc.LookupVaddr(0x1000ULL), &tb_even);
+  EXPECT_EQ(lvc.LookupVaddr(0x1001ULL), &tb_odd);
+  EXPECT_NE(lvc.LookupVaddr(0x1000ULL), lvc.LookupVaddr(0x1001ULL));
+
+  const auto* jc = lvc.JumpCacheData();
+  EXPECT_EQ(jc[idx_odd].vaddr, 0x1001ULL);
+  EXPECT_NE(jc[idx_odd].vaddr, 0x1000ULL);
+  EXPECT_EQ(jc[idx_odd].tb_entry, tb_odd.code.entry);
+
+  lvc.ClearEntries();
+  EXPECT_EQ(jc[idx_odd].vaddr, prism::kInvalidJumpVaddr);
+  EXPECT_EQ(jc[idx_odd].tb_entry, nullptr);
+  EXPECT_EQ(jc[0].vaddr, prism::kInvalidJumpVaddr);
+  EXPECT_EQ(jc[0].tb_entry, nullptr);
 }
 
 }  // namespace

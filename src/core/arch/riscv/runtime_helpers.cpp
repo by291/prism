@@ -226,13 +226,13 @@ void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* m
     if (mmu != nullptr) {
       mmu->FlushSv39Tlb();
     } else if (tlb != nullptr) {
-      tlb->FlushSv39();
+      tlb->FlushPaged();
     }
   } else if ((changes & csr_change::kSatpSwitch) != 0U) {
     if (mmu != nullptr) {
       mmu->FlushNonGlobalSv39Tlb(csrs);
     } else if (tlb != nullptr) {
-      tlb->FlushNonGlobalSv39();
+      tlb->FlushNonGlobalPaged();
     }
   }
 
@@ -240,7 +240,7 @@ void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* m
   //    `SUM`/`MPRV`/`MPP`, `MXR`, or PMP). Switching banks handles
   //    `SUM`/`MPRV`/`MPP` with zero TLB flushes, while `MXR` flushes only the
   //    affected paged bank inside `SyncActiveTlb` (or falls back to
-  //    `tlb->FlushSv39()` when no `Mmu` is attached).
+  //    `tlb->FlushPaged()` when no `Mmu` is attached).
   constexpr uint8_t kSyncTlbMask = csr_change::kAddressTranslation | csr_change::kSatpSwitch |
                                    csr_change::kTranslationMode | csr_change::kMxr |
                                    csr_change::kPmp;
@@ -248,7 +248,7 @@ void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* m
     if (mmu != nullptr) {
       mmu->SyncActiveTlb(cpu, csrs);
     } else if ((changes & csr_change::kMxr) != 0U && tlb != nullptr) {
-      tlb->FlushSv39();
+      tlb->FlushPaged();
     }
   }
 
@@ -895,7 +895,7 @@ uint64_t HelperSfenceVma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
     if (env->mmu != nullptr) {
       env->mmu->FlushSv39Tlb();
     } else if (env->tlb != nullptr) {
-      env->tlb->FlushSv39();
+      env->tlb->FlushPaged();
     }
     if (env->on_flush_vaddr_cache) {
       env->on_flush_vaddr_cache();
@@ -906,7 +906,7 @@ uint64_t HelperSfenceVma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
     if (env->mmu != nullptr) {
       env->mmu->FlushNonGlobalSv39Tlb(*env->csrs);
     } else if (env->tlb != nullptr) {
-      env->tlb->FlushNonGlobalSv39();
+      env->tlb->FlushNonGlobalPaged();
     }
     if (env->on_flush_non_global_vaddr) {
       env->on_flush_non_global_vaddr();

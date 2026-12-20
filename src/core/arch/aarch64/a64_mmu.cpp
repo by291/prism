@@ -115,13 +115,13 @@ void A64Mmu::FlushAllTlb() noexcept {
 }
 
 void A64Mmu::FlushPagedTlb() noexcept {
-  tlb_.FlushSv39();
+  tlb_.FlushPaged();
   block_filter_lo_.Clear();
   block_filter_hi_.Clear();
 }
 
 void A64Mmu::FlushNonGlobalTlb() noexcept {
-  tlb_.FlushNonGlobalSv39();
+  tlb_.FlushNonGlobalPaged();
 }
 
 void A64Mmu::FlushTtbr0Tlb() noexcept {

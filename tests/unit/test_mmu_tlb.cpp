@@ -2757,4 +2757,42 @@ TEST(IoPortSpaceTest, DisjointRegistrationDispatchBoundsAndUnmappedSemantics) {
   EXPECT_EQ(top_dev.reset_count, 1U);
 }
 
+TEST(MmuTlbTest, SoftTlbPagedFlushApiPreservesMachineAndGlobalEntries) {
+  static_assert(SoftTlb::kPagedBankCount == 3U);
+
+  AddressSpace bus(kDramBase, kDramSize);
+  uint8_t* const page_host = bus.DramHostPtr(kDramBase, prism::kPageSize);
+  ASSERT_NE(page_host, nullptr);
+
+  SoftTlb tlb;
+  constexpr uint64_t kUserVa = 0x10000ULL;
+  constexpr uint64_t kSupLocalVa = 0x20000ULL;
+  constexpr uint64_t kSupGlobalVa = 0x30000ULL;
+  constexpr uint64_t kSupSumVa = 0x40000ULL;
+  constexpr uint64_t kMachPa = kDramBase;
+
+  tlb.InstallTagsInBank(prism::TlbBank::USER, kUserVa, page_host, SoftTlb::kTagRead,
+                        /*is_global=*/false);
+  tlb.InstallTagsInBank(prism::TlbBank::SUPERVISOR, kSupLocalVa, page_host, SoftTlb::kTagRead,
+                        /*is_global=*/false);
+  tlb.InstallTagsInBank(prism::TlbBank::SUPERVISOR, kSupGlobalVa, page_host, SoftTlb::kTagRead,
+                        /*is_global=*/true);
+  tlb.InstallTagsInBank(prism::TlbBank::SUPERVISOR_SUM, kSupSumVa, page_host, SoftTlb::kTagRead,
+                        /*is_global=*/false);
+  tlb.InstallTagsInBank(prism::TlbBank::MACHINE, kMachPa, page_host, SoftTlb::kTagRead,
+                        /*is_global=*/false);
+
+  tlb.FlushNonGlobalPaged();
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, kUserVa).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, kSupLocalVa).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, kSupGlobalVa).read_tag, kSupGlobalVa);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR_SUM, kSupSumVa).read_tag,
+            prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, kMachPa).read_tag, kMachPa);
+
+  tlb.FlushPaged();
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, kSupGlobalVa).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, kMachPa).read_tag, kMachPa);
+}
+
 }  // namespace

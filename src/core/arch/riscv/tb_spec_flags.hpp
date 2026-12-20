@@ -8,7 +8,7 @@
 // that compiled Translation Blocks specialize on (and that `TbKey::flags`
 // indexes on):
 //   - Bit 0     (`satp_active`):  Paged VM active (`satp.MODE != 0`).
-//   - Bit 1     (`straddle`):     TB starts at `pc & 0xFFF == 0xFFE` (may span 2 pages).
+//   - Bit 1     (reserved):       Formerly `straddle`; moved to universal bit 31.
 //   - Bits 3:2  (`fs_state`):     `CsrBank::FsState()` (`0=Off`, `1=Initial/Clean`, `2=Dirty`).
 //   - Bit 4     (`frm_invalid`):  `fcsr.frm >= 5` (reserved dynamic rounding mode).
 //   - Bit 5     (`pcrel`):        VA-page-independent PC-relative TB (`cpu.pc_page_base`).
@@ -16,6 +16,8 @@
 //   - Bits 15:8 (`isa_profile`):  Board-assigned per-hart ISA profile ID (`0` on
 //                                 homogeneous boards; distinguishes heterogeneous
 //                                 cores such as FU540 E51 vs. U54 in `SharedTbStore`).
+//   - Bit 31    (`straddle`):     Universal `kTbSpecFlagStraddle`; TB starts at
+//                                 `pc & 0xFFF == 0xFFE` (may span 2 pages).
 //
 // Sharing this typed struct across `ExecutionEngine`, `TbCache`, `Translator`, and
 // `runtime_helpers.cpp` guarantees compile-time agreement between what the
@@ -70,7 +72,7 @@ struct TbSpecFlags {
   // Packs flags into the canonical `uint32_t` bitfield stored in `TbKey::flags`.
   constexpr uint32_t ToRaw() const noexcept {
     const uint32_t b_satp = satp_active ? (1U << 0) : 0U;
-    const uint32_t b_straddle = straddle ? (1U << 1) : 0U;
+    const uint32_t b_straddle = straddle ? kTbSpecFlagStraddle : 0U;
     const uint32_t b_fs = (static_cast<uint32_t>(fs_state) & 0x3U) << 2;
     const uint32_t b_frm = frm_invalid ? (1U << 4) : 0U;
     const uint32_t b_pcrel = pcrel ? (1U << 5) : 0U;
@@ -83,7 +85,7 @@ struct TbSpecFlags {
   static constexpr TbSpecFlags FromRaw(uint32_t raw) noexcept {
     return TbSpecFlags{
         .satp_active = (raw & (1U << 0)) != 0U,
-        .straddle = (raw & (1U << 1)) != 0U,
+        .straddle = (raw & kTbSpecFlagStraddle) != 0U,
         .fs_state = static_cast<uint8_t>((raw >> 2) & 0x3U),
         .frm_invalid = (raw & (1U << 4)) != 0U,
         .pcrel = (raw & (1U << 5)) != 0U,

@@ -129,13 +129,13 @@ void SoftTlb::FlushLowHalf() noexcept {
   FlushLowHalfBank(TlbBank::SUPERVISOR_SUM);
 }
 
-void SoftTlb::FlushSv39() noexcept {
+void SoftTlb::FlushPaged() noexcept {
   FlushBank(TlbBank::USER);
   FlushBank(TlbBank::SUPERVISOR);
   FlushBank(TlbBank::SUPERVISOR_SUM);
 }
 
-void SoftTlb::FlushNonGlobalSv39() noexcept {
+void SoftTlb::FlushNonGlobalPaged() noexcept {
   FlushNonGlobalBank(TlbBank::USER);
   FlushNonGlobalBank(TlbBank::SUPERVISOR);
   FlushNonGlobalBank(TlbBank::SUPERVISOR_SUM);
@@ -172,8 +172,8 @@ void SoftTlb::FlushVaddr(uint64_t vaddr) noexcept {
     }
   };
 
-  // Flush `vaddr` across all Sv39 banks (`USER`, `SUPERVISOR`, `SUPERVISOR_SUM`).
-  for (size_t b = 0U; b < kSv39BankCount; ++b) {
+  // Flush `vaddr` across all paged banks (`USER`, `SUPERVISOR`, `SUPERVISOR_SUM`).
+  for (size_t b = 0U; b < kPagedBankCount; ++b) {
     flush_bank_slot(b);
   }
 

@@ -186,6 +186,15 @@ TEST(TbSpecFlagsTest, RoundTripAndFrmStraddlePredicates) {
   EXPECT_EQ(decoded.pcrel, flags.pcrel);
   EXPECT_EQ(decoded.cboz_enabled, flags.cboz_enabled);
   EXPECT_EQ(decoded, flags);
+
+  // `straddle` occupies the universal Layer 0 `kTbSpecFlagStraddle` bit (31),
+  // leaving legacy bit 1 clear.
+  prism::TbSpecFlags straddle_flags = flags;
+  straddle_flags.straddle = true;
+  const uint32_t straddle_raw = straddle_flags.ToRaw();
+  EXPECT_NE(straddle_raw & prism::kTbSpecFlagStraddle, 0U);
+  EXPECT_EQ(straddle_raw & (1U << 1), 0U);
+  EXPECT_EQ(prism::TbSpecFlags::FromRaw(straddle_raw), straddle_flags);
 }
 
 TEST(StatusTest, OkErrorAndResultOperations) {

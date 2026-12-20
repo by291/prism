@@ -1856,7 +1856,7 @@ TEST(CsrTrapTest, ApplyCsrChangesMapsArchitecturalDomainsToRuntimeActions) {
   EXPECT_TRUE(bank_warm(prism::TlbBank::MACHINE, kMachPa));
 
   // 5. `kMxr`: with `Mmu`, syncs active TLB (flushing affected paged bank while preserving
-  //    `MACHINE` bank and vaddr cache); without `Mmu`, falls back to `tlb->FlushSv39()`.
+  //    `MACHINE` bank and vaddr cache); without `Mmu`, falls back to `tlb->FlushPaged()`.
   ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kSstatus, cpu,
                                     prism::csr::kSstatusSum | prism::csr::kSstatusMxr)
                   .ok);

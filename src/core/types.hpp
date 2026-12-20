@@ -10,7 +10,8 @@
 //   - `Addr` / `RegIdx`: 64-bit guest addresses and 5-bit GPR indices (0..31).
 //   - `kMaxCpus`: upper bound on simultaneous SMP CPUs across all boards.
 //   - Page geometry constants (`kPageShift`, `kPageSize`, `kPageMask`,
-//     `kStraddlePageOffset`) for 4 KiB base pages.
+//     `kStraddlePageOffset`) for 4 KiB base pages and universal
+//     `kTbSpecFlagStraddle` bit in `TbKey::flags`.
 //   - `PrivMode` & `AiaMode`: compact architectural enums kept in Layer 0 so
 //     board/device configs remain free of `core/arch/*` dependencies.
 //   - `MemWidth`, `MemWidthName`, `MemWidthBytes`, `Sext32`, and
@@ -83,6 +84,13 @@ inline constexpr uint64_t kPageMask = kPageSize - 1ULL;
 // Byte offset within a 4 KiB page where a 32-bit instruction in a 2-byte-aligned
 // ISA (such as RV64C) straddles into the next page.
 inline constexpr uint64_t kStraddlePageOffset = kPageSize - 2ULL;
+
+// Universal `TbKey::flags` bit marking a page-straddling Translation Block
+// across all guest architectures (`core/arch/*` and `jit/backend/tb_types.hpp`).
+// Reserved at bit 31 outside every arch-specific specialization field so
+// `ClassifyTbChain()` can mask and inspect straddling with zero `GuestArch`
+// branching.
+inline constexpr uint32_t kTbSpecFlagStraddle = uint32_t{1} << 31;
 
 // RISC-V privilege levels (Privileged Architecture Spec §1.2).
 // Values match the 2-bit architectural encoding stored in `mstatus.MPP` and

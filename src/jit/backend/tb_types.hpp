@@ -29,8 +29,10 @@
 
 namespace prism {
 
-// Sentinel `vaddr` with low bit set; even RISC-V instruction PCs (`bit 0 == 0`)
-// can never match it (including valid address `0`).
+// Sentinel `vaddr` paired with `tb_entry == nullptr` in cleared slots.
+// Unreachable for even instruction PCs (`bit 0 == 0`, including address `0`)
+// and safe for 1-byte-aligned x86_64 PCs because `~0ULL` is non-canonical /
+// invalid as an executable fetch address.
 inline constexpr uint64_t kInvalidJumpVaddr = ~uint64_t{0};
 
 // Fixed capacity of each direct-mapped inline `JumpCache` (must be power of 2
@@ -147,7 +149,7 @@ struct TbKeyHash {
 enum class TbChainKind : uint8_t {
   DISALLOWED = 0,  // Cannot direct-chain (invalidated, pcrel mismatch, or cross-page pcrel).
   SAME_PAGE = 1,   // Safe to preserve across `FlushVaddrCache()`.
-  CROSS_PAGE = 2,  // Must be unchained on `FlushVaddrCache()` (cross-page or `0xFFE` straddle).
+  CROSS_PAGE = 2,  // Must be unchained on `FlushVaddrCache()` (cross-page or straddling TB).
 };
 
 // Cache-resident Translation Block descriptor owned inside pointer-stable
@@ -186,30 +188,32 @@ inline TbChainKind ClassifyTbChain(const CachedTb& from_tb, const CachedTb& to_t
 
   // Never direct-chain across distinct architectures, privilege banks, or TB
   // architectural specialization flags (`TbKey::flags`, e.g. `CPACR_EL1.FPEN` /
-  // `mstatus.FS`). Mask out RV64's bit-1 `0x...FFE` straddle geometry bit so a
-  // normal TB may still chain to/from a straddle TB (classified as `CROSS_PAGE`
-  // below). Enforcing this invariant guarantees pure specialization-flag changes
-  // (where page tables are unchanged) only need to clear virtual lookup tables
+  // `mstatus.FS`). Unconditionally mask out the universal Layer 0
+  // `kTbSpecFlagStraddle` bit so a normal TB may still chain to/from a
+  // straddling TB on any ISA (classified as `CROSS_PAGE` below). Enforcing
+  // this invariant guarantees pure specialization-flag changes (where page
+  // tables are unchanged) only need to clear virtual lookup tables
   // (`LocalVaddrCache` / `JumpCache`) without unchaining live direct branches.
   if (from_tb.Key().arch != to_tb.Key().arch || from_tb.Key().priv_bank != to_tb.Key().priv_bank) {
     return TbChainKind::DISALLOWED;
   }
-  const uint32_t spec_mask =
-      (from_tb.Key().arch == GuestArch::RISCV64) ? ~uint32_t{1U << 1} : ~uint32_t{0U};
-  if ((from_tb.Key().flags & spec_mask) != (to_tb.Key().flags & spec_mask)) {
+  constexpr uint32_t kSpecMask = ~kTbSpecFlagStraddle;
+  if ((from_tb.Key().flags & kSpecMask) != (to_tb.Key().flags & kSpecMask)) {
     return TbChainKind::DISALLOWED;
   }
 
   // Never direct-chain between a PC-relative TB and a non-PC-relative TB (e.g.
-  // a `0x...FFE` straddle TB) or across distinct physical pages for PC-relative
+  // a page-straddling TB) or across distinct physical pages for PC-relative
   // TBs: direct jump bypasses `pc_page_base` updates and would feed a stale
   // virtual page base into `to_tb`.
   if (from_tb.code.pcrel != to_tb.code.pcrel) {
     return TbChainKind::DISALLOWED;
   }
 
-  const bool from_straddle = ((from_tb.code.start_pc & kPageMask) == kStraddlePageOffset);
-  const bool to_straddle = ((to_tb.code.start_pc & kPageMask) == kStraddlePageOffset);
+  const bool from_straddle = (from_tb.phys_page1 != kInvalidPhysPage) ||
+                             ((from_tb.Key().flags & kTbSpecFlagStraddle) != 0U);
+  const bool to_straddle =
+      (to_tb.phys_page1 != kInvalidPhysPage) || ((to_tb.Key().flags & kTbSpecFlagStraddle) != 0U);
 
   if (from_tb.code.pcrel) {
     if (from_tb.phys_page0 == kInvalidPhysPage || from_tb.phys_page0 != to_tb.phys_page0) {
@@ -217,12 +221,13 @@ inline TbChainKind ClassifyTbChain(const CachedTb& from_tb, const CachedTb& to_t
     }
 
     // Same-page PC-relative edges depend only on the shared 4 KiB physical page
-    // (`phys_page0`) and survive `FlushVaddrCache()` across ASLR mappings.
+    // (`phys_page0`) and survive `FlushVaddrCache()` across ASLR mappings;
+    // edges touching a straddling TB depend on a second page and stay `CROSS_PAGE`.
     return (from_straddle || to_straddle) ? TbChainKind::CROSS_PAGE : TbChainKind::SAME_PAGE;
   }
 
-  // Non-`pcrel` edges crossing a 4 KiB VA page or touching a `0x...FFE` straddle
-  // TB must be unchained on `satp` / `sfence.vma` flushes.
+  // Non-`pcrel` edges crossing a 4 KiB VA page or touching a straddling TB
+  // must be unchained on translation-table flushes.
   const bool cross_page =
       ((from_tb.code.start_pc & ~kPageMask) != (to_tb.code.start_pc & ~kPageMask)) ||
       from_straddle || to_straddle;
