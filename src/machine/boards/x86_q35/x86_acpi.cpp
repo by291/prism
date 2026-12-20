@@ -295,16 +295,47 @@ Result<X86Q35AcpiResult> BuildX86Q35AcpiTables(const X86Q35AcpiConfig& cfg, Addr
   }
 
   constexpr uint64_t kMaxU32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+  constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+  constexpr uint64_t kEcamAlign = 0x0010'0000ULL;  // 1 MiB minimum PCIe ECAM alignment
+
+  if (cfg.pcie_ecam_base > (kMaxU64 - (x86_q35_map::kPcieEcamSize - 1ULL)) ||
+      (cfg.pcie_ecam_base & (kEcamAlign - 1ULL)) != 0ULL) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "BuildX86Q35AcpiTables: invalid or misaligned PCIe ECAM window");
+  }
   if (cfg.pcie_mmio32_size == 0ULL || cfg.pcie_mmio32_base > kMaxU32 ||
       (cfg.pcie_mmio32_size - 1ULL) > (kMaxU32 - cfg.pcie_mmio32_base)) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
                          "BuildX86Q35AcpiTables: invalid PCIe MMIO32 window");
   }
   if (cfg.pcie_mmio64_size == 0ULL ||
-      (cfg.pcie_mmio64_size - 1ULL) >
-          (std::numeric_limits<uint64_t>::max() - cfg.pcie_mmio64_base)) {
+      (cfg.pcie_mmio64_size - 1ULL) > (kMaxU64 - cfg.pcie_mmio64_base)) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
                          "BuildX86Q35AcpiTables: invalid PCIe MMIO64 window");
+  }
+
+  // Ensure PCIe ECAM, MMIO32, MMIO64, IOAPIC, and LAPIC windows stay disjoint.
+  struct PhysWindow {
+    const char* name;
+    uint64_t base;
+    uint64_t size;
+  };
+  const PhysWindow windows[] = {
+      {"PCIe ECAM", cfg.pcie_ecam_base, x86_q35_map::kPcieEcamSize},
+      {"PCIe MMIO32", cfg.pcie_mmio32_base, cfg.pcie_mmio32_size},
+      {"PCIe MMIO64", cfg.pcie_mmio64_base, cfg.pcie_mmio64_size},
+      {"IOAPIC", x86_q35_map::kIoapicBase, x86_q35_map::kIoapicSize},
+      {"LAPIC", x86_q35_map::kLapicBase, x86_q35_map::kLapicSize},
+  };
+  constexpr size_t kWindowCount = sizeof(windows) / sizeof(windows[0]);
+  for (size_t i = 0U; i < kWindowCount; ++i) {
+    for (size_t j = i + 1U; j < kWindowCount; ++j) {
+      if (RangesOverlap(windows[i].base, windows[i].size, windows[j].base, windows[j].size)) {
+        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                              "BuildX86Q35AcpiTables: {} window overlaps {}", windows[i].name,
+                              windows[j].name);
+      }
+    }
   }
 
   // Reserve the first slot at `kAcpiBaseAddr` for the 36-byte RSDP v2 so its

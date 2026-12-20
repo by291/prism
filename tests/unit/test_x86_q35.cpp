@@ -551,7 +551,30 @@ TEST(AcpiBuilderTest, ResourceBuilderEndTagAndVarPackage) {
   std::vector<uint8_t> raw;
   ASSERT_TRUE(ParseBuffer(buf1, pos, buf1.size(), raw));
   EXPECT_EQ(pos, buf1.size());
-  ASSERT_GE(raw.size(), 2U);
+  // Verify exact descriptor bytes for every ResourceTemplate encoding.
+  const std::vector<uint8_t> expected_io = {0x47U, 0x01U, 0xF8U, 0x03U, 0xF8U, 0x03U, 0x01U, 0x08U};
+  const std::vector<uint8_t> expected_irq = {0x22U, 0x10U, 0x00U};
+  const std::vector<uint8_t> expected_ext_irq = {0x89U, 0x06U, 0x00U, 0x01U, 0x01U,
+                                                 0x10U, 0x00U, 0x00U, 0x00U};
+  const size_t ext_irq_off = expected_io.size() + expected_irq.size();
+  const size_t qword_off = ext_irq_off + expected_ext_irq.size() + 16U + 26U + 26U;
+  ASSERT_EQ(raw.size(), qword_off + 46U + 2U);
+  EXPECT_EQ(std::vector<uint8_t>(raw.begin(), raw.begin() + 8), expected_io);
+  EXPECT_EQ(std::vector<uint8_t>(raw.begin() + 8, raw.begin() + 11), expected_irq);
+  EXPECT_EQ(std::vector<uint8_t>(raw.begin() + static_cast<std::ptrdiff_t>(ext_irq_off),
+                                 raw.begin() + static_cast<std::ptrdiff_t>(ext_irq_off + 9U)),
+            expected_ext_irq);
+  // QWordMemory (cacheable=true, rw=true -> type-specific flags 0x03).
+  EXPECT_EQ(raw[qword_off], 0x8AU);
+  EXPECT_EQ(ReadLe16(raw.data() + qword_off + 1U), 43U);
+  EXPECT_EQ(raw[qword_off + 3U], 0x00U);  // Memory Range
+  EXPECT_EQ(raw[qword_off + 4U], 0x0CU);  // MinFixed | MaxFixed
+  EXPECT_EQ(raw[qword_off + 5U], 0x03U);  // Cacheable | ReadWrite
+  EXPECT_EQ(ReadLe64(raw.data() + qword_off + 6U), 0ULL);
+  EXPECT_EQ(ReadLe64(raw.data() + qword_off + 14U), 0x1'0000'0000ULL);
+  EXPECT_EQ(ReadLe64(raw.data() + qword_off + 22U), 0x4'FFFF'FFFFULL);
+  EXPECT_EQ(ReadLe64(raw.data() + qword_off + 30U), 0ULL);
+  EXPECT_EQ(ReadLe64(raw.data() + qword_off + 38U), 0x4'0000'0000ULL);
   EXPECT_EQ(raw[raw.size() - 2U], 0x79U);  // End Tag
   EXPECT_EQ(raw[raw.size() - 1U], 0x00U);  // Unchecked checksum
 
@@ -560,6 +583,19 @@ TEST(AcpiBuilderTest, ResourceBuilderEndTagAndVarPackage) {
   const std::vector<uint8_t> var_pkg = AmlBuilder::EncodePackage(many);
   ASSERT_FALSE(var_pkg.empty());
   EXPECT_EQ(var_pkg[0], 0x13U);
+  size_t var_total = 0U;
+  size_t var_hdr = 0U;
+  ASSERT_TRUE(DecodePkgLength(var_pkg, 1U, var_total, var_hdr));
+  EXPECT_EQ(1U + var_total, var_pkg.size());
+  size_t vp = 1U + var_hdr;
+  uint64_t var_count = 0ULL;
+  ASSERT_TRUE(DecodeInteger(var_pkg, vp, var_count));
+  EXPECT_EQ(var_count, 256ULL);
+  EXPECT_EQ(vp - (1U + var_hdr), 3U);  // WordPrefix (0x0B) + LE16(256)
+  EXPECT_EQ(var_pkg.size() - vp, 256U);
+  for (size_t i = vp; i < var_pkg.size(); ++i) {
+    EXPECT_EQ(var_pkg[i], 0x00U);
+  }
 }
 
 // =============================================================================
@@ -732,10 +768,78 @@ TEST(X86AcpiTest, BuildsValidatedQ35TablesForOneAndFourCpus) {
     EXPECT_EQ(aml.names.at("\\_SB_.COM1._HID"), AmlBuilder::EncodeEisaId("PNP0501"));
     EXPECT_EQ(aml.names.at("\\_SB_.RTC0._HID"), AmlBuilder::EncodeEisaId("PNP0B00"));
 
-    // Verify `_OSC` returns `Arg3`.
+    // Verify `_OSC` validates PCI Host Bridge UUID & revision 1 before returning `Arg3`.
     ASSERT_TRUE(aml.methods.contains("\\_SB_.PCI0._OSC"));
     EXPECT_EQ(aml.methods.at("\\_SB_.PCI0._OSC").flags, 0x04U);
-    EXPECT_EQ(aml.methods.at("\\_SB_.PCI0._OSC").body, (std::vector<uint8_t>{0xA4U, 0x6BU}));
+    {
+      const std::vector<uint8_t>& osc = aml.methods.at("\\_SB_.PCI0._OSC").body;
+      size_t p = 0U;
+      // CreateDWordField(Arg3, Zero, CDW1)
+      ASSERT_LE(p + 7U, osc.size());
+      EXPECT_EQ(osc[p++], 0x8AU);
+      EXPECT_EQ(osc[p++], 0x6BU);
+      EXPECT_EQ(osc[p++], 0x00U);
+      EXPECT_EQ(ReadAscii(osc.data() + p, 4U), "CDW1");
+      p += 4U;
+
+      // Outer If (LEqual(Arg0, ToUUID("33DB4D5B-1FF7-401C-9657-7441C03DD766"))) { ... }
+      ASSERT_LT(p, osc.size());
+      EXPECT_EQ(osc[p++], 0xA0U);
+      size_t if_total = 0U;
+      size_t if_hdr = 0U;
+      ASSERT_TRUE(DecodePkgLength(osc, p, if_total, if_hdr));
+      const size_t if_end = p + if_total;
+      ASSERT_LE(if_end, osc.size());
+      p += if_hdr;
+      ASSERT_LE(p + 2U, if_end);
+      EXPECT_EQ(osc[p++], 0x93U);  // LEqual
+      EXPECT_EQ(osc[p++], 0x68U);  // Arg0
+      std::vector<uint8_t> uuid_bytes;
+      ASSERT_TRUE(ParseBuffer(osc, p, if_end, uuid_bytes));
+      EXPECT_EQ(uuid_bytes,
+                (std::vector<uint8_t>{0x5BU, 0x4DU, 0xDBU, 0x33U, 0xF7U, 0x1FU, 0x1CU, 0x40U, 0x96U,
+                                      0x57U, 0x74U, 0x41U, 0xC0U, 0x3DU, 0xD7U, 0x66U}));
+
+      // Inner If (LNotEqual(Arg1, One)) { Or(CDW1, 0x08, CDW1) }
+      ASSERT_LT(p, if_end);
+      EXPECT_EQ(osc[p++], 0xA0U);
+      size_t rev_total = 0U;
+      size_t rev_hdr = 0U;
+      ASSERT_TRUE(DecodePkgLength(osc, p, rev_total, rev_hdr));
+      const size_t rev_end = p + rev_total;
+      ASSERT_EQ(rev_end, if_end);
+      p += rev_hdr;
+      const std::vector<uint8_t> expected_rev_body = {
+          0x92U, 0x93U, 0x69U, 0x01U,  // LNot(LEqual(Arg1, One))
+          0x7DU, 'C',   'D',   'W',   '1', 0x0AU, 0x08U, 'C', 'D', 'W', '1',  // Or(CDW1, 8, CDW1)
+      };
+      EXPECT_EQ(std::vector<uint8_t>(osc.begin() + static_cast<std::ptrdiff_t>(p),
+                                     osc.begin() + static_cast<std::ptrdiff_t>(rev_end)),
+                expected_rev_body);
+      p = if_end;
+
+      // Else { Or(CDW1, 0x04, CDW1) }
+      ASSERT_LT(p, osc.size());
+      EXPECT_EQ(osc[p++], 0xA1U);
+      size_t else_total = 0U;
+      size_t else_hdr = 0U;
+      ASSERT_TRUE(DecodePkgLength(osc, p, else_total, else_hdr));
+      const size_t else_end = p + else_total;
+      ASSERT_LE(else_end, osc.size());
+      p += else_hdr;
+      const std::vector<uint8_t> expected_else_body = {
+          0x7DU, 'C', 'D', 'W', '1', 0x0AU, 0x04U, 'C', 'D', 'W', '1',  // Or(CDW1, 4, CDW1)
+      };
+      EXPECT_EQ(std::vector<uint8_t>(osc.begin() + static_cast<std::ptrdiff_t>(p),
+                                     osc.begin() + static_cast<std::ptrdiff_t>(else_end)),
+                expected_else_body);
+      p = else_end;
+
+      // Return(Arg3)
+      ASSERT_EQ(p + 2U, osc.size());
+      EXPECT_EQ(osc[p], 0xA4U);
+      EXPECT_EQ(osc[p + 1U], 0x6BU);
+    }
 
     // Verify `PCI0._PRT` has all 128 Bus 0 entries matching `PciHostBridge` swizzle.
     ASSERT_TRUE(aml.names.contains("\\_SB_.PCI0._PRT"));
@@ -787,37 +891,83 @@ TEST(X86AcpiTest, BuildsValidatedQ35TablesForOneAndFourCpus) {
     const std::vector<uint8_t> pci_crs = extract_crs("\\_SB_.PCI0._CRS");
     // WordBusNumber (16) + DWordIo (26) + DWordIo (26) + DWordMem (26) + QWordMem (46) + End (2).
     ASSERT_EQ(pci_crs.size(), 16U + 26U + 26U + 26U + 46U + 2U);
+    // WordBusNumber (0..255)
     EXPECT_EQ(pci_crs[0], 0x88U);
+    EXPECT_EQ(ReadLe16(pci_crs.data() + 1U), 13U);
+    EXPECT_EQ(pci_crs[3], 0x02U);
+    EXPECT_EQ(pci_crs[4], 0x0CU);
+    EXPECT_EQ(pci_crs[5], 0x00U);
+    EXPECT_EQ(ReadLe16(pci_crs.data() + 6U), 0U);
     EXPECT_EQ(ReadLe16(pci_crs.data() + 8U), 0U);
     EXPECT_EQ(ReadLe16(pci_crs.data() + 10U), 255U);
+    EXPECT_EQ(ReadLe16(pci_crs.data() + 12U), 0U);
+    EXPECT_EQ(ReadLe16(pci_crs.data() + 14U), 256U);
+    // DWordIo (0x0000..0x0CF7)
     EXPECT_EQ(pci_crs[16], 0x87U);
+    EXPECT_EQ(ReadLe16(pci_crs.data() + 16U + 1U), 23U);
+    EXPECT_EQ(pci_crs[16U + 3U], 0x01U);
+    EXPECT_EQ(pci_crs[16U + 4U], 0x0CU);
+    EXPECT_EQ(pci_crs[16U + 5U], 0x03U);
+    EXPECT_EQ(ReadLe32(pci_crs.data() + 16U + 6U), 0U);
     EXPECT_EQ(ReadLe32(pci_crs.data() + 16U + 10U), 0x0000U);
     EXPECT_EQ(ReadLe32(pci_crs.data() + 16U + 14U), 0x0CF7U);
+    EXPECT_EQ(ReadLe32(pci_crs.data() + 16U + 18U), 0U);
+    EXPECT_EQ(ReadLe32(pci_crs.data() + 16U + 22U), 0x0CF8U);
+    // DWordIo (0x0D00..0xFFFF)
     EXPECT_EQ(pci_crs[42], 0x87U);
+    EXPECT_EQ(ReadLe16(pci_crs.data() + 42U + 1U), 23U);
+    EXPECT_EQ(pci_crs[42U + 3U], 0x01U);
+    EXPECT_EQ(pci_crs[42U + 4U], 0x0CU);
+    EXPECT_EQ(pci_crs[42U + 5U], 0x03U);
+    EXPECT_EQ(ReadLe32(pci_crs.data() + 42U + 6U), 0U);
     EXPECT_EQ(ReadLe32(pci_crs.data() + 42U + 10U), 0x0D00U);
     EXPECT_EQ(ReadLe32(pci_crs.data() + 42U + 14U), 0xFFFFU);
+    EXPECT_EQ(ReadLe32(pci_crs.data() + 42U + 18U), 0U);
+    EXPECT_EQ(ReadLe32(pci_crs.data() + 42U + 22U), 0xF300U);
+    // DWordMemory (MMIO32, non-cacheable, RW)
     EXPECT_EQ(pci_crs[68], 0x87U);
+    EXPECT_EQ(ReadLe16(pci_crs.data() + 68U + 1U), 23U);
+    EXPECT_EQ(pci_crs[68U + 3U], 0x00U);
+    EXPECT_EQ(pci_crs[68U + 4U], 0x0CU);
+    EXPECT_EQ(pci_crs[68U + 5U], 0x01U);
+    EXPECT_EQ(ReadLe32(pci_crs.data() + 68U + 6U), 0U);
     EXPECT_EQ(ReadLe32(pci_crs.data() + 68U + 10U), cfg.pcie_mmio32_base);
     EXPECT_EQ(ReadLe32(pci_crs.data() + 68U + 14U),
               cfg.pcie_mmio32_base + cfg.pcie_mmio32_size - 1ULL);
+    EXPECT_EQ(ReadLe32(pci_crs.data() + 68U + 18U), 0U);
+    EXPECT_EQ(ReadLe32(pci_crs.data() + 68U + 22U), cfg.pcie_mmio32_size);
+    // QWordMemory (MMIO64, non-cacheable, RW)
     EXPECT_EQ(pci_crs[94], 0x8AU);
+    EXPECT_EQ(ReadLe16(pci_crs.data() + 94U + 1U), 43U);
+    EXPECT_EQ(pci_crs[94U + 3U], 0x00U);
+    EXPECT_EQ(pci_crs[94U + 4U], 0x0CU);
+    EXPECT_EQ(pci_crs[94U + 5U], 0x01U);
+    EXPECT_EQ(ReadLe64(pci_crs.data() + 94U + 6U), 0ULL);
     EXPECT_EQ(ReadLe64(pci_crs.data() + 94U + 14U), cfg.pcie_mmio64_base);
     EXPECT_EQ(ReadLe64(pci_crs.data() + 94U + 22U),
               cfg.pcie_mmio64_base + cfg.pcie_mmio64_size - 1ULL);
+    EXPECT_EQ(ReadLe64(pci_crs.data() + 94U + 30U), 0ULL);
+    EXPECT_EQ(ReadLe64(pci_crs.data() + 94U + 38U), cfg.pcie_mmio64_size);
 
     const std::vector<uint8_t> com1_crs = extract_crs("\\_SB_.COM1._CRS");
     ASSERT_EQ(com1_crs.size(), 8U + 3U + 2U);
     EXPECT_EQ(com1_crs[0], 0x47U);
+    EXPECT_EQ(com1_crs[1], 0x01U);  // 16-bit decode
     EXPECT_EQ(ReadLe16(com1_crs.data() + 2U), q35_map::kCom1Base);
-    EXPECT_EQ(com1_crs[7], 8U);
+    EXPECT_EQ(ReadLe16(com1_crs.data() + 4U), q35_map::kCom1Base);
+    EXPECT_EQ(com1_crs[6], 1U);  // Alignment
+    EXPECT_EQ(com1_crs[7], 8U);  // Length
     EXPECT_EQ(com1_crs[8], 0x22U);
     EXPECT_EQ(ReadLe16(com1_crs.data() + 9U), 1U << q35_map::kGsiCom1);
 
     const std::vector<uint8_t> rtc0_crs = extract_crs("\\_SB_.RTC0._CRS");
     ASSERT_EQ(rtc0_crs.size(), 8U + 3U + 2U);
     EXPECT_EQ(rtc0_crs[0], 0x47U);
+    EXPECT_EQ(rtc0_crs[1], 0x01U);  // 16-bit decode
     EXPECT_EQ(ReadLe16(rtc0_crs.data() + 2U), q35_map::kCmosBase);
-    EXPECT_EQ(rtc0_crs[7], 2U);
+    EXPECT_EQ(ReadLe16(rtc0_crs.data() + 4U), q35_map::kCmosBase);
+    EXPECT_EQ(rtc0_crs[6], 1U);  // Alignment
+    EXPECT_EQ(rtc0_crs[7], 2U);  // Length
     EXPECT_EQ(rtc0_crs[8], 0x22U);
     EXPECT_EQ(ReadLe16(rtc0_crs.data() + 9U), 1U << q35_map::kGsiRtc);
   }
@@ -840,6 +990,48 @@ TEST(X86AcpiTest, RejectsInvalidConfigAndUnbackedDram) {
   cfg.pcie_mmio32_size = q35_map::kPcieMmio32Size;
   cfg.pcie_mmio64_base = std::numeric_limits<uint64_t>::max() - 0xFFULL;
   cfg.pcie_mmio64_size = 0x200ULL;
+  EXPECT_FALSE(BuildX86Q35AcpiTables(cfg, bus).IsOk());
+
+  // ECAM overflow and alignment failures.
+  cfg = X86Q35AcpiConfig{};
+  cfg.pcie_ecam_base = std::numeric_limits<uint64_t>::max() - 0x0FFF'0000ULL;
+  EXPECT_FALSE(BuildX86Q35AcpiTables(cfg, bus).IsOk());
+
+  cfg = X86Q35AcpiConfig{};
+  cfg.pcie_ecam_base = q35_map::kPcieEcamBase + 0x1000ULL;
+  EXPECT_FALSE(BuildX86Q35AcpiTables(cfg, bus).IsOk());
+
+  // Overlapping MMIO32 / ECAM / MMIO64 / IOAPIC / LAPIC windows.
+  cfg = X86Q35AcpiConfig{};
+  cfg.pcie_mmio32_base = q35_map::kPcieEcamBase + q35_map::kPcieEcamSize - 0x1000ULL;
+  EXPECT_FALSE(BuildX86Q35AcpiTables(cfg, bus).IsOk());
+
+  cfg = X86Q35AcpiConfig{};
+  cfg.pcie_mmio32_size = (q35_map::kIoapicBase - q35_map::kPcieMmio32Base) + 0x1000ULL;
+  EXPECT_FALSE(BuildX86Q35AcpiTables(cfg, bus).IsOk());
+
+  cfg = X86Q35AcpiConfig{};
+  cfg.pcie_mmio32_base = q35_map::kLapicBase;
+  cfg.pcie_mmio32_size = 0x2000ULL;
+  EXPECT_FALSE(BuildX86Q35AcpiTables(cfg, bus).IsOk());
+
+  cfg = X86Q35AcpiConfig{};
+  cfg.pcie_mmio64_base = q35_map::kPcieMmio32Base;
+  cfg.pcie_mmio64_size = 0x1000'0000ULL;
+  EXPECT_FALSE(BuildX86Q35AcpiTables(cfg, bus).IsOk());
+
+  cfg = X86Q35AcpiConfig{};
+  cfg.pcie_mmio64_base = q35_map::kPcieEcamBase;
+  cfg.pcie_mmio64_size = 0x1000'0000ULL;
+  EXPECT_FALSE(BuildX86Q35AcpiTables(cfg, bus).IsOk());
+
+  cfg = X86Q35AcpiConfig{};
+  cfg.pcie_ecam_base = q35_map::kIoapicBase & ~(0x0010'0000ULL - 1ULL);
+  EXPECT_FALSE(BuildX86Q35AcpiTables(cfg, bus).IsOk());
+
+  cfg = X86Q35AcpiConfig{};
+  cfg.pcie_mmio64_base = q35_map::kLapicBase;
+  cfg.pcie_mmio64_size = 0x2000ULL;
   EXPECT_FALSE(BuildX86Q35AcpiTables(cfg, bus).IsOk());
 
   // DRAM that does not cover `0x000E'0000..0x000F'FFFF` must fail cleanly.

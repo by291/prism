@@ -33,9 +33,26 @@ constexpr uint8_t kAmlDualNamePrefix = 0x2EU;
 constexpr uint8_t kAmlMultiNamePrefix = 0x2FU;
 constexpr uint8_t kAmlExtOpPrefix = 0x5BU;
 constexpr uint8_t kAmlRootChar = 0x5CU;
+constexpr uint8_t kAmlArg0Op = 0x68U;
+constexpr uint8_t kAmlArg1Op = 0x69U;
 constexpr uint8_t kAmlArg3Op = 0x6BU;
+constexpr uint8_t kAmlOrOp = 0x7DU;
 constexpr uint8_t kAmlDeviceOp = 0x82U;
+constexpr uint8_t kAmlCreateDWordFieldOp = 0x8AU;
+constexpr uint8_t kAmlLNotOp = 0x92U;
+constexpr uint8_t kAmlLEqualOp = 0x93U;
+constexpr uint8_t kAmlIfOp = 0xA0U;
+constexpr uint8_t kAmlElseOp = 0xA1U;
 constexpr uint8_t kAmlReturnOp = 0xA4U;
+
+// ACPI 6.4 §6.2.11 PCI Host Bridge `_OSC` UUID in mixed-endian wire order:
+// `33DB4D5B-1FF7-401C-9657-7441C03DD766`.
+constexpr uint8_t kPciOscUuid[16] = {
+    0x5BU, 0x4DU, 0xDBU, 0x33U, 0xF7U, 0x1FU, 0x1CU, 0x40U,
+    0x96U, 0x57U, 0x74U, 0x41U, 0xC0U, 0x3DU, 0xD7U, 0x66U,
+};
+constexpr uint8_t kOscInvalidUuidErr = 0x04U;
+constexpr uint8_t kOscInvalidRevErr = 0x08U;
 
 // ACPI 6.4 §6.4 Resource Descriptor tags.
 constexpr uint8_t kResIrqNoFlags = 0x22U;
@@ -439,11 +456,50 @@ std::vector<uint8_t> AmlBuilder::EncodeReturn(std::span<const uint8_t> expr) {
 }
 
 std::vector<uint8_t> AmlBuilder::EncodePciOscMethod() {
-  // 4 arguments (`flags = 0x04`): return `Arg3` (`0x6B`) directly so the OS
-  // receives back every requested PCIe capability with zero error bits.
+  // ACPI 6.4 §6.2.11 PCI Host Bridge `_OSC(UUID, Rev, Count, CapBuf)`:
+  //   CreateDWordField(Arg3, 0, CDW1)
+  //   If (LEqual(Arg0, ToUUID("33DB4D5B-1FF7-401C-9657-7441C03DD766"))) {
+  //     If (LNotEqual(Arg1, One)) { Or(CDW1, 0x08, CDW1) }
+  //   } Else {
+  //     Or(CDW1, 0x04, CDW1)
+  //   }
+  //   Return(Arg3)
+  auto make_set_cdw1_bit = [](uint8_t bit_mask) {
+    std::vector<uint8_t> op = {kAmlOrOp, 'C', 'D', 'W', '1'};
+    const std::vector<uint8_t> mask_expr = EncodeInteger(bit_mask);
+    AppendBytes(op, mask_expr);
+    AppendNameSeg(op, "CDW1");
+    return op;
+  };
+
+  std::vector<uint8_t> body;
+  // CreateDWordField(Arg3, Zero, CDW1)
+  body.push_back(kAmlCreateDWordFieldOp);
+  body.push_back(kAmlArg3Op);
+  body.push_back(kAmlZeroOp);
+  AppendNameSeg(body, "CDW1");
+
+  // Inner `If (LNotEqual(Arg1, One)) { Or(CDW1, 0x08, CDW1) }`.
+  std::vector<uint8_t> rev_if_payload = {kAmlLNotOp, kAmlLEqualOp, kAmlArg1Op, kAmlOneOp};
+  AppendBytes(rev_if_payload, make_set_cdw1_bit(kOscInvalidRevErr));
+  const std::vector<uint8_t> rev_if =
+      WrapPrefixedPayload(std::span<const uint8_t>(&kAmlIfOp, 1U), rev_if_payload);
+
+  // Outer `If (LEqual(Arg0, kPciOscUuid)) { <rev_if> }`.
+  std::vector<uint8_t> uuid_if_payload = {kAmlLEqualOp, kAmlArg0Op};
+  AppendBytes(uuid_if_payload, EncodeBuffer(kPciOscUuid));
+  AppendBytes(uuid_if_payload, rev_if);
+  AppendBytes(body, WrapPrefixedPayload(std::span<const uint8_t>(&kAmlIfOp, 1U), uuid_if_payload));
+
+  // `Else { Or(CDW1, 0x04, CDW1) }` rejects unknown UUIDs (e.g., CXL).
+  const std::vector<uint8_t> else_payload = make_set_cdw1_bit(kOscInvalidUuidErr);
+  AppendBytes(body, WrapPrefixedPayload(std::span<const uint8_t>(&kAmlElseOp, 1U), else_payload));
+
+  // Return(Arg3)
   const uint8_t arg3 = kAmlArg3Op;
-  const std::vector<uint8_t> ret = EncodeReturn(std::span<const uint8_t>(&arg3, 1U));
-  return EncodeMethod("_OSC", 0x04U, ret);
+  AppendBytes(body, EncodeReturn(std::span<const uint8_t>(&arg3, 1U)));
+
+  return EncodeMethod("_OSC", 0x04U, body);
 }
 
 // =============================================================================

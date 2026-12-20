@@ -132,8 +132,10 @@ class AmlBuilder {
   // Encodes `Return(expr)` (`ReturnOp` `0xA4`).
   static std::vector<uint8_t> EncodeReturn(std::span<const uint8_t> expr);
 
-  // Encodes standard PCIe host bridge `Method(_OSC, 4) { Return(Arg3) }` so
-  // guest OS ACPI grants requested native PCIe/MSI-X control cleanly.
+  // Encodes standard PCIe host bridge `Method(_OSC, 4)` validating the PCI
+  // Host Bridge UUID (`33DB4D5B-1FF7-401C-9657-7441C03DD766`) and revision `1`,
+  // setting `CDW1` error bits `0x04` (invalid UUID) or `0x08` (invalid
+  // revision) before returning `Arg3`.
   static std::vector<uint8_t> EncodePciOscMethod();
 };
 
