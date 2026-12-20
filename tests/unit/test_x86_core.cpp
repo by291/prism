@@ -399,10 +399,30 @@ TEST(X86SysRegsTest, ControlRegsMsrsSwapGsCpuidAndSpecFlags) {
   EXPECT_EQ(sys.CaptureSpecFlags(cpu, false, false, 0U).cpl, 0U);
   EXPECT_FALSE(sys.CaptureSpecFlags(cpu, false, false, 0U).pg);
 
-  // Compatibility mode check (`EFER.LMA == 1 && CS.L == 0 && CS.D == 1`).
+  // Toggling `CR0.PE` (real <-> protected mode) must emit `kSpecFlagsChanged`.
+  sys.SetSeg(X86Seg::CS, X86SegDesc{0x08U, 0ULL, 0xFFFF'FFFFU, segf::kP | segf::kS | segf::kDb});
+  EXPECT_EQ(sys.ExecMode(), X86ExecMode::REAL_16);
+  const auto pe_on = sys.WriteCr0(sys.Cr0() | prism::kX86Cr0Pe);
+  ASSERT_TRUE(pe_on.ok);
+  EXPECT_NE(pe_on.change_flags & chg::kSpecFlagsChanged, 0U);
+  EXPECT_EQ(sys.ExecMode(), X86ExecMode::PROT_32);
+  const auto pe_off = sys.WriteCr0(sys.Cr0() & ~prism::kX86Cr0Pe);
+  ASSERT_TRUE(pe_off.ok);
+  EXPECT_NE(pe_off.change_flags & chg::kSpecFlagsChanged, 0U);
+  EXPECT_EQ(sys.ExecMode(), X86ExecMode::REAL_16);
+
+  // Compatibility mode (`EFER.LMA == 1 && CS.L == 0 && CS.D == 1`): clearing
+  // `CR0.PG` is permitted and clears `EFER.LMA`.
+  ASSERT_TRUE(sys.WriteCr0(sys.Cr0() | prism::kX86Cr0Pe | prism::kX86Cr0Pg).ok);
   sys.SetEfer(prism::kX86EferLme | prism::kX86EferLma);
   sys.SetSeg(X86Seg::CS, X86SegDesc{0x23U, 0ULL, 0xFFFF'FFFFU, segf::kP | segf::kS | segf::kDb});
   EXPECT_EQ(sys.ExecMode(), X86ExecMode::PROT_32);
+  const auto pg_off = sys.WriteCr0(sys.Cr0() & ~prism::kX86Cr0Pg);
+  ASSERT_TRUE(pg_off.ok);
+  EXPECT_EQ(sys.Efer() & prism::kX86EferLma, 0ULL);
+  EXPECT_NE(pg_off.change_flags & chg::kTlbFlushAll, 0U);
+  EXPECT_NE(pg_off.change_flags & chg::kTlbBankSwitch, 0U);
+  EXPECT_NE(pg_off.change_flags & chg::kSpecFlagsChanged, 0U);
 
   // Verify default feature profile factory is usable directly.
   EXPECT_TRUE(X86CpuFeatures::X86_64V2().sse4_2);

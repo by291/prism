@@ -4,7 +4,6 @@
 
 #include "core/arch/x86_64/x86_sysregs.hpp"
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -212,7 +211,7 @@ X86SysRegWriteResult X86SysRegBank::WriteCr0(uint64_t val) noexcept {
   if ((diff & kX86Cr0Wp) != 0ULL) {
     flags |= x86_sysreg_change::kTlbFlushAll;
   }
-  if ((diff & kX86Cr0Em) != 0ULL) {
+  if ((diff & (kX86Cr0Em | kX86Cr0Pe)) != 0ULL) {
     flags |= x86_sysreg_change::kSpecFlagsChanged;
   }
   return X86SysRegWriteResult{true, flags};
