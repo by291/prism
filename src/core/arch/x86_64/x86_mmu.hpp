@@ -219,6 +219,12 @@ class X86Mmu {
   bool CheckLinearRange(const X86SysRegBank& sysregs, Addr vaddr, size_t len, bool is_ss_seg,
                         TrapCause& fault_out) const noexcept;
   bool CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write, WatchpointHit* wp_out) noexcept;
+  // Validates translation, permissions, and physical mapping across every
+  // touched page (without mutating A/D bits or guest memory) before flagging a
+  // watchpoint stop so `#PF`/`#GP`/`#SS` take priority over data watchpoints
+  // (Intel SDM Vol. 3B §17.3.1.4).
+  bool CheckWatchpointValidated(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, size_t len,
+                                bool is_write, bool is_ss_seg, WatchpointHit* wp_out) noexcept;
   void InstallTlbSlot(TlbBank bank, Addr page_va, Addr page_pa, uint8_t* host_ptr, uint8_t tag_mask,
                       bool is_global, bool is_super, uint8_t super_shift) noexcept;
   bool TranslateDataPage(const CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,

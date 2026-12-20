@@ -395,6 +395,47 @@ bool X86Mmu::CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write,
   return false;
 }
 
+bool X86Mmu::CheckWatchpointValidated(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
+                                      size_t len, bool is_write, bool is_ss_seg,
+                                      WatchpointHit* wp_out) noexcept {
+  WatchpointHit hit{};
+  if (!CheckWatchpoint(vaddr, len, is_write, &hit)) {
+    return false;
+  }
+
+  // Intel SDM Vol. 3B §17.3.1.4: page/protection/bus faults take priority over
+  // data watchpoints. Validate every touched page without mutating `A`/`D` bits
+  // or guest memory; if any page faults, return `false` so the normal fault
+  // path delivers `#PF`/`#GP`/`#SS` instead of a spurious watchpoint stop.
+  const X86AccessType access = is_write ? X86AccessType::WRITE : X86AccessType::READ;
+  size_t done = 0U;
+  while (done < len) {
+    const Addr cur_va = vaddr + done;
+    const size_t chunk =
+        std::min(len - done, static_cast<size_t>(kPageSize - (cur_va & kPageMask)));
+    X86WalkResult walk{};
+    TrapCause fault{};
+    if (!TranslateDataPage(cpu, sysregs, cur_va, access, is_ss_seg, /*update_ad=*/false,
+                           /*allow_tlb_install=*/false, walk, fault)) {
+      return false;
+    }
+    if (!IsLocalApicPage(sysregs, walk.paddr) && bus_.DramHostPtr(walk.paddr, chunk) == nullptr) {
+      for (size_t i = 0U; i < chunk; ++i) {
+        if (!bus_.IsPhysMapped(walk.paddr + i, 1U)) {
+          return false;
+        }
+      }
+    }
+    done += chunk;
+  }
+
+  if (wp_out != nullptr) {
+    *wp_out = hit;
+  }
+  cpu.debug_exit_pending = true;
+  return true;
+}
+
 void X86Mmu::InstallTlbSlot(TlbBank bank, Addr page_va, Addr page_pa, uint8_t* host_ptr,
                             uint8_t tag_mask, bool is_global, bool is_super,
                             uint8_t super_shift) noexcept {
@@ -650,13 +691,13 @@ bool X86Mmu::Load(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, MemWi
     RaiseTrap(cpu, fault);
     return false;
   }
-  if (CheckWatchpoint(vaddr, bytes, /*is_write=*/false, wp_out)) {
-    cpu.debug_exit_pending = true;
-    return false;
-  }
-
   const bool crosses_page = ((vaddr & kPageMask) + bytes) > kPageSize;
   if (!crosses_page) {
+    if (CheckWatchpointValidated(cpu, sysregs, vaddr, bytes, /*is_write=*/false, is_ss_seg,
+                                 wp_out)) {
+      return false;
+    }
+
     uint8_t* dram = nullptr;
     if (TrySoftTlbDramHostPtr(cpu, sysregs, vaddr, /*need_read=*/true, /*need_write=*/false,
                               dram)) {
@@ -713,13 +754,13 @@ bool X86Mmu::Store(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, MemW
     RaiseTrap(cpu, fault);
     return false;
   }
-  if (CheckWatchpoint(vaddr, bytes, /*is_write=*/true, wp_out)) {
-    cpu.debug_exit_pending = true;
-    return false;
-  }
-
   const bool crosses_page = ((vaddr & kPageMask) + bytes) > kPageSize;
   if (!crosses_page) {
+    if (CheckWatchpointValidated(cpu, sysregs, vaddr, bytes, /*is_write=*/true, is_ss_seg,
+                                 wp_out)) {
+      return false;
+    }
+
     // A `SoftTlb::write_tag` hit guarantees Normal DRAM, `D == 1`, write
     // permission, and non-code-page status (zero SMC callback needed).
     uint8_t* dram = nullptr;
@@ -772,8 +813,7 @@ bool X86Mmu::LoadBytes(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
     RaiseTrap(cpu, fault);
     return false;
   }
-  if (CheckWatchpoint(vaddr, len, /*is_write=*/false, wp_out)) {
-    cpu.debug_exit_pending = true;
+  if (CheckWatchpointValidated(cpu, sysregs, vaddr, len, /*is_write=*/false, is_ss_seg, wp_out)) {
     return false;
   }
 
@@ -882,8 +922,7 @@ bool X86Mmu::StoreBytes(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
     RaiseTrap(cpu, fault);
     return false;
   }
-  if (CheckWatchpoint(vaddr, len, /*is_write=*/true, wp_out)) {
-    cpu.debug_exit_pending = true;
+  if (CheckWatchpointValidated(cpu, sysregs, vaddr, len, /*is_write=*/true, is_ss_seg, wp_out)) {
     return false;
   }
 
@@ -1059,8 +1098,7 @@ bool X86Mmu::AtomicRmw(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
     RaiseTrap(cpu, fault);
     return false;
   }
-  if (CheckWatchpoint(vaddr, size, /*is_write=*/true, wp_out)) {
-    cpu.debug_exit_pending = true;
+  if (CheckWatchpointValidated(cpu, sysregs, vaddr, size, /*is_write=*/true, is_ss_seg, wp_out)) {
     return false;
   }
 
@@ -1252,8 +1290,7 @@ bool X86Mmu::AtomicCmpxchg(CpuState& cpu, const X86SysRegBank& sysregs, Addr vad
     RaiseTrap(cpu, fault);
     return false;
   }
-  if (CheckWatchpoint(vaddr, size, /*is_write=*/true, wp_out)) {
-    cpu.debug_exit_pending = true;
+  if (CheckWatchpointValidated(cpu, sysregs, vaddr, size, /*is_write=*/true, is_ss_seg, wp_out)) {
     return false;
   }
 
@@ -1457,8 +1494,7 @@ bool X86Mmu::AtomicCmpxchg16b(CpuState& cpu, const X86SysRegBank& sysregs, Addr 
     RaiseTrap(cpu, MakeX86Exception(X86Exception::GP, true, 0U, 0ULL));
     return false;
   }
-  if (CheckWatchpoint(vaddr, 16U, /*is_write=*/true, wp_out)) {
-    cpu.debug_exit_pending = true;
+  if (CheckWatchpointValidated(cpu, sysregs, vaddr, 16U, /*is_write=*/true, is_ss_seg, wp_out)) {
     return false;
   }
 

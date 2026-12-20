@@ -3598,4 +3598,139 @@ TEST(GdbX86MachineTest, CtrlCInterruptsBothHltIdleAndSpinLoops) {
   }
 }
 
+TEST(GdbX86MachineTest, PageFaultTakesPriorityOverDataWatchpoint) {
+  constexpr uint64_t kEntry = 0x10'0000ULL;
+  constexpr uint64_t kPfHandlerOff = 0x200ULL;
+  constexpr uint64_t kPfHandler = kEntry + kPfHandlerOff;
+  constexpr uint64_t kStackTop = 0x18'0000ULL;
+  constexpr uint64_t kIdtBase = 0x19'0000ULL;
+  constexpr uint64_t kIdtrAddr = 0x19'0800ULL;
+  constexpr uint64_t kGdtBase = 0x19'1000ULL;
+  constexpr uint64_t kGdtrAddr = 0x19'1800ULL;
+  constexpr uint64_t kPml4 = 0x1A'0000ULL;
+  constexpr uint64_t kPdpt = 0x1A'1000ULL;
+  constexpr uint64_t kPd = 0x1A'2000ULL;
+  constexpr uint64_t kUnmappedVa = 0x0040'0000ULL;  // Unmapped 2 MiB slot (`PD[2] == 0`)
+
+  // Guest program:
+  //   entry:     mov rsp, kStackTop
+  //              mov rdx, kGdtrAddr
+  //              lgdt [rdx]
+  //              mov rcx, kIdtrAddr
+  //              lidt [rcx]
+  //              mov rbx, kUnmappedVa
+  //              mov eax, 0x55
+  //              mov qword ptr [rbx], rax  (must raise #PF, NOT T05watch!)
+  //              mov r8d, 0xDEAD           (unreachable)
+  //              <ACPI S5 poweroff>
+  //   kPfHandler (offset 0x200):
+  //              mov r8d, 0xBEEF
+  //              <ACPI S5 poweroff>
+  prism::test_asm::X86Asm a;
+  a.MovRegImm64(prism::X86Gpr::RSP, kStackTop);
+  a.MovRegImm64(prism::X86Gpr::RDX, kGdtrAddr);
+  a.EmitByte(0x0FU).EmitByte(0x01U).EmitByte(0x12U);  // `lgdt [rdx]`
+  a.MovRegImm64(prism::X86Gpr::RCX, kIdtrAddr);
+  a.EmitByte(0x0FU).EmitByte(0x01U).EmitByte(0x19U);  // `lidt [rcx]`
+  a.MovRegImm64(prism::X86Gpr::RBX, kUnmappedVa);
+  a.MovRegImm32(prism::X86Gpr::RAX, 0x55U);
+  a.StoreMem(8U, prism::X86Gpr::RBX, 0, prism::X86Gpr::RAX);
+  a.MovRegImm32(prism::X86Gpr::R8, 0xDEADU);
+  EmitQ35Poweroff(a);
+
+  ASSERT_LE(a.Size(), kPfHandlerOff);
+  while (a.Size() < kPfHandlerOff) {
+    a.EmitByte(0x90U);
+  }
+  a.MovRegImm32(prism::X86Gpr::R8, 0xBEEFU);
+  EmitQ35Poweroff(a);
+
+  for (const auto mode : ActiveX86GdbExecModes()) {
+    SCOPED_TRACE(mode == prism::MachineConfig::ExecMode::JIT ? "jit" : "ir-interp");
+    const std::string elf_path = WriteTempX86Elf("pf_over_wp", kEntry, a.Bytes());
+
+    auto machine_res = prism::Machine::Create(MakeX86GdbConfig(elf_path, mode));
+    ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+    auto machine = std::move(machine_res).Value();
+
+    // Populate 4-level identity page tables for `[0, 2 MiB)` (leaving `kUnmappedVa` unmapped).
+    constexpr uint64_t kPteNonLeaf = 0x03ULL;  // Present | Writable
+    constexpr uint64_t kPteLargeRw = 0x83ULL;  // Present | Writable | 2 MiB PS
+    ASSERT_TRUE(machine->Bus().WritePhys(kPml4, 8U, kPdpt | kPteNonLeaf));
+    ASSERT_TRUE(machine->Bus().WritePhys(kPdpt, 8U, kPd | kPteNonLeaf));
+    ASSERT_TRUE(machine->Bus().WritePhys(kPd, 8U, 0ULL | kPteLargeRw));
+
+    // Populate 3-entry 64-bit GDT (`0x00` null, `0x08` 64-bit flat code, `0x10` flat data)
+    // and 10-byte GDTR descriptor so `#PF` gate selector `0x0008` resolves cleanly.
+    ASSERT_TRUE(machine->Bus().WritePhys(kGdtBase, 8U, 0ULL));
+    ASSERT_TRUE(machine->Bus().WritePhys(kGdtBase + 8U, 8U, 0x00AF'9A00'0000'FFFFULL));
+    ASSERT_TRUE(machine->Bus().WritePhys(kGdtBase + 16U, 8U, 0x00CF'9200'0000'FFFFULL));
+    ASSERT_TRUE(machine->Bus().WritePhys(kGdtrAddr, 2U, 0x0017ULL));
+    ASSERT_TRUE(machine->Bus().WritePhys(kGdtrAddr + 2U, 8U, kGdtBase));
+
+    // Populate 64-bit IDT vector 14 (`#PF`) interrupt gate targeting `kPfHandler`.
+    const uint64_t pf_gate_addr = kIdtBase + (14ULL * 16ULL);
+    const uint64_t gate_lo = (kPfHandler & 0xFFFFULL) | (uint64_t{0x0008U} << 16U) |
+                             (uint64_t{0x8EU} << 40U) | (((kPfHandler >> 16U) & 0xFFFFULL) << 48U);
+    const uint64_t gate_hi = (kPfHandler >> 32U) & 0xFFFF'FFFFULL;
+    ASSERT_TRUE(machine->Bus().WritePhys(pf_gate_addr, 8U, gate_lo));
+    ASSERT_TRUE(machine->Bus().WritePhys(pf_gate_addr + 8U, 8U, gate_hi));
+
+    // Populate 10-byte IDTR descriptor `{limit=0xFF, base=kIdtBase}`.
+    ASSERT_TRUE(machine->Bus().WritePhys(kIdtrAddr, 2U, 0x00FFULL));
+    ASSERT_TRUE(machine->Bus().WritePhys(kIdtrAddr + 2U, 8U, kIdtBase));
+
+    const uint16_t port = machine->GdbBoundPort();
+    prism::Result<int> run_res = 1;
+    std::thread runner([&]() { run_res = machine->Run(); });
+
+    TestRspClient client(port);
+    ScopedGdbTestRunner guard{client, runner, elf_path};
+    ASSERT_TRUE(client.Connected());
+
+    std::string reply;
+    ASSERT_TRUE(client.Exchange("QStartNoAckMode", reply));
+    ASSERT_EQ(reply, "OK");
+
+    // Enable paging via GDB `P` (`CR3 = kPml4`, `CR0 |= CR0.PG`).
+    std::string cr0_hex;
+    ASSERT_TRUE(client.Exchange(fmt::format("p{:x}", prism::kX86GdbRegCr0), cr0_hex));
+    uint64_t cr0 = 0ULL;
+    ASSERT_TRUE(DecodeRegLe64(cr0_hex, cr0));
+    ASSERT_TRUE(client.Exchange(fmt::format("P{:x}={}", prism::kX86GdbRegCr3, EncodeRegLe64(kPml4)),
+                                reply));
+    ASSERT_EQ(reply, "OK");
+    ASSERT_TRUE(client.Exchange(
+        fmt::format("P{:x}={}", prism::kX86GdbRegCr0, EncodeRegLe64(cr0 | (uint64_t{1} << 31U))),
+        reply));
+    ASSERT_EQ(reply, "OK");
+
+    // Arm write watchpoint on unmapped `kUnmappedVa` and breakpoint on `#PF` handler.
+    ASSERT_TRUE(client.Exchange(fmt::format("Z2,{:x},8", kUnmappedVa), reply));
+    ASSERT_EQ(reply, "OK");
+    ASSERT_TRUE(client.Exchange(fmt::format("Z0,{:x},1", kPfHandler), reply));
+    ASSERT_EQ(reply, "OK");
+
+    // Continue: `#PF` MUST take priority over `Z2` and enter `kPfHandler` with `CR2 == kUnmappedVa`
+    // (never firing a spurious post-access `T05watch` inside the fault handler).
+    ASSERT_TRUE(client.Exchange("c", reply));
+    EXPECT_EQ(reply, "T05swbreak:;thread:01;");
+    ASSERT_TRUE(client.Exchange("p10", reply));
+    EXPECT_EQ(reply, EncodeRegLe64(kPfHandler));
+    ASSERT_TRUE(client.Exchange(fmt::format("p{:x}", prism::kX86GdbRegCr2), reply));
+    EXPECT_EQ(reply, EncodeRegLe64(kUnmappedVa));
+
+    // Remove breakpoint and continue -> `#PF` handler sets `r8 = 0xBEEF` and powers off cleanly.
+    ASSERT_TRUE(client.Exchange(fmt::format("z0,{:x},1", kPfHandler), reply));
+    ASSERT_EQ(reply, "OK");
+    ASSERT_TRUE(client.Exchange("c", reply));
+    EXPECT_EQ(reply, "W00");
+
+    guard.Join();
+    ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+    EXPECT_EQ(run_res.Value(), 0);
+    EXPECT_EQ(machine->Cpu(0U).gpr[static_cast<size_t>(prism::X86Gpr::R8)], 0xBEEFULL);
+  }
+}
+
 }  // namespace

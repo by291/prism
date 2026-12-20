@@ -788,8 +788,7 @@ def test_gdb_x86_64_baremetal_regs_xml_bp_watch_and_step(
             "info float",
             "p/x $xmm0",
             "p/x $mxcsr",
-            "p/x $fs_base",
-            "p/x $cr0",
+            'printf "FSBASE=0x%lx CR0=0x%lx\\n", (unsigned long)$fs_base, (unsigned long)$cr0',
             # Mutate $rbx and verify write propagates to the guest write-watchpoint store.
             "set $rbx = 0x123456789abcdef0",
             'printf "MUTATED_RBX=0x%lx\\n", (unsigned long)$rbx',
@@ -871,8 +870,10 @@ def test_gdb_x86_64_baremetal_regs_xml_bp_watch_and_step(
     assert "Status Word:" in proc.stdout and "Control Word:" in proc.stdout, proc.stdout
     assert "v2_int64" in proc.stdout and "uint128" in proc.stdout, proc.stdout
     assert "= 0x1f80" in proc.stdout, proc.stdout  # default MXCSR
-    assert re.search(r"\$\d+\s*=\s*0x[0-9a-f]+", proc.stdout), proc.stdout
-    assert "void" not in proc.stdout, f"Unexpected unreadable register in GDB output:\n{proc.stdout}"
+    m_sys = re.search(r"FSBASE=(0x[0-9a-f]+) CR0=(0x[0-9a-f]+)", proc.stdout)
+    assert m_sys is not None, proc.stdout
+    assert int(m_sys.group(1), 16) == 0, proc.stdout
+    assert (int(m_sys.group(2), 16) & 0x1) == 0x1, proc.stdout  # CR0.PE set
 
     # Verify register/memory mutation, hardware write/read watchpoints, and final `$rax`.
     assert "MUTATED_RBX=0x123456789abcdef0" in proc.stdout, proc.stdout
@@ -880,6 +881,7 @@ def test_gdb_x86_64_baremetal_regs_xml_bp_watch_and_step(
     assert "Hardware watchpoint" in proc.stdout, proc.stdout
     assert "WATCH_VAL=0x123456789abcdef0" in proc.stdout, proc.stdout
     assert "Hardware read watchpoint" in proc.stdout, proc.stdout
+    assert f"RWATCH_RIP={hex(load_addr + 0xA6)}" in proc.stdout, proc.stdout
     assert "FINAL_RAX=0x123456789abcdef1" in proc.stdout, proc.stdout
     assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
 
@@ -963,7 +965,24 @@ def test_gdb_x86_64_linux_smp_attach_step_break_and_ctrl_c(
             )
             m_step = re.search(r"LINUX_AFTER_STEP=(0x[0-9a-f]+)", step_out)
             assert m_step is not None, step_out
-            assert int(m_step.group(1), 16) != entry_rip, step_out
+            step_rip = int(m_step.group(1), 16)
+            assert step_rip != entry_rip, step_out
+
+            # 2b. Set and hit a software breakpoint on the next `startup_64` instruction.
+            gpos, disasm_out = run_gdb_cmd("x/2i $rip", gpos)
+            disasm_addrs = re.findall(r"^\s*(?:=>)?\s*(0x[0-9a-f]+)", disasm_out, flags=re.MULTILINE)
+            assert len(disasm_addrs) >= 2, disasm_out
+            bp_addr = int(disasm_addrs[1], 16)
+            assert bp_addr != step_rip, disasm_out
+
+            gpos, _ = run_gdb_cmd(f"b *{hex(bp_addr)}", gpos)
+            gpos, bp_hit_out = run_gdb_cmd("c", gpos)
+            assert "Breakpoint 1" in bp_hit_out, bp_hit_out
+            gpos, bp_rip_out = run_gdb_cmd(
+                'printf "LINUX_BP_RIP=0x%lx\\n", (unsigned long)$rip', gpos
+            )
+            assert f"LINUX_BP_RIP={hex(bp_addr)}" in bp_rip_out, bp_rip_out
+            gpos, _ = run_gdb_cmd("delete", gpos)
 
             # 3. Continue into live Linux boot, wait for `Linux version` on serial console,
             #    then interrupt running guest with Ctrl-C (`SIGINT`).

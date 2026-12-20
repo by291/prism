@@ -519,7 +519,12 @@ def test_x86_64_q35_virtio_fs_pci_dax_multi_queue(
                 f"Expected 4 VirtIO-fs per-CPU request queues (missing requests.{q}):\n{boot1_out}"
             )
         assert "PCI-MSIX" in boot1_out, boot1_out
-        assert "dax=always" in boot1_out or "dax" in boot1_out, boot1_out
+        mount_lines = [
+            ln for ln in boot1_out.splitlines() if " virtiofs " in ln and "/mnt/host" in ln
+        ]
+        assert mount_lines and "dax" in mount_lines[0], (
+            f"Expected virtiofs mount with DAX enabled in /proc/mounts:\n{boot1_out}"
+        )
         assert "SEED=x86-dax-seed-payload" in boot1_out, boot1_out
         assert "RO=x86-dax-readonly-data" in boot1_out, boot1_out
         assert host_bulk_sha in boot1_out, boot1_out

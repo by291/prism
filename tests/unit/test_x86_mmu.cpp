@@ -885,14 +885,25 @@ TEST(X86MmuTest, WatchpointBoundsDoNotWrapAtUint64Max) {
   X86SysRegBank sysregs(0U);
   CpuState cpu{};
 
+  // Map the top 4 KiB canonical page `[UINT64_MAX - 0xFFF, UINT64_MAX]` so
+  // `#PF`-over-watchpoint validation succeeds on `[UINT64_MAX - 7, UINT64_MAX]`
+  // while leaving the page immediately below it unmapped.
+  constexpr Addr kMax = std::numeric_limits<Addr>::max();
+  constexpr Addr kTopPageVa = kMax & ~0xFFFULL;
+  constexpr Addr kTopPagePa = 0x0001'0000ULL;
+  WriteEntry(bus, kPml4Pa, kTopPageVa, 39U, kPdptPa | kPteP | kPteW);
+  WriteEntry(bus, kPdptPa, kTopPageVa, 30U, kPdPa | kPteP | kPteW);
+  WriteEntry(bus, kPdPa, kTopPageVa, 21U, kPtPa | kPteP | kPteW);
+  WriteEntry(bus, kPtPa, kTopPageVa, 12U, kTopPagePa | kPteP | kPteW);
+
   sysregs.ResetToLongMode(cpu, 0x1000ULL, kPml4Pa, kGdtPa);
   mmu.SyncActiveTlb(cpu, sysregs);
 
-  constexpr Addr kMax = std::numeric_limits<Addr>::max();
   const std::vector<Watchpoint> wps{
       Watchpoint{kMax, 1U, WatchpointType::WRITE},
       Watchpoint{kMax - 7ULL, 8U, WatchpointType::READ},
       Watchpoint{kMax - 15ULL, 0U, WatchpointType::ACCESS},
+      Watchpoint{kTopPageVa - 8ULL, 8U, WatchpointType::WRITE},
   };
   mmu.SetWatchpoints(&wps);
 
@@ -921,8 +932,14 @@ TEST(X86MmuTest, WatchpointBoundsDoNotWrapAtUint64Max) {
   EXPECT_EQ(hit.type, WatchpointType::READ);
   cpu.debug_exit_pending = false;
 
-  // 1-byte read at `UINT64_MAX - 8` misses the range above (and hits `#PF`, not WP).
-  EXPECT_FALSE(mmu.Load(cpu, sysregs, kMax - 8ULL, MemWidth::U8, val, false, &hit));
+  // 1-byte read at `UINT64_MAX - 8` misses the watchpoint ranges and loads cleanly.
+  EXPECT_TRUE(mmu.Load(cpu, sysregs, kMax - 8ULL, MemWidth::U8, val, false, &hit));
+  EXPECT_FALSE(cpu.debug_exit_pending);
+  EXPECT_FALSE(cpu.trap_pending);
+
+  // Watched store to the unmapped page below `kTopPageVa` must raise `#PF`
+  // rather than a watchpoint stop (Intel SDM Vol. 3B §17.3.1.4).
+  EXPECT_FALSE(mmu.Store(cpu, sysregs, kTopPageVa - 8ULL, MemWidth::U64, 0x11ULL, false, &hit));
   EXPECT_FALSE(cpu.debug_exit_pending);
   EXPECT_TRUE(cpu.trap_pending);
   cpu.trap_pending = false;
