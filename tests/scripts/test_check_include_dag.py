@@ -130,6 +130,28 @@ class MultiArchIncludeDagTest(unittest.TestCase):
             5,
         )
 
+    def test_forbids_x86_64_cross_arch_and_cross_board_includes(self) -> None:
+        violations = self._run_on_tree(
+            {
+                "core/arch/aarch64/a64_defs.hpp": "#pragma once\n",
+                "core/arch/x86_64/x86_defs.hpp": '#include "core/arch/aarch64/a64_defs.hpp"\n',
+                "jit/frontend/riscv/translator.hpp": "#pragma once\n",
+                "jit/frontend/x86_64/translator.cpp": (
+                    '#include "jit/frontend/riscv/translator.hpp"\n'
+                ),
+                "machine/boards/virt/virt_board.hpp": "#pragma once\n",
+                "machine/boards/x86_q35/q35_board.cpp": (
+                    '#include "machine/boards/virt/virt_board.hpp"\n'
+                ),
+            }
+        )
+        self.assertEqual(len(violations), 3)
+        self.assertTrue(any("core/arch/x86_64 -> core/arch/aarch64" in v for v in violations))
+        self.assertTrue(
+            any("jit/frontend/x86_64 -> jit/frontend/riscv" in v for v in violations)
+        )
+        self.assertTrue(any("boards/x86_q35 -> boards/virt" in v for v in violations))
+
 
 if __name__ == "__main__":
     unittest.main()

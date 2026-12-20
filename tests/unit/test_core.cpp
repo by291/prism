@@ -12,6 +12,7 @@
 #include "core/arch/riscv/isa_config.hpp"
 #include "core/arch/riscv/tb_spec_flags.hpp"
 #include "core/arch/riscv/trap.hpp"
+#include "core/arch/x86_64/x86_defs.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/stats.hpp"
 #include "core/status.hpp"
@@ -497,6 +498,107 @@ TEST(CoreTest, X86GuestArchAndArchNeutralHotSlots) {
   EXPECT_EQ(prism::CpuArchU64Offset(15U),
             static_cast<int32_t>(offsetof(prism::CpuState, arch_u64) + 15U * sizeof(uint64_t)));
   EXPECT_LE(sizeof(prism::CpuState), 4096U);
+}
+
+TEST(CoreTest, X86DefsHotSlotsSpecFlagsAndCanonicalAddr) {
+  // 1. All 8 x86_64 hot slots round-trip independently through typed accessors.
+  prism::CpuState cpu{};
+  prism::X86CcOpSlot(cpu) = static_cast<uint64_t>(prism::X86CcOp::SUB64);
+  prism::X86CcDst(cpu) = 0x1111'2222'3333'4444ULL;
+  prism::X86CcSrc(cpu) = 0x5555'6666'7777'8888ULL;
+  prism::X86CcSrc2(cpu) = 0x9999'AAAA'BBBB'CCCCULL;
+  prism::X86Rflags(cpu) = prism::kX86DefaultRflags | prism::kX86RflagsIf;
+  prism::X86FsBase(cpu) = 0x0000'7F00'0000'1000ULL;
+  prism::X86GsBase(cpu) = 0xFFFF'8800'0000'2000ULL;
+  prism::X86Mxcsr(cpu) = prism::kX86DefaultMxcsr;
+
+  const prism::CpuState& ccpu = cpu;
+  EXPECT_EQ(prism::X86CcOpSlot(ccpu), static_cast<uint64_t>(prism::X86CcOp::SUB64));
+  EXPECT_EQ(prism::X86CcDst(ccpu), 0x1111'2222'3333'4444ULL);
+  EXPECT_EQ(prism::X86CcSrc(ccpu), 0x5555'6666'7777'8888ULL);
+  EXPECT_EQ(prism::X86CcSrc2(ccpu), 0x9999'AAAA'BBBB'CCCCULL);
+  EXPECT_EQ(prism::X86Rflags(ccpu), prism::kX86DefaultRflags | prism::kX86RflagsIf);
+  EXPECT_EQ(prism::X86FsBase(ccpu), 0x0000'7F00'0000'1000ULL);
+  EXPECT_EQ(prism::X86GsBase(ccpu), 0xFFFF'8800'0000'2000ULL);
+  EXPECT_EQ(prism::X86Mxcsr(ccpu), prism::kX86DefaultMxcsr);
+
+  // Verify direct backing array mapping and zero aliasing across slots.
+  EXPECT_EQ(cpu.arch_u64[prism::x86_slot::kCcOp], prism::X86CcOpSlot(ccpu));
+  EXPECT_EQ(cpu.arch_u64[prism::x86_slot::kCcDst], prism::X86CcDst(ccpu));
+  EXPECT_EQ(cpu.arch_u64[prism::x86_slot::kCcSrc], prism::X86CcSrc(ccpu));
+  EXPECT_EQ(cpu.arch_u64[prism::x86_slot::kCcSrc2], prism::X86CcSrc2(ccpu));
+  EXPECT_EQ(cpu.arch_u64[prism::x86_slot::kRflags], prism::X86Rflags(ccpu));
+  EXPECT_EQ(cpu.arch_u64[prism::x86_slot::kFsBase], prism::X86FsBase(ccpu));
+  EXPECT_EQ(cpu.arch_u64[prism::x86_slot::kGsBase], prism::X86GsBase(ccpu));
+  EXPECT_EQ(cpu.arch_u64[prism::x86_slot::kMxcsr], prism::X86Mxcsr(ccpu));
+
+  // 2. `X86TbSpecFlags` packs/unpacks losslessly with `straddle` at bit 31.
+  const prism::X86TbSpecFlags flags{
+      .cpl = 1U,
+      .mode = prism::X86ExecMode::LONG_64,
+      .pg = true,
+      .sse_en = true,
+      .fsgsbase_en = true,
+      .pcrel = true,
+      .isa_profile = 0xA5U,
+      .straddle = false,
+  };
+  const uint32_t packed = flags.Pack();
+  EXPECT_EQ(packed & (1U << 31), 0U);
+  const prism::X86TbSpecFlags decoded = prism::X86TbSpecFlags::Unpack(packed);
+  EXPECT_EQ(decoded, flags);
+  EXPECT_EQ(decoded.cpl, 1U);
+  EXPECT_EQ(decoded.mode, prism::X86ExecMode::LONG_64);
+  EXPECT_TRUE(decoded.pg);
+  EXPECT_TRUE(decoded.sse_en);
+  EXPECT_TRUE(decoded.fsgsbase_en);
+  EXPECT_TRUE(decoded.pcrel);
+  EXPECT_EQ(decoded.isa_profile, 0xA5U);
+  EXPECT_FALSE(decoded.straddle);
+
+  // Also verify non-default mode (`PROT_32`, `REAL_16`) round-trips cleanly.
+  const prism::X86TbSpecFlags prot32_flags{
+      .cpl = 0U,
+      .mode = prism::X86ExecMode::PROT_32,
+      .pg = false,
+      .sse_en = false,
+      .fsgsbase_en = false,
+      .pcrel = false,
+      .isa_profile = 0x3CU,
+      .straddle = false,
+  };
+  EXPECT_EQ(prism::X86TbSpecFlags::Unpack(prot32_flags.Pack()), prot32_flags);
+
+  prism::X86TbSpecFlags straddle_flags = flags;
+  straddle_flags.straddle = true;
+  const uint32_t straddle_packed = straddle_flags.Pack();
+  EXPECT_NE(straddle_packed & (1U << 31), 0U);
+  EXPECT_NE(straddle_packed & prism::kTbSpecFlagStraddle, 0U);
+  const prism::X86TbSpecFlags straddle_decoded = prism::X86TbSpecFlags::Unpack(straddle_packed);
+  EXPECT_EQ(straddle_decoded, straddle_flags);
+  EXPECT_TRUE(straddle_decoded.straddle);
+
+  // 3. 48-bit canonical address sign-extension checks.
+  EXPECT_TRUE(prism::IsCanonicalX86Addr(0x0ULL));
+  EXPECT_TRUE(prism::IsCanonicalX86Addr(0x0000'7FFF'FFFF'FFFFULL));
+  EXPECT_TRUE(prism::IsCanonicalX86Addr(0xFFFF'8000'0000'0000ULL));
+  EXPECT_TRUE(prism::IsCanonicalX86Addr(0xFFFF'FFFF'FFFF'FFFFULL));
+  EXPECT_FALSE(prism::IsCanonicalX86Addr(0x0000'8000'0000'0000ULL));
+  EXPECT_FALSE(prism::IsCanonicalX86Addr(0xFFFF'7FFF'FFFF'FFFFULL));
+
+  // 4. Spot-check architectural encodings, defaults, and MSR addresses.
+  EXPECT_EQ(static_cast<uint8_t>(prism::X86Gpr::RAX), 0U);
+  EXPECT_EQ(static_cast<uint8_t>(prism::X86Gpr::RSP), 4U);
+  EXPECT_EQ(static_cast<uint8_t>(prism::X86Gpr::R15), 15U);
+  EXPECT_EQ(static_cast<uint8_t>(prism::X86Seg::ES), 0U);
+  EXPECT_EQ(static_cast<uint8_t>(prism::X86Seg::GS), 5U);
+  EXPECT_EQ(static_cast<uint8_t>(prism::X86Exception::DE), 0U);
+  EXPECT_EQ(static_cast<uint8_t>(prism::X86Exception::PF), 14U);
+  EXPECT_EQ(static_cast<uint8_t>(prism::X86Exception::XM), 19U);
+  EXPECT_EQ(prism::kX86DefaultRflags, 0x2ULL);
+  EXPECT_EQ(prism::kX86DefaultMxcsr, 0x1F80ULL);
+  EXPECT_EQ(prism::kX86MsrEfer, 0xC000'0080U);
+  EXPECT_EQ(prism::kX86MsrKernelGsBase, 0xC000'0102U);
 }
 
 }  // namespace
