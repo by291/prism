@@ -96,6 +96,17 @@ def resolve_arm64_linux_workload_dir() -> Optional[Path]:
     return None
 
 
+def resolve_x86_64_linux_workload_dir() -> Optional[Path]:
+    """Return configured LINUX_X86_64_WORKLOAD_DIR (or tmp/linux-x86_64)."""
+    raw = os.environ.get("LINUX_X86_64_WORKLOAD_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    candidate = REPO_ROOT / "tmp" / "linux-x86_64"
+    if (candidate / "Image").is_file():
+        return candidate
+    return None
+
+
 def resolve_opensbi_bios(linux_dir: Optional[Path] = None) -> Optional[Path]:
     """Locate an OpenSBI fw_dynamic/fw_jump binary from OPENSBI_BIOS or standard paths."""
     raw = os.environ.get("OPENSBI_BIOS", "").strip()
@@ -510,31 +521,31 @@ def sifive_linux_artifacts() -> dict[str, Path]:
 
 
 @pytest.fixture(scope="session")
-def arm64_linux_artifacts() -> dict[str, Path]:
-    """Resolve upstream AArch64 Linux Image, BusyBox initramfs, and ext4 disk image, or skip cleanly."""
-    linux_dir = resolve_arm64_linux_workload_dir()
+def x86_64_linux_artifacts() -> dict[str, Path]:
+    """Resolve upstream x86_64 Linux bzImage, BusyBox initramfs, and ext4 disk image, or skip cleanly."""
+    linux_dir = resolve_x86_64_linux_workload_dir()
     if linux_dir is None:
         pytest.skip(
-            "LINUX_ARM64_WORKLOAD_DIR is not set and tmp/linux-arm64 does not exist "
-            "(fetch with: ./scripts/linux.py fetch --arch aarch64)."
+            "LINUX_X86_64_WORKLOAD_DIR is not set and tmp/linux-x86_64 does not exist "
+            "(fetch with: ./scripts/linux.py fetch --arch x86_64)."
         )
     if not linux_dir.is_dir():
         pytest.fail(
-            f"LINUX_ARM64_WORKLOAD_DIR points to a non-existent directory: {linux_dir}"
+            f"LINUX_X86_64_WORKLOAD_DIR points to a non-existent directory: {linux_dir}"
         )
 
     kernel = linux_dir / "Image"
     initrd = linux_dir / "initramfs.cpio.gz"
     disk = linux_dir / "disk.ext4"
     for label, path in (
-        ("AArch64 Linux Image", kernel),
-        ("AArch64 initramfs", initrd),
-        ("AArch64 ext4 disk", disk),
+        ("x86_64 Linux Image", kernel),
+        ("x86_64 initramfs", initrd),
+        ("x86_64 ext4 disk", disk),
     ):
         if not path.is_file():
             pytest.skip(
                 f"Missing {label} artifact at {path} "
-                "(fetch with: ./scripts/linux.py fetch --arch aarch64)"
+                "(fetch with: ./scripts/linux.py fetch --arch x86_64)"
             )
 
     return {

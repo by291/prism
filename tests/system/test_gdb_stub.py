@@ -6,6 +6,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -47,6 +48,112 @@ def _find_aarch64_gdb() -> str | None:
         if os.path.isabs(candidate) and os.access(candidate, os.X_OK):
             return candidate
     return None
+
+
+def _find_x86_64_gdb() -> str | None:
+    """Locate an installed GDB binary that supports `set architecture i386:x86-64`."""
+    seen: set[str] = set()
+    for candidate in (
+        "x86_64-elf-gdb",
+        "/opt/homebrew/bin/x86_64-elf-gdb",
+        "x86_64-linux-gnu-gdb",
+        "gdb-multiarch",
+        "gdb",
+        "/opt/homebrew/bin/gdb",
+    ):
+        resolved = shutil.which(candidate)
+        if not resolved and os.path.isabs(candidate) and os.access(candidate, os.X_OK):
+            resolved = candidate
+        if not resolved or resolved in seen:
+            continue
+        seen.add(resolved)
+        probe = subprocess.run(
+            [resolved, "-nx", "-batch", "-ex", "set architecture i386:x86-64"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        if probe.returncode == 0 and "i386:x86-64" in probe.stdout:
+            return resolved
+    return None
+
+
+def _build_tiny_x86_64_elf(path: Path, load_addr: int = 0x00200000) -> Path:
+    """Write a self-contained EM_X86_64 ELF64 binary for GDB stub verification."""
+
+    def mov_imm64(hw_reg: int, imm: int) -> bytes:
+        rex = 0x49 if hw_reg >= 8 else 0x48
+        op = 0xB8 + (hw_reg & 7)
+        return struct.pack("<BBQ", rex, op, imm & 0xFFFFFFFFFFFFFFFF)
+
+    watch_addr = load_addr + 0x100
+    rbp_val = load_addr + 0x400
+    rsp_val = load_addr + 0x800
+
+    # Hardware ModR/M indices: rax=0, rcx=1, rdx=2, rbx=3, rsp=4, rbp=5, rsi=6, rdi=7, r8..r15=8..15
+    code = b"".join(
+        [
+            mov_imm64(0, 0x1111111111111100),   # 0x00: mov rax, imm64
+            mov_imm64(3, 0x2222222222222201),   # 0x0A: mov rbx, imm64
+            mov_imm64(1, 0x3333333333333302),   # 0x14: mov rcx, imm64
+            mov_imm64(2, 0x4444444444444403),   # 0x1E: mov rdx, imm64
+            mov_imm64(6, 0x5555555555555504),   # 0x28: mov rsi, imm64
+            mov_imm64(7, watch_addr),           # 0x32: mov rdi, load_addr + 0x100
+            mov_imm64(5, rbp_val),              # 0x3C: mov rbp, load_addr + 0x400
+            mov_imm64(4, rsp_val),              # 0x46: mov rsp, load_addr + 0x800
+            mov_imm64(8, 0x8888888888888808),   # 0x50: mov r8,  imm64
+            mov_imm64(9, 0x9999999999999909),   # 0x5A: mov r9,  imm64
+            mov_imm64(10, 0xAAAAAAAAAAAAAAAA),  # 0x64: mov r10, imm64
+            mov_imm64(11, 0xBBBBBBBBBBBBBBBB),  # 0x6E: mov r11, imm64
+            mov_imm64(12, 0xCCCCCCCCCCCCCCCC),  # 0x78: mov r12, imm64
+            mov_imm64(13, 0xDDDDDDDDDDDDDDDD),  # 0x82: mov r13, imm64
+            mov_imm64(14, 0xEEEEEEEEEEEEEEEE),  # 0x8C: mov r14, imm64
+            mov_imm64(15, 0xFFFFFFFFFFFFFF0F),  # 0x96: mov r15, imm64
+            b"\x48\x89\x1f",                    # 0xA0: mov qword ptr [rdi], rbx (write watchpoint)
+            b"\x48\x8b\x07",                    # 0xA3: mov rax, qword ptr [rdi] (read watchpoint)
+            b"\x48\x83\xc0\x01",                # 0xA6: add rax, 1
+            b"\xba\x04\x06\x00\x00",            # 0xAA: mov edx, 0x604 (ACPI PM1a_CNT)
+            b"\xb8\x00\x34\x00\x00",            # 0xAF: mov eax, 0x3400 (SLP_TYP=5 | SLP_EN)
+            b"\x66\xef",                        # 0xB4: out dx, ax (ACPI S5 poweroff)
+            b"\xf4\xeb\xfd",                    # 0xB6: hlt; jmp $-2
+        ]
+    )
+    assert len(code) == 0xB9
+
+    e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        e_ident,
+        2,          # ET_EXEC
+        62,         # EM_X86_64
+        1,          # EV_CURRENT
+        load_addr,  # e_entry
+        64,         # e_phoff
+        0,          # e_shoff
+        0,          # e_flags
+        64,         # e_ehsize
+        56,         # e_phentsize
+        1,          # e_phnum
+        0,          # e_shentsize
+        0,          # e_shnum
+        0,          # e_shstrndx
+    )
+    phdr = struct.pack(
+        "<IIQQQQQQ",
+        1,          # PT_LOAD
+        7,          # PF_R | PF_W | PF_X
+        0x1000,     # p_offset
+        load_addr,  # p_vaddr
+        load_addr,  # p_paddr
+        len(code),  # p_filesz
+        0x1000,     # p_memsz
+        0x1000,     # p_align
+    )
+    padding = b"\x00" * (0x1000 - len(ehdr) - len(phdr))
+    path.write_bytes(ehdr + phdr + padding + code)
+    return path
 
 
 def _build_tiny_aarch64_elf(path: Path, load_addr: int = 0x40000000) -> Path:
@@ -632,3 +739,279 @@ def test_gdb_stub_aarch64_linux_attach_sysregs_stepi_and_detach(
     assert int(m_entry.group(2), 16) != 0, proc.stdout
     assert int(m_step.group(1), 16) != int(m_entry.group(1), 16), proc.stdout
     assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
+
+
+def test_gdb_x86_64_baremetal_regs_xml_bp_watch_and_step(
+    prism_bin: Path,
+    tmp_path: Path,
+) -> None:
+    """Attach real i386:x86-64 GDB to bare-metal x86_64 prism and verify Target XML,
+    canonical GPR order, x87/SSE/segment/sysregs, stepi, breakpoints, watchpoints,
+    register/memory mutation, and clean ACPI S5 exit."""
+    gdb_bin = _find_x86_64_gdb()
+    if gdb_bin is None:
+        pytest.skip("x86_64-capable gdb not installed")
+
+    load_addr = 0x00200000
+    watch_addr = load_addr + 0x100
+    mem_rw_addr = load_addr + 0x108
+    elf_path = _build_tiny_x86_64_elf(tmp_path / "tiny_x86_64.elf", load_addr=load_addr)
+    port = _pick_free_port()
+
+    cmd = [
+        str(prism_bin),
+        "--arch",
+        "x86_64",
+        "-M",
+        "q35",
+        "--kernel",
+        str(elf_path),
+        "--gdb",
+        f"127.0.0.1:{port}",
+        "--exec",
+        "jit",
+    ]
+
+    with PtyConsole(cmd) as console:
+        _wait_for_gdb_banner(console, port)
+
+        gdb_commands = [
+            "set pagination off",
+            "set confirm off",
+            f"target remote 127.0.0.1:{port}",
+            'printf "ENTRY_RIP=0x%lx\\n", (unsigned long)$rip',
+            "stepi",
+            'printf "AFTER_STEP_RIP=0x%lx RAX_STEP1=0x%lx\\n", (unsigned long)$rip, (unsigned long)$rax',
+            f"b *{hex(load_addr + 0xA0)}",
+            "c",
+            "info registers",
+            "info float",
+            "p/x $xmm0",
+            "p/x $mxcsr",
+            "p/x $fs_base",
+            "p/x $cr0",
+            # Mutate $rbx and verify write propagates to the guest write-watchpoint store.
+            "set $rbx = 0x123456789abcdef0",
+            'printf "MUTATED_RBX=0x%lx\\n", (unsigned long)$rbx',
+            f"set *(unsigned long *){hex(mem_rw_addr)} = 0xdeadbeefcafebabe",
+            f'printf "MEM_RW=0x%lx\\n", *(unsigned long *){hex(mem_rw_addr)}',
+            "delete",
+            f"watch *(unsigned long *){hex(watch_addr)}",
+            "c",
+            f'printf "WATCH_VAL=0x%lx\\n", *(unsigned long *){hex(watch_addr)}',
+            "delete",
+            f"rwatch *(unsigned long *){hex(watch_addr)}",
+            "c",
+            'printf "RWATCH_RIP=0x%lx\\n", (unsigned long)$rip',
+            "delete",
+            f"b *{hex(load_addr + 0xAA)}",
+            "c",
+            'printf "FINAL_RAX=0x%lx\\n", (unsigned long)$rax',
+            "delete",
+            "detach",
+            "quit",
+        ]
+
+        gdb_argv = [gdb_bin, "-nx", "-batch", str(elf_path)]
+        for ex in gdb_commands:
+            gdb_argv.extend(["-ex", ex])
+
+        proc = subprocess.run(
+            gdb_argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+
+        # After detach, guest writes ACPI S5 to port 0x604 and prism exits with 0.
+        exit_code = console.wait_exit(timeout=15.0)
+
+    assert proc.returncode == 0, (
+        f"gdb exited with {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert "warning: Target-supplied registers" not in proc.stderr, (
+        f"Unexpected GDB XML warning:\n{proc.stderr}"
+    )
+    assert f"ENTRY_RIP={hex(load_addr)}" in proc.stdout, proc.stdout
+    assert (
+        f"AFTER_STEP_RIP={hex(load_addr + 0x0A)} RAX_STEP1=0x1111111111111100" in proc.stdout
+    ), proc.stdout
+
+    # Verify canonical GNU GDB i386:x86-64 register order in `info registers`.
+    expected_regs = {
+        "rax": "0x1111111111111100",
+        "rbx": "0x2222222222222201",
+        "rcx": "0x3333333333333302",
+        "rdx": "0x4444444444444403",
+        "rsi": "0x5555555555555504",
+        "rdi": hex(watch_addr),
+        "rbp": hex(load_addr + 0x400),
+        "rsp": hex(load_addr + 0x800),
+        "r8": "0x8888888888888808",
+        "r9": "0x9999999999999909",
+        "r10": "0xaaaaaaaaaaaaaaaa",
+        "r11": "0xbbbbbbbbbbbbbbbb",
+        "r12": "0xcccccccccccccccc",
+        "r13": "0xdddddddddddddddd",
+        "r14": "0xeeeeeeeeeeeeeeee",
+        "r15": "0xffffffffffffff0f",
+        "rip": hex(load_addr + 0xA0),
+    }
+    for reg_name, expected_hex in expected_regs.items():
+        pattern = rf"^\s*{reg_name}\s+{re.escape(expected_hex)}\b"
+        assert re.search(pattern, proc.stdout, flags=re.MULTILINE), (
+            f"Expected canonical register {reg_name}={expected_hex} in `info registers`:\n"
+            f"{proc.stdout}"
+        )
+    assert re.search(r"^\s*eflags\s+0x[0-9a-f]+", proc.stdout, flags=re.MULTILINE), proc.stdout
+
+    # Verify x87 (`info float`), SSE (`$xmm0`, `$mxcsr`), segments (`$fs_base`), and sysregs (`$cr0`).
+    assert "Status Word:" in proc.stdout and "Control Word:" in proc.stdout, proc.stdout
+    assert "v2_int64" in proc.stdout and "uint128" in proc.stdout, proc.stdout
+    assert "= 0x1f80" in proc.stdout, proc.stdout  # default MXCSR
+    assert re.search(r"\$\d+\s*=\s*0x[0-9a-f]+", proc.stdout), proc.stdout
+    assert "void" not in proc.stdout, f"Unexpected unreadable register in GDB output:\n{proc.stdout}"
+
+    # Verify register/memory mutation, hardware write/read watchpoints, and final `$rax`.
+    assert "MUTATED_RBX=0x123456789abcdef0" in proc.stdout, proc.stdout
+    assert "MEM_RW=0xdeadbeefcafebabe" in proc.stdout, proc.stdout
+    assert "Hardware watchpoint" in proc.stdout, proc.stdout
+    assert "WATCH_VAL=0x123456789abcdef0" in proc.stdout, proc.stdout
+    assert "Hardware read watchpoint" in proc.stdout, proc.stdout
+    assert "FINAL_RAX=0x123456789abcdef1" in proc.stdout, proc.stdout
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
+
+
+def test_gdb_x86_64_linux_smp_attach_step_break_and_ctrl_c(
+    prism_bin: Path,
+    x86_64_linux_artifacts: dict[str, Path],
+) -> None:
+    """Attach real i386:x86-64 GDB to 2-CPU Alpine Linux 6.12 on Q35, verify SMP
+    thread listing, `stepi` on `startup_64`, `Ctrl-C` (SIGINT) interrupt during live
+    kernel execution, `$rip`/`$cr3`/`$efer` inspection, detach, and clean poweroff."""
+    gdb_bin = _find_x86_64_gdb()
+    if gdb_bin is None:
+        pytest.skip("x86_64-capable gdb not installed")
+
+    port = _pick_free_port()
+    cmd = [
+        str(prism_bin),
+        "--arch",
+        "x86_64",
+        "-M",
+        "q35",
+        "--kernel",
+        str(x86_64_linux_artifacts["kernel"]),
+        "--initrd",
+        str(x86_64_linux_artifacts["initrd"]),
+        "--cmdline",
+        "console=ttyS0 earlycon=uart,io,0x3f8",
+        "--ram-mb",
+        "256",
+        "--smp",
+        "2",
+        "--gdb",
+        f"127.0.0.1:{port}",
+        "--exec",
+        "jit",
+    ]
+
+    with PtyConsole(cmd) as console:
+        _wait_for_gdb_banner(console, port)
+
+        with PtyConsole([gdb_bin, "-nx"]) as gdb:
+            gpos = gdb.wait_for("(gdb) ", timeout=15.0)
+
+            def run_gdb_cmd(command: str, start_pos: int, timeout: float = 15.0) -> tuple[int, str]:
+                gdb.send_line(command)
+                end_pos = gdb.wait_for("(gdb) ", timeout=timeout, start_pos=start_pos)
+                return end_pos, gdb.output[start_pos:end_pos]
+
+            gpos, _ = run_gdb_cmd("set pagination off", gpos)
+            gpos, _ = run_gdb_cmd("set confirm off", gpos)
+            gpos, conn_out = run_gdb_cmd(f"target remote 127.0.0.1:{port}", gpos)
+            assert "warning: Target-supplied registers" not in conn_out, conn_out
+
+            # 1. Verify SMP threads (`CPU 0` active + `CPU 1 (OFF)` waiting for SIPI).
+            gpos, threads_out = run_gdb_cmd("info threads", gpos)
+            assert "CPU 0" in threads_out and "CPU 1 (OFF)" in threads_out, threads_out
+
+            # 2. Inspect `startup_64` entry registers and single-step one instruction.
+            gpos, entry_out = run_gdb_cmd(
+                'printf "LINUX_ENTRY_RIP=0x%lx RSI=0x%lx CR3=0x%lx EFER=0x%lx\\n", '
+                "(unsigned long)$rip, (unsigned long)$rsi, (unsigned long)$cr3, (unsigned long)$efer",
+                gpos,
+            )
+            m_entry = re.search(
+                r"LINUX_ENTRY_RIP=(0x[0-9a-f]+) RSI=(0x[0-9a-f]+) CR3=(0x[0-9a-f]+) EFER=(0x[0-9a-f]+)",
+                entry_out,
+            )
+            assert m_entry is not None, entry_out
+            entry_rip = int(m_entry.group(1), 16)
+            entry_rsi = int(m_entry.group(2), 16)
+            entry_cr3 = int(m_entry.group(3), 16)
+            entry_efer = int(m_entry.group(4), 16)
+            assert entry_rip != 0 and entry_rsi == 0x10000, entry_out
+            assert entry_cr3 == 0x2000, entry_out
+            assert (entry_efer & 0x500) == 0x500, entry_out  # LME | LMA
+
+            gpos, _ = run_gdb_cmd("stepi", gpos)
+            gpos, step_out = run_gdb_cmd(
+                'printf "LINUX_AFTER_STEP=0x%lx\\n", (unsigned long)$rip', gpos
+            )
+            m_step = re.search(r"LINUX_AFTER_STEP=(0x[0-9a-f]+)", step_out)
+            assert m_step is not None, step_out
+            assert int(m_step.group(1), 16) != entry_rip, step_out
+
+            # 3. Continue into live Linux boot, wait for `Linux version` on serial console,
+            #    then interrupt running guest with Ctrl-C (`SIGINT`).
+            cont_pos = gpos
+            gdb.send_line("c")
+            linux_pos = console.wait_for("Linux version", timeout=30.0)
+
+            assert gdb.proc is not None
+            os.kill(gdb.proc.pid, signal.SIGINT)
+            gpos = gdb.wait_for("(gdb) ", timeout=15.0, start_pos=cont_pos)
+            ctrlc_banner = gdb.output[cont_pos:gpos]
+            assert "SIGINT" in ctrlc_banner or "Interrupt" in ctrlc_banner, ctrlc_banner
+
+            # 4. Inspect interrupted Linux architectural state (`$rip`, `$cr3`, `$efer`).
+            gpos, state_out = run_gdb_cmd(
+                'printf "CTRLC_RIP=0x%lx CTRLC_CR3=0x%lx CTRLC_EFER=0x%lx\\n", '
+                "(unsigned long)$rip, (unsigned long)$cr3, (unsigned long)$efer",
+                gpos,
+            )
+            m_ctrlc = re.search(
+                r"CTRLC_RIP=(0x[0-9a-f]+) CTRLC_CR3=(0x[0-9a-f]+) CTRLC_EFER=(0x[0-9a-f]+)",
+                state_out,
+            )
+            assert m_ctrlc is not None, state_out
+            assert int(m_ctrlc.group(1), 16) != entry_rip, state_out
+            assert int(m_ctrlc.group(2), 16) != 0, state_out
+            assert (int(m_ctrlc.group(3), 16) & 0x500) == 0x500, state_out
+
+            # 5. Detach cleanly and let 2-CPU Linux finish booting to `# `.
+            gpos, _ = run_gdb_cmd("detach", gpos)
+            gdb.send_line("quit")
+            gdb_rc = gdb.wait_exit(timeout=10.0)
+            gdb_stderr = gdb.stderr_text
+
+        assert gdb_rc == 0, f"gdb exited with {gdb_rc}\nstderr:\n{gdb_stderr}"
+        assert "warning: Target-supplied registers" not in gdb_stderr, gdb_stderr
+
+        pos = console.wait_for("\n# ", timeout=60.0, start_pos=linux_pos)
+        chk_start = pos
+        console.send_line('echo "CPUS=$(nproc)"; echo GDB_LINUX""_OK')
+        pos = console.wait_for("\nGDB_LINUX_OK\n", timeout=20.0, start_pos=chk_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        assert "CPUS=2\n" in console.output[chk_start:pos], console.output[chk_start:pos]
+
+        console.send_line("poweroff -f")
+        exit_code = console.wait_exit(timeout=20.0)
+        full_output = console.output
+
+    assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert "Kernel panic" not in full_output
+    assert "Oops" not in full_output
