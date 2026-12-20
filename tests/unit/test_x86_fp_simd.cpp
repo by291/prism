@@ -280,6 +280,34 @@ TEST(X86FpHelpersTest, SseArithmeticRoundingDazFtzDeAndXm) {
       }
     }
   }
+
+  // HardFloat edge-case fallback parity (`0/0`, `x/0`, `sqrt(-x)`, subnormal, `±min_normal`,
+  // overflow) with `MXCSR = 0x1FA0` vs `0x1F80`.
+  {
+    auto check_f32_pair = [](uint32_t a, uint32_t b) {
+      X86SseFpState hf{};
+      hf.mxcsr = static_cast<uint32_t>(prism::kX86DefaultMxcsr) | prism::kX86MxcsrPe;
+      X86SseFpState sf{};
+      EXPECT_EQ(prism::X86F32Add(a, b, hf), prism::X86F32Add(a, b, sf));
+      EXPECT_EQ(prism::X86F32Sub(a, b, hf), prism::X86F32Sub(a, b, sf));
+      EXPECT_EQ(prism::X86F32Mul(a, b, hf), prism::X86F32Mul(a, b, sf));
+      EXPECT_EQ(prism::X86F32Div(a, b, hf), prism::X86F32Div(a, b, sf));
+    };
+    const uint32_t min_norm = 0x0080'0000U;
+    const uint32_t neg_min_norm = 0x8080'0000U;
+    const uint32_t max_norm = 0x7F7F'FFFFU;
+    check_f32_pair(kF32PosZero, kF32PosZero);
+    check_f32_pair(one, kF32PosZero);
+    check_f32_pair(kF32Subnorm, one);
+    check_f32_pair(min_norm, F32Bits(0.5f));
+    check_f32_pair(neg_min_norm, F32Bits(0.5f));
+    check_f32_pair(max_norm, F32Bits(2.0f));
+    X86SseFpState hf_sq{};
+    hf_sq.mxcsr = static_cast<uint32_t>(prism::kX86DefaultMxcsr) | prism::kX86MxcsrPe;
+    X86SseFpState sf_sq{};
+    EXPECT_EQ(prism::X86F32Sqrt(neg_one, hf_sq), prism::X86F32Sqrt(neg_one, sf_sq));
+    EXPECT_EQ(prism::X86F32Sqrt(kF32Subnorm, hf_sq), prism::X86F32Sqrt(kF32Subnorm, sf_sq));
+  }
 }
 
 TEST(X86FpHelpersTest, SseMinMaxRcpRsqrtRoundCmpComiAndCvt) {
@@ -424,7 +452,7 @@ TEST(X86FpHelpersTest, X87PrecisionStackFaultsReductionsComparesAndEnv) {
   EXPECT_EQ(fpu.fsw & (prism::kX86FswIe | prism::kX86FswSf | prism::kX86FswEs | prism::kX86FswBusy),
             0U);
 
-  // `SUBR`, `DIVR`, `SQRT`, `CHS`, `ABS`, `RNDINT`, `FPREM1`, `FSCALE`, `FXTRACT`.
+  // `SUBR`, `DIVR`, `SQRT`, `CHS`, `ABS`, `RNDINT`, `FPREM`, `FPREM1`, `FSCALE`, `FXTRACT`.
   fpu.Reset();
   prism::X87Push(fpu, MakeF80FromDouble(10.0));
   prism::X87Push(fpu, MakeF80FromDouble(3.0));
@@ -435,7 +463,32 @@ TEST(X86FpHelpersTest, X87PrecisionStackFaultsReductionsComparesAndEnv) {
   EXPECT_EQ(prism::X87Chs(fpu), X87ExecResult::OK);
   EXPECT_DOUBLE_EQ(F80AsDouble(fpu.ConstSt(0U)), -7.0);
 
-  // `FPREM1`: 7.0 rem 3.0 -> q=2, rem=+1.0; 5.0 rem 3.0 -> q=2, rem=-1.0 (`Q1=1 -> C3=1`).
+  fpu.Reset();
+  prism::X87Push(fpu, MakeF80FromDouble(20.0));
+  prism::X87Push(fpu, MakeF80FromDouble(4.0));
+  EXPECT_EQ(prism::X87ArithReg(fpu, X87ArithOp::DIVR, 1U, 0U, true), X87ExecResult::OK);
+  EXPECT_DOUBLE_EQ(F80AsDouble(fpu.ConstSt(0U)), 0.2);
+
+  fpu.Reset();
+  prism::X87Push(fpu, MakeF80FromDouble(9.0));
+  EXPECT_EQ(prism::X87Sqrt(fpu), X87ExecResult::OK);
+  EXPECT_DOUBLE_EQ(F80AsDouble(fpu.ConstSt(0U)), 3.0);
+
+  fpu.Reset();
+  prism::X87Push(fpu, MakeF80FromDouble(2.75));
+  EXPECT_EQ(prism::X87RndInt(fpu), X87ExecResult::OK);
+  EXPECT_DOUBLE_EQ(F80AsDouble(fpu.ConstSt(0U)), 3.0);
+
+  // Truncating `FPREM`: 5.0 rem 3.0 -> q=1 (`Q0=1 -> C1=1`), rem=+2.0.
+  fpu.Reset();
+  prism::X87Push(fpu, MakeF80FromDouble(3.0));
+  prism::X87Push(fpu, MakeF80FromDouble(5.0));
+  EXPECT_EQ(prism::X87Prem(fpu, /*ieee_nearest=*/false), X87ExecResult::OK);
+  EXPECT_DOUBLE_EQ(F80AsDouble(fpu.ConstSt(0U)), 2.0);
+  EXPECT_EQ(fpu.fsw & prism::kX86FswC2, 0U);
+  EXPECT_NE(fpu.fsw & prism::kX86FswC1, 0U);
+
+  // `FPREM1`: 5.0 rem 3.0 -> q=2 (`Q1=1 -> C3=1`), rem=-1.0.
   fpu.Reset();
   prism::X87Push(fpu, MakeF80FromDouble(3.0));
   prism::X87Push(fpu, MakeF80FromDouble(5.0));
@@ -508,11 +561,21 @@ TEST(X86FpHelpersTest, X87PrecisionStackFaultsReductionsComparesAndEnv) {
   EXPECT_EQ(fpu.ConstSt(0U), saved_copy.ConstSt(0U));
   EXPECT_EQ(fpu.ConstSt(1U), saved_copy.ConstSt(1U));
 
+  // `FNSTENV` saves the unmasked `FCW` into `env28` and masks `FCW[5:0]` afterwards.
+  prism::X87Fldcw(fpu, 0x0340U);  // All 6 exception masks cleared.
+  fpu.fsw = static_cast<uint16_t>(fpu.fsw | prism::kX86FswIe);
+  fpu.SyncEsAndBusy();
+  EXPECT_NE(fpu.fsw & prism::kX86FswEs, 0U);
   uint8_t env28[28]{};
   prism::X87SaveEnv28(fpu, env28);
+  EXPECT_EQ(static_cast<uint16_t>(env28[0] | (env28[1] << 8)), 0x0340U);
+  EXPECT_EQ(fpu.fcw & prism::kX86FcwExcMask, prism::kX86FcwExcMask);
+  EXPECT_EQ(fpu.fsw & (prism::kX86FswEs | prism::kX86FswBusy), 0U);
+
   fpu.fip = 0ULL;
   fpu.fop = 0U;
   prism::X87LoadEnv28(fpu, env28);
+  EXPECT_EQ(fpu.fcw, 0x0340U);
   EXPECT_EQ(fpu.fip, saved_copy.fip);
   EXPECT_EQ(fpu.fop, saved_copy.fop);
 }
@@ -585,6 +648,35 @@ TEST(X86FpHelpersTest, X87TranscendentalsAndSpecialCases) {
   EXPECT_EQ(prism::X87Yl2x(fpu), X87ExecResult::OK);
   EXPECT_EQ(fpu.ConstSt(0U), prism::softfp::kF80NegInf);
   EXPECT_NE(fpu.fsw & prism::kX86FswZe, 0U);
+
+  // Near-one cancellation test: `x = 1.0 + 2^-60`, `y = 1.0` -> `2^-60 * log2(e)`.
+  fpu.Reset();
+  const Float80 one_plus_2neg60{prism::softfp::kF80IntBit | 8ULL, prism::softfp::kF80ExpBias};
+  prism::X87Push(fpu, MakeF80FromDouble(1.0));
+  prism::X87Push(fpu, one_plus_2neg60);
+  EXPECT_EQ(prism::X87Yl2x(fpu), X87ExecResult::OK);
+  const double expected_near1 = std::ldexp(1.44269504088896340736, -60);
+  EXPECT_NE(fpu.ConstSt(0U), prism::softfp::kF80PosZero);
+  EXPECT_NEAR(F80AsDouble(fpu.ConstSt(0U)), expected_near1, expected_near1 * 1e-12);
+
+  // `FSINCOS` / `FPTAN` `#IS` stack overflow when all 8 stack slots are occupied.
+  fpu.Reset();
+  for (int i = 0; i < 8; ++i) {
+    prism::X87Push(fpu, MakeF80FromDouble(0.5));
+  }
+  EXPECT_EQ(prism::X87SinCos(fpu), X87ExecResult::OK);
+  EXPECT_NE(fpu.fsw & (prism::kX86FswIe | prism::kX86FswSf | prism::kX86FswC1), 0U);
+  EXPECT_EQ(fpu.ConstSt(0U), prism::softfp::kF80Indefinite);
+  EXPECT_EQ(fpu.ConstSt(1U), prism::softfp::kF80Indefinite);
+
+  fpu.Reset();
+  for (int i = 0; i < 8; ++i) {
+    prism::X87Push(fpu, MakeF80FromDouble(0.5));
+  }
+  EXPECT_EQ(prism::X87Ptan(fpu), X87ExecResult::OK);
+  EXPECT_NE(fpu.fsw & (prism::kX86FswIe | prism::kX86FswSf | prism::kX86FswC1), 0U);
+  EXPECT_EQ(fpu.ConstSt(0U), prism::softfp::kF80Indefinite);
+  EXPECT_EQ(fpu.ConstSt(1U), prism::softfp::kF80Indefinite);
 
   fpu.Reset();
   prism::X87Push(fpu, MakeF80FromDouble(3.0));

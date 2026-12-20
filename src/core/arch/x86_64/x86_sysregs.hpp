@@ -213,13 +213,14 @@ struct X86FpuState {
     if (!IsEmpty(new_top)) {
       fsw = static_cast<uint16_t>(fsw | kX86FswIe | kX86FswSf | kX86FswC1);
       SyncEsAndBusy();
-      if ((fcw & kX86FswIe) != 0U) {
+      if ((fcw & kX86FcwIm) != 0U) {
         SetTop(new_top);
         st_phys[new_top] = softfp::kF80Indefinite;
         SetNonEmpty(new_top);
       }
       return false;
     }
+    fsw = static_cast<uint16_t>(fsw & ~kX86FswC1);
     SetTop(new_top);
     st_phys[new_top] = val;
     SetNonEmpty(new_top);
@@ -233,11 +234,12 @@ struct X86FpuState {
     if (IsEmpty(top)) {
       fsw = static_cast<uint16_t>((fsw & ~kX86FswC1) | kX86FswIe | kX86FswSf);
       SyncEsAndBusy();
-      if ((fcw & kX86FswIe) != 0U) {
+      if ((fcw & kX86FcwIm) != 0U) {
         SetTop(static_cast<uint8_t>((top + 1U) & 7U));
       }
       return false;
     }
+    fsw = static_cast<uint16_t>(fsw & ~kX86FswC1);
     SetEmpty(top);
     SetTop(static_cast<uint8_t>((top + 1U) & 7U));
     return true;

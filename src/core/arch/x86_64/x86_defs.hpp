@@ -282,6 +282,7 @@ inline constexpr uint32_t kX86MxcsrValidMask = 0xFFFFU;         // Implemented b
 // -----------------------------------------------------------------------------
 
 inline constexpr uint16_t kX86DefaultFcw = 0x037FU;            // All masked, PC=64b, RC=RN.
+inline constexpr uint16_t kX86FcwIm = uint16_t{1} << 0;        // Invalid Operation Mask.
 inline constexpr uint16_t kX86FcwExcMask = 0x003FU;            // IM..PM mask bits [5:0].
 inline constexpr uint16_t kX86FcwPcShift = 8U;                 // Precision Control shift.
 inline constexpr uint16_t kX86FcwPcMask = uint16_t{3} << 8;    // PC[9:8].

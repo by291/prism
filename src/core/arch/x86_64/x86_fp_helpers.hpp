@@ -155,7 +155,7 @@ X87ExecResult X87Fincstp(X86FpuState& fpu) noexcept;
 X87ExecResult X87Fninit(X86FpuState& fpu) noexcept;
 X87ExecResult X87Fldcw(X86FpuState& fpu, uint16_t cw) noexcept;
 X87ExecResult X87Fnclex(X86FpuState& fpu) noexcept;
-void X87SaveEnv28(const X86FpuState& fpu, uint8_t out[28]) noexcept;
+void X87SaveEnv28(X86FpuState& fpu, uint8_t out[28]) noexcept;
 void X87LoadEnv28(X86FpuState& fpu, const uint8_t in[28]) noexcept;
 void X87Save108(X86FpuState& fpu, uint8_t out[108]) noexcept;
 void X87Load108(X86FpuState& fpu, const uint8_t in[108]) noexcept;

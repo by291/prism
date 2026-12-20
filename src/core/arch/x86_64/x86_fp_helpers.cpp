@@ -338,7 +338,7 @@ constexpr void SetX87Cc(X86FpuState& fpu, bool c3, bool c2, bool c0) noexcept {
 }
 
 constexpr bool IsX87InvalidMasked(const X86FpuState& fpu) noexcept {
-  return (fpu.fcw & kX86FswIe) != 0U;
+  return (fpu.fcw & kX86FcwIm) != 0U;
 }
 
 constexpr softfp::Float80 EvalX87Arith(X87ArithOp op, softfp::Float80 dst, softfp::Float80 src,
@@ -1209,7 +1209,7 @@ X87ExecResult X87Fnclex(X86FpuState& fpu) noexcept {
   return X87ExecResult::OK;
 }
 
-void X87SaveEnv28(const X86FpuState& fpu, uint8_t out[28]) noexcept {
+void X87SaveEnv28(X86FpuState& fpu, uint8_t out[28]) noexcept {
   // 32-bit protected-mode `FNSTENV` layout (Intel SDM Vol. 1 Fig. 8-10).
   WriteLe16(out + 0, fpu.fcw);
   WriteLe16(out + 2, 0U);
@@ -1223,6 +1223,9 @@ void X87SaveEnv28(const X86FpuState& fpu, uint8_t out[28]) noexcept {
   WriteLe32(out + 20, static_cast<uint32_t>(fpu.fdp));
   WriteLe16(out + 24, fpu.fds);
   WriteLe16(out + 26, 0U);
+  // Intel SDM Vol. 2A `FSTENV`/`FNSTENV`: mask all FP exceptions after saving.
+  fpu.fcw = static_cast<uint16_t>(fpu.fcw | kX86FcwExcMask);
+  fpu.SyncEsAndBusy();
 }
 
 void X87LoadEnv28(X86FpuState& fpu, const uint8_t in[28]) noexcept {
@@ -1686,16 +1689,26 @@ X87ExecResult X87Yl2x(X86FpuState& fpu) noexcept {
       softfp::Float80 log2x = softfp::kF80PosZero;
       if (mx == softfp::kF80IntBit) {
         log2x = softfp::Int64ToF80(ex);
+      } else if ((ex == 0 && mx <= 0xA000'0000'0000'0000ULL) ||
+                 (ex == -1 && mx >= 0xC000'0000'0000'0000ULL)) {
+        // Near 1.0 ([0.75, 1.25]): `eps = x - 1.0` is exact by Sterbenz's lemma.
+        const softfp::Float80 eps =
+            softfp::F80Sub(x, softfp::kF80PosOne, rm, softfp::F80Precision::PC_64, flags);
+        bool se = false;
+        int32_t eps_exp = 0;
+        uint64_t me = 0ULL;
+        UnpackF80Norm(eps, se, eps_exp, me, flags);
+        if (eps_exp < -53) {
+          // `|eps| < 2^-53`: `eps^2/2` is below 53-bit precision, so keep full 64-bit `Float80`.
+          log2x = softfp::F80Mul(eps, kF80ConstL2E, rm, softfp::F80Precision::PC_64, flags);
+        } else {
+          log2x = DoubleToF80(std::log1p(F80ToDoubleNoFlags(eps)) * kLog2EDouble);
+        }
+        flags |= softfp::flag::kInexact;
       } else {
         const double sig_d = F80ToDoubleNoFlags(softfp::Float80{mx, softfp::kF80ExpBias});
-        if (ex == 0 && sig_d <= 1.25) {
-          log2x = DoubleToF80(std::log1p(sig_d - 1.0) * kLog2EDouble);
-        } else if (ex == -1 && sig_d >= 1.5) {
-          log2x = DoubleToF80(std::log1p((sig_d - 2.0) * 0.5) * kLog2EDouble);
-        } else {
-          log2x = softfp::F80Add(softfp::Int64ToF80(ex), DoubleToF80(std::log2(sig_d)), rm,
-                                 softfp::F80Precision::PC_64, flags);
-        }
+        log2x = softfp::F80Add(softfp::Int64ToF80(ex), DoubleToF80(std::log2(sig_d)), rm,
+                               softfp::F80Precision::PC_64, flags);
         flags |= softfp::flag::kInexact;
       }
       res = softfp::F80Mul(y, log2x, rm, softfp::F80Precision::PC_64, flags);
