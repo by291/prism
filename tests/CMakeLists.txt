@@ -120,6 +120,7 @@ prism_add_unit_test_target(prism_machine_tests
     unit/test_machine_components.cpp
     unit/test_machine_elf.cpp
     unit/test_smp.cpp
+    unit/test_x86_baremetal.cpp
   LIBS
     prism_machine
     prism_debug

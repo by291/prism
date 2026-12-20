@@ -102,7 +102,11 @@ void X86SysRegBank::ResetToLongMode(CpuState& cpu, uint64_t entry_rip, uint64_t 
                                     uint64_t gdt_base) noexcept {
   ResetCommonState(cpu);
 
-  cr0_ = kX86Cr0Pe | kX86Cr0Mp | kX86Cr0Et | kX86Cr0Ne | kX86Cr0Wp | kX86Cr0Pg;
+  // Enable paging (`CR0.PG`) when a non-zero page-table root is supplied; leave
+  // `CR0.PG = 0` for flat bare-metal Long Mode (`TlbBank::MACHINE`) while still
+  // keeping `CR4.PAE = 1` so guest code may enable paging later via `MOV CR0`.
+  cr0_ = kX86Cr0Pe | kX86Cr0Mp | kX86Cr0Et | kX86Cr0Ne | kX86Cr0Wp |
+         ((cr3 != 0ULL) ? kX86Cr0Pg : 0ULL);
   cr3_ = cr3;
   cr4_ = kX86Cr4Pae | kX86Cr4Osfxsr | kX86Cr4Osxmmexcpt;
   efer_ = kX86EferLme | kX86EferLma;

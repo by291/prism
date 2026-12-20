@@ -1,0 +1,164 @@
+#pragma once
+
+// =============================================================================
+// machine/arch/x86_64/x86_cpu.hpp — x86_64 (IA-32e) `ArchCpu` Plugin
+// =============================================================================
+//
+// Concrete `ArchCpu` implementation encapsulating all x86_64 cold-path state
+// for a single guest vCPU:
+//   - `X86SysRegBank`, `X86Mmu` (4-level paging + 4-bank `SoftTlb` + atomics),
+//     `X86Translator`, and `X86RuntimeEnv` / `X86HelperTable`.
+//   - Variable-length instruction-fetch translation with exact cross-page
+//     straddle detection (`PrepareTbFetch` / `TranslateBlock`). Only when an
+//     instruction starting in `[0xFF1..0xFFF]` decodes as `NEED_MORE_BYTES`
+//     does `PrepareTbFetch` translate the next page, mark both pages for SMC
+//     tracking, set `phys_page1`, and pack `kTbSpecFlagStraddle`.
+//   - IDT64 trap delivery, triple-fault halt, LAPIC NMI/IRQ delegation, `HLT`
+//     wake/timer deadline hooks, and thread-safe AP `WAIT_FOR_SIPI` startup.
+//   - Core GDB register contract (`RAX..R15`, `RIP = 16`, 32-bit `EFLAGS = 17`)
+//     and side-effect-free debug memory inspection. Full Target XML and
+//     SSE/x87 register serialization extend this stub in Phase 5.
+// =============================================================================
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "core/arch/x86_64/x86_apic_interface.hpp"
+#include "core/arch/x86_64/x86_defs.hpp"
+#include "core/arch/x86_64/x86_mmu.hpp"
+#include "core/arch/x86_64/x86_runtime_helpers.hpp"
+#include "core/arch/x86_64/x86_sysregs.hpp"
+#include "core/types.hpp"
+#include "jit/frontend/x86_64/x86_translator.hpp"
+#include "machine/arch_cpu.hpp"
+
+namespace prism {
+
+class AddressSpace;
+class IoPortSpace;
+class SoftTlb;
+
+// Concrete x86_64 (IA-32e Long Mode + Real Mode reset/SIPI) `ArchCpu` plugin.
+class X86Cpu final : public ArchCpu {
+ public:
+  // Baseline x86_64 GDB core register numbers (Phase 5 adds FPU/SSE/segment XML).
+  static constexpr uint32_t kGdbRegCountCore = 18U;  // RAX..R15 (0..15), RIP (16), EFLAGS (17).
+  static constexpr uint32_t kGdbRegRip = 16U;
+  static constexpr uint32_t kGdbRegEflags = 17U;
+
+  X86Cpu(AddressSpace& bus, SoftTlb& tlb, uint32_t cpu_id, IoPortSpace* io_ports = nullptr,
+         std::function<void(uint64_t)> on_code_page_write = {}, bool smp_mode = false,
+         std::function<uint64_t()> tsc_source = {}, X86ApicTarget* apic_target = nullptr);
+
+  ~X86Cpu() override = default;
+
+  // Direct x86_64 component accessors for boards and unit tests.
+  X86SysRegBank& SysRegs() noexcept { return sysregs_; }
+  const X86SysRegBank& SysRegs() const noexcept { return sysregs_; }
+  X86Mmu& MmuDev() noexcept { return mmu_; }
+  const X86Mmu& MmuDev() const noexcept { return mmu_; }
+  X86Translator& TranslatorDev() noexcept { return translator_; }
+  const X86Translator& TranslatorDev() const noexcept { return translator_; }
+  X86RuntimeEnv& Env() noexcept { return env_; }
+  const X86RuntimeEnv& Env() const noexcept { return env_; }
+
+  // Thread-safe Startup IPI (SIPI) handoff for secondary APs parked in
+  // `WAIT_FOR_SIPI` (`secondary_start_off == true`). `ConsumePendingPowerOn`
+  // resets the AP into 16-bit Real Mode at `CS = vector << 8, IP = 0`.
+  bool RequestSipi(uint8_t vector) noexcept;
+
+  // `ArchCpu` overrides.
+  GuestArch Arch() const noexcept override { return GuestArch::X86_64; }
+  uint8_t ActivePrivBank(const CpuState& cpu) const noexcept override;
+  std::string_view PrivModeLabel(const CpuState& cpu) const noexcept override;
+  uint32_t MaxTbInsns() const noexcept override { return translator_.MaxTbInsns(); }
+
+  JitSlowPathHelpers SlowPathHelpers() const noexcept override {
+    return helpers_.SlowPathHelpers();
+  }
+  const IrRuntimeHooks& IrHooks() const noexcept override;
+  void BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks) override;
+
+  bool HasExecTriggerOnPage(const CpuState& /*cpu*/, Addr /*pc*/) const noexcept override {
+    return false;
+  }
+  bool CheckAndDeliverExecTrigger(CpuContext& /*ctx*/, bool /*trace_trap*/,
+                                  spdlog::logger* /*logger*/) override {
+    return false;
+  }
+  TbFetchResult PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakpoints, uint8_t isa_profile,
+                               bool mark_before_lookup,
+                               const std::function<void(CpuContext&, Addr)>& mark_code_page,
+                               bool trace_trap, spdlog::logger* logger) override;
+  IrBlock TranslateBlock(CpuContext& ctx, Addr pc, const std::unordered_set<Addr>* breakpoints,
+                         uint32_t max_insns_override, uint32_t spec_flags) override;
+  void DeliverPendingTrap(CpuContext& ctx, const TrapCause& trap, bool trace_trap,
+                          spdlog::logger* logger) override;
+  bool DeliverPendingIrq(CpuContext& ctx, bool trace_irq, spdlog::logger* logger) override;
+
+  bool IsWfiRequested() const noexcept override { return env_.hlt_requested; }
+  void ClearWfiRequested() noexcept override { env_.hlt_requested = false; }
+  bool HasWfiWakeEvent() const noexcept override;
+  uint64_t SnapshotWfiWakeMask(uint64_t& cpu_timer_deadline_out) const noexcept override;
+  bool ComputeNextTimerDeadline(uint64_t timer_now, uint64_t board_timer_cmp,
+                                bool board_timer_cmp_valid,
+                                uint64_t& next_deadline_out) const noexcept override;
+
+  void ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool is_warm_reboot) override;
+  bool IsPoweredOff() const noexcept override {
+    return powered_off_.load(std::memory_order_acquire);
+  }
+  void SetPoweredOff(bool powered_off) noexcept override {
+    powered_off_.store(powered_off, std::memory_order_release);
+  }
+  bool HasPendingPowerOn() const noexcept override {
+    return pending_sipi_.load(std::memory_order_acquire);
+  }
+  bool ConsumePendingPowerOn(CpuContext& ctx) override;
+  void FlushAllTlb(CpuContext& ctx) override;
+  void FlushTlbLocal(CpuContext& ctx, uint8_t scope, Addr vaddr, bool asid_scoped) override;
+  void SetGdbWatchpoints(const std::vector<Watchpoint>* watchpoints) override;
+  void SetSuppressWatchpointsOnce(bool suppress) noexcept override;
+  bool IsSuppressWatchpointsOnce() const noexcept override { return suppress_watchpoints_once_; }
+  WatchpointHit LastWatchpointHit() const noexcept override { return env_.gdb_watch_info; }
+
+  std::unordered_map<std::string, std::string> BuildGdbTargetXmlMap() const override;
+  uint32_t GdbCoreRegCount() const noexcept override { return kGdbRegCountCore; }
+  size_t GdbCoreRegByteSize(uint32_t regnum) const noexcept override {
+    return (regnum == kGdbRegEflags) ? 4U : 8U;
+  }
+  uint32_t GdbPcRegNum() const noexcept override { return kGdbRegRip; }
+  bool ReadGdbReg(const CpuContext& ctx, uint32_t regnum, std::vector<uint8_t>& out) const override;
+  bool WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const uint8_t> data) override;
+  bool DebugReadMemory(const CpuContext& ctx, Addr vaddr, size_t len,
+                       std::vector<uint8_t>& out) const override;
+  bool DebugWriteMemory(const CpuContext& ctx, Addr vaddr, std::span<const uint8_t> data) override;
+  std::string FormatThreadExtraInfo(const CpuContext& ctx) const override;
+
+ private:
+  X86HelperTable helpers_;
+  AddressSpace& bus_;
+  X86SysRegBank sysregs_;
+  X86RuntimeEnv env_{};
+  X86Translator translator_;
+  X86Mmu mmu_;
+  X86ApicTarget* apic_target_ = nullptr;
+
+  // AP `WAIT_FOR_SIPI` power state & lock-free SIPI vector handoff slot.
+  std::atomic<bool> powered_off_{false};
+  std::atomic<bool> pending_sipi_{false};
+  std::atomic<uint8_t> pending_sipi_vector_{0U};
+
+  const std::vector<Watchpoint>* gdb_watchpoints_ = nullptr;
+  bool suppress_watchpoints_once_ = false;
+};
+
+}  // namespace prism

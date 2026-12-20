@@ -160,7 +160,9 @@ class X86SysRegBank {
                          X86CpuFeatures features = X86CpuFeatures::X86_64V2()) noexcept;
 
   // Initializes the vCPU directly in 64-bit ring-0 long mode (`CS.L = 1`,
-  // `CR0.PG = 1`, `CR4.PAE = 1`, `EFER.LME|LMA = 1`) at `entry_rip`.
+  // `CR4.PAE = 1`, `EFER.LME|LMA = 1`) at `entry_rip`. Enables paging
+  // (`CR0.PG = 1`) when `cr3 != 0`, or leaves `CR0.PG = 0` for flat bare-metal
+  // identity-mapped Long Mode when `cr3 == 0`.
   void ResetToLongMode(CpuState& cpu, uint64_t entry_rip, uint64_t cr3, uint64_t gdt_base) noexcept;
 
   // Initializes the vCPU in 16-bit real mode (`IP = 0`, `CS.base = cs_selector << 4`)
