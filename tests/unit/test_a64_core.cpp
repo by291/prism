@@ -654,4 +654,173 @@ TEST(A64CoreTest, ScopedCpacrFpenAndTtbr0FlushFlagsAndLowHalfSoftTlb) {
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, kHighVa).read_tag, kHighVa);
 }
 
+TEST(A64CoreTest, DebugUnitMdscrMaskLocksBreakpointAndWatchpointDecoding) {
+  A64SysRegBank sysregs(0U);
+  CpuState cpu{};
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
+
+  // 1. `MDSCR_EL1` write mask retains `SS[0]`, `TDCC[12]`, `KDE[13]`, `MDE[15]`
+  //    (`0xB001`) while keeping `HDE[14]` and unimplemented bits 0, returning `kDebug`.
+  const auto wr_mdscr = sysregs.Write(sys::kMdscrEl1, cpu, 0xFFFF'FFFFULL);
+  ASSERT_TRUE(wr_mdscr.ok);
+  EXPECT_EQ(wr_mdscr.change_flags, chg::kDebug);
+  EXPECT_EQ(sysregs.MdscrEl1(), 0x0000'B001ULL);
+  EXPECT_TRUE(sysregs.DebugUnit().SoftStepEnabled());
+  EXPECT_TRUE(sysregs.DebugUnit().KdeEnabled());
+  EXPECT_TRUE(sysregs.DebugUnit().MdeEnabled());
+
+  // 2. `DebugExceptionsEnabled`: EL0 ignores `PSTATE.D` & `KDE`; EL1 requires
+  //    `KDE == 1 && PSTATE.D == 0`; `OSLK` / `DLK` suppress all ELs.
+  EXPECT_TRUE(sysregs.DebugUnit().DebugExceptionsEnabled(0U, a64::kPstateEl0 | a64::kPstateD));
+  EXPECT_TRUE(sysregs.DebugUnit().DebugExceptionsEnabled(1U, a64::kPstateEl1));
+  EXPECT_FALSE(sysregs.DebugUnit().DebugExceptionsEnabled(1U, a64::kPstateEl1 | a64::kPstateD));
+
+  // Clear `KDE` (keep `MDE | SS`): EL0 still enabled, EL1 disabled.
+  ASSERT_TRUE(sysregs.Write(sys::kMdscrEl1, cpu, prism::kA64MdscrMde | prism::kA64MdscrSs).ok);
+  EXPECT_TRUE(sysregs.DebugUnit().DebugExceptionsEnabled(0U, a64::kPstateEl0 | a64::kPstateD));
+  EXPECT_FALSE(sysregs.DebugUnit().DebugExceptionsEnabled(1U, a64::kPstateEl1));
+
+  // `OSLAR_EL1` bit 0 -> `OSLSR_EL1.OSLK` (bit 1) gates ALL debug exceptions.
+  const auto wr_oslar = sysregs.Write(sys::kOslarEl1, cpu, 1ULL);
+  ASSERT_TRUE(wr_oslar.ok);
+  EXPECT_EQ(wr_oslar.change_flags, chg::kDebug);
+  EXPECT_FALSE(sysregs.DebugUnit().DebugExceptionsEnabled(0U, a64::kPstateEl0));
+  EXPECT_FALSE(sysregs.DebugUnit().NeedsSingleStepOnPage(0x1000ULL, a64::kPstateEl0, 0ULL));
+  ASSERT_TRUE(sysregs.Write(sys::kOslarEl1, cpu, 0ULL).ok);
+
+  // `OSDLR_EL1.DLK` (bit 0) also gates ALL debug exceptions.
+  const auto wr_osdlr = sysregs.Write(sys::kOsdlrEl1, cpu, 1ULL);
+  ASSERT_TRUE(wr_osdlr.ok);
+  EXPECT_EQ(wr_osdlr.change_flags, chg::kDebug);
+  EXPECT_FALSE(sysregs.DebugUnit().DebugExceptionsEnabled(0U, a64::kPstateEl0));
+  ASSERT_TRUE(sysregs.Write(sys::kOsdlrEl1, cpu, 0ULL).ok);
+
+  // 3. `DBGBVR/BCR` decoding (`E`, `BT`, `BAS`, `PMC`, TBI canonicalization,
+  //    and `NeedsSingleStepOnPage` ignoring `PSTATE.D` while respecting `KDE`).
+  ASSERT_TRUE(sysregs.Write(sys::kMdscrEl1, cpu, prism::kA64MdscrMde | prism::kA64MdscrKde).ok);
+  constexpr uint64_t kBpAddr = 0x0000'0000'4000'3010ULL;
+  ASSERT_EQ(sysregs.Write(sys::DbgBvrEl1(0U), cpu, kBpAddr).change_flags, chg::kDebug);
+
+  // Non-zero `BT` (`BT = 1`) must be disabled; `BAS == 0` must be disabled.
+  const uint64_t bcr_bad_bt = 1ULL | (3ULL << 1) | (0xFULL << 5) | (1ULL << 20);
+  ASSERT_TRUE(sysregs.Write(sys::DbgBcrEl1(0U), cpu, bcr_bad_bt).ok);
+  EXPECT_FALSE(sysregs.DebugUnit().BpSlotAt(0U).enabled);
+
+  const uint64_t bcr_zero_bas = 1ULL | (3ULL << 1);
+  ASSERT_TRUE(sysregs.Write(sys::DbgBcrEl1(0U), cpu, bcr_zero_bas).ok);
+  EXPECT_FALSE(sysregs.DebugUnit().BpSlotAt(0U).enabled);
+
+  // EL0-only (`PMC = 0b10`), `BAS = 0xF`, `BT = 0`, `E = 1`.
+  const uint64_t bcr_el0 = 1ULL | (2ULL << 1) | (0xFULL << 5);
+  ASSERT_TRUE(sysregs.Write(sys::DbgBcrEl1(0U), cpu, bcr_el0).ok);
+  EXPECT_TRUE(sysregs.DebugUnit().BpSlotAt(0U).enabled);
+  EXPECT_TRUE(sysregs.DebugUnit().MatchExec(kBpAddr, 0U, a64::kPstateEl0, 0ULL));
+  EXPECT_FALSE(sysregs.DebugUnit().MatchExec(kBpAddr, 1U, a64::kPstateEl1, 0ULL));
+
+  // TBI0 enabled (`TBID0 = 0`): tagged PC matches untagged `DBGBVR`.
+  const uint64_t tagged_pc = 0xAB00'0000'4000'3010ULL;
+  EXPECT_FALSE(sysregs.DebugUnit().MatchExec(tagged_pc, 0U, a64::kPstateEl0, 0ULL));
+  EXPECT_TRUE(sysregs.DebugUnit().MatchExec(tagged_pc, 0U, a64::kPstateEl0, a64::kTcrTbi0));
+  EXPECT_FALSE(sysregs.DebugUnit().MatchExec(tagged_pc, 0U, a64::kPstateEl0,
+                                             a64::kTcrTbi0 | a64::kTcrTbid0));
+
+  // EL1-only (`PMC = 0b01`): `NeedsSingleStepOnPage` returns `true` even with
+  // `PSTATE.D == 1` (while `MatchExec` respects `PSTATE.D == 1`).
+  const uint64_t bcr_el1 = 1ULL | (1ULL << 1) | (0xFULL << 5);
+  ASSERT_TRUE(sysregs.Write(sys::DbgBcrEl1(0U), cpu, bcr_el1).ok);
+  EXPECT_TRUE(sysregs.DebugUnit().NeedsSingleStepOnPage(kBpAddr + 0x100ULL,
+                                                        a64::kPstateEl1 | a64::kPstateD, 0ULL));
+  EXPECT_FALSE(sysregs.DebugUnit().MatchExec(kBpAddr, 1U, a64::kPstateEl1 | a64::kPstateD, 0ULL));
+  EXPECT_TRUE(sysregs.DebugUnit().MatchExec(kBpAddr, 1U, a64::kPstateEl1, 0ULL));
+
+  // 4. `DBGWVR/WCR` decoding: `BAS`, `MASK == 1..2` reserved (disabled),
+  //    `MASK == 3..31` power-of-2 range, LSE RMW (`is_read && is_write`), and
+  //    TBI canonicalization preserving raw tagged VA in `matched_raw_va`.
+  constexpr uint64_t kWpBase = 0x0000'0000'4002'0000ULL;
+  ASSERT_EQ(sysregs.Write(sys::DbgWvrEl1(0U), cpu, kWpBase).change_flags, chg::kDebug);
+
+  // Reserved `MASK = 1` and `MASK = 2` MUST be disabled!
+  const uint64_t wcr_mask1 = 1ULL | (3ULL << 1) | (3ULL << 3) | (0xFFULL << 5) | (1ULL << 24);
+  ASSERT_TRUE(sysregs.Write(sys::DbgWcrEl1(0U), cpu, wcr_mask1).ok);
+  EXPECT_FALSE(sysregs.DebugUnit().WpSlotAt(0U).enabled);
+
+  const uint64_t wcr_mask2 = 1ULL | (3ULL << 1) | (3ULL << 3) | (0xFFULL << 5) | (2ULL << 24);
+  ASSERT_TRUE(sysregs.Write(sys::DbgWcrEl1(0U), cpu, wcr_mask2).ok);
+  EXPECT_FALSE(sysregs.DebugUnit().WpSlotAt(0U).enabled);
+
+  // `MASK = 0` with `BAS = 0` disabled; `BAS = 0x10` (byte 4 only), `LSC = 01` (load-only).
+  const uint64_t wcr_bas0 = 1ULL | (3ULL << 1) | (1ULL << 3);
+  ASSERT_TRUE(sysregs.Write(sys::DbgWcrEl1(0U), cpu, wcr_bas0).ok);
+  EXPECT_FALSE(sysregs.DebugUnit().WpSlotAt(0U).enabled);
+
+  const uint64_t wcr_byte4_load = 1ULL | (2ULL << 1) | (1ULL << 3) | (0x10ULL << 5);
+  ASSERT_TRUE(sysregs.Write(sys::DbgWcrEl1(0U), cpu, wcr_byte4_load).ok);
+  EXPECT_TRUE(sysregs.DebugUnit().WpSlotAt(0U).enabled);
+
+  prism::Addr raw_hit = 0ULL;
+  // 4-byte load to bytes [0..3] misses byte 4.
+  EXPECT_FALSE(
+      sysregs.DebugUnit().MatchData(kWpBase, 4U, true, false, 0U, a64::kPstateEl0, 0ULL, raw_hit));
+  // 8-byte store misses `LSC = 01` (load-only).
+  EXPECT_FALSE(
+      sysregs.DebugUnit().MatchData(kWpBase, 8U, false, true, 0U, a64::kPstateEl0, 0ULL, raw_hit));
+  // 8-byte LSE RMW (`is_read = true, is_write = true`) with TBI tag hits byte 4
+  // and preserves raw top-byte tag `0xCD` in `raw_hit`!
+  const uint64_t tagged_wp_va = 0xCD00'0000'4002'0000ULL;
+  EXPECT_TRUE(sysregs.DebugUnit().MatchData(tagged_wp_va, 8U, true, true, 0U, a64::kPstateEl0,
+                                            a64::kTcrTbi0, raw_hit));
+  EXPECT_EQ(raw_hit, tagged_wp_va + 4ULL);
+
+  // Power-of-2 `MASK = 31` (2 GiB aligned window, `BAS` ignored) without overflow.
+  const uint64_t wcr_mask31 = 1ULL | (3ULL << 1) | (2ULL << 3) | (31ULL << 24);
+  ASSERT_TRUE(sysregs.Write(sys::DbgWcrEl1(0U), cpu, wcr_mask31).ok);
+  EXPECT_TRUE(sysregs.DebugUnit().WpSlotAt(0U).enabled);
+  EXPECT_TRUE(sysregs.DebugUnit().HasDataWatchOnPage(0x7FFF'F000ULL, 0U, 0ULL));
+  EXPECT_FALSE(sysregs.DebugUnit().HasDataWatchOnPage(0x8000'0000ULL, 0U, 0ULL));
+  EXPECT_TRUE(sysregs.DebugUnit().MatchData(0x7FFF'FFF8ULL, 8U, false, true, 0U, a64::kPstateEl0,
+                                            0ULL, raw_hit));
+  EXPECT_EQ(raw_hit, 0x7FFF'FFF8ULL);
+}
+
+TEST(A64CoreTest, DeliverExceptionSvcSoftStepClearsSpsrSsAndWatchpointWritesFar) {
+  A64SysRegBank sysregs(0U);
+  sysregs.SetVbarEl1ForTest(0xFFFF'0000'0000'8000ULL);
+  CpuState cpu{};
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
+  ASSERT_TRUE(sysregs.Write(sys::kMdscrEl1, cpu, prism::kA64MdscrSs).ok);
+
+  // 1. `SVC` from EL0 while `MDSCR_EL1.SS == 1 && PSTATE.SS == 1` clears `SPSR_EL1.SS`.
+  cpu.pc = 0x0040'0104ULL;
+  prism::A64Pstate(cpu) = a64::kPstateEl0 | a64::kPstateSs;
+  (void)prism::DeliverA64Exception(cpu, sysregs, prism::MakeA64SyncTrap(A64Ec::SVC_A64, 0x7U));
+  EXPECT_EQ(sysregs.SpsrEl1() & a64::kPstateSs, 0ULL);
+
+  // 2. Synchronous `DATA_ABORT_LOWER` while `PSTATE.SS == 1` preserves `SPSR_EL1.SS = 1`.
+  cpu.pc = 0x0040'0108ULL;
+  prism::A64Pstate(cpu) = a64::kPstateEl0 | a64::kPstateSs;
+  (void)prism::DeliverA64Exception(
+      cpu, sysregs,
+      prism::MakeA64SyncTrap(A64Ec::DATA_ABORT_LOWER, static_cast<uint32_t>(A64Fsc::TRANSLATION_L3),
+                             0x0000'DEAD'0000ULL));
+  EXPECT_NE(sysregs.SpsrEl1() & a64::kPstateSs, 0ULL);
+
+  // 3. `WATCHPOINT_LOWER` and `WATCHPOINT_SAME` both write `FAR_EL1`.
+  cpu.pc = 0x0040'010CULL;
+  prism::A64Pstate(cpu) = a64::kPstateEl0;
+  (void)prism::DeliverA64Exception(
+      cpu, sysregs,
+      prism::MakeA64SyncTrap(A64Ec::WATCHPOINT_LOWER,
+                             prism::kA64DebugIssFsc | prism::kA64DataAbortWnr,
+                             0xAB00'0000'0010'0004ULL));
+  EXPECT_EQ(sysregs.FarEl1(), 0xAB00'0000'0010'0004ULL);
+
+  cpu.pc = 0xFFFF'0000'0000'9000ULL;
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
+  (void)prism::DeliverA64Exception(
+      cpu, sysregs,
+      prism::MakeA64SyncTrap(A64Ec::WATCHPOINT_SAME, prism::kA64DebugIssFsc,
+                             0xFFFF'0000'0002'0008ULL));
+  EXPECT_EQ(sysregs.FarEl1(), 0xFFFF'0000'0002'0008ULL);
+}
+
 }  // namespace

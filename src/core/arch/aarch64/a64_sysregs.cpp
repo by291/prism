@@ -88,6 +88,7 @@ void A64SysRegBank::Reset() noexcept {
   dbgbcr_.fill(0ULL);
   dbgwvr_.fill(0ULL);
   dbgwcr_.fill(0ULL);
+  RebuildDebugUnit();
   pmcr_el0_ = 0ULL;
   pmcnten_el0_ = 0ULL;
   pmuserenr_el0_ = 0ULL;
@@ -98,6 +99,10 @@ void A64SysRegBank::Reset() noexcept {
   cntv_cval_el0_ = 0ULL;
   cntp_ctl_el0_ = 0ULL;
   cntp_cval_el0_ = 0ULL;
+}
+
+void A64SysRegBank::RebuildDebugUnit() noexcept {
+  debug_unit_.Rebuild(mdscr_el1_, oslsr_el1_, osdlr_el1_, dbgbvr_, dbgbcr_, dbgwvr_, dbgwcr_);
 }
 
 void A64SysRegBank::SwapSpForTransition(CpuState& cpu, uint8_t old_el, bool old_spsel,
@@ -548,19 +553,21 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
     switch (dbg_kind) {
       case 0U:
         dbgbvr_[dbg_idx] = val;
-        return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
+        break;
       case 1U:
         dbgbcr_[dbg_idx] = val;
-        return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
+        break;
       case 2U:
         dbgwvr_[dbg_idx] = val;
-        return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
+        break;
       case 3U:
         dbgwcr_[dbg_idx] = val;
-        return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
+        break;
       default:
         return A64SysRegWriteResult{false, a64_sysreg_change::kNone};
     }
+    RebuildDebugUnit();
+    return A64SysRegWriteResult{true, a64_sysreg_change::kDebug};
   }
 
   switch (key) {
@@ -778,15 +785,20 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
 
     // Debug / OS lock / PMU writes.
     case a64_sysreg::kMdscrEl1:
-      mdscr_el1_ = val & 0x0000'7FFFULL;
-      return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
+      // Retain architectural writable bits (`SS[0]`, `TDCC[12]`, `KDE[13]`,
+      // `MDE[15]`); `HDE[14]` remains 0 (no external halting debug).
+      mdscr_el1_ = val & kA64MdscrWritableMask;
+      RebuildDebugUnit();
+      return A64SysRegWriteResult{true, a64_sysreg_change::kDebug};
     case a64_sysreg::kOslarEl1:
       // Bit 0 controls `OSLSR_EL1.OSLK` (bit 1).
       oslsr_el1_ = (oslsr_el1_ & ~uint64_t{2}) | ((val & 1ULL) << 1);
-      return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
+      RebuildDebugUnit();
+      return A64SysRegWriteResult{true, a64_sysreg_change::kDebug};
     case a64_sysreg::kOsdlrEl1:
       osdlr_el1_ = val & 1ULL;
-      return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
+      RebuildDebugUnit();
+      return A64SysRegWriteResult{true, a64_sysreg_change::kDebug};
     case a64_sysreg::kDbgprcrEl1:
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
     case a64_sysreg::kDbgclaimsetEl1:

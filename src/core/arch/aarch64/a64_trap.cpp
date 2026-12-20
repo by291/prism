@@ -15,6 +15,8 @@ constexpr bool ExceptionWritesFar(A64Ec ec) noexcept {
     case A64Ec::PC_ALIGN:
     case A64Ec::DATA_ABORT_LOWER:
     case A64Ec::DATA_ABORT_SAME:
+    case A64Ec::WATCHPOINT_LOWER:
+    case A64Ec::WATCHPOINT_SAME:
       return true;
     default:
       return false;
@@ -59,8 +61,20 @@ bool DeliverA64Exception(CpuState& cpu, A64SysRegBank& sysregs, const TrapCause&
 
   // Save return address and packed `SPSR_EL1` (`pstate` + hot `nzcv`).
   sysregs.SetElrEl1(cpu.pc);
-  const uint64_t packed_spsr =
-      (old_pstate & ~a64::kPstateNzcvMask) | (cpu.nzcv & a64::kPstateNzcvMask);
+  uint64_t packed_spsr = (old_pstate & ~a64::kPstateNzcvMask) | (cpu.nzcv & a64::kPstateNzcvMask);
+
+  // ARMv8-A §D2.12.3: An `SVC` executed while Software Step is active and
+  // enabled (`Active-not-pending`, `PSTATE.SS == 1`) completes the stepped
+  // instruction by clearing `SPSR_EL1.SS = 0` so `ERET` returns in
+  // `Active-pending` immediately after the syscall. Synchronous faults
+  // (`Data Abort`, `Instruction Abort`, `BRK`, `UNKNOWN`) preserve
+  // `SPSR_EL1.SS = 1` verbatim.
+  if (!trap.is_interrupt && UnpackA64EsrEc(trap.code) == A64Ec::SVC_A64 &&
+      sysregs.DebugUnit().SoftStepEnabled() &&
+      sysregs.DebugUnit().DebugExceptionsEnabled(old_el, old_pstate) &&
+      ((old_pstate & a64::kPstateSs) != 0ULL)) {
+    packed_spsr &= ~a64::kPstateSs;
+  }
   sysregs.SetSpsrEl1(packed_spsr);
 
   // Per ARMv8-A §D1.10.2, `ESR_EL1` and `FAR_EL1` are updated ONLY for

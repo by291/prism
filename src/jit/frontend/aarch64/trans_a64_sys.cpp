@@ -35,8 +35,14 @@ constexpr bool MsrMustEndBlock(uint16_t key) noexcept {
     case sys::kPan:
     case sys::kCntvCtlEl0:
     case sys::kCntpCtlEl0:
+    case sys::kMdscrEl1:
+    case sys::kOslarEl1:
+    case sys::kOsdlrEl1:
       return true;
     default: {
+      if (sys::IsDebugBpWpSysReg(key)) {
+        return true;
+      }
       // GICv3 `ICC_*` registers (`op0=3, CRn=12`) may unmask/acknowledge IRQs.
       const uint8_t op0 = static_cast<uint8_t>((key >> 14) & 3U);
       const uint8_t crn = static_cast<uint8_t>((key >> 7) & 0xFU);

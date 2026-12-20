@@ -14,13 +14,6 @@
 namespace prism {
 namespace {
 
-Addr CanonicalizeDataVa(Addr vaddr, uint64_t tcr_el1) noexcept {
-  const bool high_half = ((vaddr >> 55) & 1ULL) != 0ULL;
-  const bool tbi_en =
-      high_half ? ((tcr_el1 & a64::kTcrTbi1) != 0ULL) : ((tcr_el1 & a64::kTcrTbi0) != 0ULL);
-  return tbi_en ? a64::StripTbiTag(vaddr) : vaddr;
-}
-
 uint64_t LoadLeBytes(const uint8_t* buf, size_t n) noexcept {
   uint64_t val = 0ULL;
   for (size_t i = 0; i < n; ++i) {
@@ -171,6 +164,37 @@ A64WalkConfig A64Mmu::MakeWalkConfig(const CpuState& cpu, const A64SysRegBank& s
   return cfg;
 }
 
+bool A64Mmu::IsPageWatchedForData(Addr vaddr, uint8_t el,
+                                  const A64SysRegBank& sysregs) const noexcept {
+  if (watchpoints_ != nullptr && !watchpoints_->empty()) {
+    const std::span<const Watchpoint> wps(*watchpoints_);
+    if (WatchpointsCoverPage(wps, vaddr, /*is_write=*/false) ||
+        WatchpointsCoverPage(wps, vaddr, /*is_write=*/true)) {
+      return true;
+    }
+    const Addr canon_va = a64::CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
+    if (canon_va != vaddr && (WatchpointsCoverPage(wps, canon_va, /*is_write=*/false) ||
+                              WatchpointsCoverPage(wps, canon_va, /*is_write=*/true))) {
+      return true;
+    }
+  }
+  return sysregs.DebugUnit().HasDataWatchOnPage(vaddr, el, sysregs.TcrEl1());
+}
+
+bool A64Mmu::ValidateFetchAccess(const CpuState& cpu, const A64SysRegBank& sysregs,
+                                 Addr pc) const noexcept {
+  const Addr canon_pc = a64::CanonicalizeA64Pc(pc, sysregs.TcrEl1());
+  if ((canon_pc & 3ULL) != 0ULL) {
+    return false;
+  }
+  if (!sysregs.SctlrEl1MmuEnabled()) {
+    return bus_.IsPhysMapped(canon_pc, 4U);
+  }
+  const A64WalkConfig cfg = MakeWalkConfig(cpu, sysregs, /*unprivileged=*/false);
+  const A64WalkResult walk = WalkVmsa64Stage1(bus_, cfg, canon_pc, A64AccessType::FETCH);
+  return walk.ok && bus_.IsPhysMapped(walk.paddr, 4U);
+}
+
 bool A64Mmu::CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write,
                              WatchpointHit* watch_hit_out) noexcept {
   if (watchpoints_ == nullptr || watchpoints_->empty()) {
@@ -198,6 +222,29 @@ bool A64Mmu::CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write,
     }
   }
   return false;
+}
+
+bool A64Mmu::CheckGuestDataWatchpoint(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
+                                      size_t size, bool is_read, bool is_write,
+                                      bool iss_wnr) const noexcept {
+  const A64DebugUnit& dbg = sysregs.DebugUnit();
+  if (!dbg.HasAnyData()) {
+    return false;
+  }
+
+  const uint64_t pstate = A64Pstate(cpu);
+  const uint8_t el = a64::CurrentEl(pstate);
+  Addr matched_raw_va = 0ULL;
+  if (!dbg.MatchData(vaddr, size, is_read, is_write, el, pstate, sysregs.TcrEl1(),
+                     matched_raw_va)) {
+    return false;
+  }
+
+  const A64Ec ec = (el == 0U) ? A64Ec::WATCHPOINT_LOWER : A64Ec::WATCHPOINT_SAME;
+  const uint32_t iss = kA64DebugIssFsc | (iss_wnr ? kA64DataAbortWnr : 0U);
+  cpu.trap_pending = true;
+  cpu.pending_trap = MakeA64SyncTrap(ec, iss, matched_raw_va);
+  return true;
 }
 
 void A64Mmu::RaiseDataFault(CpuState& cpu, const A64WalkResult& walk,
@@ -240,8 +287,11 @@ bool A64Mmu::TranslateDataBytePage(const CpuState& cpu, const A64SysRegBank& sys
     out.writable = true;
     out.executable = true;
 
+    // When MMU is off, `TlbBank::MACHINE` is shared across EL0 and EL1, so
+    // skip installing tags whenever either EL0 or EL1 watches this page.
     if (allow_tlb_install && host_ptr != nullptr && !unprivileged &&
-        (watchpoints_ == nullptr || watchpoints_->empty())) {
+        !IsPageWatchedForData(vaddr, /*el=*/0U, sysregs) &&
+        !IsPageWatchedForData(vaddr, /*el=*/1U, sysregs)) {
       uint8_t mask = SoftTlb::kTagRead;
       if (!bus_.IsCodePage(vaddr)) {
         mask |= SoftTlb::kTagWrite;
@@ -264,7 +314,10 @@ bool A64Mmu::TranslateDataBytePage(const CpuState& cpu, const A64SysRegBank& sys
   //      EL0 permission semantics) instead of the active EL1 bank.
   //   3. Always install the canonical untagged VA (`out.canonical_vaddr`) so
   //      `TLBI VAE1` always hits the exact installed tag.
-  if (allow_tlb_install && !out.is_device && (watchpoints_ == nullptr || watchpoints_->empty())) {
+  //   4. Never install data tags for any page covered by a Host GDB watchpoint
+  //      or Guest `DBGWVR/WCR` watchpoint for the target bank's EL.
+  const uint8_t target_el = unprivileged ? 0U : a64::CurrentEl(A64Pstate(cpu));
+  if (allow_tlb_install && !out.is_device && !IsPageWatchedForData(vaddr, target_el, sysregs)) {
     const Addr page_pa = out.paddr & ~kPageMask;
     uint8_t* const host_ptr = bus_.DramHostPtr(page_pa, kPageSize);
     if (host_ptr != nullptr) {
@@ -352,7 +405,8 @@ A64FetchTranslation A64Mmu::TranslateFetch(const CpuState& cpu, const A64SysRegB
     uint8_t* const host_ptr = bus_.DramHostPtr(page_pa, kPageSize);
     if (host_ptr != nullptr) {
       uint8_t tag_mask = SoftTlb::kTagExec;
-      if (walk.readable && (watchpoints_ == nullptr || watchpoints_->empty())) {
+      if (walk.readable &&
+          !IsPageWatchedForData(canon_pc, a64::CurrentEl(A64Pstate(cpu)), sysregs)) {
         tag_mask |= SoftTlb::kTagRead;
       }
       if (is_super) {
@@ -434,10 +488,12 @@ bool A64Mmu::Load(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemWi
   const bool crosses_page = ((vaddr & kPageMask) + bytes) > kPageSize;
   if (!crosses_page) {
     // O(1) SoftTLB fast path for `LDTR` (`TlbBank::USER`), `LDAR`, and slow-path
-    // DRAM loads when MMU is enabled and no GDB watchpoints are active.
-    if (sysregs.SctlrEl1MmuEnabled() && (watchpoints_ == nullptr || watchpoints_->empty())) {
+    // DRAM loads when MMU is enabled and no Host/Guest data watchpoints cover
+    // this page.
+    if (sysregs.SctlrEl1MmuEnabled() &&
+        !IsPageWatchedForData(vaddr, a64::CurrentEl(A64Pstate(cpu)), sysregs)) {
       const TlbBank bank = unprivileged ? TlbBank::USER : SelectBank(cpu, sysregs);
-      const Addr canon_va = CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
+      const Addr canon_va = a64::CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
       const SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_va);
       if (slot.read_tag == (canon_va & ~kPageMask)) {
         const uintptr_t host_addr = static_cast<uintptr_t>(canon_va) + slot.host_addend;
@@ -456,6 +512,10 @@ bool A64Mmu::Load(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemWi
     }
     if (unaligned && walk.is_device) {
       RaiseAlignmentFault(cpu, vaddr, /*is_write=*/false);
+      return false;
+    }
+    if (CheckGuestDataWatchpoint(cpu, sysregs, vaddr, bytes, /*is_read=*/true, /*is_write=*/false,
+                                 /*iss_wnr=*/false)) {
       return false;
     }
 
@@ -500,6 +560,10 @@ bool A64Mmu::Load(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemWi
   }
   if (w1.is_device) {
     RaiseAlignmentFault(cpu, vaddr, /*is_write=*/false);
+    return false;
+  }
+  if (CheckGuestDataWatchpoint(cpu, sysregs, vaddr, bytes, /*is_read=*/true, /*is_write=*/false,
+                               /*iss_wnr=*/false)) {
     return false;
   }
 
@@ -552,11 +616,12 @@ bool A64Mmu::Store(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemW
   const bool crosses_page = ((vaddr & kPageMask) + bytes) > kPageSize;
   if (!crosses_page) {
     // O(1) SoftTLB fast path for `STTR` (`TlbBank::USER`, e.g. Linux
-    // `copy_to_user`) and `STLR`. `write_tag` is never installed on Device or
-    // marked code pages, so a hit is guaranteed safe for direct DRAM store.
-    if (sysregs.SctlrEl1MmuEnabled() && (watchpoints_ == nullptr || watchpoints_->empty())) {
+    // `copy_to_user`) and `STLR`. `write_tag` is never installed on Device,
+    // marked code pages, or watched pages, so a hit is guaranteed safe.
+    if (sysregs.SctlrEl1MmuEnabled() &&
+        !IsPageWatchedForData(vaddr, a64::CurrentEl(A64Pstate(cpu)), sysregs)) {
       const TlbBank bank = unprivileged ? TlbBank::USER : SelectBank(cpu, sysregs);
-      const Addr canon_va = CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
+      const Addr canon_va = a64::CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
       SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_va);
       if (std::atomic_ref<uint64_t>(slot.write_tag).load(std::memory_order_relaxed) ==
           (canon_va & ~kPageMask)) {
@@ -574,6 +639,10 @@ bool A64Mmu::Store(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemW
     }
     if (unaligned && walk.is_device) {
       RaiseAlignmentFault(cpu, vaddr, /*is_write=*/true);
+      return false;
+    }
+    if (CheckGuestDataWatchpoint(cpu, sysregs, vaddr, bytes, /*is_read=*/false, /*is_write=*/true,
+                                 /*iss_wnr=*/true)) {
       return false;
     }
 
@@ -617,6 +686,10 @@ bool A64Mmu::Store(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemW
   }
   if (w1.is_device) {
     RaiseAlignmentFault(cpu, vaddr, /*is_write=*/true);
+    return false;
+  }
+  if (CheckGuestDataWatchpoint(cpu, sysregs, vaddr, bytes, /*is_read=*/false, /*is_write=*/true,
+                               /*iss_wnr=*/true)) {
     return false;
   }
 
@@ -665,9 +738,9 @@ bool A64Mmu::LoadBytes(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, 
   // Single-page SoftTLB fast path for 128-bit `LDR Q` / `LD1` vector loads.
   const bool single_page = ((vaddr & kPageMask) + len) <= kPageSize;
   if (single_page && sysregs.SctlrEl1MmuEnabled() &&
-      (watchpoints_ == nullptr || watchpoints_->empty())) {
+      !IsPageWatchedForData(vaddr, a64::CurrentEl(A64Pstate(cpu)), sysregs)) {
     const TlbBank bank = SelectBank(cpu, sysregs);
-    const Addr canon_va = CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
+    const Addr canon_va = a64::CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
     const SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_va);
     if (slot.read_tag == (canon_va & ~kPageMask)) {
       const uintptr_t host_addr = static_cast<uintptr_t>(canon_va) + slot.host_addend;
@@ -676,6 +749,15 @@ bool A64Mmu::LoadBytes(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, 
     }
   }
 
+  // Two-pass translation ensures every touched page passes permission &
+  // Device-alignment checks before Guest watchpoints or memory reads occur.
+  struct Span {
+    Addr paddr;
+    size_t offset;
+    size_t chunk;
+  };
+  std::array<Span, 4> spans{};
+  size_t span_count = 0U;
   size_t done = 0U;
   while (done < len) {
     const Addr cur_va = vaddr + done;
@@ -691,24 +773,35 @@ bool A64Mmu::LoadBytes(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, 
       RaiseAlignmentFault(cpu, vaddr, /*is_write=*/false);
       return false;
     }
-    if (uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, chunk); host_ptr != nullptr) {
-      std::memcpy(dst + done, host_ptr, chunk);
-      done += chunk;
-      continue;
-    }
-    for (size_t i = 0; i < chunk; ++i) {
-      uint64_t b = 0ULL;
-      if (!bus_.ReadPhys(walk.paddr + i, 1U, b)) {
-        const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
-        cpu.trap_pending = true;
-        cpu.pending_trap =
-            MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
-                            static_cast<uint32_t>(A64Fsc::SYNC_EXTERNAL), cur_va + i);
-        return false;
-      }
-      dst[done + i] = static_cast<uint8_t>(b);
+    if (span_count < spans.size()) {
+      spans[span_count++] = Span{walk.paddr, done, chunk};
     }
     done += chunk;
+  }
+
+  if (CheckGuestDataWatchpoint(cpu, sysregs, vaddr, len, /*is_read=*/true, /*is_write=*/false,
+                               /*iss_wnr=*/false)) {
+    return false;
+  }
+
+  for (size_t s = 0U; s < span_count; ++s) {
+    if (uint8_t* const host_ptr = bus_.DramHostPtr(spans[s].paddr, spans[s].chunk);
+        host_ptr != nullptr) {
+      std::memcpy(dst + spans[s].offset, host_ptr, spans[s].chunk);
+      continue;
+    }
+    for (size_t i = 0U; i < spans[s].chunk; ++i) {
+      uint64_t b = 0ULL;
+      if (!bus_.ReadPhys(spans[s].paddr + i, 1U, b)) {
+        const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
+        cpu.trap_pending = true;
+        cpu.pending_trap = MakeA64SyncTrap(
+            from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
+            static_cast<uint32_t>(A64Fsc::SYNC_EXTERNAL), vaddr + spans[s].offset + i);
+        return false;
+      }
+      dst[spans[s].offset + i] = static_cast<uint8_t>(b);
+    }
   }
   return true;
 }
@@ -731,9 +824,9 @@ bool A64Mmu::StoreBytes(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
   // Single-page SoftTLB fast path for 128-bit `STR Q` / `ST1` vector stores.
   const bool single_page = ((vaddr & kPageMask) + len) <= kPageSize;
   if (single_page && sysregs.SctlrEl1MmuEnabled() &&
-      (watchpoints_ == nullptr || watchpoints_->empty())) {
+      !IsPageWatchedForData(vaddr, a64::CurrentEl(A64Pstate(cpu)), sysregs)) {
     const TlbBank bank = SelectBank(cpu, sysregs);
-    const Addr canon_va = CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
+    const Addr canon_va = a64::CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
     SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_va);
     if (std::atomic_ref<uint64_t>(slot.write_tag).load(std::memory_order_relaxed) ==
         (canon_va & ~kPageMask)) {
@@ -773,6 +866,11 @@ bool A64Mmu::StoreBytes(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
     done += chunk;
   }
 
+  if (CheckGuestDataWatchpoint(cpu, sysregs, vaddr, len, /*is_read=*/false, /*is_write=*/true,
+                               /*iss_wnr=*/true)) {
+    return false;
+  }
+
   for (size_t s = 0; s < span_count; ++s) {
     for (size_t i = 0; i < spans[s].chunk; ++i) {
       if (!bus_.WritePhys(spans[s].paddr + i, 1U, src[spans[s].offset + i])) {
@@ -809,6 +907,10 @@ bool A64Mmu::DcZva(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
   }
   if (walk.is_device) {
     RaiseAlignmentFault(cpu, vaddr, /*is_write=*/true, /*is_cache_maint=*/false);
+    return false;
+  }
+  if (CheckGuestDataWatchpoint(cpu, sysregs, aligned_va, kZvaBytes, /*is_read=*/false,
+                               /*is_write=*/true, /*iss_wnr=*/true)) {
     return false;
   }
 
@@ -858,12 +960,12 @@ void A64Mmu::ExecuteAt(const CpuState& cpu, A64SysRegBank& sysregs, Addr vaddr, 
 bool A64Mmu::TrySoftTlbDramHostPtr(const CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
                                    bool need_read, bool need_write, uint8_t*& host_ptr_out,
                                    Addr* paddr_out) noexcept {
-  if (watchpoints_ != nullptr && !watchpoints_->empty()) {
+  if (IsPageWatchedForData(vaddr, a64::CurrentEl(A64Pstate(cpu)), sysregs)) {
     return false;
   }
 
   const Addr canon_va =
-      sysregs.SctlrEl1MmuEnabled() ? CanonicalizeDataVa(vaddr, sysregs.TcrEl1()) : vaddr;
+      sysregs.SctlrEl1MmuEnabled() ? a64::CanonicalizeDataVa(vaddr, sysregs.TcrEl1()) : vaddr;
   const Addr page_va = canon_va & ~kPageMask;
   const TlbBank bank = SelectBank(cpu, sysregs);
   SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_va);
@@ -907,6 +1009,10 @@ bool A64Mmu::LoadExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr vad
     if (!TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::LOAD, false, false, true,
                                walk)) {
       RaiseDataFault(cpu, walk, vaddr);
+      return false;
+    }
+    if (CheckGuestDataWatchpoint(cpu, sysregs, vaddr, size, /*is_read=*/true, /*is_write=*/false,
+                                 /*iss_wnr=*/false)) {
       return false;
     }
     paddr = walk.paddr;
@@ -1002,6 +1108,10 @@ bool A64Mmu::StoreExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr va
                                walk)) {
       cpu.reservation_valid = false;
       RaiseDataFault(cpu, walk, vaddr);
+      return false;
+    }
+    if (CheckGuestDataWatchpoint(cpu, sysregs, vaddr, size, /*is_read=*/false, /*is_write=*/true,
+                                 /*iss_wnr=*/true)) {
       return false;
     }
     paddr = walk.paddr;
@@ -1152,6 +1262,12 @@ bool A64Mmu::AtomicLseRmw(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
     RaiseDataFault(cpu, rwalk, vaddr);
     return false;
   }
+  // `FEAT_LSE` RMWs perform both read and write accesses -> match both load
+  // (`LSC[0]`) and store (`LSC[1]`) watchpoints, reporting `WnR = 1`.
+  if (CheckGuestDataWatchpoint(cpu, sysregs, vaddr, size, /*is_read=*/true, /*is_write=*/true,
+                               /*iss_wnr=*/true)) {
+    return false;
+  }
 
   dram = bus_.DramHostPtr(walk.paddr, size);
   if (dram != nullptr) {
@@ -1233,6 +1349,20 @@ bool A64Mmu::AtomicLseCas(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
     if (!TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::STORE, false, false, true,
                                walk)) {
       RaiseDataFault(cpu, walk, vaddr);
+      return false;
+    }
+    if (!walk.readable) {
+      A64WalkResult rwalk{};
+      (void)TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::LOAD, false, false, false,
+                                  rwalk);
+      rwalk.iss |= kA64DataAbortWnr;
+      RaiseDataFault(cpu, rwalk, vaddr);
+      return false;
+    }
+    // `FEAT_LSE` CAS performs both read and write -> match both load and store
+    // watchpoints, reporting `WnR = 1`.
+    if (CheckGuestDataWatchpoint(cpu, sysregs, vaddr, size, /*is_read=*/true, /*is_write=*/true,
+                                 /*iss_wnr=*/true)) {
       return false;
     }
     paddr = walk.paddr;

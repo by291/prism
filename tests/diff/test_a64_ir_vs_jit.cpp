@@ -22,6 +22,7 @@
 #include <memory>
 #include <vector>
 
+#include "core/arch/aarch64/a64_debug_unit.hpp"
 #include "core/arch/aarch64/a64_defs.hpp"
 #include "core/arch/aarch64/a64_mmu.hpp"
 #include "core/arch/aarch64/a64_runtime_helpers.hpp"
@@ -37,6 +38,9 @@
 #include "jit/frontend/aarch64/a64_translator.hpp"
 #include "jit/ir/ir_block.hpp"
 #include "jit/ir/ir_interpreter.hpp"
+#include "machine/arch/aarch64/aarch64_cpu.hpp"
+#include "machine/cpu_context.hpp"
+#include "machine/execution_engine.hpp"
 #include "tests/a64_asm_gen.hpp"
 
 namespace {
@@ -399,6 +403,225 @@ TEST(A64IrVsJitDiffTest, MultiBlockLoopWithBranchesAndStackCallsParity) {
         EXPECT_EQ(e.cpu.gpr[1], 89ULL);
         EXPECT_EQ(e.cpu.gpr[31], kStack);
       });
+}
+
+TEST(A64IrVsJitDiffTest, GuestDebugSoftStepExecBpAndWatchpointParity) {
+  constexpr Addr kEntry = kDramBase + 0x1000ULL;
+  constexpr Addr kVectors = kDramBase + 0x2000ULL;
+  constexpr Addr kEl0 = kDramBase + 0x3000ULL;
+  constexpr Addr kWatch = kDramBase + 0x1'0000ULL;
+  constexpr Addr kLog = kDramBase + 0x1'4000ULL;
+
+  auto emit_imm64 = [](std::vector<uint32_t>& out, uint8_t rd, uint64_t val) {
+    out.push_back(asm64::Movz(true, rd, static_cast<uint16_t>(val & 0xFFFFU), 0U));
+    for (uint8_t hw = 1U; hw < 4U; ++hw) {
+      const uint16_t chunk = static_cast<uint16_t>((val >> (hw * 16U)) & 0xFFFFU);
+      if (chunk != 0U) {
+        out.push_back(asm64::Movk(true, rd, chunk, hw));
+      }
+    }
+  };
+
+  // EL1 boot: enable `SCTLR_EL1.DZE`, arm `DBGBVR0 = kEl0 + 8` (EL0 exec BP),
+  // `DBGWVR0 = kWatch` (`LSC = 10` store-only, `PAC = EL0`, `BAS = 0xFF`),
+  // `MDSCR_EL1 = MDE | SS`, and `ERET` to `kEl0` with `SPSR = EL0t | SS`.
+  std::vector<uint32_t> el1_boot;
+  emit_imm64(el1_boot, 1, kVectors);
+  el1_boot.push_back(asm64::Msr(sys::kVbarEl1, 1));
+  emit_imm64(el1_boot, 1, a64::kSctlrDze | a64::kSctlrSpan);
+  el1_boot.push_back(asm64::Msr(sys::kSctlrEl1, 1));
+  emit_imm64(el1_boot, 1, kEl0 + 8ULL);
+  el1_boot.push_back(asm64::Msr(sys::DbgBvrEl1(0U), 1));
+  emit_imm64(el1_boot, 1, 1ULL | (2ULL << 1) | (0xFULL << 5));
+  el1_boot.push_back(asm64::Msr(sys::DbgBcrEl1(0U), 1));
+  emit_imm64(el1_boot, 1, kWatch);
+  el1_boot.push_back(asm64::Msr(sys::DbgWvrEl1(0U), 1));
+  emit_imm64(el1_boot, 1, 1ULL | (2ULL << 1) | (2ULL << 3) | (0xFFULL << 5));
+  el1_boot.push_back(asm64::Msr(sys::DbgWcrEl1(0U), 1));
+  emit_imm64(el1_boot, 1, prism::kA64MdscrMde | prism::kA64MdscrSs);
+  el1_boot.push_back(asm64::Msr(sys::kMdscrEl1, 1));
+  emit_imm64(el1_boot, 20, kWatch);
+  emit_imm64(el1_boot, 21, 0xCAFE'BABE'1122'3344ULL);
+  emit_imm64(el1_boot, 1, kEl0);
+  el1_boot.push_back(asm64::Msr(sys::kElrEl1, 1));
+  emit_imm64(el1_boot, 1, a64::kPstateEl0 | a64::kPstateSs);
+  el1_boot.push_back(asm64::Msr(sys::kSpsrEl1, 1));
+  el1_boot.push_back(asm64::Eret());
+
+  // EL0 workload exercising SoftStep -> SVC (clearing SPSR.SS) -> Exec BP ->
+  // Data Watchpoint (`STR`, `LDADD`, `DC ZVA`) -> clean PSCI halt via `SVC #0xAA`.
+  const std::vector<uint32_t> el0_code = {
+      asm64::AddImm(true, 10, 10, 7U),     // +0x00: retires -> SOFT_STEP_LOWER at +0x04
+      asm64::Svc(0x11U),                   // +0x04: SVC clears SPSR.SS -> immediate SS at +0x08
+      asm64::AddImm(true, 10, 10, 13U),    // +0x08: DBGBVR0 exec BP target
+      asm64::LdrStrUimm(3, 0, 21, 20, 0),  // +0x0C: DBGWVR0 store WP
+      asm64::LseLdop(3, 0, false, 21, 22, 20),  // +0x10: LSE LDADD store WP
+      asm64::Sys(3, 7, 4, 1, 20),               // +0x14: DC ZVA store WP (`WnR=1, CM=0`)
+      asm64::Svc(0xAAU),                        // +0x18: done
+  };
+
+  // EL1 sync handler (`kVectors + 0x400`): logs `{ESR, ELR, FAR, SPSR}` to `kLog`
+  // and steps through every trap deterministically until `SVC #0xAA` halts.
+  std::vector<uint32_t> el1_sync;
+  emit_imm64(el1_sync, 14, kLog);
+  el1_sync.push_back(asm64::LdrStrUimm(3, 1, 15, 14, 0));  // count
+  el1_sync.push_back(asm64::AddImm(true, 16, 15, 1U));
+  el1_sync.push_back(asm64::LdrStrUimm(3, 0, 16, 14, 0));
+  el1_sync.push_back(asm64::AddSubShifted(true, false, false, 14, 14, 15, 0, 5));  // +count*32
+  el1_sync.push_back(asm64::Mrs(17, sys::kEsrEl1));
+  el1_sync.push_back(asm64::LdrStrUimm(3, 0, 17, 14, 1));
+  el1_sync.push_back(asm64::Mrs(18, sys::kElrEl1));
+  el1_sync.push_back(asm64::LdrStrUimm(3, 0, 18, 14, 2));
+  el1_sync.push_back(asm64::Mrs(19, sys::kFarEl1));
+  el1_sync.push_back(asm64::LdrStrUimm(3, 0, 19, 14, 3));
+  el1_sync.push_back(asm64::Mrs(23, sys::kSpsrEl1));
+  el1_sync.push_back(asm64::LdrStrUimm(3, 0, 23, 14, 4));
+
+  // Switch on `count` (1..7):
+  //   1 (SS at +4): re-arm `SPSR.SS = 1`, ERET
+  //   2 (SVC #0x11 at +8): ERET with cleared `SPSR.SS = 0` -> immediate SS at +8 (beats BP0!)
+  //   3 (SS at +8): disable `MDSCR.SS` (keep `MDE`), ERET -> BP0 fires at +8!
+  //   4 (BP0 at +8): disarm `DBGBCR0`, ERET -> +8 retires, +0x0C hits WP0!
+  //   5 (WP0 on STR at +0x0C): skip `ELR += 4`, ERET -> +0x10 LSE hits WP0!
+  //   6 (WP0 on LDADD at +0x10): skip `ELR += 4`, ERET -> +0x14 DC ZVA hits WP0!
+  //   7 (WP0 on DC ZVA at +0x14): skip `ELR += 4`, ERET -> +0x18 SVC #0xAA halts!
+  auto emit_step = [&](uint16_t step_num, const std::function<void()>& body) {
+    el1_sync.push_back(asm64::SubsImm(true, 31, 16, step_num));
+    const size_t br = el1_sync.size();
+    el1_sync.push_back(asm64::Nop());
+    body();
+    el1_sync.push_back(asm64::Eret());
+    const size_t next = el1_sync.size();
+    el1_sync[br] = asm64::BCond(1U, static_cast<int32_t>((next - br) * 4U));
+  };
+
+  emit_step(1U, [&]() {
+    emit_imm64(el1_sync, 1, a64::kPstateEl0 | a64::kPstateSs);
+    el1_sync.push_back(asm64::Msr(sys::kSpsrEl1, 1));
+  });
+  emit_step(2U, [&]() {});  // Preserve cleared `SPSR.SS = 0` from SVC!
+  emit_step(3U, [&]() {
+    emit_imm64(el1_sync, 1, prism::kA64MdscrMde);
+    el1_sync.push_back(asm64::Msr(sys::kMdscrEl1, 1));
+  });
+  emit_step(4U, [&]() { el1_sync.push_back(asm64::Msr(sys::DbgBcrEl1(0U), 31)); });
+  for (uint16_t s : {uint16_t{5U}, uint16_t{6U}, uint16_t{7U}}) {
+    emit_step(s, [&]() {
+      el1_sync.push_back(asm64::AddImm(true, 18, 18, 4U));
+      el1_sync.push_back(asm64::Msr(sys::kElrEl1, 18));
+    });
+  }
+  emit_imm64(el1_sync, 0, 0x8400'0008ULL);
+  el1_sync.push_back(asm64::Hvc(0U));
+  el1_sync.push_back(asm64::B(0));
+
+  struct EngineState {
+    AddressSpace bus{kDramBase, kDramSize};
+    prism::CpuContext ctx{0U};
+    prism::Aarch64Cpu* raw = nullptr;
+    bool halted = false;
+  };
+
+  auto run_engine = [&](bool use_jit, EngineState& st) {
+    auto copy_code = [&](Addr addr, const std::vector<uint32_t>& words) {
+      uint8_t* ptr = st.bus.DramHostPtr(addr, words.size() * 4U);
+      ASSERT_NE(ptr, nullptr);
+      std::memcpy(ptr, words.data(), words.size() * 4U);
+    };
+    copy_code(kEntry, el1_boot);
+    copy_code(kVectors + 0x400ULL, el1_sync);
+    copy_code(kEl0, el0_code);
+    ASSERT_TRUE(st.bus.WritePhys(kWatch, 8U, 0x9999'8888'7777'6666ULL));
+
+    std::atomic<bool> stop{false};
+    auto cpu = std::make_unique<prism::Aarch64Cpu>(
+        st.bus, st.ctx.tlb, 0U, nullptr, false, nullptr, nullptr,
+        [&](CpuState& c, uint32_t imm16, bool is_smc) -> bool {
+          if (!is_smc && imm16 == 0U && c.gpr[0] == 0x8400'0008ULL) {
+            st.halted = true;
+            stop.store(true, std::memory_order_release);
+            return true;
+          }
+          return false;
+        });
+    st.raw = cpu.get();
+    st.ctx.arch = std::move(cpu);
+
+    prism::ExecutionOptions opts{};
+    if (use_jit) {
+      prism::ExecutionCallbacks cbs{};
+      cbs.should_stop = [&]() { return stop.load(std::memory_order_acquire); };
+      cbs.safepoint_requested = []() { return false; };
+      cbs.drain_pending_smc = [](prism::CpuContext&) {};
+      cbs.mark_code_page = [&](prism::CpuContext&, Addr pa) { st.bus.MarkCodePage(pa, 0U); };
+      cbs.clear_all_code_pages = [&](prism::CpuContext&) { st.bus.ClearAllCodePages(0U); };
+      cbs.request_shared_flush = [](prism::CpuContext&) {};
+      auto eng = prism::CreateJitExecutionEngine(st.ctx, st.bus, opts, std::move(cbs));
+      ASSERT_TRUE(eng.IsOk()) << eng.GetStatus().Message();
+      st.ctx.engine = std::move(eng.Value());
+    } else {
+      st.ctx.engine = prism::CreateIrInterpExecutionEngine(opts);
+    }
+
+    prism::CpuRuntimeHooks hooks{};
+    hooks.bus = &st.bus;
+    hooks.stop_requested = &stop;
+    hooks.on_flush_vaddr_cache = [&]() { st.ctx.engine->FlushVaddr(st.ctx); };
+    hooks.on_flush_non_global_vaddr = [&]() { st.ctx.engine->FlushNonGlobalVaddr(st.ctx); };
+    hooks.on_flush_low_half_vaddr = [&]() { st.ctx.engine->FlushLowHalfNonGlobalVaddr(st.ctx); };
+    hooks.on_flush_spec_vaddr = [&](bool u, bool f) {
+      st.ctx.engine->FlushSpecVaddr(st.ctx, u, f);
+    };
+    hooks.on_flush_vaddr_page = [&](uint64_t va, bool w, bool a) {
+      st.ctx.engine->FlushVaddrPage(st.ctx, va, w, a);
+    };
+    hooks.on_priv_change = [&](uint8_t bank) { st.ctx.engine->SyncPriv(st.ctx, bank); };
+    st.ctx.arch->BindRuntimeHooks(st.ctx, hooks);
+
+    prism::CpuBootParams boot{};
+    boot.entry_pc = kEntry;
+    st.ctx.arch->ResetToBoot(st.ctx, boot, false);
+
+    for (int s = 0; s < 256 && !stop.load(std::memory_order_acquire); ++s) {
+      auto res = st.ctx.engine->RunSlice(st.ctx, 1000U, nullptr);
+      ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+    }
+  };
+
+  EngineState ir_st;
+  EngineState jit_st;
+  run_engine(/*use_jit=*/false, ir_st);
+  run_engine(/*use_jit=*/true, jit_st);
+
+  ASSERT_TRUE(ir_st.halted);
+  ASSERT_TRUE(jit_st.halted);
+
+  // Assert bit-for-bit parity of CPU registers, sysregs, and entire DRAM!
+  for (size_t r = 0U; r < 32U; ++r) {
+    EXPECT_EQ(jit_st.ctx.cpu.gpr[r], ir_st.ctx.cpu.gpr[r]) << "GPR X" << r;
+  }
+  EXPECT_EQ(prism::A64Pstate(jit_st.ctx.cpu), prism::A64Pstate(ir_st.ctx.cpu));
+  EXPECT_EQ(jit_st.ctx.cpu.nzcv, ir_st.ctx.cpu.nzcv);
+  EXPECT_EQ(jit_st.ctx.cpu.instret, ir_st.ctx.cpu.instret);
+  EXPECT_EQ(jit_st.raw->SysRegs().EsrEl1(), ir_st.raw->SysRegs().EsrEl1());
+  EXPECT_EQ(jit_st.raw->SysRegs().FarEl1(), ir_st.raw->SysRegs().FarEl1());
+  EXPECT_EQ(jit_st.raw->SysRegs().ElrEl1(), ir_st.raw->SysRegs().ElrEl1());
+  EXPECT_EQ(jit_st.raw->SysRegs().SpsrEl1(), ir_st.raw->SysRegs().SpsrEl1());
+
+  const uint8_t* ir_ram = ir_st.bus.DramHostPtr(kDramBase, kDramSize);
+  const uint8_t* jit_ram = jit_st.bus.DramHostPtr(kDramBase, kDramSize);
+  ASSERT_NE(ir_ram, nullptr);
+  ASSERT_NE(jit_ram, nullptr);
+  EXPECT_EQ(std::memcmp(ir_ram, jit_ram, kDramSize), 0);
+
+  // Spot-check expected architectural outcomes (8 logged traps + unmutated watched memory).
+  uint64_t trap_count = 0ULL;
+  ASSERT_TRUE(jit_st.bus.ReadPhys(kLog, 8U, trap_count));
+  EXPECT_EQ(trap_count, 8ULL);
+  EXPECT_EQ(jit_st.ctx.cpu.gpr[10], 20ULL);  // `7 + 13` from the two EL0 `ADD`s.
+  uint64_t watch_val = 0ULL;
+  ASSERT_TRUE(jit_st.bus.ReadPhys(kWatch, 8U, watch_val));
+  EXPECT_EQ(watch_val, 0x9999'8888'7777'6666ULL);
 }
 
 }  // namespace

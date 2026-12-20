@@ -37,6 +37,7 @@ struct A64RuntimeEnv {
   const std::atomic<bool>* stop_requested = nullptr;
 
   bool wfi_requested = false;
+  bool retired_eret = false;
   WatchpointHit gdb_watch_info{};
 
   // Optional PSCI/HVC/SMC handler (`return true` if handled directly by board/test

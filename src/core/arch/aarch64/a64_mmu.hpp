@@ -93,6 +93,13 @@ class A64Mmu {
   }
   void SetSuppressWatchpointsOnce(bool suppress) noexcept { suppress_watchpoints_once_ = suppress; }
 
+  // Validates 4-byte PC alignment, Stage-1 execute translation/permissions, and
+  // physical mapping WITHOUT mutating page-table state, installing SoftTLB
+  // slots, or raising traps. Used so `PC_ALIGN` / `INSN_ABORT` take priority
+  // over `Active-pending` Software Step and `DBGBVR` execution breakpoints.
+  [[nodiscard]] bool ValidateFetchAccess(const CpuState& cpu, const A64SysRegBank& sysregs,
+                                         Addr pc) const noexcept;
+
   // Translates a 4-byte-aligned instruction fetch at `vaddr`.
   A64FetchTranslation TranslateFetch(const CpuState& cpu, const A64SysRegBank& sysregs,
                                      Addr vaddr) noexcept;
@@ -173,8 +180,13 @@ class A64Mmu {
   bool TrySoftTlbDramHostPtr(const CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
                              bool need_read, bool need_write, uint8_t*& host_ptr_out,
                              Addr* paddr_out = nullptr) noexcept;
+  [[nodiscard]] bool IsPageWatchedForData(Addr vaddr, uint8_t el,
+                                          const A64SysRegBank& sysregs) const noexcept;
   bool CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write,
                        WatchpointHit* watch_hit_out) noexcept;
+  bool CheckGuestDataWatchpoint(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
+                                size_t size, bool is_read, bool is_write,
+                                bool iss_wnr) const noexcept;
   void RaiseDataFault(CpuState& cpu, const A64WalkResult& walk, Addr raw_vaddr) const noexcept;
   void RaiseAlignmentFault(CpuState& cpu, Addr raw_vaddr, bool is_write,
                            bool is_cache_maint = false) const noexcept;

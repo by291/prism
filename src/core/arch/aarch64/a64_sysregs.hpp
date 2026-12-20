@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <functional>
 
+#include "core/arch/aarch64/a64_debug_unit.hpp"
 #include "core/arch/aarch64/a64_defs.hpp"
 #include "core/arch/aarch64/a64_gic_interface.hpp"
 #include "core/cpu/cpu_state.hpp"
@@ -92,6 +93,14 @@ class A64SysRegBank {
   uint64_t CntpCvalEl0() const noexcept { return cntp_cval_el0_; }
   uint64_t CntkctlEl1() const noexcept { return cntkctl_el1_; }
   uint64_t ContextidrEl1() const noexcept { return contextidr_el1_; }
+  const A64DebugUnit& DebugUnit() const noexcept { return debug_unit_; }
+  uint64_t MdscrEl1() const noexcept { return mdscr_el1_; }
+  uint64_t OslsrEl1() const noexcept { return oslsr_el1_; }
+  uint64_t OsdlrEl1() const noexcept { return osdlr_el1_; }
+  uint64_t DbgBvr(size_t idx) const noexcept { return dbgbvr_[idx]; }
+  uint64_t DbgBcr(size_t idx) const noexcept { return dbgbcr_[idx]; }
+  uint64_t DbgWvr(size_t idx) const noexcept { return dbgwvr_[idx]; }
+  uint64_t DbgWcr(size_t idx) const noexcept { return dbgwcr_[idx]; }
 
   // Direct mutators used by `DeliverA64Exception`, `AT`, HVF state sync, and tests.
   void SetEsrEl1(uint64_t val) noexcept { esr_el1_ = val; }
@@ -125,6 +134,8 @@ class A64SysRegBank {
   uint64_t NextEnabledTimerDeadline() const noexcept;
 
  private:
+  void RebuildDebugUnit() noexcept;
+
   uint32_t cpu_id_ = 0U;
   std::function<uint64_t()> counter_source_;
   A64GicSysRegTarget* gic_target_ = nullptr;
@@ -162,6 +173,7 @@ class A64SysRegBank {
   std::array<uint64_t, 4> dbgbcr_{};
   std::array<uint64_t, 4> dbgwvr_{};
   std::array<uint64_t, 4> dbgwcr_{};
+  A64DebugUnit debug_unit_{};
   uint64_t pmcr_el0_ = 0ULL;
   uint64_t pmcnten_el0_ = 0ULL;
   uint64_t pmuserenr_el0_ = 0ULL;

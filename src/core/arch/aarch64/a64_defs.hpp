@@ -195,6 +195,14 @@ constexpr uint64_t CanonicalizeA64Pc(uint64_t pc, uint64_t tcr_el1) noexcept {
   return strip ? StripTbiTag(pc) : pc;
 }
 
+// Canonicalizes a data virtual address when Top Byte Ignore applies
+// (`TBIx == 1` for the half selected by bit 55).
+constexpr uint64_t CanonicalizeDataVa(uint64_t va, uint64_t tcr_el1) noexcept {
+  const bool high = ((va >> 55) & 1ULL) != 0ULL;
+  const bool strip = high ? ((tcr_el1 & kTcrTbi1) != 0ULL) : ((tcr_el1 & kTcrTbi0) != 0ULL);
+  return strip ? StripTbiTag(va) : va;
+}
+
 // -----------------------------------------------------------------------------
 // FPCR / FPSR bit layout (ARMv8-A ARM §C5.2.7–C5.2.8)
 // -----------------------------------------------------------------------------
@@ -331,6 +339,12 @@ enum class A64Ec : uint8_t {
   DATA_ABORT_LOWER = 0x24,
   DATA_ABORT_SAME = 0x25,
   SP_ALIGN = 0x26,
+  BREAKPOINT_LOWER = 0x30,
+  BREAKPOINT_SAME = 0x31,
+  SOFT_STEP_LOWER = 0x32,
+  SOFT_STEP_SAME = 0x33,
+  WATCHPOINT_LOWER = 0x34,
+  WATCHPOINT_SAME = 0x35,
   BRK_A64 = 0x3C,
 };
 
@@ -465,6 +479,24 @@ inline constexpr uint16_t kDbgclaimsetEl1 = EncodeA64SysRegKey(2, 0, 7, 8, 6);
 inline constexpr uint16_t kDbgclaimclrEl1 = EncodeA64SysRegKey(2, 0, 7, 9, 6);
 inline constexpr uint16_t kDbgauthstatusEl1 = EncodeA64SysRegKey(2, 0, 7, 14, 6);
 
+// Hardware breakpoint/watchpoint system register encoders (`idx` in `0..3`).
+constexpr uint16_t DbgBvrEl1(uint8_t idx) noexcept {
+  return EncodeA64SysRegKey(2, 0, 0, idx, 4);
+}
+constexpr uint16_t DbgBcrEl1(uint8_t idx) noexcept {
+  return EncodeA64SysRegKey(2, 0, 0, idx, 5);
+}
+constexpr uint16_t DbgWvrEl1(uint8_t idx) noexcept {
+  return EncodeA64SysRegKey(2, 0, 0, idx, 6);
+}
+constexpr uint16_t DbgWcrEl1(uint8_t idx) noexcept {
+  return EncodeA64SysRegKey(2, 0, 0, idx, 7);
+}
+constexpr bool IsDebugBpWpSysReg(uint16_t key) noexcept {
+  return SysRegKeyOp0(key) == 2U && SysRegKeyOp1(key) == 0U && SysRegKeyCrn(key) == 0U &&
+         SysRegKeyCrm(key) < 4U && SysRegKeyOp2(key) >= 4U && SysRegKeyOp2(key) <= 7U;
+}
+
 // Performance monitor minimal stub registers (`PMCR_EL0`, etc.).
 inline constexpr uint16_t kPmcrEl0 = EncodeA64SysRegKey(3, 3, 9, 12, 0);
 inline constexpr uint16_t kPmcntensetEl0 = EncodeA64SysRegKey(3, 3, 9, 12, 1);
@@ -520,6 +552,8 @@ inline constexpr uint32_t kTlbFlushTtbr0 =
     1U << 6;  // Flush low-half (`TTBR0_EL1`) non-global entries only.
 inline constexpr uint32_t kSpecFlagsChangedUser =
     1U << 7;  // Clear EL0 (`kPrivBankUser`) vaddr lookups only.
+inline constexpr uint32_t kDebug =
+    1U << 8;  // Debug sysreg write: flush ALL SoftTLB banks, vaddr cache, and exit slice.
 
 }  // namespace a64_sysreg_change
 

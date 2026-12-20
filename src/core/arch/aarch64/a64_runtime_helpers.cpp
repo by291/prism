@@ -74,6 +74,19 @@ void ApplySysRegChanges(CpuState* cpu, A64RuntimeEnv* env, uint32_t change_flags
     }
   }
 
+  if ((change_flags & a64_sysreg_change::kDebug) != 0U) {
+    // Debug sysreg updates (`MDSCR_EL1`, `OSLAR_EL1`, `OSDLR_EL1`,
+    // `DBGBVR/BCR`, `DBGWVR/WCR`) can arm/disarm watchpoints in both paged
+    // and MMU-off (`TlbBank::MACHINE`) modes and toggle single-step pages.
+    if (env->mmu != nullptr) {
+      env->mmu->FlushAllTlb();
+    }
+    if (env->on_flush_vaddr_cache) {
+      env->on_flush_vaddr_cache();
+    }
+    cpu->exec_budget = 0;
+  }
+
   if ((change_flags & (a64_sysreg_change::kTimerChanged | a64_sysreg_change::kIrqStateChanged)) !=
       0U) {
     cpu->exec_budget = 0;
@@ -771,6 +784,7 @@ uint64_t HelperA64Eret(CpuState* cpu, uint64_t insns, uint64_t pc, uint64_t /*un
   }
 
   const bool changed = ExecuteA64Eret(*cpu, *env->sysregs);
+  env->retired_eret = true;
   env->mmu->SyncActiveTlb(*cpu, *env->sysregs);
   if (changed && env->on_priv_change) {
     const uint8_t bank = (a64::CurrentEl(A64Pstate(*cpu)) == 0U) ? 0U : 1U;

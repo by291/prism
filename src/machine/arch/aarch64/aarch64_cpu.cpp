@@ -131,6 +131,77 @@ void Aarch64Cpu::BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks)
   ctx.cpu.machine_ptr = &env_;
 }
 
+bool Aarch64Cpu::HasExecTriggerOnPage(const CpuState& cpu, Addr pc) const noexcept {
+  return sysregs_.DebugUnit().NeedsSingleStepOnPage(pc, A64Pstate(cpu), sysregs_.TcrEl1());
+}
+
+bool Aarch64Cpu::CheckAndDeliverExecTrigger(CpuContext& ctx, bool trace_trap,
+                                            spdlog::logger* logger) {
+  // Unconditionally reset transient per-step debug state BEFORE any early
+  // return so stale flags from an earlier step, trap, or JIT TB exit can never
+  // leak into `CheckAndDeliverPostInsnDebug`.
+  pre_step_ss_active_not_pending_ = false;
+  env_.retired_eret = false;
+
+  const uint64_t pstate = A64Pstate(ctx.cpu);
+  const uint8_t el = a64::CurrentEl(pstate);
+  const A64DebugUnit& dbg = sysregs_.DebugUnit();
+  if (!dbg.DebugExceptionsEnabled(el, pstate)) {
+    return false;
+  }
+
+  // 1. ARMv8-A Table D2-7 / §D2.12: Software Step (`Active-pending`,
+  //    `PSTATE.SS == 0`) takes priority over `DBGBVR/BCR` hardware breakpoints.
+  if (dbg.SoftStepEnabled()) {
+    if ((pstate & a64::kPstateSs) == 0ULL) {
+      // Fetch faults (`PC_ALIGN` / `INSN_ABORT`) still take priority over
+      // Software Step exceptions on an unaligned or unmapped PC.
+      if (!mmu_.ValidateFetchAccess(ctx.cpu, sysregs_, ctx.cpu.pc)) {
+        return false;
+      }
+      const A64Ec ec = (el == 0U) ? A64Ec::SOFT_STEP_LOWER : A64Ec::SOFT_STEP_SAME;
+      DeliverPendingTrap(ctx, MakeA64SyncTrap(ec, kA64DebugIssFsc), trace_trap, logger);
+      ctx.cpu.exec_budget = 0;
+      return true;
+    }
+    // `PSTATE.SS == 1` (`Active-not-pending`): mark so
+    // `CheckAndDeliverPostInsnDebug` clears `PSTATE.SS = 0` after 1 non-`ERET`
+    // instruction retires cleanly.
+    pre_step_ss_active_not_pending_ = true;
+  }
+
+  // 2. `DBGBVR0..3_EL1` / `DBGBCR0..3_EL1` execution breakpoints.
+  if (dbg.MatchExec(ctx.cpu.pc, el, pstate, sysregs_.TcrEl1())) {
+    if (!mmu_.ValidateFetchAccess(ctx.cpu, sysregs_, ctx.cpu.pc)) {
+      return false;
+    }
+    const A64Ec ec = (el == 0U) ? A64Ec::BREAKPOINT_LOWER : A64Ec::BREAKPOINT_SAME;
+    DeliverPendingTrap(ctx, MakeA64SyncTrap(ec, kA64DebugIssFsc), trace_trap, logger);
+    ctx.cpu.exec_budget = 0;
+    return true;
+  }
+
+  return false;
+}
+
+bool Aarch64Cpu::CheckAndDeliverPostInsnDebug(CpuContext& ctx, bool retired_without_trap,
+                                              bool /*trace_trap*/, spdlog::logger* /*logger*/) {
+  const bool retired_eret = env_.retired_eret;
+  const bool was_ss_active_not_pending = pre_step_ss_active_not_pending_;
+  env_.retired_eret = false;
+  pre_step_ss_active_not_pending_ = false;
+
+  // ARMv8-A §D2.12: Transition `Active-not-pending` (`PSTATE.SS == 1`) ->
+  // `Active-pending` (`PSTATE.SS == 0`) after 1 non-`ERET` instruction retires
+  // without trapping, provided `MDSCR_EL1.SS` is still enabled. Deliberately
+  // NOT suppressed by `suppress_watchpoints_once_` (used by GDB step-over).
+  if (retired_without_trap && was_ss_active_not_pending && !retired_eret &&
+      sysregs_.DebugUnit().SoftStepEnabled()) {
+    A64Pstate(ctx.cpu) &= ~a64::kPstateSs;
+  }
+  return false;
+}
+
 TbFetchResult Aarch64Cpu::PrepareTbFetch(
     CpuContext& ctx, Addr pc, bool has_breakpoints, uint8_t isa_profile, bool mark_before_lookup,
     const std::function<void(CpuContext&, Addr)>& mark_code_page, bool trace_trap,
@@ -305,7 +376,9 @@ void Aarch64Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*
   pending_power_on_.store(false, std::memory_order_release);
   powered_off_.store(boot.secondary_start_off && (ctx.cpu_id > 0U), std::memory_order_release);
   env_.wfi_requested = false;
+  env_.retired_eret = false;
   env_.gdb_watch_info = {};
+  pre_step_ss_active_not_pending_ = false;
 
   // ARMv8-A Linux / bare-metal EL1h reset ABI:
   //   - `PC = entry_pc`, `X0 = dtb_addr` (or `context_id`), `X1..X3 = 0`
@@ -585,12 +658,15 @@ bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const u
         ((raw & a64::kPstateElMask) == a64::kPstateEl0) ? a64::kPstateEl0 : a64::kPstateEl1;
     const uint64_t new_spsel = (new_el == a64::kPstateEl0) ? 0ULL : (raw & a64::kPstateSpSel);
     const uint64_t new_pstate =
-        new_el | new_spsel | (raw & (a64::kPstateDaifMask | a64::kPstatePan));
+        new_el | new_spsel | (raw & (a64::kPstateDaifMask | a64::kPstatePan | a64::kPstateSs));
 
     sysregs_.SwapSpForTransition(ctx.cpu, a64::CurrentEl(old_pstate), a64::UsesSpElx(old_pstate),
                                  a64::CurrentEl(new_pstate), a64::UsesSpElx(new_pstate));
     pstate = new_pstate;
     ctx.cpu.nzcv = raw & a64::kPstateNzcvMask;
+    if (((old_pstate ^ new_pstate) & (a64::kPstateSs | a64::kPstateD)) != 0ULL) {
+      ctx.cpu.exec_budget = 0;
+    }
     mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
     if (ctx.engine != nullptr) {
       ctx.engine->SyncPriv(ctx, ActivePrivBank(ctx.cpu));

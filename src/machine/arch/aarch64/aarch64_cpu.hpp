@@ -101,13 +101,11 @@ class Aarch64Cpu final : public ArchCpu {
   const IrRuntimeHooks& IrHooks() const noexcept override;
   void BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks) override;
 
-  bool HasExecTriggerOnPage(const CpuState& /*cpu*/, Addr /*pc*/) const noexcept override {
-    return false;
-  }
-  bool CheckAndDeliverExecTrigger(CpuContext& /*ctx*/, bool /*trace_trap*/,
-                                  spdlog::logger* /*logger*/) override {
-    return false;
-  }
+  bool HasExecTriggerOnPage(const CpuState& cpu, Addr pc) const noexcept override;
+  bool CheckAndDeliverExecTrigger(CpuContext& ctx, bool trace_trap,
+                                  spdlog::logger* logger) override;
+  bool CheckAndDeliverPostInsnDebug(CpuContext& ctx, bool retired_without_trap, bool trace_trap,
+                                    spdlog::logger* logger) override;
   TbFetchResult PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakpoints, uint8_t isa_profile,
                                bool mark_before_lookup,
                                const std::function<void(CpuContext&, Addr)>& mark_code_page,
@@ -182,6 +180,11 @@ class Aarch64Cpu final : public ArchCpu {
   // Cached GDB watchpoint configuration mirrored for hardware-accelerated engines.
   const std::vector<Watchpoint>* gdb_watchpoints_ = nullptr;
   bool suppress_watchpoints_once_ = false;
+
+  // Per-step Software Step snapshot captured in `CheckAndDeliverExecTrigger`
+  // when `MDSCR_EL1.SS == 1`, debug exceptions are enabled, and
+  // `PSTATE.SS == 1` (`Active-not-pending`).
+  bool pre_step_ss_active_not_pending_ = false;
 };
 
 }  // namespace prism
