@@ -38,8 +38,10 @@ add_library(prism_core STATIC
   arch/aarch64/a64_sysregs.cpp
   arch/aarch64/a64_trap.cpp
 
-  # x86_64 architectural lazy RFLAGS engine and system register bank.
+  # x86_64 architectural lazy RFLAGS engine, system register bank, and MMU.
   arch/x86_64/x86_flags.cpp
+  arch/x86_64/x86_mmu.cpp
+  arch/x86_64/x86_page_table_walker.cpp
   arch/x86_64/x86_sysregs.cpp
 )
 

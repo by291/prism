@@ -60,6 +60,7 @@ prism_add_unit_test_target(prism_mmu_tests
   SOURCES
     unit/test_a64_mmu.cpp
     unit/test_mmu_tlb.cpp
+    unit/test_x86_mmu.cpp
   LIBS
     prism_core
     prism_hw
