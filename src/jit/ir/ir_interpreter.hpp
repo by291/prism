@@ -38,6 +38,17 @@ struct IrRuntimeHooks {
                      uint16_t insns)>
       guest_store;
 
+  // Optional variants of `guest_load` / `guest_store` receiving the arch-defined
+  // 8-bit `mem_flags` stored in `IrInst::imm` (matching `PackMemArg[31:24]`).
+  // When set, `RunIrBlock` invokes these instead of `guest_load` / `guest_store`.
+  std::function<bool(CpuState& cpu, Addr vaddr, MemWidth width, uint8_t mem_flags, Addr pc,
+                     uint16_t insns, uint64_t& out)>
+      guest_load_flags;
+
+  std::function<bool(CpuState& cpu, Addr vaddr, uint64_t val, MemWidth width, uint8_t mem_flags,
+                     Addr pc, uint16_t insns)>
+      guest_store_flags;
+
   // Zeroes the 64-byte cache block containing guest virtual address `vaddr`
   // (`Zicboz` `cbo.zero`). Returns `false` on synchronous trap (updating `cpu`).
   std::function<bool(CpuState& cpu, Addr vaddr, uint16_t insns, Addr pc)> cbo_zero;

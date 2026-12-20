@@ -989,6 +989,64 @@ bool X86Mmu::ValidateWriteByte(const CpuState& cpu, const X86SysRegBank& sysregs
                            /*update_ad=*/false, /*allow_tlb_install=*/false, walk, fault_out);
 }
 
+bool X86Mmu::ResolveBulkDramPage(const CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
+                                 size_t min_bytes, bool is_write, bool is_ss_seg,
+                                 BulkDramPage& out) noexcept {
+  if (min_bytes == 0U || (watchpoints_ != nullptr && !watchpoints_->empty())) {
+    return false;
+  }
+
+  const size_t page_off = static_cast<size_t>(vaddr & kPageMask);
+  const size_t page_rem = kPageSize - page_off;
+  if (min_bytes > page_rem) {
+    return false;
+  }
+
+  TrapCause ignored_fault{};
+  if (!CheckLinearRange(sysregs, vaddr, page_rem, is_ss_seg, ignored_fault)) {
+    return false;
+  }
+
+  // O(1) SoftTLB + parallel physical-address cache fast path (both paged and flat modes).
+  const Addr page_va = vaddr & ~kPageMask;
+  const TlbBank bank = SelectBank(cpu, sysregs);
+  const size_t idx = SoftTlb::IndexFor(vaddr);
+  SoftTlbEntry& slot = tlb_.Data(bank)[idx];
+  const PaddrCacheEntry& cached = cached_paddr_[SoftTlb::BankIndex(bank)][idx];
+  const bool tag_hit =
+      is_write
+          ? (std::atomic_ref<uint64_t>(slot.write_tag).load(std::memory_order_acquire) == page_va)
+          : (slot.read_tag == page_va);
+  if (tag_hit && cached.vtag == page_va) {
+    const uintptr_t host_addr = static_cast<uintptr_t>(vaddr) + slot.host_addend;
+    out = BulkDramPage{reinterpret_cast<uint8_t*>(host_addr), cached.paddr | page_off, page_rem};
+    return true;
+  }
+
+  // Slow path: walk page tables (updating A/D and populating SoftTLB) without
+  // raising any guest trap on failure so callers fall back to scalar semantics.
+  X86WalkResult walk{};
+  if (!TranslateDataPage(cpu, sysregs, vaddr, is_write ? X86AccessType::WRITE : X86AccessType::READ,
+                         is_ss_seg, /*update_ad=*/true, /*allow_tlb_install=*/true, walk,
+                         ignored_fault)) {
+    return false;
+  }
+  if (IsLocalApicPage(sysregs, walk.paddr)) {
+    return false;
+  }
+  uint8_t* const host_ptr = bus_.DramHostPtr(walk.paddr, page_rem);
+  if (host_ptr == nullptr) {
+    return false;
+  }
+
+  out = BulkDramPage{host_ptr, walk.paddr, page_rem};
+  return true;
+}
+
+void X86Mmu::NotifyBulkWritePage(Addr paddr) const noexcept {
+  NotifyCodePageWrite(paddr);
+}
+
 bool X86Mmu::AtomicRmw(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, uint8_t size,
                        X86AtomicOp op, uint64_t operand, bool carry_in, uint64_t& old_val_out,
                        uint64_t& new_val_out, std::mutex* mmio_amo_mutex, bool is_ss_seg,

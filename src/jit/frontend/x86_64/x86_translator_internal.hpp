@@ -9,17 +9,22 @@
 // `trans_x86_alu.cpp`, and subsequent control/string/system translators).
 //
 // Key invariants:
-//   - All `CALL_HELPER` sites that read or mutate any `CpuState::arch_u64` slot
-//     (`kCc*`, `kRflags`, `kFsBase`, `kGsBase`, `kMxcsr`) use
+//   - All `CALL_HELPER` sites that mutate `CpuState` use
 //     `CallHelperEffect::CLOBBER_ALL` so `IrOptimizer` never forwards stale
-//     slot values across the helper call.
+//     slot values across the helper call. Pure read-only flag helpers
+//     (`compute_rflags`, `eval_cond`) use `CallHelperEffect::PRESERVES_GPR`
+//     (they flush dirty state before the call and never modify `CpuState`).
 //   - Live lazy-CC SSA temps stay in `X86TransCtx` until `FlushLazyCc()` is
 //     called before any potentially faulting memory op, forward branch,
-//     flag-reading/mutating helper call, or TB exit. Thus back-to-back ALU ops
-//     eliminate dead intermediate lazy-CC writes at translate time.
+//     flag-reading/mutating helper call, or TB exit. `FlushLazyCc()` emits
+//     only the exact `kCc*` operand slots read by `ComputeX86CcFlags`.
 //   - `SS`-default (`RSP`/`RBP` base without non-`SS` override, or `PUSH`/`POP`)
-//     accesses emit an inline canonical + non-wrapping range check raising
-//     `#SS(0)` before issuing fast SoftTLB-backed `GUEST_LOAD`/`GUEST_STORE`.
+//     accesses pass `kX86MemFlagSsSeg` via `IrBuilder::EmitGuestLoad`/`Store`
+//     `mem_flags`. Because `SoftTlb` only ever caches canonical 4 KiB pages
+//     and cross-page accesses take the slow path before probing `SoftTlb`,
+//     every non-canonical or hole-crossing `SS` access deterministically traps
+//     `#SS(0)` in `HelperX86LoadSlow`/`HelperX86StoreSlow` with zero inline
+//     canonical-check overhead on canonical stack traffic.
 // =============================================================================
 
 #include <cstdint>
@@ -242,7 +247,12 @@ struct X86TransCtx {
     cc_dirty = true;
   }
 
-  // Commits dirty translate-time lazy-CC temps to `CpuState::arch_u64[kCc*]`.
+  // Commits dirty translate-time lazy-CC temps to `CpuState::arch_u64[kCc*]`,
+  // writing only the exact operand slots read by `ComputeX86CcFlags`:
+  //   - `LOGIC8..64`:             `kCcOp`, `kCcDst` (2 stores)
+  //   - `ADD8..64`, `SUB8..64`:   `kCcOp`, `kCcDst`, `kCcSrc` (3 stores)
+  //   - `INC8..64`, `DEC8..64`:   `kCcOp`, `kCcDst`, `kCcSrc2` (3 stores)
+  //   - `SHL`/`SHR`/`SAR`/`ADC`/`SBB` (and others): all 4 slots (`kCcOp..kCcSrc2`)
   // Does not clear `live_cc_*` so subsequent straight-line ops (e.g., `Jcc`
   // after a non-flag-clobbering load) can still fuse against the SSA temps.
   void FlushLazyCc() {
@@ -251,8 +261,17 @@ struct X86TransCtx {
     }
     builder.EmitWriteCpuU64(x86_slot::kCcOp, builder.EmitConst(static_cast<uint64_t>(live_cc_op)));
     builder.EmitWriteCpuU64(x86_slot::kCcDst, live_cc_dst);
-    builder.EmitWriteCpuU64(x86_slot::kCcSrc, live_cc_src);
-    builder.EmitWriteCpuU64(x86_slot::kCcSrc2, live_cc_src2);
+    if (live_cc_op >= X86CcOp::LOGIC8 && live_cc_op <= X86CcOp::LOGIC64) {
+      // `ComputeLogicFlags` inspects only `dst`.
+    } else if ((live_cc_op >= X86CcOp::ADD8 && live_cc_op <= X86CcOp::ADD64) ||
+               (live_cc_op >= X86CcOp::SUB8 && live_cc_op <= X86CcOp::SUB64)) {
+      builder.EmitWriteCpuU64(x86_slot::kCcSrc, live_cc_src);
+    } else if (live_cc_op >= X86CcOp::INC8 && live_cc_op <= X86CcOp::DEC64) {
+      builder.EmitWriteCpuU64(x86_slot::kCcSrc2, live_cc_src2);
+    } else {
+      builder.EmitWriteCpuU64(x86_slot::kCcSrc, live_cc_src);
+      builder.EmitWriteCpuU64(x86_slot::kCcSrc2, live_cc_src2);
+    }
     cc_dirty = false;
   }
 
@@ -283,7 +302,7 @@ struct X86TransCtx {
       };
       const IrTemp cc_bits =
           builder.EmitCallHelper(reinterpret_cast<void*>(helpers.compute_rflags), args, 4U,
-                                 /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
+                                 /*has_ret=*/true, CallHelperEffect::PRESERVES_GPR);
       const IrTemp sys_bits =
           builder.EmitAlu(IrOp::AND, cur_rflags, builder.EmitConst(~kX86RflagsArithMask));
       rflags = builder.EmitAlu(IrOp::OR, sys_bits, cc_bits);
@@ -296,7 +315,7 @@ struct X86TransCtx {
       const IrTemp args[4] = {cur_op, cur_dst, cur_src, cur_src2};
       const IrTemp cc_bits =
           builder.EmitCallHelper(reinterpret_cast<void*>(helpers.compute_rflags), args, 4U,
-                                 /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
+                                 /*has_ret=*/true, CallHelperEffect::PRESERVES_GPR);
       const IrTemp sys_bits =
           builder.EmitAlu(IrOp::AND, cur_rflags, builder.EmitConst(~kX86RflagsArithMask));
       const IrTemp merged = builder.EmitAlu(IrOp::OR, sys_bits, cc_bits);
@@ -313,7 +332,7 @@ struct X86TransCtx {
 
   // Returns an SSA temp strictly in `{0, 1}` holding the current `CF` flag.
   // Fuses inline for `ADD`/`SUB`/`LOGIC`/`INC`/`DEC`; falls back to
-  // `HelperX86EvalCond(cc = 2)` with `CLOBBER_ALL` for other lazy ops.
+  // `HelperX86EvalCond(cc = 2)` with `PRESERVES_GPR` for other lazy ops.
   IrTemp EmitReadCf() {
     auto op_width = [](X86CcOp op, X86CcOp base8) -> uint8_t {
       const uint8_t diff = static_cast<uint8_t>(op) - static_cast<uint8_t>(base8);
@@ -340,7 +359,7 @@ struct X86TransCtx {
     FlushLazyCc();
     const IrTemp cc_arg = builder.EmitConst(2ULL);  // `B` / `C` (`CF == 1`).
     return builder.EmitCallHelper(reinterpret_cast<void*>(helpers.eval_cond), &cc_arg, 1U,
-                                  /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
+                                  /*has_ret=*/true, CallHelperEffect::PRESERVES_GPR);
   }
 
   // Attempts to fuse x86 condition code `cc` (`0..15`) onto live lazy-CC SSA
@@ -452,7 +471,7 @@ struct X86TransCtx {
 
   // Evaluates x86 condition code `cc` (`0..15`) into a `{0, 1}` SSA temp,
   // fusing live lazy-CC operands when supported and otherwise flushing and
-  // calling `HelperX86EvalCond` with `CLOBBER_ALL`.
+  // calling `HelperX86EvalCond` with `PRESERVES_GPR`.
   IrTemp EmitEvalCond(uint8_t cc_raw) {
     X86FusedCond fused{};
     if (TryFuseCond(cc_raw, fused)) {
@@ -461,7 +480,7 @@ struct X86TransCtx {
     FlushLazyCc();
     const IrTemp cc_arg = builder.EmitConst(static_cast<uint64_t>(cc_raw & 0x0FU));
     return builder.EmitCallHelper(reinterpret_cast<void*>(helpers.eval_cond), &cc_arg, 1U,
-                                  /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
+                                  /*has_ret=*/true, CallHelperEffect::PRESERVES_GPR);
   }
 
   // ---------------------------------------------------------------------------
@@ -619,48 +638,19 @@ struct X86TransCtx {
     block_ended = false;
   }
 
-  // Guards `SS`-segment accesses with an inline canonical + non-wrapping range
-  // check raising `#SS(0)` on violation so canonical stack operations still hit
-  // the fast SoftTLB `GUEST_LOAD`/`GUEST_STORE` path.
-  void EmitSsCanonicalCheck(IrTemp vaddr, uint8_t size) {
-    if (spec.mode != X86ExecMode::LONG_64 && !spec.pg) {
-      return;
-    }
-    FlushLazyCc();
-    const IrTemp sh16 = builder.EmitConst(16ULL);
-    const IrTemp sext = builder.EmitAlu(IrOp::SHR_S, builder.EmitAlu(IrOp::SHL, vaddr, sh16), sh16);
-    IrTemp bad = builder.EmitSetCond(CondCode::NE, sext, vaddr);
-    if (size > 1U) {
-      // If `vaddr` is canonical, `((vaddr ^ (vaddr + size - 1)) >> 47) != 0`
-      // catches both crossing the canonical hole and 64-bit address wraparound.
-      const IrTemp last = builder.EmitAlu(IrOp::ADD, vaddr, builder.EmitConst(size - 1U));
-      const IrTemp diff_hi = builder.EmitAlu(IrOp::SHR_U, builder.EmitAlu(IrOp::XOR, vaddr, last),
-                                             builder.EmitConst(47ULL));
-      const IrTemp range_bad = builder.EmitSetCond(CondCode::NE, diff_hi, builder.EmitConst(0ULL));
-      bad = builder.EmitAlu(IrOp::OR, bad, range_bad);
-    }
-    const size_t ok_br = builder.EmitBranchCond(CondCode::EQ, bad, builder.EmitConst(0ULL), 0ULL);
-    EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::SS), true, 0U), 0ULL);
-    builder.PatchBranchTarget(ok_br, builder.NextInstIndex());
-    // Trap branch terminates (`EXIT_TRAP`), so `live_cc_*` remains valid on the
-    // fallthrough path and `block_ended` must be reset for subsequent ops.
-    block_ended = false;
-  }
-
+  // Issues a SoftTLB-backed guest memory load/store, forwarding `kX86MemFlagSsSeg`
+  // via `IrInst::imm` so non-canonical or hole-crossing `SS` accesses trap `#SS(0)`
+  // in the slow path with zero inline canonical-check cost on fast-path hits.
   IrTemp EmitLoadMem(IrTemp vaddr, uint8_t size, bool sign_extend, bool is_ss_seg) {
     FlushLazyCc();
-    if (is_ss_seg) {
-      EmitSsCanonicalCheck(vaddr, size);
-    }
-    return builder.EmitGuestLoad(ToMemWidth(size, sign_extend), vaddr);
+    const uint8_t mem_flags = is_ss_seg ? kX86MemFlagSsSeg : 0U;
+    return builder.EmitGuestLoad(ToMemWidth(size, sign_extend), vaddr, mem_flags);
   }
 
   void EmitStoreMem(IrTemp vaddr, IrTemp val, uint8_t size, bool is_ss_seg) {
     FlushLazyCc();
-    if (is_ss_seg) {
-      EmitSsCanonicalCheck(vaddr, size);
-    }
-    builder.EmitGuestStore(ToMemWidth(size, /*sign_extend=*/false), vaddr, val);
+    const uint8_t mem_flags = is_ss_seg ? kX86MemFlagSsSeg : 0U;
+    builder.EmitGuestStore(ToMemWidth(size, /*sign_extend=*/false), vaddr, val, mem_flags);
   }
 };
 

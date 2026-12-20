@@ -115,6 +115,10 @@ uint64_t HelperA64LoadSlow(CpuState* cpu, uint64_t vaddr, uint64_t mem_arg, uint
     return 0ULL;
   }
 
+  if (env->stats != nullptr) {
+    ++env->stats->tlb_misses;
+  }
+
   const MemWidth width = UnpackMemWidth(mem_arg);
   const uint16_t insns = UnpackMemInsns(mem_arg);
   uint64_t val = 0ULL;
@@ -131,6 +135,10 @@ uint64_t HelperA64StoreSlow(CpuState* cpu, uint64_t vaddr, uint64_t val, uint64_
   A64RuntimeEnv* env = EnvOf(cpu);
   if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
     return 0ULL;
+  }
+
+  if (env->stats != nullptr) {
+    ++env->stats->tlb_misses;
   }
 
   const MemWidth width = UnpackMemWidth(mem_arg);
@@ -167,6 +175,10 @@ uint64_t HelperA64LoadSpecial(CpuState* cpu, uint64_t vaddr, uint64_t mem_arg, u
     return 0ULL;
   }
 
+  if (env->stats != nullptr) {
+    ++env->stats->tlb_misses;
+  }
+
   const MemWidth width = UnpackMemWidth(mem_arg);
   const uint16_t insns = UnpackMemInsns(mem_arg);
   const bool unprivileged = (flags & 1ULL) != 0ULL;
@@ -186,6 +198,10 @@ uint64_t HelperA64StoreSpecial(CpuState* cpu, uint64_t vaddr, uint64_t val, uint
   A64RuntimeEnv* env = EnvOf(cpu);
   if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
     return 0ULL;
+  }
+
+  if (env->stats != nullptr) {
+    ++env->stats->tlb_misses;
   }
 
   const MemWidth width = UnpackMemWidth(mem_arg_flags & 0xFFFF'FFFFULL);

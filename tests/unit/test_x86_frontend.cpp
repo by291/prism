@@ -24,11 +24,16 @@
 #include "core/mmu/address_space.hpp"
 #include "core/mmu/io_port_space.hpp"
 #include "core/mmu/soft_tlb.hpp"
+#include "jit/backend/code_cache.hpp"
+#include "jit/backend/jit_backend.hpp"
+#include "jit/backend/jit_target.hpp"
+#include "jit/backend/jit_trampoline.hpp"
 #include "jit/frontend/x86_64/x86_decoder.hpp"
 #include "jit/frontend/x86_64/x86_translator.hpp"
 #include "jit/frontend/x86_64/x86_translator_internal.hpp"
 #include "jit/ir/ir_builder.hpp"
 #include "jit/ir/ir_interpreter.hpp"
+#include "jit/ir/ir_optimizer.hpp"
 #include "jit/ir/ir_verifier.hpp"
 
 namespace {
@@ -1407,6 +1412,19 @@ struct X86FrontendHarness {
       fn(&c, vaddr, val, prism::PackMemArg(w, insns), pc);
       return !c.trap_pending && !c.debug_exit_pending;
     };
+    h.guest_load_flags = [fn = helpers.load_slow](
+                             prism::CpuState& c, prism::Addr vaddr, prism::MemWidth w,
+                             uint8_t mem_flags, prism::Addr pc, uint16_t insns, uint64_t& val_out) {
+      val_out = fn(&c, vaddr, prism::PackMemArg(w, insns, mem_flags), pc, 0ULL);
+      return !c.trap_pending && !c.debug_exit_pending;
+    };
+    h.guest_store_flags = [fn = helpers.store_slow](prism::CpuState& c, prism::Addr vaddr,
+                                                    uint64_t val, prism::MemWidth w,
+                                                    uint8_t mem_flags, prism::Addr pc,
+                                                    uint16_t insns) {
+      fn(&c, vaddr, val, prism::PackMemArg(w, insns, mem_flags), pc);
+      return !c.trap_pending && !c.debug_exit_pending;
+    };
     return h;
   }
 
@@ -1423,9 +1441,14 @@ struct X86FrontendHarness {
     EXPECT_FALSE(blk.gpr0_is_zero);
     std::string err;
     EXPECT_TRUE(prism::VerifyIr(blk, &err)) << err;
+    const uint64_t compute_rflags_addr = reinterpret_cast<uint64_t>(helpers.compute_rflags);
+    const uint64_t eval_cond_addr = reinterpret_cast<uint64_t>(helpers.eval_cond);
     for (const auto& inst : blk.insts) {
       if (inst.op == prism::IrOp::CALL_HELPER) {
-        EXPECT_EQ(inst.subop, static_cast<uint8_t>(prism::CallHelperEffect::CLOBBER_ALL));
+        const auto expected_effect = (inst.imm == compute_rflags_addr || inst.imm == eval_cond_addr)
+                                         ? prism::CallHelperEffect::PRESERVES_GPR
+                                         : prism::CallHelperEffect::CLOBBER_ALL;
+        EXPECT_EQ(inst.subop, static_cast<uint8_t>(expected_effect));
       }
     }
     prism::RunIrBlock(blk, cpu, Hooks());
@@ -3722,6 +3745,266 @@ TEST(X86TranslatorTest, Non64SegBasesDescTableWidthsRep16AndLong64ZeroOverhead) 
     h.WriteBytes(0x8000ULL, {0x0F, 0x09, 0x0F, 0x08});  // wbinvd; invd
     h.RunAt(0x8000ULL, 2U);
     EXPECT_FALSE(h.cpu.trap_pending);
+  }
+}
+
+TEST(X86TranslatorAluTest, SsSlowPathMemFlagsMinimalLazyCcFlushAndPureFlagHelpers) {
+  auto run_jit_block = [](X86FrontendHarness& h, const prism::IrBlock& raw_blk) {
+    prism::IrBlock opt = raw_blk;
+    prism::OptimizeIr(opt);
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(opt, &err)) << err;
+
+    auto tramp_res = prism::GetSharedHostTrampoline();
+    ASSERT_TRUE(tramp_res.IsOk()) << tramp_res.GetStatus().Message();
+    const prism::JitTrampoline& tramp = *tramp_res.Value();
+
+    auto cache_res = prism::CodeCache::Create(64U * 1024U);
+    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+    prism::CodeCache cache = std::move(cache_res).Value();
+
+    auto backend_res = prism::CreateHostJitBackend(tramp, h.helpers.SlowPathHelpers());
+    ASSERT_TRUE(backend_res.IsOk()) << backend_res.GetStatus().Message();
+    auto tb_res = backend_res.Value()->Compile(opt, cache);
+    ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+
+    h.cpu.exec_budget = 64;
+    h.cpu.slice_start_budget = 64;
+    h.cpu.trap_pending = false;
+    h.cpu.debug_exit_pending = false;
+    h.cpu.pending_trap = {};
+    h.mmu.SyncActiveTlb(h.cpu, h.sysregs);
+    ASSERT_TRUE(tramp.Enter(h.cpu, tb_res.Value().entry).IsOk());
+  };
+
+  // 1. Stack loads/stores emit zero inline canonical-check branches/traps and tag
+  //    `IrInst::imm` with `kX86MemFlagSsSeg` (while non-SS accesses tag `0`).
+  {
+    X86FrontendHarness h;
+    X86Asm a;
+    a.Push(X86Gpr::RAX);
+    a.Pop(X86Gpr::RBX);
+    a.LoadMem(8U, X86Gpr::RCX, X86Gpr::RSP, 8);
+    a.StoreMem(8U, X86Gpr::RBP, -8, X86Gpr::RBX);
+    a.LoadMem(8U, X86Gpr::R8, X86Gpr::RDX, 0);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RBP, kX86StackTop);
+    h.SetGpr(X86Gpr::RDX, 0x18000ULL);
+    const prism::IrBlock blk = h.RunAt(kX86CodeBase, 5U);
+
+    uint32_t ss_mem_ops = 0U;
+    uint32_t ds_mem_ops = 0U;
+    for (const auto& inst : blk.insts) {
+      EXPECT_NE(inst.op, prism::IrOp::BRANCH_COND);
+      EXPECT_NE(inst.op, prism::IrOp::EXIT_TRAP);
+      if (inst.op == prism::IrOp::GUEST_LOAD || inst.op == prism::IrOp::GUEST_STORE) {
+        if (inst.imm == prism::kX86MemFlagSsSeg) {
+          ++ss_mem_ops;
+        } else {
+          EXPECT_EQ(inst.imm, 0ULL);
+          ++ds_mem_ops;
+        }
+      }
+    }
+    EXPECT_EQ(ss_mem_ops, 4U);
+    EXPECT_EQ(ds_mem_ops, 1U);
+  }
+
+  // 2. `#SS(0)` on non-canonical and canonical-hole-straddling stack loads/stores
+  //    in BOTH `ir-interp` and native host `jit`, while non-SS raises `#GP(0)`.
+  struct FaultCase {
+    std::vector<uint8_t> code;
+    uint64_t rsp;
+    uint64_t rdx;
+    prism::X86Exception expected_vec;
+  };
+  auto make_mov_load_rsp = []() {
+    X86Asm a;
+    a.LoadMem(8U, X86Gpr::RAX, X86Gpr::RSP, 0);
+    return a.Bytes();
+  };
+  auto make_mov_store_rsp = []() {
+    X86Asm a;
+    a.StoreMem(8U, X86Gpr::RSP, 0, X86Gpr::RAX);
+    return a.Bytes();
+  };
+  auto make_push_rax = []() {
+    X86Asm a;
+    a.Push(X86Gpr::RAX);
+    return a.Bytes();
+  };
+  auto make_mov_load_rdx = []() {
+    X86Asm a;
+    a.LoadMem(8U, X86Gpr::RAX, X86Gpr::RDX, 0);
+    return a.Bytes();
+  };
+
+  const std::vector<FaultCase> cases = {
+      {make_mov_load_rsp(), 0x0000'8000'0000'0000ULL, 0ULL, prism::X86Exception::SS},
+      {make_mov_store_rsp(), 0x0000'8000'0000'0000ULL, 0ULL, prism::X86Exception::SS},
+      {make_push_rax(), 0x0000'8000'0000'0008ULL, 0ULL, prism::X86Exception::SS},
+      {make_mov_load_rsp(), 0x0000'7FFF'FFFF'FFFCULL, 0ULL, prism::X86Exception::SS},
+      {make_mov_store_rsp(), 0x0000'7FFF'FFFF'FFFCULL, 0ULL, prism::X86Exception::SS},
+      {make_mov_load_rdx(), kX86StackTop, 0x0000'8000'0000'0000ULL, prism::X86Exception::GP},
+  };
+  for (size_t idx = 0U; idx < cases.size(); ++idx) {
+    const FaultCase& fc = cases[idx];
+    // `ir-interp`:
+    {
+      X86FrontendHarness h;
+      h.WriteBytes(kX86CodeBase, fc.code);
+      h.SetGpr(X86Gpr::RSP, fc.rsp);
+      h.SetGpr(X86Gpr::RDX, fc.rdx);
+      h.RunAt(kX86CodeBase, 1U);
+      ASSERT_TRUE(h.cpu.trap_pending) << "ir-interp case " << idx;
+      EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+                static_cast<uint8_t>(fc.expected_vec))
+          << "ir-interp case " << idx;
+      EXPECT_EQ(prism::UnpackX86TrapErrorCode(h.cpu.pending_trap.code), 0U);
+    }
+    // Native host `jit`:
+    {
+      X86FrontendHarness h;
+      h.WriteBytes(kX86CodeBase, fc.code);
+      h.SetGpr(X86Gpr::RSP, fc.rsp);
+      h.SetGpr(X86Gpr::RDX, fc.rdx);
+      const prism::IrBlock blk =
+          h.translator.TranslateBlock(h.cpu, h.sysregs, h.mmu, kX86CodeBase, nullptr, 1U, false);
+      run_jit_block(h, blk);
+      ASSERT_TRUE(h.cpu.trap_pending) << "jit case " << idx;
+      EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+                static_cast<uint8_t>(fc.expected_vec))
+          << "jit case " << idx;
+      EXPECT_EQ(prism::UnpackX86TrapErrorCode(h.cpu.pending_trap.code), 0U);
+    }
+  }
+
+  // 3. `FlushLazyCc` minimal slot emission:
+  //    LOGIC -> 2 (`kCcOp`, `kCcDst`), ADD/SUB -> 3 (`kCcOp`, `kCcDst`, `kCcSrc`),
+  //    INC/DEC -> 3 (`kCcOp`, `kCcDst`, `kCcSrc2`), SHL/SHR/SAR -> all 4 slots.
+  auto collect_cc_slots = [](const prism::IrBlock& blk) {
+    std::array<uint32_t, 4> counts{};
+    for (const auto& inst : blk.insts) {
+      if (inst.op == prism::IrOp::WRITE_CPU_U64 && inst.subop < 4U) {
+        ++counts[inst.subop];
+      }
+    }
+    return counts;
+  };
+
+  // LOGIC (`XOR`): 2 stores (`kCcOp`, `kCcDst`).
+  {
+    X86FrontendHarness h;
+    X86Asm a;
+    a.Xor(8U, X86Gpr::RAX, X86Gpr::RBX);
+    a.LoadMem(8U, X86Gpr::RCX, X86Gpr::RDI, 0);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RDI, 0x18000ULL);
+    const prism::IrBlock blk = h.RunAt(kX86CodeBase, 2U);
+    EXPECT_EQ(collect_cc_slots(blk), (std::array<uint32_t, 4>{1U, 1U, 0U, 0U}));
+  }
+
+  // ADD & SUB: 3 stores (`kCcOp`, `kCcDst`, `kCcSrc`).
+  for (bool is_sub : {false, true}) {
+    X86FrontendHarness h;
+    X86Asm a;
+    if (is_sub) {
+      a.Sub(8U, X86Gpr::RAX, X86Gpr::RBX);
+    } else {
+      a.Add(8U, X86Gpr::RAX, X86Gpr::RBX);
+    }
+    a.LoadMem(8U, X86Gpr::RCX, X86Gpr::RDI, 0);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RDI, 0x18000ULL);
+    const prism::IrBlock blk = h.RunAt(kX86CodeBase, 2U);
+    EXPECT_EQ(collect_cc_slots(blk), (std::array<uint32_t, 4>{1U, 1U, 1U, 0U}));
+  }
+
+  // INC & DEC: 3 stores (`kCcOp`, `kCcDst`, `kCcSrc2`; `kCcSrc` skipped).
+  for (bool is_dec : {false, true}) {
+    X86FrontendHarness h;
+    X86Asm a;
+    if (is_dec) {
+      a.Dec(8U, X86Gpr::RAX);
+    } else {
+      a.Inc(8U, X86Gpr::RAX);
+    }
+    a.LoadMem(8U, X86Gpr::RCX, X86Gpr::RDI, 0);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RDI, 0x18000ULL);
+    const prism::IrBlock blk = h.RunAt(kX86CodeBase, 2U);
+    EXPECT_EQ(collect_cc_slots(blk), (std::array<uint32_t, 4>{1U, 1U, 0U, 1U}));
+  }
+
+  // SHL / SHR / SAR: all 4 stores (`kCcOp`, `kCcDst`, `kCcSrc`, `kCcSrc2`) + exact flags
+  // across memory barrier and `PRESERVES_GPR` flag helper calls (`SETcc` + `PUSHFQ`).
+  {
+    struct ShiftCase {
+      std::vector<uint8_t> op_bytes;
+      uint64_t init_rax;
+      uint64_t expected_rax;
+      bool expect_cf;
+      bool expect_of;
+    };
+    const std::vector<ShiftCase> shifts = {
+        // SHL RAX, 1 (`0x8000...0001 -> 0x0000...0002`, CF=1, OF=1 because MSB changed 1->0)
+        {{0x48, 0xD1, 0xE0}, 0x8000'0000'0000'0001ULL, 0x0000'0000'0000'0002ULL, true, true},
+        // SHR RAX, 1 (`0x8000...0001 -> 0x4000...0000`, CF=1, OF=1 because original MSB=1)
+        {{0x48, 0xD1, 0xE8}, 0x8000'0000'0000'0001ULL, 0x4000'0000'0000'0000ULL, true, true},
+        // SAR RAX, 4 (`0x8000...0008 -> 0xF800...0000`, bit 3 = 1 -> CF=1, OF=0)
+        {{0x48, 0xC1, 0xF8, 0x04}, 0x8000'0000'0000'0008ULL, 0xF800'0000'0000'0000ULL, true, false},
+    };
+    for (const ShiftCase& sc : shifts) {
+      X86FrontendHarness h;
+      X86Asm a;
+      for (uint8_t b : sc.op_bytes) {
+        a.EmitByte(b);
+      }
+      a.LoadMem(8U, X86Gpr::RCX, X86Gpr::RDI, 0);  // Memory barrier flushes lazy CC!
+      a.Setcc(0x2U, X86Gpr::RBX);                  // SETB BL (calls `eval_cond` PRESERVES_GPR)
+      a.EmitByte(0x9CU);                           // PUSHFQ (calls `compute_rflags` PRESERVES_GPR)
+      a.Pop(X86Gpr::RDX);
+      h.WriteBytes(kX86CodeBase, a.Bytes());
+      h.WriteU64(0x18000ULL, 0x1122'3344'5566'7788ULL);
+      h.SetGpr(X86Gpr::RAX, sc.init_rax);
+      h.SetGpr(X86Gpr::RBX, 0ULL);
+      h.SetGpr(X86Gpr::RDI, 0x18000ULL);
+
+      // Poison `kCcSrc` and `kCcSrc2` beforehand to prove all 4 slots are written.
+      prism::X86CcSrc(h.cpu) = 0xDEAD'BEEFULL;
+      prism::X86CcSrc2(h.cpu) = 0xDEAD'BEEFULL;
+
+      const prism::IrBlock blk = h.RunAt(kX86CodeBase, 5U);
+      // 4 stores from shift flush (`kCcOp` also gets a 0-store from `PUSHFQ` materialization).
+      const auto counts = collect_cc_slots(blk);
+      EXPECT_GE(counts[prism::x86_slot::kCcOp], 1U);
+      EXPECT_EQ(counts[prism::x86_slot::kCcDst], 1U);
+      EXPECT_EQ(counts[prism::x86_slot::kCcSrc], 1U);
+      EXPECT_EQ(counts[prism::x86_slot::kCcSrc2], 1U);
+      EXPECT_EQ(h.Gpr(X86Gpr::RAX), sc.expected_rax);
+      EXPECT_EQ(h.Gpr(X86Gpr::RCX), 0x1122'3344'5566'7788ULL);
+      EXPECT_EQ(h.Gpr(X86Gpr::RBX), sc.expect_cf ? 1ULL : 0ULL);
+      EXPECT_EQ((h.Gpr(X86Gpr::RDX) & prism::kX86RflagsCf) != 0ULL, sc.expect_cf);
+      EXPECT_EQ((h.Gpr(X86Gpr::RDX) & prism::kX86RflagsOf) != 0ULL, sc.expect_of);
+
+      // Also execute the same block on host JIT after `OptimizeIr` to verify `PRESERVES_GPR`.
+      X86FrontendHarness hj;
+      hj.WriteBytes(kX86CodeBase, a.Bytes());
+      hj.WriteU64(0x18000ULL, 0x1122'3344'5566'7788ULL);
+      hj.SetGpr(X86Gpr::RAX, sc.init_rax);
+      hj.SetGpr(X86Gpr::RBX, 0ULL);
+      hj.SetGpr(X86Gpr::RDI, 0x18000ULL);
+      prism::X86CcSrc(hj.cpu) = 0xDEAD'BEEFULL;
+      prism::X86CcSrc2(hj.cpu) = 0xDEAD'BEEFULL;
+      const prism::IrBlock jit_blk = hj.translator.TranslateBlock(hj.cpu, hj.sysregs, hj.mmu,
+                                                                  kX86CodeBase, nullptr, 5U, false);
+      run_jit_block(hj, jit_blk);
+      EXPECT_FALSE(hj.cpu.trap_pending);
+      EXPECT_EQ(hj.Gpr(X86Gpr::RAX), h.Gpr(X86Gpr::RAX));
+      EXPECT_EQ(hj.Gpr(X86Gpr::RBX), h.Gpr(X86Gpr::RBX));
+      EXPECT_EQ(hj.Gpr(X86Gpr::RCX), h.Gpr(X86Gpr::RCX));
+      EXPECT_EQ(hj.Gpr(X86Gpr::RDX), h.Gpr(X86Gpr::RDX));
+    }
   }
 }
 

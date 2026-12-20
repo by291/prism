@@ -36,6 +36,16 @@ const IrRuntimeHooks& SharedX86IrHooks() {
       (void)HelperX86StoreSlow(&cpu, vaddr, val, PackMemArg(width, insns), pc);
       return !cpu.HasPendingExit();
     };
+    h.guest_load_flags = [](CpuState& cpu, Addr vaddr, MemWidth width, uint8_t mem_flags, Addr pc,
+                            uint16_t insns, uint64_t& out) -> bool {
+      out = HelperX86LoadSlow(&cpu, vaddr, PackMemArg(width, insns, mem_flags), pc, 0ULL);
+      return !cpu.HasPendingExit();
+    };
+    h.guest_store_flags = [](CpuState& cpu, Addr vaddr, uint64_t val, MemWidth width,
+                             uint8_t mem_flags, Addr pc, uint16_t insns) -> bool {
+      (void)HelperX86StoreSlow(&cpu, vaddr, val, PackMemArg(width, insns, mem_flags), pc);
+      return !cpu.HasPendingExit();
+    };
     h.unbound_load_fault_code = PackX86TrapCode(static_cast<uint8_t>(X86Exception::PF), true, 0U);
     h.unbound_store_fault_code = PackX86TrapCode(static_cast<uint8_t>(X86Exception::PF), true, 2U);
     return h;

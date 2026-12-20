@@ -1216,25 +1216,34 @@ TEST(X86RuntimeHelpersTest, IoPortsDivMulRepStringAtomicsMsrAndCr) {
   EXPECT_TRUE(rig.env.hlt_requested);
   EXPECT_EQ(rig.cpu.pc, 0x1001ULL);
 
-  // 6. Slow-path loads/stores (including SS non-canonical `#SS(0)`), `LGDT`/`LTR`/`LoadSeg`,
-  //    `INVLPG`, `ComputeRflags`/`EvalCond`, `SYSCALL`/`SYSRET` `on_priv_change`, and `Trap`.
+  // 6. Slow-path loads/stores (including SS non-canonical `#SS(0)` via `mem_flags`
+  //    and `tlb_misses` telemetry), `LGDT`/`LTR`/`LoadSeg`, `INVLPG`,
+  //    `ComputeRflags`/`EvalCond`, `SYSCALL`/`SYSRET` `on_priv_change`, and `Trap`.
+  prism::ExecStats slow_stats{};
+  rig.env.stats = &slow_stats;
+  const uint64_t ss_mem_arg = prism::PackMemArg(prism::MemWidth::U64, 0U, prism::kX86MemFlagSsSeg);
+  EXPECT_EQ(prism::UnpackMemWidth(ss_mem_arg), prism::MemWidth::U64);
+  EXPECT_EQ(prism::UnpackMemInsns(ss_mem_arg), 0U);
+  EXPECT_EQ(prism::UnpackMemFlags(ss_mem_arg), prism::kX86MemFlagSsSeg);
+
   prism::HelperX86StoreSlow(&rig.cpu, kAmoAddr, 0xDEAD'BEEF'CAFE'BABEULL,
                             prism::PackMemArg(prism::MemWidth::U64, 0U), 0x1000ULL);
   EXPECT_EQ(prism::HelperX86LoadSlow(&rig.cpu, kAmoAddr,
                                      prism::PackMemArg(prism::MemWidth::U64, 0U), 0x1000ULL, 0U),
             0xDEAD'BEEF'CAFE'BABEULL);
-  prism::HelperX86StoreSsSlow(&rig.cpu, 0x0000'8000'0000'0000ULL, 1ULL,
-                              prism::PackMemArg(prism::MemWidth::U64, 0U), 0x1000ULL);
+  EXPECT_EQ(slow_stats.tlb_misses, 2ULL);
+  prism::HelperX86StoreSlow(&rig.cpu, 0x0000'8000'0000'0000ULL, 1ULL, ss_mem_arg, 0x1000ULL);
   EXPECT_TRUE(rig.cpu.trap_pending);
   EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
             static_cast<uint8_t>(X86Exception::SS));
   rig.cpu.trap_pending = false;
-  prism::HelperX86LoadSsSlow(&rig.cpu, 0x0000'8000'0000'0000ULL,
-                             prism::PackMemArg(prism::MemWidth::U64, 0U), 0x1000ULL, 0U);
+  prism::HelperX86LoadSlow(&rig.cpu, 0x0000'8000'0000'0000ULL, ss_mem_arg, 0x1000ULL, 0U);
   EXPECT_TRUE(rig.cpu.trap_pending);
   EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
             static_cast<uint8_t>(X86Exception::SS));
+  EXPECT_EQ(slow_stats.tlb_misses, 4ULL);
   rig.cpu.trap_pending = false;
+  rig.env.stats = nullptr;
 
   EXPECT_EQ(prism::HelperX86ComputeRflags(&rig.cpu, static_cast<uint64_t>(X86CcOp::SUB64), 0ULL,
                                           5ULL, 5ULL),
@@ -1464,6 +1473,371 @@ TEST(X86SysRegsTest, PseTopologyCpuidLinuxBootMsrsAndApicBaseRelocationFlush) {
                         kDramTargetPage | X86SysRegBank::kApicBaseEnable, 0x1000ULL, 0U);
   EXPECT_FALSE(flat_cpu.trap_pending);
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, kDramTargetPage).read_tag, prism::kInvalidTlbTag);
+}
+
+TEST(X86RuntimeHelpersTest, BulkRepMovsStosMultiPageOverlapWrapSmcWatchpointAndFaults) {
+  constexpr size_t kRax = static_cast<size_t>(prism::X86Gpr::RAX);
+  constexpr size_t kRcx = static_cast<size_t>(prism::X86Gpr::RCX);
+  constexpr size_t kRsi = static_cast<size_t>(prism::X86Gpr::RSI);
+  constexpr size_t kRdi = static_cast<size_t>(prism::X86Gpr::RDI);
+
+  X86TestRig rig;
+  std::vector<uint64_t> smc_pages;
+  prism::X86Mmu mmu_with_smc(rig.bus, rig.tlb,
+                             [&](uint64_t pa) { smc_pages.push_back(pa & ~prism::kPageMask); });
+  rig.env.mmu = &mmu_with_smc;
+  mmu_with_smc.SyncActiveTlb(rig.cpu, rig.sysregs);
+
+  // 1. Multi-page `REP STOS` across widths 1/2/4/8 with aligned & unaligned page-straddling offsets
+  //    in both paged (`CR0.PG == 1`) and flat (`CR0.PG == 0`) modes.
+  for (bool paged : {true, false}) {
+    if (paged) {
+      rig.sysregs.ResetToLongMode(rig.cpu, 0x1000ULL, X86TestRig::kPml4Pa, X86TestRig::kGdtPa);
+    } else {
+      rig.sysregs.ResetToLongMode(rig.cpu, 0x1000ULL, /*cr3=*/0ULL, X86TestRig::kGdtPa);
+    }
+    rig.cpu.machine_ptr = &rig.env;
+    mmu_with_smc.SyncActiveTlb(rig.cpu, rig.sysregs);
+
+    constexpr uint64_t kFillBase = 0x20000ULL;
+    for (uint8_t width : {uint8_t{1}, uint8_t{2}, uint8_t{4}, uint8_t{8}}) {
+      for (uint64_t misalign : {0ULL, 3ULL}) {
+        const uint64_t start = kFillBase + misalign;
+        const uint64_t count = (10U * 1024U) / width;  // Spans 3 pages (> 8 KiB)
+        const uint64_t pattern = 0x1122'3344'5566'7788ULL;
+        uint8_t* raw = rig.bus.DramHostPtr(kFillBase, 16U * 1024U);
+        ASSERT_NE(raw, nullptr);
+        std::memset(raw, 0x00, 16U * 1024U);
+
+        prism::X86Rflags(rig.cpu) &= ~prism::kX86RflagsDf;
+        rig.cpu.gpr[kRax] = pattern;
+        rig.cpu.gpr[kRdi] = start;
+        rig.cpu.gpr[kRcx] = count;
+        rig.cpu.trap_pending = false;
+
+        const uint64_t arg = prism::PackX86RepStringArg(prism::X86StringOp::STOS, width,
+                                                        prism::X86RepPrefix::REP, 8U, 0U);
+        EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, arg, 0x1000ULL, 0U, 0U), 0ULL);
+        EXPECT_FALSE(rig.cpu.trap_pending);
+        EXPECT_EQ(rig.cpu.gpr[kRcx], 0ULL);
+        EXPECT_EQ(rig.cpu.gpr[kRdi], start + count * width);
+
+        for (uint64_t i = 0U; i < count; ++i) {
+          uint64_t got = 0ULL;
+          std::memcpy(&got, raw + misalign + i * width, width);
+          const uint64_t mask = (width == 8U) ? ~0ULL : ((uint64_t{1} << (width * 8U)) - 1ULL);
+          ASSERT_EQ(got, pattern & mask)
+              << "paged=" << paged << " width=" << static_cast<int>(width) << " i=" << i;
+        }
+        // Guard bytes before and after the filled region must stay zero.
+        for (uint64_t b = 0U; b < misalign; ++b) {
+          EXPECT_EQ(raw[b], 0U);
+        }
+        EXPECT_EQ(raw[misalign + count * width], 0U);
+      }
+    }
+  }
+
+  // Restore paged Long Mode for remaining tests.
+  rig.sysregs.ResetToLongMode(rig.cpu, 0x1000ULL, X86TestRig::kPml4Pa, X86TestRig::kGdtPa);
+  rig.cpu.machine_ptr = &rig.env;
+  mmu_with_smc.SyncActiveTlb(rig.cpu, rig.sysregs);
+
+  // 2. Multi-page `REP MOVS` across widths 1/2/4/8 with unaligned cross-page offsets.
+  {
+    constexpr uint64_t kSrcBase = 0x20000ULL;
+    constexpr uint64_t kDstBase = 0x24000ULL;
+    uint8_t* src_ram = rig.bus.DramHostPtr(kSrcBase, 12U * 1024U);
+    uint8_t* dst_ram = rig.bus.DramHostPtr(kDstBase, 12U * 1024U);
+    ASSERT_NE(src_ram, nullptr);
+    ASSERT_NE(dst_ram, nullptr);
+    for (size_t i = 0U; i < 12U * 1024U; ++i) {
+      src_ram[i] = static_cast<uint8_t>((i * 37U + 13U) & 0xFFU);
+    }
+
+    for (uint8_t width : {uint8_t{1}, uint8_t{2}, uint8_t{4}, uint8_t{8}}) {
+      std::memset(dst_ram, 0x00, 12U * 1024U);
+      const uint64_t src_off = 5U;
+      const uint64_t dst_off = 11U;
+      const uint64_t count = (9U * 1024U) / width;
+
+      prism::X86Rflags(rig.cpu) &= ~prism::kX86RflagsDf;
+      rig.cpu.gpr[kRsi] = kSrcBase + src_off;
+      rig.cpu.gpr[kRdi] = kDstBase + dst_off;
+      rig.cpu.gpr[kRcx] = count;
+      const uint64_t arg = prism::PackX86RepStringArg(prism::X86StringOp::MOVS, width,
+                                                      prism::X86RepPrefix::REP, 8U, 0U);
+      EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, arg, 0x1000ULL, 0U, 0U), 0ULL);
+      EXPECT_FALSE(rig.cpu.trap_pending);
+      EXPECT_EQ(rig.cpu.gpr[kRcx], 0ULL);
+      EXPECT_EQ(rig.cpu.gpr[kRsi], kSrcBase + src_off + count * width);
+      EXPECT_EQ(rig.cpu.gpr[kRdi], kDstBase + dst_off + count * width);
+      EXPECT_EQ(std::memcmp(dst_ram + dst_off, src_ram + src_off, count * width), 0);
+    }
+  }
+
+  // 3. Self-copy (`dst == src`), backward overlap (`dst < src`), forward overlap (`dst > src`),
+  //    and descending `DF = 1`.
+  {
+    constexpr uint64_t kBufBase = 0x28000ULL;
+    uint8_t* buf = rig.bus.DramHostPtr(kBufBase, 4096U);
+    ASSERT_NE(buf, nullptr);
+
+    // 3a. Self-copy (`dst == src`): no-op on data, registers advance cleanly.
+    std::array<uint8_t, 64> orig{};
+    for (size_t i = 0U; i < orig.size(); ++i) {
+      orig[i] = static_cast<uint8_t>(i + 1U);
+    }
+    std::memcpy(buf, orig.data(), orig.size());
+    prism::X86Rflags(rig.cpu) &= ~prism::kX86RflagsDf;
+    rig.cpu.gpr[kRsi] = kBufBase;
+    rig.cpu.gpr[kRdi] = kBufBase;
+    rig.cpu.gpr[kRcx] = 8ULL;
+    const uint64_t movsq =
+        prism::PackX86RepStringArg(prism::X86StringOp::MOVS, 8U, prism::X86RepPrefix::REP, 8U, 0U);
+    EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, movsq, 0x1000ULL, 0U, 0U), 0ULL);
+    EXPECT_EQ(std::memcmp(buf, orig.data(), orig.size()), 0);
+    EXPECT_EQ(rig.cpu.gpr[kRsi], kBufBase + 64ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRdi], kBufBase + 64ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRcx], 0ULL);
+
+    // 3b. Backward overlap (`dst < src`), including sub-width shift (`src - dst = 4 < width = 8`).
+    std::array<uint8_t, 128> expected{};
+    for (size_t i = 0U; i < expected.size(); ++i) {
+      buf[i] = static_cast<uint8_t>((i * 7U + 3U) & 0xFFU);
+      expected[i] = buf[i];
+    }
+    // Exact scalar reference for `width = 8, count = 12, src = 4, dst = 0`.
+    for (size_t i = 0U; i < 12U; ++i) {
+      uint64_t tmp = 0ULL;
+      std::memcpy(&tmp, expected.data() + 4U + i * 8U, 8U);
+      std::memcpy(expected.data() + i * 8U, &tmp, 8U);
+    }
+    rig.cpu.gpr[kRsi] = kBufBase + 4ULL;
+    rig.cpu.gpr[kRdi] = kBufBase;
+    rig.cpu.gpr[kRcx] = 12ULL;
+    EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, movsq, 0x1000ULL, 0U, 0U), 0ULL);
+    EXPECT_EQ(std::memcmp(buf, expected.data(), expected.size()), 0);
+
+    // 3c. Forward overlap (`src < dst < src + len`): MUST repeat pattern like scalar `REP MOVSB`.
+    std::memset(buf, 0x00, 64U);
+    buf[0] = 0xAAU;
+    buf[1] = 0xBBU;
+    buf[2] = 0xCCU;
+    rig.cpu.gpr[kRsi] = kBufBase;
+    rig.cpu.gpr[kRdi] = kBufBase + 3ULL;
+    rig.cpu.gpr[kRcx] = 30ULL;
+    const uint64_t movsb =
+        prism::PackX86RepStringArg(prism::X86StringOp::MOVS, 1U, prism::X86RepPrefix::REP, 8U, 0U);
+    EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, movsb, 0x1000ULL, 0U, 0U), 0ULL);
+    const uint8_t pattern3[3] = {0xAAU, 0xBBU, 0xCCU};
+    for (size_t i = 0U; i < 33U; ++i) {
+      EXPECT_EQ(buf[i], pattern3[i % 3U]) << "forward overlap mismatch at byte " << i;
+    }
+
+    // 3d. `DF = 1` descending `REP STOSB` and `REP MOVSB`.
+    std::memset(buf, 0x00, 64U);
+    prism::X86Rflags(rig.cpu) |= prism::kX86RflagsDf;
+    rig.cpu.gpr[kRax] = 0x5AU;
+    rig.cpu.gpr[kRdi] = kBufBase + 15ULL;
+    rig.cpu.gpr[kRcx] = 8ULL;
+    const uint64_t stosb =
+        prism::PackX86RepStringArg(prism::X86StringOp::STOS, 1U, prism::X86RepPrefix::REP, 8U, 0U);
+    EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, stosb, 0x1000ULL, 0U, 0U), 0ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRdi], kBufBase + 7ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRcx], 0ULL);
+    for (size_t i = 8U; i <= 15U; ++i) {
+      EXPECT_EQ(buf[i], 0x5AU);
+    }
+    EXPECT_EQ(buf[7], 0x00U);
+    EXPECT_EQ(buf[16], 0x00U);
+    prism::X86Rflags(rig.cpu) &= ~prism::kX86RflagsDf;
+  }
+
+  // 4. `addr_size = 2` (16-bit wraparound across `0xFFFF -> 0x0000`, preserving upper 48 bits)
+  //    and `addr_size = 4` (32-bit zero-extension of `RSI`/`RDI`/`RCX`).
+  {
+    // Switch to Real Mode (`ES.base = 0x30000`) to test 16-bit `DI` wraparound cleanly.
+    rig.sysregs.ResetToRealMode(rig.cpu, 0x0000U);
+    prism::X86SegDesc es_desc = rig.sysregs.Seg(X86Seg::ES);
+    es_desc.base = 0x30000ULL;
+    rig.sysregs.SetSeg(X86Seg::ES, es_desc);
+    rig.cpu.machine_ptr = &rig.env;
+    mmu_with_smc.SyncActiveTlb(rig.cpu, rig.sysregs);
+
+    uint8_t* seg_ram = rig.bus.DramHostPtr(0x30000ULL, 0x1'0008U);
+    ASSERT_NE(seg_ram, nullptr);
+    std::memset(seg_ram, 0x00, 0x1'0008U);
+
+    // 4a. Aligned 16-bit wrap: `DI = 0xFFF0`, `width = 2`, `CX = 16` -> fills `[0xFFF0..0xFFFF]`
+    //     and wraps cleanly to `[0x0000..0x000F]`.
+    prism::X86Rflags(rig.cpu) &= ~prism::kX86RflagsDf;
+    rig.cpu.gpr[kRax] = 0xCAFEULL;
+    rig.cpu.gpr[kRdi] = 0xDEAD'BEEF'1234'FFF0ULL;
+    rig.cpu.gpr[kRcx] = 0xAAAA'BBBB'CCCC'0010ULL;
+    const uint64_t stosw16 =
+        prism::PackX86RepStringArg(prism::X86StringOp::STOS, 2U, prism::X86RepPrefix::REP, 2U, 0U);
+    EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, stosw16, 0x1000ULL, 0U, 0U), 0ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRcx], 0xAAAA'BBBB'CCCC'0000ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRdi], 0xDEAD'BEEF'1234'0010ULL);
+    for (uint32_t off = 0xFFF0U; off < 0x10000U; off += 2U) {
+      uint16_t v = 0U;
+      std::memcpy(&v, seg_ram + off, 2U);
+      EXPECT_EQ(v, 0xCAFEU);
+    }
+    for (uint32_t off = 0x0000U; off < 0x0010U; off += 2U) {
+      uint16_t v = 0U;
+      std::memcpy(&v, seg_ram + off, 2U);
+      EXPECT_EQ(v, 0xCAFEU);
+    }
+
+    // 4b. Wrap-straddling 16-bit element: `DI = 0xFFFE`, `width = 4`, `CX = 6`.
+    std::memset(seg_ram, 0x00, 0x1'0008U);
+    rig.cpu.gpr[kRax] = 0x1234'5678ULL;
+    rig.cpu.gpr[kRdi] = 0x5555'6666'7777'FFFEULL;
+    rig.cpu.gpr[kRcx] = 0x1111'2222'3333'0006ULL;
+    const uint64_t stosd16 =
+        prism::PackX86RepStringArg(prism::X86StringOp::STOS, 4U, prism::X86RepPrefix::REP, 2U, 0U);
+    EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, stosd16, 0x1000ULL, 0U, 0U), 0ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRcx], 0x1111'2222'3333'0000ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRdi], 0x5555'6666'7777'0016ULL);
+    uint32_t straddle_val = 0U;
+    std::memcpy(&straddle_val, seg_ram + 0xFFFEU, 4U);
+    EXPECT_EQ(straddle_val, 0x1234'5678U);
+    uint32_t next_val = 0U;
+    std::memcpy(&next_val, seg_ram + 0x0002U, 4U);
+    EXPECT_EQ(next_val, 0x1234'5678U);
+
+    // 4c. `addr_size = 4` in Long Mode zeroes upper 32 bits of `RDI`/`RCX`.
+    rig.sysregs.ResetToLongMode(rig.cpu, 0x1000ULL, X86TestRig::kPml4Pa, X86TestRig::kGdtPa);
+    rig.cpu.machine_ptr = &rig.env;
+    mmu_with_smc.SyncActiveTlb(rig.cpu, rig.sysregs);
+    rig.cpu.gpr[kRax] = 0x77U;
+    rig.cpu.gpr[kRdi] = 0xFFFF'FFFF'0002'9000ULL;
+    rig.cpu.gpr[kRcx] = 0xFFFF'FFFF'0000'0020ULL;
+    const uint64_t stosb32 =
+        prism::PackX86RepStringArg(prism::X86StringOp::STOS, 1U, prism::X86RepPrefix::REP, 4U, 0U);
+    EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, stosb32, 0x1000ULL, 0U, 0U), 0ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRcx], 0ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRdi], 0x0000'0000'0002'9020ULL);
+  }
+
+  // 5. SMC code-page invalidation fires once per written code page across multi-page `REP STOSB`.
+  {
+    constexpr uint64_t kCodePage0 = 0x2A000ULL;
+    constexpr uint64_t kCodePage1 = 0x2B000ULL;
+    (void)rig.bus.MarkCodePage(kCodePage0, 0U);
+    (void)rig.bus.MarkCodePage(kCodePage1, 0U);
+    rig.tlb.InvalidateAllWriteTags();
+    smc_pages.clear();
+
+    rig.cpu.gpr[kRax] = 0x90U;
+    rig.cpu.gpr[kRdi] = kCodePage0;
+    rig.cpu.gpr[kRcx] = 8192ULL;
+    const uint64_t stosb =
+        prism::PackX86RepStringArg(prism::X86StringOp::STOS, 1U, prism::X86RepPrefix::REP, 8U, 0U);
+    EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, stosb, 0x1000ULL, 0U, 0U), 0ULL);
+    ASSERT_EQ(smc_pages.size(), 2U);
+    EXPECT_EQ(smc_pages[0], kCodePage0);
+    EXPECT_EQ(smc_pages[1], kCodePage1);
+    rig.bus.ClearAllCodePages(0U);
+  }
+
+  // 6. Watchpoint fallback stops at the exact watched byte without overwriting it.
+  {
+    constexpr uint64_t kWpBase = 0x2C000ULL;
+    constexpr uint64_t kWpAddr = kWpBase + 100ULL;
+    uint8_t* wp_ram = rig.bus.DramHostPtr(kWpBase, 256U);
+    ASSERT_NE(wp_ram, nullptr);
+    std::memset(wp_ram, 0x11, 256U);
+
+    std::vector<prism::Watchpoint> wps{
+        prism::Watchpoint{kWpAddr, 1U, prism::WatchpointType::WRITE}};
+    mmu_with_smc.SetWatchpoints(&wps);
+    rig.cpu.debug_exit_pending = false;
+    rig.cpu.trap_pending = false;
+    rig.cpu.gpr[kRax] = 0xEEU;
+    rig.cpu.gpr[kRdi] = kWpBase;
+    rig.cpu.gpr[kRcx] = 200ULL;
+
+    const uint64_t stosb =
+        prism::PackX86RepStringArg(prism::X86StringOp::STOS, 1U, prism::X86RepPrefix::REP, 8U, 0U);
+    EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, stosb, 0x1000ULL, 0U, 0U), 0ULL);
+    EXPECT_TRUE(rig.cpu.debug_exit_pending);
+    EXPECT_EQ(rig.env.gdb_watch_info.addr, kWpAddr);
+    EXPECT_EQ(rig.cpu.gpr[kRdi], kWpAddr);
+    EXPECT_EQ(rig.cpu.gpr[kRcx], 100ULL);
+    EXPECT_EQ(wp_ram[99], 0xEEU);
+    EXPECT_EQ(wp_ram[100], 0x11U);
+    mmu_with_smc.SetWatchpoints(nullptr);
+    rig.cpu.debug_exit_pending = false;
+  }
+
+  // 7. Mid-transfer `#PF` fault precision: page 0 mapped writable, page 1 unmapped.
+  {
+    constexpr uint64_t kMappedVa = 0x0040'0000ULL;
+    constexpr uint64_t kUnmappedVa = 0x0040'1000ULL;
+    constexpr uint64_t kMappedPa = 0x0002'D000ULL;
+    constexpr uint64_t kPtPa = 0x0002'E000ULL;
+    // Map `kMappedVa` (PD[2]) via a 4 KiB PT where PTE[0] is present+writable and PTE[1] is 0.
+    constexpr uint64_t kPteP = 1ULL << 0;
+    constexpr uint64_t kPteW = 1ULL << 1;
+    ASSERT_TRUE(rig.bus.WritePhys(X86TestRig::kPdPa + 2U * 8U, 8U, kPtPa | kPteP | kPteW));
+    ASSERT_TRUE(rig.bus.WritePhys(kPtPa + 0U * 8U, 8U, kMappedPa | kPteP | kPteW));
+    ASSERT_TRUE(rig.bus.WritePhys(kPtPa + 1U * 8U, 8U, 0ULL));
+    mmu_with_smc.FlushAllTlb();
+
+    uint8_t* page0_ram = rig.bus.DramHostPtr(kMappedPa, 4096U);
+    ASSERT_NE(page0_ram, nullptr);
+    std::memset(page0_ram, 0x00, 4096U);
+
+    // Start 64 bytes before the end of page 0 and attempt to store 16 qwords (128 bytes).
+    rig.cpu.trap_pending = false;
+    rig.cpu.gpr[kRax] = 0xFEED'FACE'CAFE'BABEULL;
+    rig.cpu.gpr[kRdi] = kMappedVa + 4096ULL - 64ULL;
+    rig.cpu.gpr[kRcx] = 16ULL;
+    const uint64_t stosq =
+        prism::PackX86RepStringArg(prism::X86StringOp::STOS, 8U, prism::X86RepPrefix::REP, 8U, 0U);
+    EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, stosq, 0x1234ULL, 0U, 0U), 0ULL);
+    EXPECT_TRUE(rig.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+              static_cast<uint8_t>(X86Exception::PF));
+    EXPECT_EQ(rig.cpu.pending_trap.tval, kUnmappedVa);
+    EXPECT_EQ(rig.cpu.pc, 0x1234ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRdi], kUnmappedVa);
+    EXPECT_EQ(rig.cpu.gpr[kRcx], 8ULL);  // Exactly 8 qwords completed on page 0.
+    for (size_t i = 0U; i < 8U; ++i) {
+      uint64_t got = 0ULL;
+      std::memcpy(&got, page0_ram + 4096U - 64U + i * 8U, 8U);
+      EXPECT_EQ(got, 0xFEED'FACE'CAFE'BABEULL);
+    }
+    rig.cpu.trap_pending = false;
+
+    // 8. Mid-transfer yield on `stop_requested` asserted during chunk 1: yields cleanly
+    //    right after the first 4 KiB bulk chunk without touching page 1 or page 2.
+    std::atomic<bool> stop_flag{false};
+    constexpr uint64_t kYieldBase = 0x20000ULL;
+    (void)rig.bus.MarkCodePage(kYieldBase, 0U);
+    rig.tlb.InvalidateAllWriteTags();
+    prism::X86Mmu yield_mmu(rig.bus, rig.tlb,
+                            [&](uint64_t) { stop_flag.store(true, std::memory_order_release); });
+    rig.env.mmu = &yield_mmu;
+    yield_mmu.SyncActiveTlb(rig.cpu, rig.sysregs);
+    rig.env.stop_requested = &stop_flag;
+    rig.cpu.exec_budget = 100;
+    rig.cpu.gpr[kRax] = 0x42U;
+    rig.cpu.gpr[kRdi] = kYieldBase;
+    rig.cpu.gpr[kRcx] = 12288ULL;  // 3 pages
+    const uint64_t stosb =
+        prism::PackX86RepStringArg(prism::X86StringOp::STOS, 1U, prism::X86RepPrefix::REP, 8U, 0U);
+    EXPECT_EQ(prism::HelperX86RepString(&rig.cpu, stosb, 0x2000ULL, 0U, 0U), 1ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRdi], kYieldBase + 4096ULL);
+    EXPECT_EQ(rig.cpu.gpr[kRcx], 8192ULL);
+    EXPECT_EQ(rig.cpu.pc, 0x2000ULL);
+    EXPECT_EQ(rig.cpu.exec_budget, 0);
+    rig.env.stop_requested = nullptr;
+    rig.bus.ClearAllCodePages(0U);
+  }
 }
 
 }  // namespace

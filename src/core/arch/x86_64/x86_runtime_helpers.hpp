@@ -180,8 +180,6 @@ struct X86RuntimeEnv {
 struct X86HelperTable {
   HelperFn load_slow = nullptr;
   HelperFn store_slow = nullptr;
-  HelperFn load_ss_slow = nullptr;
-  HelperFn store_ss_slow = nullptr;
   HelperFn compute_rflags = nullptr;
   HelperFn eval_cond = nullptr;
   HelperFn div_u64 = nullptr;
@@ -244,18 +242,12 @@ X86HelperTable MakeDefaultX86Helpers() noexcept;
 // Direct C-ABI Helper Declarations (all follow `HelperFn`)
 // -----------------------------------------------------------------------------
 
-// `a0 = vaddr, a1 = PackMemArg(width, insns), a2 = pc, a3 = unused -> val`
+// `a0 = vaddr, a1 = PackMemArg(width, insns, mem_flags), a2 = pc, a3 = unused -> val`
 uint64_t HelperX86LoadSlow(CpuState* cpu, uint64_t vaddr, uint64_t mem_arg, uint64_t pc,
                            uint64_t unused) noexcept;
-// `a0 = vaddr, a1 = val, a2 = PackMemArg(width, insns), a3 = pc -> 0`
+// `a0 = vaddr, a1 = val, a2 = PackMemArg(width, insns, mem_flags), a3 = pc -> 0`
 uint64_t HelperX86StoreSlow(CpuState* cpu, uint64_t vaddr, uint64_t val, uint64_t mem_arg,
                             uint64_t pc) noexcept;
-// `a0 = vaddr, a1 = PackMemArg(width, insns), a2 = pc, a3 = unused -> val` (`#SS(0)` on non-canon)
-uint64_t HelperX86LoadSsSlow(CpuState* cpu, uint64_t vaddr, uint64_t mem_arg, uint64_t pc,
-                             uint64_t unused) noexcept;
-// `a0 = vaddr, a1 = val, a2 = PackMemArg(width, insns), a3 = pc -> 0` (`#SS(0)` on non-canon)
-uint64_t HelperX86StoreSsSlow(CpuState* cpu, uint64_t vaddr, uint64_t val, uint64_t mem_arg,
-                              uint64_t pc) noexcept;
 
 // `a0 = X86CcOp, a1 = dst, a2 = src, a3 = src2 -> CF|PF|AF|ZF|SF|OF mask`
 uint64_t HelperX86ComputeRflags(CpuState* cpu, uint64_t cc_op, uint64_t dst, uint64_t src,

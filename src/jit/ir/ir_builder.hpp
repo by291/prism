@@ -65,9 +65,9 @@ class IrBuilder {
   // Comparison producing `0` or `1` in a fresh temporary.
   IrTemp EmitSetCond(CondCode cc, IrTemp src1, IrTemp src2);
 
-  // SoftTLB-backed guest memory accesses.
-  IrTemp EmitGuestLoad(MemWidth width, IrTemp vaddr);
-  void EmitGuestStore(MemWidth width, IrTemp vaddr, IrTemp val);
+  // SoftTLB-backed guest memory accesses (`mem_flags` forwarded to slow path).
+  IrTemp EmitGuestLoad(MemWidth width, IrTemp vaddr, uint8_t mem_flags = 0U);
+  void EmitGuestStore(MemWidth width, IrTemp vaddr, IrTemp val, uint8_t mem_flags = 0U);
   void EmitCboZero(IrTemp vaddr);
 
   // Intra-block forward conditional branch. Returns the instruction index of

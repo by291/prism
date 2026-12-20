@@ -26,9 +26,9 @@
 // - Unary ALU (`SEXT*`/`ZEXT*`/`CLZ*`/`CTZ*`/`CPOP*`/`REV8`/`ORC_B`): `dst`, `src1`
 // - `SET_COND`:     `dst`, `src1`, `src2`, `subop = uint8_t(CondCode)`
 // - `GUEST_LOAD`:   `dst`, `src1 = vaddr`, `subop = uint8_t(MemWidth)`,
-//                   `guest_pc`, `insns_so_far`
+//                   `imm = uint8_t(mem_flags)`, `guest_pc`, `insns_so_far`
 // - `GUEST_STORE`:  `src1 = vaddr`, `src2 = val`, `subop = uint8_t(MemWidth)`,
-//                   `guest_pc`, `insns_so_far`
+//                   `imm = uint8_t(mem_flags)`, `guest_pc`, `insns_so_far`
 // - `CBO_ZERO`:     `src1 = vaddr`, `guest_pc`, `insns_so_far`
 // - `BRANCH_COND`:  `src1`, `src2`, `subop = uint8_t(CondCode)`,
 //                   `imm = target IR instruction index` (strictly forward:

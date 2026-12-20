@@ -370,7 +370,8 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
     ctx.Check(a.bind(stub.slow_label), "bind mem_slow");
     const IrInst& inst = stub.inst;
     const MemWidth width = static_cast<MemWidth>(inst.subop);
-    const uint64_t packed_arg = PackMemArg(width, inst.insns_so_far);
+    const uint64_t packed_arg =
+        PackMemArg(width, inst.insns_so_far, static_cast<uint8_t>(inst.imm));
     const uint64_t live_mask = (stub.inst_idx < ctx.regalloc.mem_slow_live_caller_masks.size())
                                    ? ctx.regalloc.mem_slow_live_caller_masks[stub.inst_idx]
                                    : 0ULL;

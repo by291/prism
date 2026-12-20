@@ -156,20 +156,22 @@ IrTemp IrBuilder::EmitSetCond(CondCode cc, IrTemp src1, IrTemp src2) {
   return inst.dst;
 }
 
-IrTemp IrBuilder::EmitGuestLoad(MemWidth width, IrTemp vaddr) {
+IrTemp IrBuilder::EmitGuestLoad(MemWidth width, IrTemp vaddr, uint8_t mem_flags) {
   IrInst inst = MakeBaseInst(IrOp::GUEST_LOAD);
   inst.dst = AllocTemp();
   inst.src1 = vaddr;
   inst.subop = static_cast<uint8_t>(width);
+  inst.imm = mem_flags;
   block_.insts.push_back(inst);
   return inst.dst;
 }
 
-void IrBuilder::EmitGuestStore(MemWidth width, IrTemp vaddr, IrTemp val) {
+void IrBuilder::EmitGuestStore(MemWidth width, IrTemp vaddr, IrTemp val, uint8_t mem_flags) {
   IrInst inst = MakeBaseInst(IrOp::GUEST_STORE);
   inst.src1 = vaddr;
   inst.src2 = val;
   inst.subop = static_cast<uint8_t>(width);
+  inst.imm = mem_flags;
   block_.insts.push_back(inst);
 }
 

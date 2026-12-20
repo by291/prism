@@ -143,6 +143,27 @@ class X86Mmu {
   bool ValidateWriteByte(const CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
                          bool is_ss_seg, TrapCause& fault_out) noexcept;
 
+  // Resolved single-page DRAM slice returned by `ResolveBulkDramPage` for
+  // page-chunked bulk string operations (`REP MOVS` / `REP STOS`).
+  struct BulkDramPage {
+    uint8_t* host_ptr = nullptr;
+    Addr paddr = 0ULL;
+    size_t avail_bytes = 0U;
+  };
+
+  // Resolves a single-page host DRAM slice starting at `vaddr` with at least
+  // `min_bytes` remaining in the 4 KiB page (`CR0.PG == 1` via SoftTLB or page
+  // walk with `update_ad = true`, or `CR0.PG == 0`). Returns `false` without
+  // raising a guest trap if watchpoints are active, `min_bytes` crosses the
+  // page boundary, linear/page translation faults, or the target is MMIO/LAPIC.
+  bool ResolveBulkDramPage(const CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
+                           size_t min_bytes, bool is_write, bool is_ss_seg,
+                           BulkDramPage& out) noexcept;
+
+  // Invokes self-modifying-code invalidation once per destination physical page
+  // written through `ResolveBulkDramPage`.
+  void NotifyBulkWritePage(Addr paddr) const noexcept;
+
   // `LOCK` read-modify-write for `size` in `{1, 2, 4, 8}`. Returns both the
   // pre-operation `old_val_out` and post-operation `new_val_out` (zero-extended
   // to `size` bytes) so callers can feed lazy `RFLAGS` directly.

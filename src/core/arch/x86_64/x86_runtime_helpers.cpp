@@ -4,6 +4,7 @@
 
 #include "core/arch/x86_64/x86_runtime_helpers.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -382,14 +383,27 @@ uint64_t StepAddr(uint64_t addr, int64_t step, uint8_t addr_size) noexcept {
   return next;
 }
 
+// Maximum number of consecutive `width`-byte forward steps from `idx` that do
+// not wrap the `addr_size`-byte index register (`SI`/`ESI`/`RSI` or `DI`/`EDI`/`RDI`).
+uint64_t MaxElemsBeforeIndexWrap(uint64_t idx, uint8_t width, uint8_t addr_size) noexcept {
+  if (addr_size == 2U) {
+    return (0x1'0000ULL - (idx & 0xFFFFULL)) / width;
+  }
+  if (addr_size == 4U) {
+    return (0x1'0000'0000ULL - (idx & 0xFFFF'FFFFULL)) / width;
+  }
+  if (idx == 0ULL) {
+    return (~uint64_t{0}) / width;
+  }
+  return (uint64_t{0} - idx) / width;
+}
+
 }  // namespace
 
 X86HelperTable MakeDefaultX86Helpers() noexcept {
   X86HelperTable t{};
   t.load_slow = &HelperX86LoadSlow;
   t.store_slow = &HelperX86StoreSlow;
-  t.load_ss_slow = &HelperX86LoadSsSlow;
-  t.store_ss_slow = &HelperX86StoreSsSlow;
   t.compute_rflags = &HelperX86ComputeRflags;
   t.eval_cond = &HelperX86EvalCond;
   t.div_u64 = &HelperX86DivU64;
@@ -449,11 +463,15 @@ uint64_t HelperX86LoadSlow(CpuState* cpu, uint64_t vaddr, uint64_t mem_arg, uint
     return 0ULL;
   }
 
+  if (env->stats != nullptr) {
+    ++env->stats->tlb_misses;
+  }
+
   const MemWidth width = UnpackMemWidth(mem_arg);
   const uint16_t insns = UnpackMemInsns(mem_arg);
+  const bool is_ss_seg = (UnpackMemFlags(mem_arg) & kX86MemFlagSsSeg) != 0U;
   uint64_t val = 0ULL;
-  if (!env->mmu->Load(*cpu, *env->sysregs, vaddr, width, val, /*is_ss_seg=*/false,
-                      &env->gdb_watch_info)) {
+  if (!env->mmu->Load(*cpu, *env->sysregs, vaddr, width, val, is_ss_seg, &env->gdb_watch_info)) {
     RecordTrapOrWatchExit(cpu, pc, insns);
     return 0ULL;
   }
@@ -467,48 +485,14 @@ uint64_t HelperX86StoreSlow(CpuState* cpu, uint64_t vaddr, uint64_t val, uint64_
     return 0ULL;
   }
 
-  const MemWidth width = UnpackMemWidth(mem_arg);
-  const uint16_t insns = UnpackMemInsns(mem_arg);
-  if (!env->mmu->Store(*cpu, *env->sysregs, vaddr, width, val, /*is_ss_seg=*/false,
-                       &env->gdb_watch_info)) {
-    RecordTrapOrWatchExit(cpu, pc, insns);
-    return 0ULL;
-  }
-  if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
-    cpu->exec_budget = 0;
-  }
-  return 0ULL;
-}
-
-uint64_t HelperX86LoadSsSlow(CpuState* cpu, uint64_t vaddr, uint64_t mem_arg, uint64_t pc,
-                             uint64_t /*unused*/) noexcept {
-  X86RuntimeEnv* env = EnvOf(cpu);
-  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
-    return 0ULL;
+  if (env->stats != nullptr) {
+    ++env->stats->tlb_misses;
   }
 
   const MemWidth width = UnpackMemWidth(mem_arg);
   const uint16_t insns = UnpackMemInsns(mem_arg);
-  uint64_t val = 0ULL;
-  if (!env->mmu->Load(*cpu, *env->sysregs, vaddr, width, val, /*is_ss_seg=*/true,
-                      &env->gdb_watch_info)) {
-    RecordTrapOrWatchExit(cpu, pc, insns);
-    return 0ULL;
-  }
-  return val;
-}
-
-uint64_t HelperX86StoreSsSlow(CpuState* cpu, uint64_t vaddr, uint64_t val, uint64_t mem_arg,
-                              uint64_t pc) noexcept {
-  X86RuntimeEnv* env = EnvOf(cpu);
-  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
-    return 0ULL;
-  }
-
-  const MemWidth width = UnpackMemWidth(mem_arg);
-  const uint16_t insns = UnpackMemInsns(mem_arg);
-  if (!env->mmu->Store(*cpu, *env->sysregs, vaddr, width, val, /*is_ss_seg=*/true,
-                       &env->gdb_watch_info)) {
+  const bool is_ss_seg = (UnpackMemFlags(mem_arg) & kX86MemFlagSsSeg) != 0U;
+  if (!env->mmu->Store(*cpu, *env->sysregs, vaddr, width, val, is_ss_seg, &env->gdb_watch_info)) {
     RecordTrapOrWatchExit(cpu, pc, insns);
     return 0ULL;
   }
@@ -901,7 +885,117 @@ uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_
     return false;
   };
 
+  // Page-chunked bulk DRAM fast path for forward `REP MOVS` / `REP STOS`.
+  // Caps each chunk to at most `kMaxBulkChunkBytes` (one 4 KiB page) so
+  // `should_yield()` runs promptly for Ctrl-C / IPIs, and falls back to the
+  // scalar loop on page-straddling elements, forward physical overlap,
+  // watchpoints, MMIO/LAPIC, or translation faults.
+  constexpr size_t kMaxBulkChunkBytes = 4096U;
+  const bool stop_already_requested =
+      env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire);
+  bool allow_bulk = has_rep && !df && !stop_already_requested &&
+                    (op == X86StringOp::MOVS || op == X86StringOp::STOS);
+
   while (count > 0ULL) {
+    if (allow_bulk && count >= 4ULL) {
+      const Addr dst_va = dst_base + rdi;
+      const size_t dst_page_rem = kPageSize - static_cast<size_t>(dst_va & kPageMask);
+      uint64_t max_elems = std::min<uint64_t>(count, kMaxBulkChunkBytes / width);
+      max_elems = std::min<uint64_t>(max_elems, MaxElemsBeforeIndexWrap(rdi, width, addr_size));
+
+      if (op == X86StringOp::STOS) {
+        if (max_elems > 0ULL && dst_page_rem >= width) {
+          X86Mmu::BulkDramPage dst_page{};
+          if (env->mmu->ResolveBulkDramPage(*cpu, *env->sysregs, dst_va, width, /*is_write=*/true,
+                                            /*is_ss_seg=*/false, dst_page)) {
+            const size_t elems =
+                static_cast<size_t>(std::min<uint64_t>(max_elems, dst_page.avail_bytes / width));
+            const size_t byte_len = elems * width;
+            switch (width) {
+              case 1U:
+                std::memset(dst_page.host_ptr, static_cast<int>(cpu->gpr[kRax] & 0xFFULL),
+                            byte_len);
+                break;
+              case 2U: {
+                const uint16_t v = static_cast<uint16_t>(cpu->gpr[kRax]);
+                for (size_t i = 0U; i < elems; ++i) {
+                  std::memcpy(dst_page.host_ptr + i * 2U, &v, 2U);
+                }
+                break;
+              }
+              case 4U: {
+                const uint32_t v = static_cast<uint32_t>(cpu->gpr[kRax]);
+                for (size_t i = 0U; i < elems; ++i) {
+                  std::memcpy(dst_page.host_ptr + i * 4U, &v, 4U);
+                }
+                break;
+              }
+              case 8U: {
+                const uint64_t v = cpu->gpr[kRax];
+                for (size_t i = 0U; i < elems; ++i) {
+                  std::memcpy(dst_page.host_ptr + i * 8U, &v, 8U);
+                }
+                break;
+              }
+              default:
+                break;
+            }
+            env->mmu->NotifyBulkWritePage(dst_page.paddr);
+            rdi = StepAddr(rdi, static_cast<int64_t>(byte_len), addr_size);
+            count -= elems;
+            WriteIndexReg(*cpu, kRdi, rdi, addr_size);
+            WriteIndexReg(*cpu, kRcx, count, addr_size);
+            if (should_yield()) {
+              return 1ULL;
+            }
+            continue;
+          }
+          allow_bulk = false;
+        }
+      } else {
+        // `X86StringOp::MOVS`: resolve source before destination so a source
+        // fault never mutates destination `A`/`D` bits.
+        const Addr src_va = src_base + rsi;
+        const size_t src_page_rem = kPageSize - static_cast<size_t>(src_va & kPageMask);
+        max_elems = std::min<uint64_t>(max_elems, MaxElemsBeforeIndexWrap(rsi, width, addr_size));
+        if (max_elems > 0ULL && src_page_rem >= width && dst_page_rem >= width) {
+          X86Mmu::BulkDramPage src_page{};
+          X86Mmu::BulkDramPage dst_page{};
+          if (env->mmu->ResolveBulkDramPage(*cpu, *env->sysregs, src_va, width, /*is_write=*/false,
+                                            src_is_ss, src_page) &&
+              env->mmu->ResolveBulkDramPage(*cpu, *env->sysregs, dst_va, width, /*is_write=*/true,
+                                            /*is_ss_seg=*/false, dst_page)) {
+            const size_t page_elems = std::min(src_page.avail_bytes, dst_page.avail_bytes) / width;
+            const size_t elems = static_cast<size_t>(std::min<uint64_t>(max_elems, page_elems));
+            const size_t byte_len = elems * width;
+            if (dst_page.paddr > src_page.paddr && dst_page.paddr < src_page.paddr + byte_len) {
+              // Forward overlap (`src < dst < src + byte_len`): earlier written
+              // elements feed later reads in a repeating pattern — fall back to
+              // the exact scalar element loop.
+              allow_bulk = false;
+            } else {
+              if (dst_page.paddr != src_page.paddr) {
+                std::memmove(dst_page.host_ptr, src_page.host_ptr, byte_len);
+              }
+              env->mmu->NotifyBulkWritePage(dst_page.paddr);
+              rsi = StepAddr(rsi, static_cast<int64_t>(byte_len), addr_size);
+              rdi = StepAddr(rdi, static_cast<int64_t>(byte_len), addr_size);
+              count -= elems;
+              WriteIndexReg(*cpu, kRsi, rsi, addr_size);
+              WriteIndexReg(*cpu, kRdi, rdi, addr_size);
+              WriteIndexReg(*cpu, kRcx, count, addr_size);
+              if (should_yield()) {
+                return 1ULL;
+              }
+              continue;
+            }
+          } else {
+            allow_bulk = false;
+          }
+        }
+      }
+    }
+
     switch (op) {
       case X86StringOp::MOVS: {
         uint64_t val = 0ULL;

@@ -371,6 +371,9 @@ inline constexpr uint32_t kX86MsrTscAux = 0xC000'0103U;        // IA32_TSC_AUX.
 // Canonical 48-Bit Virtual Address Check
 // -----------------------------------------------------------------------------
 
+// Arch-specific `mem_flags` bits carried in `IrInst::imm` / `PackMemArg[31:24]`.
+inline constexpr uint8_t kX86MemFlagSsSeg = uint8_t{1} << 0;  // SS-segment access (`#SS(0)`).
+
 // Returns `true` iff `addr` is a 48-bit canonical address (bits [63:48] equal
 // the sign extension of bit 47).
 constexpr bool IsCanonicalX86Addr(uint64_t addr) noexcept {
