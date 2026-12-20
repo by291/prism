@@ -162,8 +162,10 @@ add_library(prism_jit STATIC
   frontend/aarch64/trans_a64_ldst.cpp
   frontend/aarch64/trans_a64_sys.cpp
 
-  # x86_64 frontend: table-driven variable-length decoder.
+  # x86_64 frontend: table-driven variable-length decoder and translators.
+  frontend/x86_64/trans_x86_alu.cpp
   frontend/x86_64/x86_decoder.cpp
+  frontend/x86_64/x86_translator.cpp
 
   # Host-independent JIT code cache, register allocator, TB store, and backend.
   backend/code_cache.cpp

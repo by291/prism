@@ -6,12 +6,25 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <vector>
 
 #include "common/x86_asm.hpp"
 #include "core/arch/x86_64/x86_defs.hpp"
+#include "core/arch/x86_64/x86_flags.hpp"
+#include "core/arch/x86_64/x86_mmu.hpp"
+#include "core/arch/x86_64/x86_runtime_helpers.hpp"
+#include "core/arch/x86_64/x86_sysregs.hpp"
+#include "core/cpu/cpu_state.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/mmu/soft_tlb.hpp"
 #include "jit/frontend/x86_64/x86_decoder.hpp"
+#include "jit/frontend/x86_64/x86_translator.hpp"
+#include "jit/frontend/x86_64/x86_translator_internal.hpp"
+#include "jit/ir/ir_builder.hpp"
+#include "jit/ir/ir_interpreter.hpp"
+#include "jit/ir/ir_verifier.hpp"
 
 namespace {
 
@@ -824,6 +837,659 @@ TEST(X86DecoderTest, X86AsmRoundTripsCommonSequences) {
   d = DecodeVec(a.Bytes());
   EXPECT_EQ(d.op, X86OpKind::IRET);
   EXPECT_EQ(d.op_size, 8U);
+}
+
+// -----------------------------------------------------------------------------
+// X86Translator ALU, Lazy-CC, Partial-Reg, Shift, Mul/Div, Bit-Op & Atomic Tests
+// -----------------------------------------------------------------------------
+
+namespace {
+
+constexpr prism::Addr kX86DramBase = 0x0ULL;
+constexpr size_t kX86DramSize = 0x20'0000U;  // 2 MiB
+constexpr prism::Addr kX86CodeBase = 0x1000ULL;
+constexpr prism::Addr kX86DataBase = 0x10000ULL;
+constexpr prism::Addr kX86StackTop = 0x20000ULL;
+
+struct X86FrontendHarness {
+  prism::AddressSpace bus{kX86DramBase, kX86DramSize};
+  prism::SoftTlb tlb{};
+  prism::X86SysRegBank sysregs{0U};
+  prism::X86Mmu mmu{bus, tlb};
+  prism::X86HelperTable helpers = prism::MakeDefaultX86Helpers();
+  prism::X86RuntimeEnv env{};
+  prism::X86Translator translator{helpers};
+  prism::CpuState cpu{};
+
+  X86FrontendHarness() {
+    env.sysregs = &sysregs;
+    env.mmu = &mmu;
+    env.tlb = &tlb;
+    env.bus = &bus;
+
+    // Identity-map `[0, 2 MiB)` with a single 2 MiB leaf page for IA-32e tests.
+    constexpr prism::Addr kPml4 = 0x30000ULL;
+    constexpr prism::Addr kPdpt = 0x31000ULL;
+    constexpr prism::Addr kPd = 0x32000ULL;
+    constexpr uint64_t kPteP = 1ULL << 0;
+    constexpr uint64_t kPteW = 1ULL << 1;
+    constexpr uint64_t kPteA = 1ULL << 5;
+    constexpr uint64_t kPteD = 1ULL << 6;
+    constexpr uint64_t kPtePs = 1ULL << 7;
+    EXPECT_TRUE(bus.WritePhys(kPml4, 8U, kPdpt | kPteP | kPteW | kPteA));
+    EXPECT_TRUE(bus.WritePhys(kPdpt, 8U, kPd | kPteP | kPteW | kPteA));
+    EXPECT_TRUE(bus.WritePhys(kPd, 8U, kPteP | kPteW | kPteA | kPteD | kPtePs));
+
+    sysregs.ResetToLongMode(cpu, kX86CodeBase, /*cr3=*/kPml4, /*gdt_base=*/0ULL);
+    cpu.machine_ptr = &env;
+    cpu.tlb_ptr = tlb.Data();
+    cpu.gpr[static_cast<size_t>(X86Gpr::RSP)] = kX86StackTop;
+    mmu.SyncActiveTlb(cpu, sysregs);
+  }
+
+  void WriteBytes(prism::Addr addr, const std::vector<uint8_t>& bytes) {
+    uint8_t* ptr = bus.DramHostPtr(addr, bytes.size());
+    ASSERT_NE(ptr, nullptr);
+    std::memcpy(ptr, bytes.data(), bytes.size());
+  }
+
+  void WriteU64(prism::Addr addr, uint64_t val) { ASSERT_TRUE(bus.WritePhys(addr, 8U, val)); }
+
+  uint64_t ReadU64(prism::Addr addr) {
+    uint64_t val = 0ULL;
+    EXPECT_TRUE(bus.PeekPhys(addr, 8U, val));
+    return val;
+  }
+
+  uint32_t ReadU32(prism::Addr addr) {
+    uint64_t val = 0ULL;
+    EXPECT_TRUE(bus.PeekPhys(addr, 4U, val));
+    return static_cast<uint32_t>(val);
+  }
+
+  prism::IrRuntimeHooks Hooks() const {
+    prism::IrRuntimeHooks h{};
+    h.guest_load = [fn = helpers.load_slow](prism::CpuState& c, prism::Addr vaddr,
+                                            prism::MemWidth w, prism::Addr pc, uint16_t insns,
+                                            uint64_t& val_out) {
+      val_out = fn(&c, vaddr, prism::PackMemArg(w, insns), pc, 0ULL);
+      return !c.trap_pending && !c.debug_exit_pending;
+    };
+    h.guest_store = [fn = helpers.store_slow](prism::CpuState& c, prism::Addr vaddr, uint64_t val,
+                                              prism::MemWidth w, prism::Addr pc, uint16_t insns) {
+      fn(&c, vaddr, val, prism::PackMemArg(w, insns), pc);
+      return !c.trap_pending && !c.debug_exit_pending;
+    };
+    return h;
+  }
+
+  prism::IrBlock RunAt(prism::Addr pc, uint32_t max_insns = 0U,
+                       const prism::X86TbSpecFlags* spec_override = nullptr) {
+    cpu.pc = pc;
+    cpu.trap_pending = false;
+    cpu.debug_exit_pending = false;
+    cpu.pending_trap = {};
+    prism::IrBlock blk =
+        (spec_override != nullptr)
+            ? translator.TranslateBlock(cpu, sysregs, mmu, pc, nullptr, max_insns, *spec_override)
+            : translator.TranslateBlock(cpu, sysregs, mmu, pc, nullptr, max_insns, false);
+    EXPECT_FALSE(blk.gpr0_is_zero);
+    std::string err;
+    EXPECT_TRUE(prism::VerifyIr(blk, &err)) << err;
+    for (const auto& inst : blk.insts) {
+      if (inst.op == prism::IrOp::CALL_HELPER) {
+        EXPECT_EQ(inst.subop, static_cast<uint8_t>(prism::CallHelperEffect::CLOBBER_ALL));
+      }
+    }
+    prism::RunIrBlock(blk, cpu, Hooks());
+    return blk;
+  }
+
+  uint64_t Gpr(X86Gpr r) const { return cpu.gpr[static_cast<size_t>(r)]; }
+  void SetGpr(X86Gpr r, uint64_t v) { cpu.gpr[static_cast<size_t>(r)] = v; }
+  uint64_t Rflags() const { return prism::ReadMaterializedRflags(cpu); }
+  void SetRflags(uint64_t f) {
+    prism::X86Rflags(cpu) = f | prism::kX86RflagsReserved1;
+    prism::X86CcOpSlot(cpu) = static_cast<uint64_t>(prism::X86CcOp::EFLAGS);
+  }
+};
+
+}  // namespace
+
+TEST(X86TranslatorAluTest, PartialRegsLazyCcDceShiftsMulDivBitOpsAndLockAtomics) {
+  // 1. Partial-register rules & REX 8-bit SPL/BPL/SIL/DIL vs legacy AH/CH/DH/BH.
+  {
+    X86FrontendHarness h;
+    h.SetGpr(X86Gpr::RAX, 0xFFFF'FFFF'FFFF'FFFFULL);
+    h.SetGpr(X86Gpr::RBX, 0x1122'3344'5566'7788ULL);
+    h.SetGpr(X86Gpr::RSI, 0xAAAA'BBBB'CCCC'DD00ULL);
+    h.WriteBytes(kX86CodeBase, {
+                                   0xB8, 0x78, 0x56, 0x34, 0x12,  // MOV EAX, 0x12345678
+                                   0x66, 0xB8, 0xEF, 0xBE,        // MOV AX, 0xBEEF
+                                   0xB0, 0x42,                    // MOV AL, 0x42
+                                   0xB4, 0xAB,                    // MOV AH, 0xAB
+                                   0x88, 0xE7,                    // MOV BH, AH (no REX)
+                                   0x40, 0xB6, 0x99,              // REX MOV SIL, 0x99
+                                   0x48, 0x0F, 0xB6, 0xCE,        // MOVZX RCX, SIL
+                                   0x0F, 0xBE, 0xD7,              // MOVSX EDX, BH (0xAB -> -85)
+                                   0x4D, 0x63, 0xC2,              // MOVSXD R8, R10D
+                                   0x49, 0x0F, 0xC8,              // BSWAP R8
+                               });
+    h.SetGpr(X86Gpr::R10, 0x0000'0000'8000'0001ULL);
+    h.RunAt(kX86CodeBase, 10U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0x0000'0000'1234'AB42ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RBX), 0x1122'3344'5566'AB88ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RSI), 0xAAAA'BBBB'CCCC'DD99ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RCX), 0x0000'0000'0000'0099ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RDX), 0x0000'0000'FFFF'FFABULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::R8), 0x0100'0080'FFFF'FFFFULL);
+  }
+
+  // 2. Back-to-back ALU ops (`ADD -> SUB -> XOR`): dead intermediate lazy-CC writes eliminated.
+  {
+    X86FrontendHarness h;
+    X86Asm a;
+    a.Add(8, X86Gpr::RAX, X86Gpr::RBX);
+    a.Sub(8, X86Gpr::RAX, X86Gpr::RCX);
+    a.Xor(8, X86Gpr::RAX, X86Gpr::RDX);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RAX, 10ULL);
+    h.SetGpr(X86Gpr::RBX, 20ULL);
+    h.SetGpr(X86Gpr::RCX, 5ULL);
+    h.SetGpr(X86Gpr::RDX, 25ULL);
+    const prism::IrBlock blk = h.RunAt(kX86CodeBase, 3U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0ULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsZf, 0ULL);
+    EXPECT_EQ(h.Rflags() & prism::kX86RflagsCf, 0ULL);
+
+    uint32_t cc_op_writes = 0U;
+    uint32_t cc_dst_writes = 0U;
+    for (const auto& inst : blk.insts) {
+      if (inst.op == prism::IrOp::WRITE_CPU_U64) {
+        if (inst.subop == prism::x86_slot::kCcOp) {
+          ++cc_op_writes;
+        } else if (inst.subop == prism::x86_slot::kCcDst) {
+          ++cc_dst_writes;
+        }
+      }
+    }
+    EXPECT_EQ(cc_op_writes, 1U);
+    EXPECT_EQ(cc_dst_writes, 1U);
+  }
+
+  // 3. `INC`/`DEC` preserve prior `CF`; zero-count `SHL RAX, CL` (`CL = 0` & `CL = 64`).
+  {
+    X86FrontendHarness h;
+    X86Asm a;
+    a.Inc(8, X86Gpr::RAX);
+    a.Dec(8, X86Gpr::RBX);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetRflags(prism::kX86RflagsCf);
+    h.SetGpr(X86Gpr::RAX, 0xFFFF'FFFF'FFFF'FFFFULL);
+    h.SetGpr(X86Gpr::RBX, 0x8000'0000'0000'0000ULL);
+    h.RunAt(kX86CodeBase, 2U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RBX), 0x7FFF'FFFF'FFFF'FFFFULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsCf, 0ULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsOf, 0ULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsAf, 0ULL);
+
+    // CL = 0 and CL = 64 must leave RFLAGS completely untouched.
+    for (uint64_t cl : {0ULL, 64ULL}) {
+      X86FrontendHarness hs;
+      X86Asm sa;
+      sa.ShlCl(8, X86Gpr::RAX);
+      hs.WriteBytes(kX86CodeBase, sa.Bytes());
+      const uint64_t sentinel_flags =
+          prism::kX86RflagsCf | prism::kX86RflagsPf | prism::kX86RflagsAf | prism::kX86RflagsZf |
+          prism::kX86RflagsSf | prism::kX86RflagsOf | prism::kX86RflagsReserved1;
+      hs.SetRflags(sentinel_flags);
+      hs.SetGpr(X86Gpr::RAX, 0x1234'5678'9ABC'DEF0ULL);
+      hs.SetGpr(X86Gpr::RCX, cl);
+      hs.RunAt(kX86CodeBase, 1U);
+      EXPECT_EQ(hs.Gpr(X86Gpr::RAX), 0x1234'5678'9ABC'DEF0ULL);
+      EXPECT_EQ(hs.Rflags(), sentinel_flags);
+    }
+
+    // 32-bit `SHL EAX, CL` with CL = 32 zeroes upper 32 bits but preserves RFLAGS.
+    {
+      X86FrontendHarness hs;
+      X86Asm sa;
+      sa.ShlCl(4, X86Gpr::RAX);
+      hs.WriteBytes(kX86CodeBase, sa.Bytes());
+      const uint64_t flags = prism::kX86RflagsCf | prism::kX86RflagsSf | prism::kX86RflagsReserved1;
+      hs.SetRflags(flags);
+      hs.SetGpr(X86Gpr::RAX, 0xDEAD'BEEF'1234'5678ULL);
+      hs.SetGpr(X86Gpr::RCX, 32ULL);
+      hs.RunAt(kX86CodeBase, 1U);
+      EXPECT_EQ(hs.Gpr(X86Gpr::RAX), 0x0000'0000'1234'5678ULL);
+      EXPECT_EQ(hs.Rflags(), flags);
+    }
+
+    // `RCL`/`RCR` 64-bit (`cnt = 1`, `cnt = 2`, `cnt = 63`) and `SHLD`/`SHRD`.
+    {
+      X86FrontendHarness hs;
+      hs.WriteBytes(kX86CodeBase, {
+                                      0x48,
+                                      0xD1,
+                                      0xD0,  // RCL RAX, 1
+                                      0x48,
+                                      0xD1,
+                                      0xDB,  // RCR RBX, 1
+                                      0x48,
+                                      0x0F,
+                                      0xA4,
+                                      0xCE,
+                                      0x04,  // SHLD RSI, RCX, 4
+                                      0x48,
+                                      0x0F,
+                                      0xAC,
+                                      0xD7,
+                                      0x04,  // SHRD RDI, RDX, 4
+                                  });
+      hs.SetRflags(prism::kX86RflagsCf);
+      hs.SetGpr(X86Gpr::RAX, 0x8000'0000'0000'0001ULL);
+      hs.SetGpr(X86Gpr::RBX, 0x0000'0000'0000'0002ULL);
+      hs.SetGpr(X86Gpr::RSI, 0x1234'5678'9ABC'DEF0ULL);
+      hs.SetGpr(X86Gpr::RCX, 0xA000'0000'0000'0000ULL);
+      hs.SetGpr(X86Gpr::RDI, 0x1234'5678'9ABC'DEF5ULL);
+      hs.SetGpr(X86Gpr::RDX, 0x0000'0000'0000'000BULL);
+      hs.RunAt(kX86CodeBase, 4U);
+      EXPECT_EQ(hs.Gpr(X86Gpr::RAX), 0x0000'0000'0000'0003ULL);
+      EXPECT_EQ(hs.Gpr(X86Gpr::RBX), 0x8000'0000'0000'0001ULL);
+      EXPECT_EQ(hs.Gpr(X86Gpr::RSI), 0x2345'6789'ABCD'EF0AULL);
+      EXPECT_EQ(hs.Gpr(X86Gpr::RDI), 0xB123'4567'89AB'CDEFULL);
+      EXPECT_EQ(hs.Rflags() & prism::kX86RflagsCf, 0ULL);
+
+      // `RCL RAX, 2` (sets CF=0 from bit 62) then `RCR RBX, 63` (= 65-bit RCL 2 with CF=0).
+      hs.WriteBytes(kX86CodeBase, {
+                                      0x48,
+                                      0xC1,
+                                      0xD0,
+                                      0x02,  // RCL RAX, 2
+                                      0x48,
+                                      0xC1,
+                                      0xDB,
+                                      0x3F,  // RCR RBX, 63
+                                  });
+      hs.SetRflags(prism::kX86RflagsCf);
+      hs.SetGpr(X86Gpr::RAX, 0x8000'0000'0000'0001ULL);
+      hs.SetGpr(X86Gpr::RBX, 0x4000'0000'0000'0001ULL);
+      hs.RunAt(kX86CodeBase, 2U);
+      EXPECT_EQ(hs.Gpr(X86Gpr::RAX), 0x0000'0000'0000'0007ULL);
+      EXPECT_EQ(hs.Gpr(X86Gpr::RBX), 0x0000'0000'0000'0004ULL);
+      EXPECT_NE(hs.Rflags() & prism::kX86RflagsCf, 0ULL);
+
+      // `RCR RBX, 63` standalone with `CF = 1` rotates old `CF` into bit 1.
+      hs.WriteBytes(kX86CodeBase, {0x48, 0xC1, 0xDB, 0x3F});  // RCR RBX, 63
+      hs.SetRflags(prism::kX86RflagsCf);
+      hs.SetGpr(X86Gpr::RBX, 0xC000'0000'0000'0001ULL);
+      hs.RunAt(kX86CodeBase, 1U);
+      EXPECT_EQ(hs.Gpr(X86Gpr::RBX), 0x0000'0000'0000'0007ULL);
+      EXPECT_NE(hs.Rflags() & prism::kX86RflagsCf, 0ULL);
+
+      // `SHLD` with `CL = 0` preserves destination and all flags.
+      hs.WriteBytes(kX86CodeBase, {0x48, 0x0F, 0xA5, 0xCE});  // SHLD RSI, RCX, CL
+      const uint64_t keep_flags = prism::kX86RflagsCf | prism::kX86RflagsOf | prism::kX86RflagsZf |
+                                  prism::kX86RflagsReserved1;
+      hs.SetRflags(keep_flags);
+      hs.SetGpr(X86Gpr::RSI, 0x5555'6666'7777'8888ULL);
+      hs.SetGpr(X86Gpr::RCX, 0ULL);
+      hs.RunAt(kX86CodeBase, 1U);
+      EXPECT_EQ(hs.Gpr(X86Gpr::RSI), 0x5555'6666'7777'8888ULL);
+      EXPECT_EQ(hs.Rflags(), keep_flags);
+    }
+
+    // 8-bit `ADC` and `SBB` carry/borrow propagation.
+    {
+      X86FrontendHarness hs;
+      X86Asm sa;
+      sa.Adc(1, X86Gpr::RAX, X86Gpr::RBX);
+      sa.Sbb(1, X86Gpr::RCX, X86Gpr::RDX);
+      hs.WriteBytes(kX86CodeBase, sa.Bytes());
+      hs.SetRflags(prism::kX86RflagsCf);
+      hs.SetGpr(X86Gpr::RAX, 0x1100ULL | 0xFFULL);
+      hs.SetGpr(X86Gpr::RBX, 0x0000ULL);
+      hs.SetGpr(X86Gpr::RCX, 0x2200ULL | 0x00ULL);
+      hs.SetGpr(X86Gpr::RDX, 0x0000ULL);
+      hs.RunAt(kX86CodeBase, 2U);
+      EXPECT_EQ(hs.Gpr(X86Gpr::RAX), 0x1100ULL);
+      EXPECT_EQ(hs.Gpr(X86Gpr::RCX), 0x22FFULL);
+      EXPECT_NE(hs.Rflags() & prism::kX86RflagsCf, 0ULL);
+    }
+  }
+
+  // 4. `MUL`/`IMUL` (64x64->128) and `DIV`/`IDIV` + divide-by-zero `#DE`.
+  {
+    X86FrontendHarness h;
+    X86Asm a;
+    a.Mul(8, X86Gpr::RBX);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RAX, 0x1'0000'0000ULL);
+    h.SetGpr(X86Gpr::RBX, 0x1'0000'0000ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RDX), 1ULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsCf, 0ULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsOf, 0ULL);
+
+    // Signed IMUL 64x64->128: (-2) * (-3) = 6 (hi = 0, no overflow).
+    X86Asm b;
+    b.Imul(8, X86Gpr::RBX);
+    h.WriteBytes(kX86CodeBase, b.Bytes());
+    h.SetGpr(X86Gpr::RAX, static_cast<uint64_t>(-2LL));
+    h.SetGpr(X86Gpr::RBX, static_cast<uint64_t>(-3LL));
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 6ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RDX), 0ULL);
+    EXPECT_EQ(h.Rflags() & (prism::kX86RflagsCf | prism::kX86RflagsOf), 0ULL);
+
+    // Signed IDIV with `CQO` and divide-by-zero `#DE`.
+    X86Asm c;
+    c.EmitByte(0x48).EmitByte(0x99);  // CQO
+    c.Idiv(8, X86Gpr::RBX);
+    h.WriteBytes(kX86CodeBase, c.Bytes());
+    h.SetGpr(X86Gpr::RAX, static_cast<uint64_t>(-17LL));
+    h.SetGpr(X86Gpr::RBX, 5ULL);
+    h.RunAt(kX86CodeBase, 2U);
+    EXPECT_EQ(static_cast<int64_t>(h.Gpr(X86Gpr::RAX)), -3);
+    EXPECT_EQ(static_cast<int64_t>(h.Gpr(X86Gpr::RDX)), -2);
+
+    h.SetGpr(X86Gpr::RBX, 0ULL);
+    h.cpu.instret = 0ULL;
+    h.RunAt(kX86CodeBase, 2U);
+    EXPECT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::DE));
+    EXPECT_EQ(h.cpu.pc, kX86CodeBase + 2ULL);
+    EXPECT_EQ(h.cpu.instret, 1ULL);
+  }
+
+  // 5. Bit ops: `BSF`, `BSR`, `BT`, `BTS`, `BTR`, `BTC`, `POPCNT`, `TZCNT`, `LZCNT`.
+  {
+    X86FrontendHarness h;
+    h.WriteBytes(kX86CodeBase, {
+                                   0x48, 0x0F, 0xBC, 0xC3,        // BSF RAX, RBX
+                                   0x48, 0x0F, 0xBD, 0xCB,        // BSR RCX, RBX
+                                   0xF3, 0x48, 0x0F, 0xB8, 0xD3,  // POPCNT RDX, RBX
+                                   0xF3, 0x48, 0x0F, 0xBC, 0xF3,  // TZCNT RSI, RBX
+                                   0xF3, 0x48, 0x0F, 0xBD, 0xFB,  // LZCNT RDI, RBX
+                                   0x48, 0x0F, 0xBA, 0xEB, 0x04,  // BTS RBX, 4
+                                   0x48, 0x0F, 0xBA, 0xF3, 0x08,  // BTR RBX, 8
+                                   0x48, 0x0F, 0xBA, 0xFB, 0x0C,  // BTC RBX, 12
+                                   0x48, 0x0F, 0xBA, 0xE3, 0x04,  // BT  RBX, 4 (now 1 -> CF=1)
+                               });
+    h.SetGpr(X86Gpr::RBX, 0x0108ULL);                             // bits 3 and 8 set
+    h.RunAt(kX86CodeBase, 9U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 3ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RCX), 8ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RDX), 2ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RSI), 3ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RDI), 55ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RBX), 0x1018ULL);  // bit 3 kept, 4 set, 8 cleared, 12 toggled
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsCf, 0ULL);
+
+    // BSF with zero input preserves destination and sets ZF = 1.
+    h.WriteBytes(kX86CodeBase, {0x48, 0x0F, 0xBC, 0xC3});  // BSF RAX, RBX
+    h.SetGpr(X86Gpr::RAX, 0xDEAD'BEEFULL);
+    h.SetGpr(X86Gpr::RBX, 0ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0xDEAD'BEEFULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsZf, 0ULL);
+  }
+
+  // 6. `PUSH` / `POP` (including `PUSH RSP` and `POP RSP`).
+  {
+    X86FrontendHarness h;
+    X86Asm a;
+    a.Push(X86Gpr::RAX);
+    a.Push(X86Gpr::RSP);
+    a.Pop(X86Gpr::RBX);
+    a.Pop(X86Gpr::RSP);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RAX, kX86StackTop - 0x40ULL);
+    h.RunAt(kX86CodeBase, 4U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RBX), kX86StackTop - 8ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RSP), kX86StackTop - 0x40ULL);
+    EXPECT_EQ(h.ReadU64(kX86StackTop - 8ULL), kX86StackTop - 0x40ULL);
+  }
+
+  // 7. `LOCK XADD`, `LOCK CMPXCHG`, `LOCK CMPXCHG16B`, `LOCK ADD`, and invalid `LOCK`.
+  {
+    X86FrontendHarness h;
+    h.WriteU64(kX86DataBase, 100ULL);
+    X86Asm a;
+    a.Lock().Xadd(8, X86Gpr::RDI, 0, X86Gpr::RSI);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RDI, kX86DataBase);
+    h.SetGpr(X86Gpr::RSI, 23ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RSI), 100ULL);
+    EXPECT_EQ(h.ReadU64(kX86DataBase), 123ULL);
+
+    // LOCK CMPXCHG match then mismatch.
+    a.Clear();
+    a.Lock().Cmpxchg(8, X86Gpr::RDI, 0, X86Gpr::RSI);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RAX, 123ULL);
+    h.SetGpr(X86Gpr::RSI, 456ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.ReadU64(kX86DataBase), 456ULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsZf, 0ULL);
+
+    h.SetGpr(X86Gpr::RAX, 999ULL);
+    h.SetGpr(X86Gpr::RSI, 789ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.ReadU64(kX86DataBase), 456ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 456ULL);
+    EXPECT_EQ(h.Rflags() & prism::kX86RflagsZf, 0ULL);
+
+    // LOCK CMPXCHG16B [RDI] (16-byte aligned) match and unaligned #GP(0).
+    h.WriteU64(kX86DataBase, 0x1111ULL);
+    h.WriteU64(kX86DataBase + 8ULL, 0x2222ULL);
+    h.WriteBytes(kX86CodeBase, {0xF0, 0x48, 0x0F, 0xC7, 0x0F});  // LOCK CMPXCHG16B [RDI]
+    h.SetGpr(X86Gpr::RAX, 0x1111ULL);
+    h.SetGpr(X86Gpr::RDX, 0x2222ULL);
+    h.SetGpr(X86Gpr::RBX, 0x3333ULL);
+    h.SetGpr(X86Gpr::RCX, 0x4444ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.ReadU64(kX86DataBase), 0x3333ULL);
+    EXPECT_EQ(h.ReadU64(kX86DataBase + 8ULL), 0x4444ULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsZf, 0ULL);
+
+    h.SetGpr(X86Gpr::RDI, kX86DataBase + 8ULL);  // Unaligned 16B -> #GP(0)
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::GP));
+
+    // LOCK CMPXCHG8B [RDI] match and mismatch.
+    h.SetGpr(X86Gpr::RDI, kX86DataBase);
+    h.WriteU64(kX86DataBase, 0x2222'2222'1111'1111ULL);
+    h.WriteBytes(kX86CodeBase, {0xF0, 0x0F, 0xC7, 0x0F});  // LOCK CMPXCHG8B [RDI]
+    h.SetRflags(prism::kX86RflagsCf | prism::kX86RflagsSf);
+    h.SetGpr(X86Gpr::RAX, 0xFFFF'0000'1111'1111ULL);
+    h.SetGpr(X86Gpr::RDX, 0xFFFF'0000'2222'2222ULL);
+    h.SetGpr(X86Gpr::RBX, 0x3333'3333ULL);
+    h.SetGpr(X86Gpr::RCX, 0x4444'4444ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.ReadU64(kX86DataBase), 0x4444'4444'3333'3333ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0xFFFF'0000'1111'1111ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RDX), 0xFFFF'0000'2222'2222ULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsZf, 0ULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsCf, 0ULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsSf, 0ULL);
+
+    h.SetGpr(X86Gpr::RAX, 0x0ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.ReadU64(kX86DataBase), 0x4444'4444'3333'3333ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0x0000'0000'3333'3333ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RDX), 0x0000'0000'4444'4444ULL);
+    EXPECT_EQ(h.Rflags() & prism::kX86RflagsZf, 0ULL);
+
+    // LOCK ADD, LOCK INC (preserves CF), and LOCK BTS on memory.
+    h.WriteU64(kX86DataBase, 10ULL);
+    h.WriteBytes(kX86CodeBase, {0xF0, 0x48, 0x01, 0x37,                // LOCK ADD [RDI], RSI
+                                0xF0, 0x48, 0xFF, 0x07,                // LOCK INC [RDI]
+                                0xF0, 0x48, 0x0F, 0xBA, 0x2F, 0x05});  // LOCK BTS [RDI], 5
+    h.SetGpr(X86Gpr::RSI, 5ULL);
+    h.SetRflags(prism::kX86RflagsCf);
+    h.RunAt(kX86CodeBase, 3U);
+    EXPECT_EQ(h.ReadU64(kX86DataBase), 48ULL);          // 10 + 5 + 1 = 16, | (1 << 5) = 48
+    EXPECT_EQ(h.Rflags() & prism::kX86RflagsCf, 0ULL);  // bit 5 was previously 0
+
+    // LOCK on register-only ADD must raise #UD.
+    a.Clear();
+    a.Lock().Add(8, X86Gpr::RAX, X86Gpr::RBX);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::UD));
+  }
+}
+
+TEST(X86TranslatorAluTest, LazyCcFusionMatchesArchitecturalEvalCond) {
+  auto check_op = [](prism::X86CcOp cc_op, uint64_t a, uint64_t b, uint64_t res,
+                     std::initializer_list<uint8_t> ccs) {
+    prism::X86HelperTable helpers = prism::MakeDefaultX86Helpers();
+    for (uint8_t cc : ccs) {
+      prism::IrBuilder builder(kX86CodeBase);
+      builder.SetGpr0IsZero(false);
+      prism::X86TransCtx ctx{builder,      helpers,           prism::X86TbSpecFlags{},
+                             kX86CodeBase, kX86CodeBase + 1U, 0U};
+      const prism::IrTemp ta = builder.EmitConst(a);
+      const prism::IrTemp tb = builder.EmitConst(b);
+      const prism::IrTemp td = builder.EmitConst(res);
+      ctx.SetLazyCc(cc_op, td, ta, tb);
+
+      prism::X86FusedCond fused{};
+      ASSERT_TRUE(ctx.TryFuseCond(cc, fused))
+          << "cc_op=" << static_cast<int>(cc_op) << " cc=" << static_cast<int>(cc);
+      const prism::IrTemp bit = builder.EmitSetCond(fused.cond, fused.lhs, fused.rhs);
+      builder.EmitWriteGpr(0U, bit);
+      builder.EmitExitDirect(0U, kX86CodeBase + 1U, 1U);
+
+      prism::IrBlock blk = builder.TakeBlock();
+      EXPECT_TRUE(prism::VerifyIr(blk));
+
+      prism::CpuState cpu{};
+      prism::RunIrBlock(blk, cpu, {});
+
+      prism::CpuState oracle{};
+      prism::X86CcOpSlot(oracle) = static_cast<uint64_t>(cc_op);
+      prism::X86CcDst(oracle) = res;
+      prism::X86CcSrc(oracle) = a;
+      prism::X86CcSrc2(oracle) = b;
+      prism::X86Rflags(oracle) = prism::kX86DefaultRflags;
+      EXPECT_EQ(cpu.gpr[0], prism::EvaluateX86Cond(cc, oracle) ? 1ULL : 0ULL)
+          << "cc_op=" << static_cast<int>(cc_op) << " cc=" << static_cast<int>(cc) << " a=" << a
+          << " b=" << b;
+    }
+  };
+
+  const std::array<uint64_t, 4> vals = {0ULL, 1ULL, 0x7FFF'FFFF'FFFF'FFFFULL,
+                                        0xFFFF'FFFF'FFFF'FFFFULL};
+  for (uint64_t a : vals) {
+    for (uint64_t b : vals) {
+      check_op(prism::X86CcOp::SUB64, a, b, a - b, {2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15});
+      check_op(prism::X86CcOp::LOGIC64, a, b, a & b, {0, 1, 2, 3, 4, 5, 8, 9});
+      check_op(prism::X86CcOp::ADD64, a, b, a + b, {4, 5, 8, 9});
+    }
+  }
+}
+
+TEST(X86TranslatorAluTest, PageBoundaryStraddleAndSsStackCanonicalFault) {
+  // 1. Stop before a page-crossing instruction unless `spec.straddle == true`.
+  {
+    X86FrontendHarness h;
+    // Place `NOP` at 0x1FFD, then `MOV EAX, 0x12345678` (5 bytes: 0x1FFE..0x2002), then `NOP`.
+    h.WriteBytes(0x1FFDULL, {0x90, 0xB8, 0x78, 0x56, 0x34, 0x12, 0x90});
+    const prism::IrBlock blk = h.RunAt(0x1FFDULL);
+    EXPECT_EQ(blk.guest_insn_count, 1U);
+    EXPECT_EQ(h.cpu.pc, 0x1FFEULL);
+
+    prism::X86TbSpecFlags straddle =
+        h.sysregs.CaptureSpecFlags(h.cpu, /*is_straddle=*/true, /*allow_pcrel=*/false, 0U);
+    const prism::IrBlock sblk = h.RunAt(0x1FFEULL, 0U, &straddle);
+    EXPECT_EQ(sblk.guest_insn_count, 1U);
+    EXPECT_EQ(h.cpu.pc, 0x2003ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0x1234'5678ULL);
+  }
+
+  // 2. Non-canonical `RSP` on `PUSH` and `[RBP - 4]` raises `#SS(0)` (vector 12, err = 0),
+  //    while non-canonical `[RAX]` raises `#GP(0)` (vector 13, err = 0).
+  {
+    X86FrontendHarness h;
+    X86Asm a;
+    a.Push(X86Gpr::RBX);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    // `RSP - 8` lands on `0x0000'8000'0000'0000` (non-canonical).
+    h.SetGpr(X86Gpr::RSP, 0x0000'8000'0000'0008ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::SS));
+    EXPECT_TRUE(prism::UnpackX86TrapHasErrorCode(h.cpu.pending_trap.code));
+    EXPECT_EQ(prism::UnpackX86TrapErrorCode(h.cpu.pending_trap.code), 0U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RSP), 0x0000'8000'0000'0008ULL);
+
+    // Canonical hole crossing on `PUSH` (`RSP - 8 = 0x0000'7FFF'FFFF'FFFC`).
+    h.SetGpr(X86Gpr::RSP, 0x0000'8000'0000'0004ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::SS));
+
+    // Canonical hole crossing on `[RBP - 4]` (starts at 0x0000'7FFF'FFFF'FFFC, 8-byte load).
+    a.Clear();
+    a.LoadMem(8, X86Gpr::RAX, X86Gpr::RBP, -4);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RBP, 0x0000'8000'0000'0000ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::SS));
+
+    // Non-SS `[RAX]` raises `#GP(0)`.
+    a.Clear();
+    a.LoadMem(8, X86Gpr::RCX, X86Gpr::RAX, 0);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RAX, 0x0000'8000'0000'0000ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::GP));
+  }
+
+  // 3. `FS:` / `GS:` segment bases + `0x67` 32-bit address-size truncation + `LEA` ignores seg.
+  {
+    X86FrontendHarness h;
+    h.WriteU64(kX86DataBase + 0x20ULL, 0xCAFE'BABE'DEAD'BEEFULL);
+    prism::X86FsBase(h.cpu) = kX86DataBase;
+    // 64 67 48 8B 00  -> MOV RAX, FS:[EAX] (EAX wraps upper 32 bits before adding FS_BASE)
+    h.WriteBytes(kX86CodeBase, {0x64, 0x67, 0x48, 0x8B, 0x00});
+    h.SetGpr(X86Gpr::RAX, 0xFFFF'0000'0000'0020ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0xCAFE'BABE'DEAD'BEEFULL);
+
+    // `LEA RBX, FS:[RCX + 0x10]` must ignore `FS_BASE`.
+    h.WriteBytes(kX86CodeBase, {0x64, 0x48, 0x8D, 0x59, 0x10});
+    h.SetGpr(X86Gpr::RCX, 0x200ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RBX), 0x210ULL);
+  }
+
+  // 4. `POP [RSP + 8]` evaluates destination using post-increment `RSP`.
+  {
+    X86FrontendHarness h;
+    h.WriteU64(kX86StackTop, 0xABCD'1234'5678'9EF0ULL);
+    h.WriteBytes(kX86CodeBase, {0x8F, 0x44, 0x24, 0x08});  // POP qword ptr [RSP + 8]
+    h.SetGpr(X86Gpr::RSP, kX86StackTop);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RSP), kX86StackTop + 8ULL);
+    EXPECT_EQ(h.ReadU64(kX86StackTop + 16ULL), 0xABCD'1234'5678'9EF0ULL);
+  }
 }
 
 }  // namespace
