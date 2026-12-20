@@ -1339,9 +1339,48 @@ TEST(X86SimdHelpersTest, SimdIntExecMmxSse2Ssse3Sse41AndMaskmov) {
   run_xmm(X86SimdIntOp::MASKMOVDQU, 1U, 2U, 0U, false, 0x1'0FF8ULL);
   ASSERT_TRUE(fx.cpu.trap_pending);
   EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::PF));
+  EXPECT_NE(TrapErr(fx.cpu) & 2U, 0U);  // Must report write fault (W=1), not read fault.
+  EXPECT_EQ(fx.cpu.pending_trap.tval, 0x1'1007ULL);
   fx.ReadBytes(0x1'0FF8ULL, out_mem, 8U);
-  EXPECT_EQ(out_mem[0], 0xAAU);
-  EXPECT_EQ(out_mem[3], 0xAAU);
+  for (size_t i = 0U; i < 8U; ++i) {
+    EXPECT_EQ(out_mem[i], 0xAAU);
+  }
+  fx.ClearTrap();
+
+  // Cross-page read-only page 0x11000 still faults with P=1, W=1 and leaves gap bytes untouched.
+  ASSERT_TRUE(fx.bus.WritePhys(SimdHelperFixture::kPtPa + (0x11U * 8U), 8U, 0x1'1000ULL | 0x1ULL));
+  fx.WriteBytes(0x1'1000ULL, init_mem, 8U);
+  fx.mmu.FlushAllTlb();
+  run_xmm(X86SimdIntOp::MASKMOVDQU, 1U, 2U, 0U, false, 0x1'0FF8ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::PF));
+  EXPECT_EQ(TrapErr(fx.cpu) & 3U, 3U);
+  fx.ReadBytes(0x1'0FF8ULL, out_mem, 16U);
+  for (size_t i = 0U; i < 16U; ++i) {
+    EXPECT_EQ(out_mem[i], 0xAAU);
+  }
+  fx.ClearTrap();
+
+  // Cross-page writable page 0x11000 writes ONLY masked-on bytes {0, 3, 15}; gap bytes stay 0xAA.
+  ASSERT_TRUE(fx.bus.WritePhys(SimdHelperFixture::kPtPa + (0x11U * 8U), 8U, 0x1'1000ULL | 0x3ULL));
+  fx.mmu.FlushAllTlb();
+  run_xmm(X86SimdIntOp::MASKMOVDQU, 1U, 2U, 0U, false, 0x1'0FF8ULL);
+  ASSERT_FALSE(fx.cpu.trap_pending);
+  fx.ReadBytes(0x1'0FF8ULL, out_mem, 16U);
+  EXPECT_EQ(out_mem[0], 0x00U);
+  EXPECT_EQ(out_mem[3], 0x03U);
+  EXPECT_EQ(out_mem[15], 0x0FU);
+  for (size_t i = 1U; i < 15U; ++i) {
+    if (i != 3U) {
+      EXPECT_EQ(out_mem[i], 0xAAU);
+    }
+  }
+
+  // Wraparound past UINT64_MAX raises #GP(0) without mutating memory.
+  run_xmm(X86SimdIntOp::MASKMOVDQU, 1U, 2U, 0U, false, 0xFFFF'FFFF'FFFF'FFF8ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::GP));
+  EXPECT_EQ(TrapErr(fx.cpu), 0U);
 }
 
 TEST(X86SimdHelpersTest, Sse42PcmpStrAllFourFormsAndFlags) {
@@ -1385,7 +1424,7 @@ TEST(X86SimdHelpersTest, Sse42PcmpStrAllFourFormsAndFlags) {
   EXPECT_EQ(prism::X86Rflags(fx.cpu) & prism::kX86RflagsArithMask,
             prism::kX86RflagsCf | prism::kX86RflagsZf | prism::kX86RflagsSf);
 
-  // 4. PCMPESTRM equal-each MSB/bit-mask (0x08) with 64-bit INT64_MIN explicit length ->
+  // 4. PCMPESTRM equal-each LSB/bit-mask (0x08) with 64-bit INT64_MIN explicit length ->
   // clamped 16.
   load_str(1U, "0123456789abcdef", 16U);
   load_str(2U, "0X23456789abcdef", 16U);
@@ -1407,9 +1446,11 @@ TEST(X86SimdHelpersTest, X87ExecFwaitMfFnsaveFrstorFxsave64AndClts) {
   // x87: FLD m64, FILD m32, ARITH_REG, FISTTP m32, FBLD/FBSTP, FCOMI, FCMOVcc, FNSTSW AX.
   const double d_val = 3.75;
   fx.WriteBytes(kMem, &d_val, 8U);
-  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FLD_MEM, 0U, 8U, false, true), kMem,
+  fx.helpers.x87_exec(&fx.cpu,
+                      prism::PackX86X87Arg(X86X87Op::FLD_MEM, 0U, 8U, false, true, 0x0580U), kMem,
                       0x500ULL, 1ULL);
   EXPECT_EQ(fx.sysregs.Fpu().fip, 0x500ULL);
+  EXPECT_EQ(fx.sysregs.Fpu().fop, 0x0580U);
   EXPECT_EQ(fx.sysregs.Fpu().fdp, kMem);
 
   const int32_t i_val = 2;
@@ -1517,6 +1558,35 @@ TEST(X86SimdHelpersTest, X87ExecFwaitMfFnsaveFrstorFxsave64AndClts) {
   fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FLDENV, 0U, 28U, false, false),
                       kMem + 0x320ULL, 0x52CULL, 1ULL);
   EXPECT_EQ(fx.sysregs.Fpu().fip, 0x52AULL);
+
+  // Unmasked #P (FCW.PM = 0): FSTP and FISTP still store rounded value, pop, and set PE|ES|B.
+  fx.sysregs.Fpu().Reset();
+  fx.sysregs.Fpu().fcw = static_cast<uint16_t>(prism::kX86DefaultFcw & ~0x0020U);  // Unmask PM.
+  const Float80 one_plus_2neg30{prism::softfp::kF80IntBit | (uint64_t{1} << 33),
+                                prism::softfp::kF80ExpBias};
+  prism::X87Push(fx.sysregs.Fpu(), one_plus_2neg30);
+  const uint8_t top_before_fstp = fx.sysregs.Fpu().Top();
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FSTP_MEM, 0U, 4U, false, false),
+                      kMem + 0x340ULL, 0x52DULL, 1ULL);
+  uint32_t fstp_bits = 0U;
+  fx.ReadBytes(kMem + 0x340ULL, &fstp_bits, 4U);
+  EXPECT_EQ(fstp_bits, F32Bits(1.0f));
+  EXPECT_EQ(fx.sysregs.Fpu().Top(), static_cast<uint8_t>((top_before_fstp + 1U) & 7U));
+  EXPECT_EQ(fx.sysregs.Fpu().fsw & (prism::kX86FswPe | prism::kX86FswEs | prism::kX86FswBusy),
+            prism::kX86FswPe | prism::kX86FswEs | prism::kX86FswBusy);
+
+  fx.sysregs.Fpu().Reset();
+  fx.sysregs.Fpu().fcw = static_cast<uint16_t>(prism::kX86DefaultFcw & ~0x0020U);  // Unmask PM.
+  prism::X87Push(fx.sysregs.Fpu(), MakeF80FromDouble(3.75));
+  const uint8_t top_before_fistp = fx.sysregs.Fpu().Top();
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FISTP_MEM, 0U, 4U, false, false),
+                      kMem + 0x344ULL, 0x52EULL, 1ULL);
+  int32_t fistp_val = 0;
+  fx.ReadBytes(kMem + 0x344ULL, &fistp_val, 4U);
+  EXPECT_EQ(fistp_val, 4);
+  EXPECT_EQ(fx.sysregs.Fpu().Top(), static_cast<uint8_t>((top_before_fistp + 1U) & 7U));
+  EXPECT_EQ(fx.sysregs.Fpu().fsw & (prism::kX86FswPe | prism::kX86FswEs | prism::kX86FswBusy),
+            prism::kX86FswPe | prism::kX86FswEs | prism::kX86FswBusy);
 
   // Succeeding FNSAVE / FRSTOR round-trip.
   fx.sysregs.Fpu().Reset();

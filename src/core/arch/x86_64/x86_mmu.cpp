@@ -891,6 +891,13 @@ bool X86Mmu::StoreBytes(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
   return true;
 }
 
+bool X86Mmu::ValidateWriteByte(const CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
+                               bool is_ss_seg, TrapCause& fault_out) noexcept {
+  X86WalkResult walk{};
+  return TranslateDataPage(cpu, sysregs, vaddr, X86AccessType::WRITE, is_ss_seg,
+                           /*update_ad=*/false, /*allow_tlb_install=*/false, walk, fault_out);
+}
+
 bool X86Mmu::AtomicRmw(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, uint8_t size,
                        X86AtomicOp op, uint64_t operand, bool carry_in, uint64_t& old_val_out,
                        uint64_t& new_val_out, std::mutex* mmio_amo_mutex, bool is_ss_seg,

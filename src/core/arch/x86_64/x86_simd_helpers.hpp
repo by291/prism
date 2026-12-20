@@ -428,13 +428,16 @@ constexpr uint8_t PackX87RegArithSub(uint8_t dst_st, uint8_t src_st, bool pop) n
 }
 
 // `a0`: [7:0] X86X87Op, [11:8] subop_or_reg, [19:12] mem_size,
-//       [20] is_ss_seg, [21] check_pending_mf.
+//       [20] is_ss_seg, [21] check_pending_mf, [32:22] fop (11-bit x87 opcode).
 constexpr uint64_t PackX86X87Arg(X86X87Op op, uint8_t subop_or_reg, uint8_t mem_size,
-                                 bool is_ss_seg, bool check_pending_mf) noexcept {
+                                 bool is_ss_seg, bool check_pending_mf,
+                                 uint16_t fop = 0U) noexcept {
   return (static_cast<uint64_t>(op) & 0xFFULL) |
          ((static_cast<uint64_t>(subop_or_reg) & 0xFULL) << 8) |
          ((static_cast<uint64_t>(mem_size) & 0xFFULL) << 12) |
-         (is_ss_seg ? (uint64_t{1} << 20) : 0ULL) | (check_pending_mf ? (uint64_t{1} << 21) : 0ULL);
+         (is_ss_seg ? (uint64_t{1} << 20) : 0ULL) |
+         (check_pending_mf ? (uint64_t{1} << 21) : 0ULL) |
+         ((static_cast<uint64_t>(fop) & 0x07FFULL) << 22);
 }
 
 // -----------------------------------------------------------------------------

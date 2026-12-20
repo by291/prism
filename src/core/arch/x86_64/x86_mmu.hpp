@@ -137,6 +137,12 @@ class X86Mmu {
   bool StoreBytes(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, const uint8_t* src,
                   size_t len, bool is_ss_seg = false, WatchpointHit* wp_out = nullptr) noexcept;
 
+  // Read-only write-permission pre-validation (`update_ad = false`, no TLB
+  // install, no guest mutation) used by sparse masked stores (`MASKMOV*`) to
+  // raise canonical or write `#PF` (`err & 2 == 2`) before committing any byte.
+  bool ValidateWriteByte(const CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
+                         bool is_ss_seg, TrapCause& fault_out) noexcept;
+
   // `LOCK` read-modify-write for `size` in `{1, 2, 4, 8}`. Returns both the
   // pre-operation `old_val_out` and post-operation `new_val_out` (zero-extended
   // to `size` bytes) so callers can feed lazy `RFLAGS` directly.

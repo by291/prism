@@ -617,6 +617,15 @@ bool HasUnmaskedX87Exc(const X86FpuState& fpu, uint32_t sf_flags) noexcept {
   return (raised & static_cast<uint16_t>(~fpu.fcw) & kX86FswExcMask) != 0U;
 }
 
+// Intel SDM Vol. 1 §8.7.2: unmasked precision (`PE`) still stores the rounded
+// result and pops the stack (deferring `#MF` to the next waiting op); only
+// unmasked `IE|DE|ZE|OE|UE` suppress the store and pop.
+bool HasUnmaskedX87StoreSuppressExc(const X86FpuState& fpu, uint32_t sf_flags) noexcept {
+  constexpr uint16_t kSuppressMask = kX86FswIe | kX86FswDe | kX86FswZe | kX86FswOe | kX86FswUe;
+  const uint16_t raised = SoftFpFlagsToX87Fsw(sf_flags);
+  return (raised & static_cast<uint16_t>(~fpu.fcw) & kSuppressMask) != 0U;
+}
+
 void RaiseX87Underflow(X86FpuState& fpu) noexcept {
   fpu.fsw = static_cast<uint16_t>((fpu.fsw & ~kX86FswC1) | kX86FswIe | kX86FswSf);
   fpu.SyncEsAndBusy();
@@ -1363,63 +1372,48 @@ uint64_t HelperX86SimdIntExec(CpuState* cpu, uint64_t packed, uint64_t ea, uint6
 
   X86FpuState& fpu = env->sysregs->Fpu();
 
-  // Handle `MASKMOVQ` / `MASKMOVDQU` directly so unmasked-off bytes never touch
-  // memory on single-page stores while cross-page stores remain atomic.
+  // Handle `MASKMOVQ` / `MASKMOVDQU` directly: pre-validate canonicality,
+  // wraparound, and write permissions for every masked-on byte via read-only
+  // `ValidateWriteByte` (so faults raise a true write `#PF` with zero mutation
+  // and zero guest reads), then store only masked-on bytes.
   if (op == X86SimdIntOp::MASKMOVQ || op == X86SimdIntOp::MASKMOVDQU) {
     const bool mmx_mask = (op == X86SimdIntOp::MASKMOVQ);
     const size_t nbytes = mmx_mask ? 8U : 16U;
     const Vec128 data_v = mmx_mask ? Vec128{fpu.ReadMmx(dst), 0ULL} : ReadXmm(*cpu, dst);
     const Vec128 mask_v = mmx_mask ? Vec128{fpu.ReadMmx(src), 0ULL} : ReadXmm(*cpu, src);
 
-    size_t first = nbytes;
-    size_t last = 0U;
+    // Pass 1: check wraparound and canonicality across all masked-on bytes so
+    // non-canonical/wrapping targets raise `#GP(0)`/`#SS(0)` before page-0 `#PF`.
+    for (size_t i = 0U; i < nbytes; ++i) {
+      if ((mask_v.GetU8(i) & 0x80U) == 0U) {
+        continue;
+      }
+      const uint64_t addr = ea + i;
+      if (addr < ea || !IsCanonicalX86Addr(addr)) {
+        const X86Exception vec = is_ss_seg ? X86Exception::SS : X86Exception::GP;
+        RaiseAndExit(cpu, MakeX86Exception(vec, true, 0U), pc, insns);
+        return 0ULL;
+      }
+    }
+    // Pass 2: pre-validate write permissions (`update_ad = false`) for every
+    // masked-on byte so faults raise a true write `#PF` with zero mutation.
+    for (size_t i = 0U; i < nbytes; ++i) {
+      if ((mask_v.GetU8(i) & 0x80U) == 0U) {
+        continue;
+      }
+      TrapCause fault{};
+      if (!env->mmu->ValidateWriteByte(*cpu, *env->sysregs, ea + i, is_ss_seg, fault)) {
+        RaiseAndExit(cpu, fault, pc, insns);
+        return 0ULL;
+      }
+    }
     for (size_t i = 0U; i < nbytes; ++i) {
       if ((mask_v.GetU8(i) & 0x80U) != 0U) {
-        if (first == nbytes) {
-          first = i;
-        }
-        last = i;
-      }
-    }
-    if (first == nbytes) {
-      if (mmx_mask) {
-        fpu.EnterMmx();
-      }
-      return 0ULL;
-    }
-
-    const uint64_t span_addr = ea + first;
-    const size_t span_len = (last - first) + 1U;
-    if (!CheckCanonicalAndAlign(cpu, span_addr, /*align16=*/false, is_ss_seg, pc, insns)) {
-      return 0ULL;
-    }
-    const bool cross_page = ((span_addr >> 12) != ((ea + last) >> 12));
-    if (cross_page) {
-      uint8_t merged[16]{};
-      if (!env->mmu->LoadBytes(*cpu, *env->sysregs, span_addr, merged, span_len, is_ss_seg,
-                               &env->gdb_watch_info)) {
-        RecordTrapOrWatchExit(cpu, pc, insns);
-        return 0ULL;
-      }
-      for (size_t i = first; i <= last; ++i) {
-        if ((mask_v.GetU8(i) & 0x80U) != 0U) {
-          merged[i - first] = data_v.GetU8(i);
-        }
-      }
-      if (!env->mmu->StoreBytes(*cpu, *env->sysregs, span_addr, merged, span_len, is_ss_seg,
-                                &env->gdb_watch_info)) {
-        RecordTrapOrWatchExit(cpu, pc, insns);
-        return 0ULL;
-      }
-    } else {
-      for (size_t i = first; i <= last; ++i) {
-        if ((mask_v.GetU8(i) & 0x80U) != 0U) {
-          const uint8_t byte_val = data_v.GetU8(i);
-          if (!env->mmu->StoreBytes(*cpu, *env->sysregs, ea + i, &byte_val, 1U, is_ss_seg,
-                                    &env->gdb_watch_info)) {
-            RecordTrapOrWatchExit(cpu, pc, insns);
-            return 0ULL;
-          }
+        const uint8_t byte_val = data_v.GetU8(i);
+        if (!env->mmu->StoreBytes(*cpu, *env->sysregs, ea + i, &byte_val, 1U, is_ss_seg,
+                                  &env->gdb_watch_info)) {
+          RecordTrapOrWatchExit(cpu, pc, insns);
+          return 0ULL;
         }
       }
     }
@@ -2384,6 +2378,7 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
   const uint8_t mem_size = static_cast<uint8_t>((packed >> 12) & 0xFFULL);
   const bool is_ss_seg = ((packed >> 20) & 1ULL) != 0ULL;
   const bool check_pending_mf = ((packed >> 21) & 1ULL) != 0ULL;
+  const uint16_t fop = static_cast<uint16_t>((packed >> 22) & 0x07FFULL);
 
   X86FpuState& fpu = env->sysregs->Fpu();
   if ((check_pending_mf || op == X86X87Op::FWAIT) && fpu.HasPendingUnmaskedException() &&
@@ -2404,6 +2399,9 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
       break;
 
     case X86X87Op::FLD_MEM: {
+      if (mem_size != 4U && mem_size != 8U && mem_size != 10U) {
+        return 0ULL;
+      }
       uint8_t buf[10]{};
       if (!LoadMemChecked(cpu, env, ea, buf, mem_size, /*align16=*/false, is_ss_seg, pc, insns)) {
         return 0ULL;
@@ -2435,6 +2433,9 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
     }
 
     case X86X87Op::FILD_MEM: {
+      if (mem_size != 2U && mem_size != 4U && mem_size != 8U) {
+        return 0ULL;
+      }
       uint8_t buf[8]{};
       if (!LoadMemChecked(cpu, env, ea, buf, mem_size, /*align16=*/false, is_ss_seg, pc, insns)) {
         return 0ULL;
@@ -2460,6 +2461,9 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
 
     case X86X87Op::FST_MEM:
     case X86X87Op::FSTP_MEM: {
+      if (mem_size != 4U && mem_size != 8U && mem_size != 10U) {
+        return 0ULL;
+      }
       const bool pop = (op == X86X87Op::FSTP_MEM);
       if (!CheckCanonicalAndAlign(cpu, ea, /*align16=*/false, is_ss_seg, pc, insns)) {
         return 0ULL;
@@ -2502,7 +2506,7 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
         softfp::StoreFloat80(fpu.st_phys[top], buf);
       }
 
-      if (HasUnmaskedX87Exc(fpu, flags)) {
+      if (HasUnmaskedX87StoreSuppressExc(fpu, flags)) {
         CommitX87ExcFlags(fpu, flags);
         track_fdp = true;
         break;
@@ -2546,6 +2550,9 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
     case X86X87Op::FIST_MEM:
     case X86X87Op::FISTP_MEM:
     case X86X87Op::FISTTP_MEM: {
+      if (mem_size != 2U && mem_size != 4U && mem_size != 8U) {
+        return 0ULL;
+      }
       const bool pop = (op == X86X87Op::FISTP_MEM || op == X86X87Op::FISTTP_MEM);
       const softfp::RoundMode rm =
           (op == X86X87Op::FISTTP_MEM) ? softfp::RoundMode::ZERO : FcwRoundMode(fpu.fcw);
@@ -2585,7 +2592,7 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
       } else {
         WriteLe64(buf, static_cast<uint64_t>(softfp::F80ToInt64(fpu.st_phys[top], rm, flags)));
       }
-      if (HasUnmaskedX87Exc(fpu, flags)) {
+      if (HasUnmaskedX87StoreSuppressExc(fpu, flags)) {
         CommitX87ExcFlags(fpu, flags);
         track_fdp = true;
         break;
@@ -2627,7 +2634,7 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
       }
 
       softfp::F80ToBcd(fpu.st_phys[top], FcwRoundMode(fpu.fcw), buf, flags);
-      if (HasUnmaskedX87Exc(fpu, flags)) {
+      if (HasUnmaskedX87StoreSuppressExc(fpu, flags)) {
         CommitX87ExcFlags(fpu, flags);
         track_fdp = true;
         break;
@@ -2648,6 +2655,9 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
       break;
 
     case X86X87Op::ARITH_MEM: {
+      if (mem_size != 4U && mem_size != 8U) {
+        return 0ULL;
+      }
       uint8_t buf[8]{};
       if (!LoadMemChecked(cpu, env, ea, buf, mem_size, /*align16=*/false, is_ss_seg, pc, insns)) {
         return 0ULL;
@@ -2666,6 +2676,9 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
     }
 
     case X86X87Op::ARITH_INT: {
+      if (mem_size != 2U && mem_size != 4U) {
+        return 0ULL;
+      }
       uint8_t buf[4]{};
       if (!LoadMemChecked(cpu, env, ea, buf, mem_size, /*align16=*/false, is_ss_seg, pc, insns)) {
         return 0ULL;
@@ -2710,6 +2723,9 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
       break;
 
     case X86X87Op::FCOM_MEM: {
+      if (mem_size != 4U && mem_size != 8U) {
+        return 0ULL;
+      }
       uint8_t buf[8]{};
       if (!LoadMemChecked(cpu, env, ea, buf, mem_size, /*align16=*/false, is_ss_seg, pc, insns)) {
         return 0ULL;
@@ -2728,6 +2744,9 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
     }
 
     case X86X87Op::FICOM_MEM: {
+      if (mem_size != 2U && mem_size != 4U) {
+        return 0ULL;
+      }
       uint8_t buf[4]{};
       if (!LoadMemChecked(cpu, env, ea, buf, mem_size, /*align16=*/false, is_ss_seg, pc, insns)) {
         return 0ULL;
@@ -2881,6 +2900,7 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
 
   if (succeeded && !IsX87ControlOp(op)) {
     fpu.fip = pc;
+    fpu.fop = fop;
     if (track_fdp) {
       fpu.fdp = ea;
     }
