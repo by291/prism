@@ -195,31 +195,31 @@ bool A64Mmu::ValidateFetchAccess(const CpuState& cpu, const A64SysRegBank& sysre
   return walk.ok && bus_.IsPhysMapped(walk.paddr, 4U);
 }
 
-bool A64Mmu::CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write,
-                             WatchpointHit* watch_hit_out) noexcept {
-  if (watchpoints_ == nullptr || watchpoints_->empty()) {
-    return false;
-  }
-  if (suppress_watchpoints_once_) {
+bool A64Mmu::CheckWatchpoint(const A64SysRegBank& sysregs, Addr vaddr, size_t len, bool is_read,
+                             bool is_write, WatchpointHit* watch_hit_out) noexcept {
+  if (watchpoints_ == nullptr || watchpoints_->empty() || suppress_watchpoints_once_ || len == 0U) {
     return false;
   }
 
-  const Addr end = vaddr + len;
-  for (const Watchpoint& wp : *watchpoints_) {
-    const bool type_matches =
-        (wp.type == WatchpointType::ACCESS) ||
-        (is_write ? (wp.type == WatchpointType::WRITE) : (wp.type == WatchpointType::READ));
-    if (!type_matches) {
-      continue;
+  WatchpointHit hit{};
+  const std::span<const Watchpoint> wps(*watchpoints_);
+  if (MatchWatchpoint(wps, vaddr, static_cast<uint64_t>(len), is_read, is_write, hit)) {
+    if (watch_hit_out != nullptr) {
+      *watch_hit_out = hit;
     }
-    const Addr wp_end = wp.addr + wp.len;
-    if (vaddr < wp_end && wp.addr < end) {
-      if (watch_hit_out != nullptr) {
-        watch_hit_out->addr = wp.addr;
-        watch_hit_out->type = wp.type;
-      }
-      return true;
+    return true;
+  }
+
+  // Also match against the TBI-canonicalized VA so Host GDB watchpoints set on
+  // an untagged canonical address still take priority over Guest `DBGWVR` when
+  // accessed via a tagged pointer (`TCR_EL1.TBI0` / `TBI1`).
+  const Addr canon_va = a64::CanonicalizeDataVa(vaddr, sysregs.TcrEl1());
+  if (canon_va != vaddr &&
+      MatchWatchpoint(wps, canon_va, static_cast<uint64_t>(len), is_read, is_write, hit)) {
+    if (watch_hit_out != nullptr) {
+      *watch_hit_out = hit;
     }
+    return true;
   }
   return false;
 }
@@ -475,7 +475,7 @@ bool A64Mmu::Load(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemWi
   const uint8_t bytes = MemWidthBytes(width);
   const bool unaligned = (bytes > 1U) && ((vaddr & (bytes - 1U)) != 0ULL);
 
-  if (CheckWatchpoint(vaddr, bytes, /*is_write=*/false, watch_hit_out)) {
+  if (CheckWatchpoint(sysregs, vaddr, bytes, /*is_read=*/true, /*is_write=*/false, watch_hit_out)) {
     cpu.debug_exit_pending = true;
     return false;
   }
@@ -603,7 +603,7 @@ bool A64Mmu::Store(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemW
   const uint8_t bytes = MemWidthBytes(width);
   const bool unaligned = (bytes > 1U) && ((vaddr & (bytes - 1U)) != 0ULL);
 
-  if (CheckWatchpoint(vaddr, bytes, /*is_write=*/true, watch_hit_out)) {
+  if (CheckWatchpoint(sysregs, vaddr, bytes, /*is_read=*/false, /*is_write=*/true, watch_hit_out)) {
     cpu.debug_exit_pending = true;
     return false;
   }
@@ -725,7 +725,7 @@ bool A64Mmu::LoadBytes(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, 
   if (len == 0U) {
     return true;
   }
-  if (CheckWatchpoint(vaddr, len, /*is_write=*/false, watch_hit_out)) {
+  if (CheckWatchpoint(sysregs, vaddr, len, /*is_read=*/true, /*is_write=*/false, watch_hit_out)) {
     cpu.debug_exit_pending = true;
     return false;
   }
@@ -811,7 +811,7 @@ bool A64Mmu::StoreBytes(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
   if (len == 0U) {
     return true;
   }
-  if (CheckWatchpoint(vaddr, len, /*is_write=*/true, watch_hit_out)) {
+  if (CheckWatchpoint(sysregs, vaddr, len, /*is_read=*/false, /*is_write=*/true, watch_hit_out)) {
     cpu.debug_exit_pending = true;
     return false;
   }
@@ -892,7 +892,8 @@ bool A64Mmu::DcZva(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
                    WatchpointHit* watch_hit_out) noexcept {
   constexpr size_t kZvaBytes = 64U;
   const Addr aligned_va = vaddr & ~(static_cast<Addr>(kZvaBytes) - 1ULL);
-  if (CheckWatchpoint(aligned_va, kZvaBytes, /*is_write=*/true, watch_hit_out)) {
+  if (CheckWatchpoint(sysregs, aligned_va, kZvaBytes, /*is_read=*/false, /*is_write=*/true,
+                      watch_hit_out)) {
     cpu.debug_exit_pending = true;
     return false;
   }
@@ -992,7 +993,7 @@ bool A64Mmu::LoadExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr vad
                            uint64_t& lo_out, uint64_t& hi_out, std::mutex* mmio_amo_mutex,
                            WatchpointHit* watch_hit_out) noexcept {
   hi_out = 0ULL;
-  if (CheckWatchpoint(vaddr, size, /*is_write=*/false, watch_hit_out)) {
+  if (CheckWatchpoint(sysregs, vaddr, size, /*is_read=*/true, /*is_write=*/false, watch_hit_out)) {
     cpu.debug_exit_pending = true;
     return false;
   }
@@ -1086,7 +1087,7 @@ bool A64Mmu::StoreExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr va
                             uint64_t lo_val, uint64_t hi_val, uint64_t& status_out,
                             std::mutex* mmio_amo_mutex, WatchpointHit* watch_hit_out) noexcept {
   status_out = 1ULL;
-  if (CheckWatchpoint(vaddr, size, /*is_write=*/true, watch_hit_out)) {
+  if (CheckWatchpoint(sysregs, vaddr, size, /*is_read=*/false, /*is_write=*/true, watch_hit_out)) {
     cpu.debug_exit_pending = true;
     return false;
   }
@@ -1216,7 +1217,7 @@ bool A64Mmu::StoreExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr va
 bool A64Mmu::AtomicLseRmw(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, uint8_t size,
                           A64LseOp op, uint64_t operand, uint64_t& old_val_out,
                           std::mutex* mmio_amo_mutex, WatchpointHit* watch_hit_out) noexcept {
-  if (CheckWatchpoint(vaddr, size, /*is_write=*/true, watch_hit_out)) {
+  if (CheckWatchpoint(sysregs, vaddr, size, /*is_read=*/true, /*is_write=*/true, watch_hit_out)) {
     cpu.debug_exit_pending = true;
     return false;
   }
@@ -1331,7 +1332,7 @@ bool A64Mmu::AtomicLseCas(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
                           uint64_t desired_hi, uint64_t& old_lo_out, uint64_t& old_hi_out,
                           std::mutex* mmio_amo_mutex, WatchpointHit* watch_hit_out) noexcept {
   old_hi_out = 0ULL;
-  if (CheckWatchpoint(vaddr, size, /*is_write=*/true, watch_hit_out)) {
+  if (CheckWatchpoint(sysregs, vaddr, size, /*is_read=*/true, /*is_write=*/true, watch_hit_out)) {
     cpu.debug_exit_pending = true;
     return false;
   }

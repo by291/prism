@@ -748,6 +748,11 @@ TEST(A64CoreTest, DebugUnitMdscrMaskLocksBreakpointAndWatchpointDecoding) {
   ASSERT_TRUE(sysregs.Write(sys::DbgWcrEl1(0U), cpu, wcr_mask2).ok);
   EXPECT_FALSE(sysregs.DebugUnit().WpSlotAt(0U).enabled);
 
+  // Linked watchpoints (`WT` bit 20 == 1) MUST be disabled!
+  const uint64_t wcr_wt_linked = 1ULL | (3ULL << 1) | (3ULL << 3) | (0xFFULL << 5) | (1ULL << 20);
+  ASSERT_TRUE(sysregs.Write(sys::DbgWcrEl1(0U), cpu, wcr_wt_linked).ok);
+  EXPECT_FALSE(sysregs.DebugUnit().WpSlotAt(0U).enabled);
+
   // `MASK = 0` with `BAS = 0` disabled; `BAS = 0x10` (byte 4 only), `LSC = 01` (load-only).
   const uint64_t wcr_bas0 = 1ULL | (3ULL << 1) | (1ULL << 3);
   ASSERT_TRUE(sysregs.Write(sys::DbgWcrEl1(0U), cpu, wcr_bas0).ok);
@@ -821,6 +826,75 @@ TEST(A64CoreTest, DeliverExceptionSvcSoftStepClearsSpsrSsAndWatchpointWritesFar)
       prism::MakeA64SyncTrap(A64Ec::WATCHPOINT_SAME, prism::kA64DebugIssFsc,
                              0xFFFF'0000'0002'0008ULL));
   EXPECT_EQ(sysregs.FarEl1(), 0xFFFF'0000'0002'0008ULL);
+}
+
+TEST(A64CoreTest, HostGdbWatchpointBeatsGuestDebugOnTbiAndLseAtomics) {
+  constexpr prism::Addr kDramBase = 0x4000'0000ULL;
+  constexpr prism::Addr kWatchPa = kDramBase + 0x2'0000ULL;
+  prism::AddressSpace bus(kDramBase, 0x4'0000U);
+  prism::SoftTlb tlb;
+  A64SysRegBank sysregs(0U);
+  prism::A64Mmu mmu(bus, tlb);
+
+  CpuState cpu{};
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
+  sysregs.SetTcrEl1ForTest(a64::kTcrTbi0);
+  ASSERT_TRUE(sysregs.Write(sys::kMdscrEl1, cpu, prism::kA64MdscrMde).ok);
+  ASSERT_TRUE(sysregs.Write(sys::DbgWvrEl1(0U), cpu, kWatchPa).ok);
+  // Guest `DBGWCR0`: EL0 (`PAC = 10`), load+store (`LSC = 11`), `BAS = 0xFF`.
+  ASSERT_TRUE(
+      sysregs.Write(sys::DbgWcrEl1(0U), cpu, 1ULL | (2ULL << 1) | (3ULL << 3) | (0xFFULL << 5)).ok);
+  prism::A64Pstate(cpu) = a64::kPstateEl0;
+
+  // 1. Host GDB write watchpoint on canonical untagged `kWatchPa` MUST beat
+  //    Guest `DBGWVR0` even when accessed via a TBI-tagged VA (`0xAB00...`)!
+  const std::vector<prism::Watchpoint> write_wps = {
+      prism::Watchpoint{.addr = kWatchPa, .len = 8U, .type = prism::WatchpointType::WRITE},
+  };
+  mmu.SetWatchpoints(&write_wps);
+  const prism::Addr tagged_va = 0xAB00'0000'0000'0000ULL | kWatchPa;
+  prism::WatchpointHit hit{};
+  EXPECT_FALSE(
+      mmu.Store(cpu, sysregs, tagged_va, prism::MemWidth::U64, 0x1234ULL, false, false, &hit));
+  EXPECT_TRUE(cpu.debug_exit_pending);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(hit.type, prism::WatchpointType::WRITE);
+  EXPECT_EQ(hit.addr, kWatchPa);
+
+  // 2. Host GDB read watchpoint (`Z3`) MUST beat Guest `LSC=01` load watchpoint
+  //    on BOTH `FEAT_LSE` `AtomicLseRmw` (`LDADD`) and `AtomicLseCas` (`CAS`)!
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
+  ASSERT_TRUE(
+      sysregs.Write(sys::DbgWcrEl1(0U), cpu, 1ULL | (2ULL << 1) | (1ULL << 3) | (0xFFULL << 5)).ok);
+  prism::A64Pstate(cpu) = a64::kPstateEl0;
+
+  const std::vector<prism::Watchpoint> read_wps = {
+      prism::Watchpoint{.addr = kWatchPa, .len = 8U, .type = prism::WatchpointType::READ},
+  };
+  mmu.SetWatchpoints(&read_wps);
+
+  cpu.debug_exit_pending = false;
+  cpu.trap_pending = false;
+  hit = {};
+  uint64_t old_val = 0ULL;
+  EXPECT_FALSE(mmu.AtomicLseRmw(cpu, sysregs, kWatchPa, 8U, prism::A64LseOp::ADD, 1ULL, old_val,
+                                nullptr, &hit));
+  EXPECT_TRUE(cpu.debug_exit_pending);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(hit.type, prism::WatchpointType::READ);
+  EXPECT_EQ(hit.addr, kWatchPa);
+
+  cpu.debug_exit_pending = false;
+  cpu.trap_pending = false;
+  hit = {};
+  uint64_t old_lo = 0ULL;
+  uint64_t old_hi = 0ULL;
+  EXPECT_FALSE(mmu.AtomicLseCas(cpu, sysregs, kWatchPa, 8U, 0ULL, 0ULL, 1ULL, 0ULL, old_lo, old_hi,
+                                nullptr, &hit));
+  EXPECT_TRUE(cpu.debug_exit_pending);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(hit.type, prism::WatchpointType::READ);
+  EXPECT_EQ(hit.addr, kWatchPa);
 }
 
 }  // namespace

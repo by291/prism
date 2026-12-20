@@ -82,13 +82,16 @@ void A64DebugUnit::Rebuild(uint64_t mdscr_el1, uint64_t oslsr_el1, uint64_t osdl
     const uint8_t pac = static_cast<uint8_t>((wcr >> 1) & 3ULL);
     const uint8_t lsc = static_cast<uint8_t>((wcr >> 3) & 3ULL);
     const uint8_t bas = static_cast<uint8_t>((wcr >> 5) & 0xFFULL);
+    const bool wt_linked = ((wcr >> 20) & 1ULL) != 0ULL;
     const uint8_t mask = static_cast<uint8_t>((wcr >> 24) & 0x1FULL);
 
-    // ARMv8-A §D13.3.19: `MASK == 1` and `MASK == 2` are reserved (explicitly
-    // disabled); when `MASK == 0`, `BAS == 0` disables matching.
+    // ARMv8-A §D13.3.19: Linked watchpoints (`WT == 1`) are unsupported,
+    // `MASK == 1` and `MASK == 2` are reserved (explicitly disabled), and when
+    // `MASK == 0`, `BAS == 0` disables matching.
     const bool mask_reserved = (mask == 1U) || (mask == 2U);
     const bool bas_empty = (mask == 0U) && (bas == 0U);
-    const bool enabled = e && (pac != 0U) && (lsc != 0U) && !mask_reserved && !bas_empty;
+    const bool enabled =
+        e && !wt_linked && (pac != 0U) && (lsc != 0U) && !mask_reserved && !bas_empty;
 
     wp_slots_[i] = WpSlot{
         .raw_wvr = dbgwvr[i],

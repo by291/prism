@@ -182,8 +182,8 @@ class A64Mmu {
                              Addr* paddr_out = nullptr) noexcept;
   [[nodiscard]] bool IsPageWatchedForData(Addr vaddr, uint8_t el,
                                           const A64SysRegBank& sysregs) const noexcept;
-  bool CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write,
-                       WatchpointHit* watch_hit_out) noexcept;
+  bool CheckWatchpoint(const A64SysRegBank& sysregs, Addr vaddr, size_t len, bool is_read,
+                       bool is_write, WatchpointHit* watch_hit_out) noexcept;
   bool CheckGuestDataWatchpoint(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
                                 size_t size, bool is_read, bool is_write,
                                 bool iss_wnr) const noexcept;

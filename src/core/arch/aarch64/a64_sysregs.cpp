@@ -37,21 +37,6 @@ constexpr uint64_t MaskSctlrEl1Write(uint64_t val) noexcept {
   return (val & kWritableMask) | a64::kSctlrEl1Res1;
 }
 
-// Decodes ARMv8 debug breakpoint/watchpoint register indices (`op0=2, op1=0, crn=0`).
-bool IsDebugBpWpReg(uint16_t key, uint8_t& kind_out, uint8_t& idx_out) noexcept {
-  if (SysRegKeyOp0(key) != 2U || SysRegKeyOp1(key) != 0U || SysRegKeyCrn(key) != 0U) {
-    return false;
-  }
-  const uint8_t crm = SysRegKeyCrm(key);
-  const uint8_t op2 = SysRegKeyOp2(key);
-  if (crm >= 4U || op2 < 4U || op2 > 7U) {
-    return false;
-  }
-  kind_out = static_cast<uint8_t>(op2 - 4U);  // 0=BVR, 1=BCR, 2=WVR, 3=WCR.
-  idx_out = crm;
-  return true;
-}
-
 }  // namespace
 
 A64SysRegBank::A64SysRegBank(uint32_t cpu_id) : cpu_id_(cpu_id) {
@@ -190,9 +175,9 @@ bool A64SysRegBank::Read(uint16_t key, const CpuState& cpu, uint64_t& val_out) c
   }
 
   // Debug breakpoint/watchpoint registers (`DBGBVR/BCR/WVR/WCR 0..3`).
-  uint8_t dbg_kind = 0U;
-  uint8_t dbg_idx = 0U;
-  if (IsDebugBpWpReg(key, dbg_kind, dbg_idx)) {
+  if (a64_sysreg::IsDebugBpWpSysReg(key)) {
+    const uint8_t dbg_kind = static_cast<uint8_t>(SysRegKeyOp2(key) - 4U);
+    const uint8_t dbg_idx = SysRegKeyCrm(key);
     switch (dbg_kind) {
       case 0U:
         val_out = dbgbvr_[dbg_idx];
@@ -547,9 +532,9 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
     return A64SysRegWriteResult{false, a64_sysreg_change::kNone};
   }
 
-  uint8_t dbg_kind = 0U;
-  uint8_t dbg_idx = 0U;
-  if (IsDebugBpWpReg(key, dbg_kind, dbg_idx)) {
+  if (a64_sysreg::IsDebugBpWpSysReg(key)) {
+    const uint8_t dbg_kind = static_cast<uint8_t>(SysRegKeyOp2(key) - 4U);
+    const uint8_t dbg_idx = SysRegKeyCrm(key);
     switch (dbg_kind) {
       case 0U:
         dbgbvr_[dbg_idx] = val;
