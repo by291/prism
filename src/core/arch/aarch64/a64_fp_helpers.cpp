@@ -135,6 +135,8 @@ constexpr softfp::Policy MakeA64Policy(const A64FpState& st) noexcept {
       .nan_to_int = softfp::NanToIntPolicy::RETURN_ZERO,
       .default_nan = st.DefaultNan(),
       .flush_to_zero = st.FlushToZero(),
+      .flush_inputs_to_zero = st.FlushToZero(),
+      .flag_flushed_input_denormal = true,
   };
 }
 

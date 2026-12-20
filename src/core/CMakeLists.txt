@@ -10,6 +10,7 @@
 add_library(prism_core STATIC
   # Arch-neutral core contracts, SoftFP engine, OS entropy, physical bus, and SoftTLB.
   cpu/softfp.cpp
+  cpu/softfp_f80.cpp
   host_entropy.cpp
   mmu/address_space.cpp
   mmu/io_port_space.cpp

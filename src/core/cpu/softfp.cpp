@@ -4,9 +4,9 @@
 //
 // Implements all IEEE 754-2008 binary32 (`f32`), binary64 (`f64`), and
 // binary16 (`f16` conversion) software floating-point primitives shared across
-// `riscv64` and `aarch64` with portable 128-bit arithmetic (no `__int128`),
-// explicit exception-flag outputs (no `thread_local` global state), and exact
-// support for both before-rounding (ARMv8) and after-rounding (RISC-V) tininess.
+// `riscv64`, `aarch64`, and `x86_64` with portable 128-bit arithmetic (no
+// `__int128`), explicit exception-flag outputs (no `thread_local` global
+// state), and parameterized tininess, NaN, FTZ/DAZ, and int-indefinite rules.
 // =============================================================================
 
 #include "core/cpu/softfp.hpp"
@@ -195,7 +195,8 @@ Bits RoundPackFp(bool sign, int32_t exp, uint64_t sig, RoundMode rm, const Polic
   // Handle subnormal / underflow range.
   bool tiny = false;
   if (biased_exp <= 0) {
-    if (policy.flush_to_zero) {
+    if (policy.flush_to_zero && !policy.x86_nan_policy) {
+      // ARMv8 `FPCR.FZ` flushes before rounding and raises `UFC` only.
       flags |= flag::kUnderflow;
       return PackFp<Bits>(sign, 0, 0ULL);
     }
@@ -210,6 +211,13 @@ Bits RoundPackFp(bool sign, int32_t exp, uint64_t sig, RoundMode rm, const Polic
       const uint64_t unbounded_rb = sig & 7ULL;
       const bool unbounded_inc = ShouldIncrement(sign, unbounded_mant, unbounded_rb, rm);
       tiny = (unbounded_mant + (unbounded_inc ? 1ULL : 0ULL)) < (uint64_t{2} << T::kFracBits);
+    }
+
+    if (policy.flush_to_zero && tiny) {
+      // x86 `MXCSR.FTZ` (with `UM == 1`) flushes tiny results to signed zero
+      // and raises both `UE` and `PE`.
+      flags |= flag::kUnderflow | flag::kInexact;
+      return PackFp<Bits>(sign, 0, 0ULL);
     }
 
     const unsigned sub_shift = static_cast<unsigned>(1 - biased_exp);
@@ -326,7 +334,7 @@ Bits FpAddSub(Bits a, Bits b, bool b_neg, const Policy& policy, uint32_t& flags)
   if (IsInf(a) || IsInf(b)) {
     if (IsInf(a) && IsInf(b) && (sa != sb)) {
       flags |= flag::kInvalid;
-      return T::kDefaultNan;
+      return CanonicalNan<Bits>(policy);
     }
     return PackFp<Bits>(IsInf(a) ? sa : sb, T::kExpMax, 0ULL);
   }
@@ -390,7 +398,7 @@ Bits FpMul(Bits a, Bits b, bool mulx, const Policy& policy, uint32_t& flags) noe
         return PackFp<Bits>(sign, T::kExpBias + 1, 0ULL);
       }
       flags |= flag::kInvalid;
-      return T::kDefaultNan;
+      return CanonicalNan<Bits>(policy);
     }
     return PackFp<Bits>(sign, T::kExpMax, 0ULL);
   }
@@ -437,11 +445,11 @@ Bits FpFma(Bits a, Bits b, Bits c, const Policy& policy, uint32_t& flags) noexce
   if (IsInf(a) || IsInf(b)) {
     if (IsZero(a) || IsZero(b)) {
       flags |= flag::kInvalid;
-      return T::kDefaultNan;
+      return CanonicalNan<Bits>(policy);
     }
     if (IsInf(c) && (prod_sign != c_sign)) {
       flags |= flag::kInvalid;
-      return T::kDefaultNan;
+      return CanonicalNan<Bits>(policy);
     }
     return PackFp<Bits>(prod_sign, T::kExpMax, 0ULL);
   }
@@ -555,14 +563,14 @@ Bits FpDiv(Bits a, Bits b, const Policy& policy, uint32_t& flags) noexcept {
   if (IsInf(a)) {
     if (IsInf(b)) {
       flags |= flag::kInvalid;
-      return T::kDefaultNan;
+      return CanonicalNan<Bits>(policy);
     }
     return PackFp<Bits>(sign, T::kExpMax, 0ULL);
   }
   if (IsZero(b)) {
     if (IsZero(a)) {
       flags |= flag::kInvalid;
-      return T::kDefaultNan;
+      return CanonicalNan<Bits>(policy);
     }
     flags |= flag::kDivideByZero;
     return PackFp<Bits>(sign, T::kExpMax, 0ULL);
@@ -641,7 +649,7 @@ Bits FpSqrt(Bits a, const Policy& policy, uint32_t& flags) noexcept {
   const bool sign = (a & T::kSignBit) != 0;
   if (sign) {
     flags |= flag::kInvalid;
-    return T::kDefaultNan;
+    return CanonicalNan<Bits>(policy);
   }
   if (IsInf(a)) {
     return a;
@@ -811,8 +819,13 @@ uint64_t FpToInt(Bits a, bool is_signed, bool is_64bit, uint8_t fbits, RoundMode
       is_64bit ? (is_signed ? static_cast<uint64_t>(INT64_MIN) : 0ULL)
                : (is_signed ? static_cast<uint64_t>(static_cast<uint32_t>(INT32_MIN)) : 0ULL);
 
+  const bool x86_indef = is_signed && policy.nan_to_int == NanToIntPolicy::RETURN_INDEFINITE_MIN;
+
   if (IsNan(a)) {
     flags |= flag::kInvalid;
+    if (x86_indef) {
+      return min_neg;
+    }
     return (policy.nan_to_int == NanToIntPolicy::RETURN_MAX_POS) ? max_pos : 0ULL;
   }
 
@@ -824,7 +837,7 @@ uint64_t FpToInt(Bits a, bool is_signed, bool is_64bit, uint8_t fbits, RoundMode
   const bool sign = (a & T::kSignBit) != 0;
   if (IsInf(a)) {
     flags |= flag::kInvalid;
-    return sign ? min_neg : max_pos;
+    return (x86_indef || sign) ? min_neg : max_pos;
   }
 
   bool s = false;
@@ -899,7 +912,7 @@ uint64_t FpToInt(Bits a, bool is_signed, bool is_64bit, uint8_t fbits, RoundMode
 
   if (overflow || mag > max_pos) {
     flags |= flag::kInvalid;
-    return max_pos;
+    return x86_indef ? min_neg : max_pos;
   }
   if (inexact) {
     flags |= flag::kInexact;
@@ -995,7 +1008,7 @@ uint64_t F32ToF64(uint32_t a, const Policy& policy, uint32_t& flags) noexcept {
       flags |= flag::kInvalid;
     }
     if (policy.default_nan) {
-      return FormatTraits<uint64_t>::kDefaultNan;
+      return CanonicalNan<uint64_t>(policy);
     }
     const uint64_t sign =
         (a & FormatTraits<uint32_t>::kSignBit) != 0U ? FormatTraits<uint64_t>::kSignBit : 0ULL;
@@ -1025,7 +1038,7 @@ uint32_t F64ToF32(uint64_t a, const Policy& policy, uint32_t& flags) noexcept {
       flags |= flag::kInvalid;
     }
     if (policy.default_nan) {
-      return FormatTraits<uint32_t>::kDefaultNan;
+      return CanonicalNan<uint32_t>(policy);
     }
     const uint32_t sign =
         (a & FormatTraits<uint64_t>::kSignBit) != 0ULL ? FormatTraits<uint32_t>::kSignBit : 0U;

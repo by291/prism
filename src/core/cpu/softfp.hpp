@@ -5,16 +5,18 @@
 // =============================================================================
 //
 // Zero-dependency, thread-safe, deterministic IEEE 754-2008 floating-point
-// arithmetic engine shared by both `riscv64` (`core/arch/riscv/fp_helpers.cpp`)
-// and `aarch64` (`core/arch/aarch64/a64_fp_helpers.cpp`):
+// arithmetic engine shared across `riscv64` (`core/arch/riscv/fp_helpers.cpp`),
+// `aarch64` (`core/arch/aarch64/a64_fp_helpers.cpp`), and `x86_64`
+// (`core/arch/x86_64/x86_fp_helpers.cpp`):
 //   - Single-precision (`f32`), double-precision (`f64`), and half-precision
 //     (`f16` conversion) arithmetic, exact 128-bit single-rounding FMA,
 //     restoring division, digit-by-digit square root, round-to-integral, and
 //     integer / fixed-point conversions.
 //   - Explicitly parameterized by `softfp::Policy` for architectural variations
-//     between RISC-V and ARMv8 (before- vs. after-rounding tininess, canonical
-//     default NaN vs. ARMv8 payload propagation, flush-to-zero, and NaN-to-int
-//     saturation policy).
+//     across RISC-V, ARMv8, and x86_64 (before- vs. after-rounding tininess,
+//     canonical default NaN vs. payload propagation vs. x86 dst-first NaNs and
+//     negative QNaN Indefinite, separate input/output subnormal flushing and
+//     denormal-operand flags, and NaN-to-int saturation / indefinite policies).
 //   - Zero `thread_local` global state, zero `__int128` extensions, and zero
 //     host `<cfenv>` dependencies: all raised exception flags are returned via
 //     an explicit `uint32_t& flags` out-parameter.
@@ -50,19 +52,25 @@ enum class TininessMode : uint8_t {
   AFTER_ROUNDING = 1,   // RISC-V Unprivileged Spec §11.2
 };
 
-// Saturation return value when converting a NaN to a signed or unsigned integer.
+// Saturation or indefinite return value when converting invalid inputs to integers.
 enum class NanToIntPolicy : uint8_t {
-  RETURN_ZERO = 0,     // ARMv8-A (`FCVT*` returns 0 on NaN)
-  RETURN_MAX_POS = 1,  // RISC-V Spec §11.7 (`FCVT` treats NaN like +Inf)
+  RETURN_ZERO = 0,            // ARMv8-A (`FCVT*` returns 0 on NaN)
+  RETURN_MAX_POS = 1,         // RISC-V Spec §11.7 (`FCVT` treats NaN like +Inf)
+  RETURN_INDEFINITE_MIN = 2,  // x86_64 (`CVT*2SI`/`CVT*2DQ` return INT_MIN on NaN/±Inf/overflow)
 };
 
-// Per-operation architectural policy governing rounding, NaNs, tininess, and FZ.
+// Per-operation architectural policy governing rounding, NaNs, tininess, and FZ/DAZ.
 struct Policy {
   RoundMode round_mode = RoundMode::TIE_EVEN;
   TininessMode tininess = TininessMode::BEFORE_ROUNDING;
   NanToIntPolicy nan_to_int = NanToIntPolicy::RETURN_ZERO;
-  bool default_nan = false;    // Always true on RISC-V; `FPCR.DN` on ARMv8
-  bool flush_to_zero = false;  // Always false on RISC-V; `FPCR.FZ` on ARMv8
+  bool default_nan = false;                  // Always true on RISC-V; `FPCR.DN` on ARMv8
+  bool flush_to_zero = false;                // Output FTZ: `FPCR.FZ` (ARMv8) / `MXCSR.FTZ` (x86)
+  bool flush_inputs_to_zero = false;         // Input FTZ/DAZ: `FPCR.FZ` (ARMv8) / `MXCSR.DAZ` (x86)
+  bool flag_flushed_input_denormal = false;  // Set `kInputDenormal` on flushed input (ARMv8 `IDC`)
+  bool flag_unflushed_input_denormal =
+      false;                                 // Set `kInputDenormal` on un-flushed input (x86 `DE`)
+  bool x86_nan_policy = false;               // x86 negative QNaN Indefinite & dst-first NaNs
 };
 
 // -----------------------------------------------------------------------------
@@ -142,16 +150,27 @@ constexpr bool LessWithSignedZero(Bits a, Bits b) noexcept {
   return sa ? (a > b) : (a < b);
 }
 
-// Standard IEEE / ARMv8 / RISC-V NaN propagation helper for 1, 2, or 3 inputs:
-// raises `flag::kInvalid` on any sNaN, returns `kDefaultNan` when
-// `policy.default_nan == true`, otherwise quietens the first sNaN else first qNaN.
+// Canonical NaN returned by non-NaN invalid ops (`0/0`, `Inf-Inf`, `0*Inf`,
+// `sqrt(-x)`) or when `policy.default_nan == true`. x86 SSE uses negative QNaN
+// Indefinite (`0xFFC0'0000` / `0xFFF8'0000'0000'0000`).
+template <typename Bits>
+constexpr Bits CanonicalNan(const Policy& policy) noexcept {
+  using T = FormatTraits<Bits>;
+  return policy.x86_nan_policy ? (T::kSignBit | T::kDefaultNan) : T::kDefaultNan;
+}
+
+// Standard IEEE / ARMv8 / RISC-V / x86 NaN propagation helper for 1, 2, or 3
+// inputs: raises `flag::kInvalid` on any sNaN, returns `CanonicalNan(policy)`
+// when `policy.default_nan == true`, otherwise quietens the first NaN (x86
+// dst-first rule when `x86_nan_policy == true`) or first sNaN else first qNaN
+// (ARMv8 rule).
 template <typename Bits>
 constexpr Bits ProcessNan1(Bits a, const Policy& policy, uint32_t& flags) noexcept {
   using T = FormatTraits<Bits>;
   if (IsSnan(a)) {
     flags |= flag::kInvalid;
   }
-  return policy.default_nan ? T::kDefaultNan : (a | T::kQuietBit);
+  return policy.default_nan ? CanonicalNan<Bits>(policy) : (a | T::kQuietBit);
 }
 
 template <typename Bits>
@@ -161,7 +180,10 @@ constexpr Bits ProcessNan2(Bits a, Bits b, const Policy& policy, uint32_t& flags
     flags |= flag::kInvalid;
   }
   if (policy.default_nan) {
-    return T::kDefaultNan;
+    return CanonicalNan<Bits>(policy);
+  }
+  if (policy.x86_nan_policy) {
+    return IsNan(a) ? (a | T::kQuietBit) : (b | T::kQuietBit);
   }
   if (IsSnan(a)) {
     return a | T::kQuietBit;
@@ -182,7 +204,16 @@ constexpr Bits ProcessNan3(Bits a, Bits b, Bits c, const Policy& policy, uint32_
     flags |= flag::kInvalid;
   }
   if (policy.default_nan) {
-    return T::kDefaultNan;
+    return CanonicalNan<Bits>(policy);
+  }
+  if (policy.x86_nan_policy) {
+    if (IsNan(a)) {
+      return a | T::kQuietBit;
+    }
+    if (IsNan(b)) {
+      return b | T::kQuietBit;
+    }
+    return c | T::kQuietBit;
   }
   if (IsSnan(a)) {
     return a | T::kQuietBit;
@@ -202,14 +233,26 @@ constexpr Bits ProcessNan3(Bits a, Bits b, Bits c, const Policy& policy, uint32_
   return c | T::kQuietBit;
 }
 
-// Flushes subnormal input to signed zero when `policy.flush_to_zero == true`,
-// raising `flag::kInputDenormal`.
+// Handles architectural input subnormal behavior:
+//   - When `policy.flush_inputs_to_zero == true` (ARMv8 `FPCR.FZ` or x86
+//     `MXCSR.DAZ`), flushes subnormal inputs to signed zero and raises
+//     `flag::kInputDenormal` iff `policy.flag_flushed_input_denormal == true`.
+//   - Otherwise, when `policy.flag_unflushed_input_denormal == true` (x86
+//     `MXCSR.DAZ == 0`), retains the subnormal input and raises
+//     `flag::kInputDenormal` (`MXCSR.DE`).
 template <typename Bits>
 constexpr Bits FlushInputIfFz(Bits x, const Policy& policy, uint32_t& flags) noexcept {
   using T = FormatTraits<Bits>;
-  if (policy.flush_to_zero && IsSubnormal(x)) {
-    flags |= flag::kInputDenormal;
-    return x & T::kSignBit;
+  if (IsSubnormal(x)) {
+    if (policy.flush_inputs_to_zero) {
+      if (policy.flag_flushed_input_denormal) {
+        flags |= flag::kInputDenormal;
+      }
+      return x & T::kSignBit;
+    }
+    if (policy.flag_unflushed_input_denormal) {
+      flags |= flag::kInputDenormal;
+    }
   }
   return x;
 }
