@@ -133,10 +133,13 @@ prism_add_unit_test_target(prism_machine_tests
 
 # Differential parity tests comparing the flat-IR interpreter against native JIT.
 prism_add_unit_test_target(prism_diff_tests
+  NO_STRICT_ALIASING
   SOURCES
     diff/test_a64_ir_vs_jit.cpp
     diff/test_ir_vs_jit.cpp
+    diff/test_x86_ir_vs_jit.cpp
   LIBS
+    prism_machine
     prism_debug
     prism_jit
 )
