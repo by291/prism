@@ -199,6 +199,14 @@ struct X86HelperTable {
   HelperFn popf = nullptr;
   HelperFn swapgs = nullptr;
   HelperFn trap = nullptr;
+  HelperFn load_xmm = nullptr;
+  HelperFn store_xmm = nullptr;
+  HelperFn sse_fp_exec = nullptr;
+  HelperFn simd_int_exec = nullptr;
+  HelperFn x87_exec = nullptr;
+  HelperFn fxsave_fxrstor = nullptr;
+  HelperFn crc32 = nullptr;
+  HelperFn clts = nullptr;
 
   constexpr JitSlowPathHelpers SlowPathHelpers() const noexcept {
     return JitSlowPathHelpers{load_slow, store_slow, nullptr};

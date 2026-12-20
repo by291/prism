@@ -12,6 +12,7 @@
 
 #include "core/arch/x86_64/x86_defs.hpp"
 #include "core/arch/x86_64/x86_flags.hpp"
+#include "core/arch/x86_64/x86_simd_helpers.hpp"
 #include "core/arch/x86_64/x86_trap.hpp"
 #include "core/mmu/io_port_space.hpp"
 
@@ -384,6 +385,14 @@ X86HelperTable MakeDefaultX86Helpers() noexcept {
   t.popf = &HelperX86Popf;
   t.swapgs = &HelperX86Swapgs;
   t.trap = &HelperX86Trap;
+  t.load_xmm = &HelperX86LoadXmm;
+  t.store_xmm = &HelperX86StoreXmm;
+  t.sse_fp_exec = &HelperX86SseFpExec;
+  t.simd_int_exec = &HelperX86SimdIntExec;
+  t.x87_exec = &HelperX86X87Exec;
+  t.fxsave_fxrstor = &HelperX86FxsaveFxrstor;
+  t.crc32 = &HelperX86Crc32;
+  t.clts = &HelperX86Clts;
   return t;
 }
 

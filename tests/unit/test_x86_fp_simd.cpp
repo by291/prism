@@ -28,10 +28,16 @@
 #include <limits>
 
 #include "core/arch/x86_64/x86_defs.hpp"
+#include "core/arch/x86_64/x86_flags.hpp"
 #include "core/arch/x86_64/x86_fp_helpers.hpp"
+#include "core/arch/x86_64/x86_mmu.hpp"
+#include "core/arch/x86_64/x86_runtime_helpers.hpp"
+#include "core/arch/x86_64/x86_simd_helpers.hpp"
 #include "core/arch/x86_64/x86_sysregs.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/cpu/softfp_f80.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/mmu/soft_tlb.hpp"
 
 namespace {
 
@@ -732,6 +738,903 @@ TEST(X86FpHelpersTest, Crc32Castagnoli) {
     crc2 = prism::X86Crc32(crc2, static_cast<uint8_t>(kMsg[i]), 1U);
   }
   EXPECT_EQ(crc2, crc1);
+}
+
+// -----------------------------------------------------------------------------
+// Task 3 Runtime Helper Fixture & Tests
+// -----------------------------------------------------------------------------
+
+struct SimdHelperFixture {
+  static constexpr uint64_t kDramSize = 0x10'0000ULL;  // 1 MiB
+  static constexpr uint64_t kPml4Pa = 0x0000'2000ULL;
+  static constexpr uint64_t kPdptPa = 0x0000'3000ULL;
+  static constexpr uint64_t kPdPa = 0x0000'4000ULL;
+  static constexpr uint64_t kPtPa = 0x0000'5000ULL;
+
+  prism::AddressSpace bus{0ULL, kDramSize};
+  prism::SoftTlb tlb{};
+  prism::X86Mmu mmu{bus, tlb};
+  X86SysRegBank sysregs{0U};
+  CpuState cpu{};
+  prism::X86RuntimeEnv env{};
+  prism::X86HelperTable helpers = prism::MakeDefaultX86Helpers();
+
+  explicit SimdHelperFixture(bool enable_paging = false) {
+    sysregs.ResetToLongMode(cpu, 0x1000ULL, enable_paging ? kPml4Pa : 0ULL, 0ULL);
+    if (enable_paging) {
+      constexpr uint64_t kRw = 0x3ULL;  // P | W
+      EXPECT_TRUE(bus.WritePhys(kPml4Pa, 8U, kPdptPa | kRw));
+      EXPECT_TRUE(bus.WritePhys(kPdptPa, 8U, kPdPa | kRw));
+      EXPECT_TRUE(bus.WritePhys(kPdPa, 8U, kPtPa | kRw));
+      // Map VA 0x10000 -> PA 0x10000 (leave 0x11000 unmapped for cross-page #PF).
+      EXPECT_TRUE(bus.WritePhys(kPtPa + (0x10U * 8U), 8U, 0x1'0000ULL | kRw));
+    }
+    mmu.SyncActiveTlb(cpu, sysregs);
+    env.sysregs = &sysregs;
+    env.mmu = &mmu;
+    env.tlb = &tlb;
+    env.bus = &bus;
+    cpu.machine_ptr = &env;
+  }
+
+  void WriteBytes(uint64_t pa, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0U; i < len; ++i) {
+      ASSERT_TRUE(bus.WritePhys(pa + i, 1U, p[i]));
+    }
+  }
+
+  void ReadBytes(uint64_t pa, void* out, size_t len) {
+    auto* p = static_cast<uint8_t*>(out);
+    for (size_t i = 0U; i < len; ++i) {
+      uint64_t b = 0ULL;
+      ASSERT_TRUE(bus.PeekPhys(pa + i, 1U, b));
+      p[i] = static_cast<uint8_t>(b);
+    }
+  }
+
+  void ClearTrap() {
+    cpu.trap_pending = false;
+    cpu.pending_trap = prism::TrapCause{};
+    cpu.exec_budget = 100;
+  }
+};
+
+uint8_t TrapVec(const CpuState& cpu) {
+  return prism::UnpackX86TrapVector(cpu.pending_trap.code);
+}
+
+uint32_t TrapErr(const CpuState& cpu) {
+  return prism::UnpackX86TrapErrorCode(cpu.pending_trap.code);
+}
+
+TEST(X86SimdHelpersTest, HelperTableWiredAndLoadStoreXmm) {
+  SimdHelperFixture fx(/*enable_paging=*/true);
+  ASSERT_NE(fx.helpers.load_xmm, nullptr);
+  ASSERT_NE(fx.helpers.store_xmm, nullptr);
+  ASSERT_NE(fx.helpers.sse_fp_exec, nullptr);
+  ASSERT_NE(fx.helpers.simd_int_exec, nullptr);
+  ASSERT_NE(fx.helpers.x87_exec, nullptr);
+  ASSERT_NE(fx.helpers.fxsave_fxrstor, nullptr);
+  ASSERT_NE(fx.helpers.crc32, nullptr);
+  ASSERT_NE(fx.helpers.clts, nullptr);
+
+  constexpr uint64_t kBuf = 0x1'0000ULL;
+  const uint64_t src16[2] = {0x1122'3344'5566'7788ULL, 0x99AA'BBCC'DDEE'FF00ULL};
+  fx.WriteBytes(kBuf, src16, sizeof(src16));
+
+  // Aligned FULL128 load/store.
+  fx.helpers.load_xmm(&fx.cpu, kBuf,
+                      prism::PackX86XmmMemArg(prism::X86XmmMemOp::FULL128, 3U, true, false, 1U),
+                      0x2000ULL, 0ULL);
+  ASSERT_FALSE(fx.cpu.trap_pending);
+  EXPECT_EQ(fx.cpu.fpr[3], src16[0]);
+  EXPECT_EQ(fx.cpu.vreg_hi[3], src16[1]);
+
+  // Unaligned align16 raises #GP(0) and preserves dst.
+  fx.cpu.fpr[4] = 0xAAAAULL;
+  fx.helpers.load_xmm(&fx.cpu, kBuf + 8ULL,
+                      prism::PackX86XmmMemArg(prism::X86XmmMemOp::FULL128, 4U, true, false, 1U),
+                      0x2004ULL, 0ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::GP));
+  EXPECT_EQ(TrapErr(fx.cpu), 0U);
+  EXPECT_EQ(fx.cpu.pc, 0x2004ULL);
+  EXPECT_EQ(fx.cpu.fpr[4], 0xAAAAULL);
+  fx.ClearTrap();
+
+  // Cross-page unaligned FULL128 hits unmapped page 0x11000 -> #PF preserving dst.
+  fx.helpers.load_xmm(&fx.cpu, 0x1'0FF8ULL,
+                      prism::PackX86XmmMemArg(prism::X86XmmMemOp::FULL128, 4U, false, false, 1U),
+                      0x2008ULL, 0ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::PF));
+  EXPECT_EQ(fx.cpu.fpr[4], 0xAAAAULL);
+  fx.ClearTrap();
+
+  // Non-canonical SS address raises #SS(0).
+  fx.helpers.load_xmm(&fx.cpu, 0x0001'0000'0000'0000ULL,
+                      prism::PackX86XmmMemArg(prism::X86XmmMemOp::FULL128, 4U, false, true, 1U),
+                      0x200CULL, 0ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::SS));
+  fx.ClearTrap();
+
+  // MOVDDUP, MOVLPS (LO64_PRESERVE_HI), MOVHPS (HI64_PRESERVE_LO), LO32_ZERO_HI, MM64/MM32.
+  fx.helpers.load_xmm(&fx.cpu, kBuf,
+                      prism::PackX86XmmMemArg(prism::X86XmmMemOp::MOVDDUP_64, 5U, false, false, 1U),
+                      0x2010ULL, 0ULL);
+  EXPECT_EQ(fx.cpu.fpr[5], src16[0]);
+  EXPECT_EQ(fx.cpu.vreg_hi[5], src16[0]);
+
+  fx.cpu.fpr[6] = 0x1ULL;
+  fx.cpu.vreg_hi[6] = 0x2ULL;
+  fx.helpers.load_xmm(
+      &fx.cpu, kBuf + 8ULL,
+      prism::PackX86XmmMemArg(prism::X86XmmMemOp::LO64_PRESERVE_HI, 6U, false, false, 1U),
+      0x2014ULL, 0ULL);
+  EXPECT_EQ(fx.cpu.fpr[6], src16[1]);
+  EXPECT_EQ(fx.cpu.vreg_hi[6], 0x2ULL);
+  fx.helpers.load_xmm(
+      &fx.cpu, kBuf,
+      prism::PackX86XmmMemArg(prism::X86XmmMemOp::HI64_PRESERVE_LO, 6U, false, false, 1U),
+      0x2018ULL, 0ULL);
+  EXPECT_EQ(fx.cpu.fpr[6], src16[1]);
+  EXPECT_EQ(fx.cpu.vreg_hi[6], src16[0]);
+
+  fx.helpers.load_xmm(
+      &fx.cpu, kBuf,
+      prism::PackX86XmmMemArg(prism::X86XmmMemOp::LO32_ZERO_HI, 7U, false, false, 1U), 0x201CULL,
+      0ULL);
+  EXPECT_EQ(fx.cpu.fpr[7], 0x5566'7788ULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[7], 0ULL);
+
+  fx.sysregs.Fpu().SetTop(3U);
+  fx.helpers.load_xmm(&fx.cpu, kBuf,
+                      prism::PackX86XmmMemArg(prism::X86XmmMemOp::MM64, 2U, false, false, 1U),
+                      0x2020ULL, 0ULL);
+  EXPECT_EQ(fx.sysregs.Fpu().Top(), 0U);
+  EXPECT_EQ(fx.sysregs.Fpu().ftw_abridged, 0xFFU);
+  EXPECT_EQ(fx.sysregs.Fpu().st_phys[2], (Float80{src16[0], 0xFFFFU}));
+
+  // Faulting MM64 store must NOT call EnterMmx().
+  fx.sysregs.Fpu().Emms();
+  fx.sysregs.Fpu().SetTop(4U);
+  fx.helpers.store_xmm(&fx.cpu, 0x1'1000ULL,
+                       prism::PackX86XmmMemArg(prism::X86XmmMemOp::MM64, 2U, false, false, 1U),
+                       0x2024ULL, 0ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(fx.sysregs.Fpu().Top(), 4U);
+  EXPECT_EQ(fx.sysregs.Fpu().ftw_abridged, 0x00U);
+  fx.ClearTrap();
+
+  // Succeeding MM32 store writes low 32 bits and enters MMX mode.
+  fx.helpers.store_xmm(&fx.cpu, kBuf + 0x40ULL,
+                       prism::PackX86XmmMemArg(prism::X86XmmMemOp::MM32, 2U, false, false, 1U),
+                       0x2028ULL, 0ULL);
+  uint32_t mm32_out = 0U;
+  fx.ReadBytes(kBuf + 0x40ULL, &mm32_out, 4U);
+  EXPECT_EQ(mm32_out, 0x5566'7788U);
+  EXPECT_EQ(fx.sysregs.Fpu().Top(), 0U);
+  EXPECT_EQ(fx.sysregs.Fpu().ftw_abridged, 0xFFU);
+}
+
+TEST(X86SimdHelpersTest, SseFpExecArithHorizontalDpRoundComiCvtAndXm) {
+  using prism::X86SseFpOp;
+  SimdHelperFixture fx{};
+  constexpr uint64_t kMem = 0x1'0000ULL;
+
+  // Helper lambdas for packing f32x4 / f64x2 lanes into XMM registers.
+  auto set_f32x4 = [&](uint8_t r, float a, float b, float c, float d) {
+    fx.cpu.fpr[r] = static_cast<uint64_t>(F32Bits(a)) | (static_cast<uint64_t>(F32Bits(b)) << 32);
+    fx.cpu.vreg_hi[r] =
+        static_cast<uint64_t>(F32Bits(c)) | (static_cast<uint64_t>(F32Bits(d)) << 32);
+  };
+  auto get_f32 = [&](uint8_t r, size_t idx) {
+    const uint64_t w = (idx < 2U) ? fx.cpu.fpr[r] : fx.cpu.vreg_hi[r];
+    return std::bit_cast<float>(static_cast<uint32_t>(w >> ((idx & 1U) * 32U)));
+  };
+  auto set_f64x2 = [&](uint8_t r, double a, double b) {
+    fx.cpu.fpr[r] = F64Bits(a);
+    fx.cpu.vreg_hi[r] = F64Bits(b);
+  };
+  auto get_f64 = [&](uint8_t r, size_t idx) {
+    return std::bit_cast<double>((idx == 0U) ? fx.cpu.fpr[r] : fx.cpu.vreg_hi[r]);
+  };
+
+  // Scalar ADD_SS preserves upper 96 bits of dst.
+  set_f32x4(0U, 1.5f, 10.0f, 20.0f, 30.0f);
+  set_f32x4(1U, 2.5f, 99.0f, 99.0f, 99.0f);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::ADD_SS, 0U, 1U, 0U, false, false, false), 0ULL,
+      0x100ULL, 1ULL);
+  EXPECT_FLOAT_EQ(get_f32(0U, 0U), 4.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 1U), 10.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 2U), 20.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 3U), 30.0f);
+
+  // SSE3 ADDSUB_PS, HADD_PS, HSUB_PD.
+  set_f32x4(0U, 10.0f, 20.0f, 30.0f, 40.0f);
+  set_f32x4(1U, 1.0f, 2.0f, 3.0f, 4.0f);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::ADDSUB_PS, 0U, 1U, 0U, false, false, false), 0ULL,
+      0x104ULL, 1ULL);
+  EXPECT_FLOAT_EQ(get_f32(0U, 0U), 9.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 1U), 22.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 2U), 27.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 3U), 44.0f);
+
+  set_f32x4(0U, 1.0f, 2.0f, 3.0f, 4.0f);
+  set_f32x4(1U, 5.0f, 6.0f, 7.0f, 8.0f);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::HADD_PS, 0U, 1U, 0U, false, false, false), 0ULL,
+      0x108ULL, 1ULL);
+  EXPECT_FLOAT_EQ(get_f32(0U, 0U), 3.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 1U), 7.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 2U), 11.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 3U), 15.0f);
+
+  set_f64x2(0U, 10.0, 3.0);
+  set_f64x2(1U, 8.0, 2.0);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::HSUB_PD, 0U, 1U, 0U, false, false, false), 0ULL,
+      0x10CULL, 1ULL);
+  EXPECT_DOUBLE_EQ(get_f64(0U, 0U), 7.0);
+  EXPECT_DOUBLE_EQ(get_f64(0U, 1U), 6.0);
+
+  // SSE4.1 DP_PS (mask 0x71: multiply lanes 0,1,2, store sum only in lane 0) & DP_PD.
+  set_f32x4(0U, 1.0f, 2.0f, 3.0f, 100.0f);
+  set_f32x4(1U, 4.0f, 5.0f, 6.0f, 100.0f);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::DP_PS, 0U, 1U, 0x71U, false, false, false), 0ULL,
+      0x110ULL, 1ULL);
+  EXPECT_FLOAT_EQ(get_f32(0U, 0U), 32.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 1U), 0.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 2U), 0.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 3U), 0.0f);
+
+  set_f64x2(0U, 2.0, 3.0);
+  set_f64x2(1U, 4.0, 5.0);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::DP_PD, 0U, 1U, 0x33U, false, false, false), 0ULL,
+      0x114ULL, 1ULL);
+  EXPECT_DOUBLE_EQ(get_f64(0U, 0U), 23.0);
+  EXPECT_DOUBLE_EQ(get_f64(0U, 1U), 23.0);
+
+  // ROUND_PS (ceil: imm8 = 0x02).
+  set_f32x4(1U, -1.2f, 1.2f, 2.0f, -2.8f);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::ROUND_PS, 0U, 1U, 0x02U, false, false, false),
+      0ULL, 0x118ULL, 1ULL);
+  EXPECT_FLOAT_EQ(get_f32(0U, 0U), -1.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 1U), 2.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 2U), 2.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 3U), -2.0f);
+
+  // COMISS / UCOMISD write RFLAGS directly and set EFLAGS tag.
+  set_f32x4(0U, 1.0f, 0.0f, 0.0f, 0.0f);
+  set_f32x4(1U, 2.0f, 0.0f, 0.0f, 0.0f);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::COMISS, 0U, 1U, 0U, false, false, false), 0ULL,
+      0x11CULL, 1ULL);
+  EXPECT_EQ(prism::X86CcOpSlot(fx.cpu), static_cast<uint64_t>(prism::X86CcOp::EFLAGS));
+  EXPECT_EQ(prism::X86Rflags(fx.cpu) & prism::kX86RflagsArithMask, prism::kX86RflagsCf);
+
+  // CMP_PS (imm8 = 1: LT).
+  set_f32x4(0U, 1.0f, 5.0f, 3.0f, -1.0f);
+  set_f32x4(1U, 2.0f, 4.0f, 3.0f, 0.0f);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::CMP_PS, 0U, 1U, 1U, false, false, false), 0ULL,
+      0x11EULL, 1ULL);
+  EXPECT_EQ(fx.cpu.fpr[0], 0x0000'0000'FFFF'FFFFULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[0], 0xFFFF'FFFF'0000'0000ULL);
+
+  // CVTPD2PS zeros upper 64 bits; CVTSI2SD/CVTSD2SI/CVTDQ2PS/CVTPS2DQ/CVTPI2P* alias MMX.
+  fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RAX)] = static_cast<uint64_t>(int64_t{-12345});
+  fx.cpu.vreg_hi[5] = 0xCAFE'BABE'0000'0001ULL;
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::CVTSI2SD, 5U, 0U, 0U, false, false, true), 0ULL,
+      0x11FULL, 1ULL);
+  EXPECT_DOUBLE_EQ(get_f64(5U, 0U), -12345.0);
+  EXPECT_EQ(fx.cpu.vreg_hi[5], 0xCAFE'BABE'0000'0001ULL);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::CVTSD2SI, 1U, 5U, 0U, false, false, true), 0ULL,
+      0x11FULL, 1ULL);
+  EXPECT_EQ(fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RCX)],
+            static_cast<uint64_t>(int64_t{-12345}));
+
+  set_f64x2(1U, 1.5, -2.5);
+  fx.cpu.vreg_hi[0] = 0xDEAD'BEEF'CAFE'BABEULL;
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::CVTPD2PS, 0U, 1U, 0U, false, false, false), 0ULL,
+      0x120ULL, 1ULL);
+  EXPECT_FLOAT_EQ(get_f32(0U, 0U), 1.5f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 1U), -2.5f);
+  EXPECT_EQ(fx.cpu.vreg_hi[0], 0ULL);
+
+  const uint64_t two_i32 = (uint64_t{static_cast<uint32_t>(-7)} << 32) | 42U;
+  fx.sysregs.Fpu().WriteMmx(3U, two_i32);
+  fx.cpu.vreg_hi[2] = 0x1234'5678'9ABC'DEF0ULL;
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::CVTPI2PS, 2U, 3U, 0U, false, false, false), 0ULL,
+      0x124ULL, 1ULL);
+  EXPECT_FLOAT_EQ(get_f32(2U, 0U), 42.0f);
+  EXPECT_FLOAT_EQ(get_f32(2U, 1U), -7.0f);
+  EXPECT_EQ(fx.cpu.vreg_hi[2], 0x1234'5678'9ABC'DEF0ULL);
+
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::CVTTPS2PI, 4U, 2U, 0U, false, false, false), 0ULL,
+      0x128ULL, 1ULL);
+  EXPECT_EQ(fx.sysregs.Fpu().ReadMmx(4U), two_i32);
+
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::CVTPI2PD, 6U, 4U, 0U, false, false, false), 0ULL,
+      0x129ULL, 1ULL);
+  EXPECT_DOUBLE_EQ(get_f64(6U, 0U), 42.0);
+  EXPECT_DOUBLE_EQ(get_f64(6U, 1U), -7.0);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::CVTPD2PI, 5U, 6U, 0U, false, false, false), 0ULL,
+      0x12AULL, 1ULL);
+  EXPECT_EQ(fx.sysregs.Fpu().ReadMmx(5U), two_i32);
+
+  {
+    const uint64_t exact_lo = 0x0000'002AULL | (uint64_t{static_cast<uint32_t>(-7)} << 32);
+    const uint64_t exact_hi = 0x0000'0400ULL | (uint64_t{static_cast<uint32_t>(-1024)} << 32);
+    fx.cpu.fpr[8] = exact_lo;
+    fx.cpu.vreg_hi[8] = exact_hi;
+    fx.helpers.sse_fp_exec(
+        &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::CVTDQ2PS, 7U, 8U, 0U, false, false, false),
+        0ULL, 0x12BULL, 1ULL);
+    fx.helpers.sse_fp_exec(
+        &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::CVTTPS2DQ, 7U, 7U, 0U, false, false, false),
+        0ULL, 0x12BULL, 1ULL);
+    EXPECT_EQ(fx.cpu.fpr[7], exact_lo);
+    EXPECT_EQ(fx.cpu.vreg_hi[7], exact_hi);
+  }
+
+  // SSE3 MOVSLDUP / MOVSHDUP / MOVDDUP (unaligned m64 allowed for MOVDDUP).
+  set_f32x4(1U, 1.0f, 2.0f, 3.0f, 4.0f);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::MOVSLDUP, 0U, 1U, 0U, false, false, false), 0ULL,
+      0x12CULL, 1ULL);
+  EXPECT_FLOAT_EQ(get_f32(0U, 1U), 1.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 3U), 3.0f);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::MOVSHDUP, 0U, 1U, 0U, false, false, false), 0ULL,
+      0x130ULL, 1ULL);
+  EXPECT_FLOAT_EQ(get_f32(0U, 0U), 2.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 2U), 4.0f);
+
+  const uint64_t dup_val = F64Bits(7.25);
+  fx.WriteBytes(kMem + 4ULL, &dup_val, 8U);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::MOVDDUP, 0U, 0U, 0U, true, false, false),
+      kMem + 4ULL, 0x134ULL, 1ULL);
+  ASSERT_FALSE(fx.cpu.trap_pending);
+  EXPECT_EQ(fx.cpu.fpr[0], dup_val);
+  EXPECT_EQ(fx.cpu.vreg_hi[0], dup_val);
+
+  // Unaligned m128 ADD_PS raises #GP(0).
+  fx.helpers.sse_fp_exec(&fx.cpu,
+                         prism::PackX86SseFpArg(X86SseFpOp::ADD_PS, 0U, 0U, 0U, true, false, false),
+                         kMem + 4ULL, 0x138ULL, 1ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::GP));
+  fx.ClearTrap();
+
+  // Unmasked divide-by-zero raises #XM (CR4.OSXMMEXCPT=1) or #UD (=0) without writing dst.
+  prism::X86Mxcsr(fx.cpu) = prism::kX86DefaultMxcsr & ~prism::kX86MxcsrZm;
+  set_f32x4(0U, 1.0f, 5.0f, 6.0f, 7.0f);
+  set_f32x4(1U, 0.0f, 2.0f, 3.0f, 4.0f);
+  fx.sysregs.WriteCr4(fx.sysregs.Cr4() | prism::kX86Cr4Osxmmexcpt);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::DIV_PS, 0U, 1U, 0U, false, false, false), 0ULL,
+      0x13CULL, 1ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::XM));
+  EXPECT_NE(prism::X86Mxcsr(fx.cpu) & prism::kX86MxcsrZe, 0ULL);
+  EXPECT_FLOAT_EQ(get_f32(0U, 0U), 1.0f);
+  EXPECT_FLOAT_EQ(get_f32(0U, 1U), 5.0f);
+  fx.ClearTrap();
+
+  fx.sysregs.WriteCr4(fx.sysregs.Cr4() & ~prism::kX86Cr4Osxmmexcpt);
+  fx.helpers.sse_fp_exec(
+      &fx.cpu, prism::PackX86SseFpArg(X86SseFpOp::DIV_SS, 0U, 1U, 0U, false, false, false), 0ULL,
+      0x140ULL, 1ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::UD));
+  EXPECT_FLOAT_EQ(get_f32(0U, 0U), 1.0f);
+}
+
+TEST(X86SimdHelpersTest, SimdIntExecMmxSse2Ssse3Sse41AndMaskmov) {
+  using prism::X86SimdIntOp;
+  SimdHelperFixture fx(/*enable_paging=*/true);
+
+  auto set_xmm = [&](uint8_t r, uint64_t lo, uint64_t hi) {
+    fx.cpu.fpr[r] = lo;
+    fx.cpu.vreg_hi[r] = hi;
+  };
+  auto run_xmm = [&](X86SimdIntOp op, uint8_t d, uint8_t s, uint8_t imm = 0U, bool is_mem = false,
+                     uint64_t ea = 0ULL) {
+    fx.helpers.simd_int_exec(&fx.cpu,
+                             prism::PackX86SimdIntArg(op, d, s, imm, false, is_mem, false, false),
+                             ea, 0x300ULL, 1ULL);
+  };
+  auto run_mmx = [&](X86SimdIntOp op, uint8_t d, uint8_t s, uint8_t imm = 0U) {
+    fx.helpers.simd_int_exec(&fx.cpu,
+                             prism::PackX86SimdIntArg(op, d, s, imm, true, false, false, false),
+                             0ULL, 0x304ULL, 1ULL);
+  };
+
+  // MMX <-> ST aliasing, saturating add, and EMMS.
+  fx.sysregs.Fpu().WriteMmx(0U, 0x7F7F'7F7F'8080'0000ULL);
+  fx.sysregs.Fpu().WriteMmx(1U, 0x0501'0000'FFFF'0001ULL);
+  run_mmx(X86SimdIntOp::PADDSB, 0U, 1U);
+  EXPECT_EQ(fx.sysregs.Fpu().ReadMmx(0U), 0x7F7F'7F7F'8080'0001ULL);
+  EXPECT_EQ(fx.sysregs.Fpu().Top(), 0U);
+  EXPECT_EQ(fx.sysregs.Fpu().ftw_abridged, 0xFFU);
+
+  // PMADDUBSW (u8 * s8 -> sat s16), PMADDWD, PMULHRSW (-32768 * -32768 -> -32768).
+  set_xmm(0U, 0x0000'0000'0000'02FFULL, 0ULL);
+  set_xmm(1U, 0x0000'0000'0000'FEFFULL, 0ULL);  // 255*(-1) + 2*(-2) = -259
+  run_xmm(X86SimdIntOp::PMADDUBSW, 0U, 1U);
+  EXPECT_EQ(static_cast<int16_t>(fx.cpu.fpr[0] & 0xFFFFU), -259);
+
+  set_xmm(0U, 0x0000'0000'8000'8000ULL, 0ULL);
+  set_xmm(1U, 0x0000'0000'8000'8000ULL, 0ULL);
+  run_xmm(X86SimdIntOp::PMADDWD, 0U, 1U);  // Wraps to 0x80000000.
+  EXPECT_EQ(static_cast<uint32_t>(fx.cpu.fpr[0]), 0x8000'0000U);
+
+  set_xmm(0U, 0x0000'0000'0000'8000ULL, 0ULL);
+  set_xmm(1U, 0x0000'0000'0000'8000ULL, 0ULL);
+  run_xmm(X86SimdIntOp::PMULHRSW, 0U, 1U);
+  EXPECT_EQ(static_cast<int16_t>(fx.cpu.fpr[0] & 0xFFFFU), -32768);
+
+  // PACKUSDW, PCMPEQQ, PCMPGTQ, PHADDSW, PSIGND, PABSB, PMOVMSKB.
+  set_xmm(0U, 0x0001'0000'FFFF'FFFFULL, 0ULL);
+  set_xmm(1U, 0x0000'0005'8000'0000ULL, 0ULL);
+  run_xmm(X86SimdIntOp::PACKUSDW, 0U, 1U);
+  EXPECT_EQ(fx.cpu.fpr[0], 0x0000'0000'FFFF'0000ULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[0], 0x0000'0000'0005'0000ULL);
+
+  set_xmm(0U, 10ULL, static_cast<uint64_t>(int64_t{-5}));
+  set_xmm(1U, 10ULL, static_cast<uint64_t>(int64_t{-10}));
+  run_xmm(X86SimdIntOp::PCMPGTQ, 0U, 1U);
+  EXPECT_EQ(fx.cpu.fpr[0], 0ULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[0], ~uint64_t{0});
+
+  set_xmm(0U, 0x8000'8000'0002'0001ULL, 0ULL);
+  set_xmm(1U, 0x0000'0000'0003'0004ULL, 0ULL);
+  run_xmm(X86SimdIntOp::PHADDSW, 0U, 1U);
+  EXPECT_EQ(fx.cpu.fpr[0], 0x0000'0000'8000'0003ULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[0], 0x0000'0000'0000'0007ULL);
+
+  set_xmm(0U, 0x0000'0005'0000'0007ULL, 0ULL);
+  set_xmm(1U, 0x0000'0000'FFFF'FFFFULL, 0ULL);
+  run_xmm(X86SimdIntOp::PSIGND, 0U, 1U);
+  EXPECT_EQ(fx.cpu.fpr[0], 0x0000'0000'FFFF'FFF9ULL);
+
+  set_xmm(1U, 0x80FF'0001'0000'0000ULL, 0ULL);
+  run_xmm(X86SimdIntOp::PABSB, 0U, 1U);
+  EXPECT_EQ(fx.cpu.fpr[0], 0x8001'0001'0000'0000ULL);
+  run_xmm(X86SimdIntOp::PMOVMSKB, static_cast<uint8_t>(prism::X86Gpr::RAX), 0U);
+  EXPECT_EQ(fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RAX)], 0x80ULL);
+
+  // PSADBW, MPSADBW, PHMINPOSUW.
+  set_xmm(0U, 0x0102'0304'0506'0708ULL, 0ULL);
+  set_xmm(1U, 0x0102'0304'0506'0709ULL, 0ULL);
+  run_xmm(X86SimdIntOp::PSADBW, 0U, 1U);
+  EXPECT_EQ(fx.cpu.fpr[0], 1ULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[0], 0ULL);
+
+  set_xmm(0U, 0x0403'0201'0403'0201ULL, 0x0000'0000'0403'0201ULL);
+  set_xmm(1U, 0x0000'0000'0403'0201ULL, 0ULL);
+  run_xmm(X86SimdIntOp::MPSADBW, 0U, 1U, 0x00U);
+  EXPECT_EQ(static_cast<uint16_t>(fx.cpu.fpr[0] & 0xFFFFU), 0U);
+  EXPECT_EQ(static_cast<uint16_t>((fx.cpu.fpr[0] >> 16) & 0xFFFFU), 6U);
+
+  set_xmm(1U, 0x0005'0002'0009'0004ULL, 0x0008'0002'0007'0006ULL);
+  run_xmm(X86SimdIntOp::PHMINPOSUW, 0U, 1U);
+  EXPECT_EQ(fx.cpu.fpr[0], 0x0000'0000'0002'0002ULL);  // Tie picks lowest index (2).
+  EXPECT_EQ(fx.cpu.vreg_hi[0], 0ULL);
+
+  // Shifts: count >= bit width zeros logical shift and sign-fills arithmetic shift.
+  set_xmm(0U, 0xFFFF'FFFF'1234'5678ULL, 0ULL);
+  set_xmm(1U, 64ULL, 0ULL);
+  run_xmm(X86SimdIntOp::PSLLQ, 0U, 1U);
+  EXPECT_EQ(fx.cpu.fpr[0], 0ULL);
+  set_xmm(0U, 0x8000'0000'7FFF'FFFFULL, 0ULL);
+  run_xmm(X86SimdIntOp::PSRAD_IMM, 0U, 0U, 40U);
+  EXPECT_EQ(fx.cpu.fpr[0], 0xFFFF'FFFF'0000'0000ULL);
+  set_xmm(0U, 0x1122'3344'5566'7788ULL, 0x99AA'BBCC'DDEE'FF00ULL);
+  run_xmm(X86SimdIntOp::PSLLDQ, 0U, 0U, 8U);
+  EXPECT_EQ(fx.cpu.fpr[0], 0ULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[0], 0x1122'3344'5566'7788ULL);
+
+  // PSHUFB & PALIGNR.
+  set_xmm(0U, 0x0706'0504'0302'0100ULL, 0x0F0E'0D0C'0B0A'0908ULL);
+  set_xmm(1U, 0x8000'0102'0304'050FUL, 0x0000'0000'0000'0000ULL);
+  run_xmm(X86SimdIntOp::PSHUFB, 0U, 1U);
+  EXPECT_EQ(fx.cpu.fpr[0], 0x0000'0102'0304'050FULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[0], 0ULL);
+
+  set_xmm(0U, 0x1716'1514'1312'1110ULL, 0x1F1E'1D1C'1B1A'1918ULL);
+  set_xmm(1U, 0x0706'0504'0302'0100ULL, 0x0F0E'0D0C'0B0A'0908ULL);
+  run_xmm(X86SimdIntOp::PALIGNR, 0U, 1U, 15U);
+  EXPECT_EQ(fx.cpu.fpr[0], 0x1615'1413'1211'100FULL);
+
+  // PBLENDVB (implicit XMM0 mask), BLENDVPS, BLENDVPD, and BLENDPS.
+  set_xmm(0U, 0x0000'0000'0000'8000ULL, 0ULL);
+  set_xmm(1U, 0x1111'1111'1111'1111ULL, 0ULL);
+  set_xmm(2U, 0x2222'2222'2222'2222ULL, 0ULL);
+  run_xmm(X86SimdIntOp::PBLENDVB, 1U, 2U);
+  EXPECT_EQ(fx.cpu.fpr[1], 0x1111'1111'1111'2211ULL);
+
+  set_xmm(0U, 0x8000'0000'0000'0000ULL, 0x0000'0000'8000'0000ULL);
+  set_xmm(1U, 0x1111'1111'1111'1111ULL, 0x1111'1111'1111'1111ULL);
+  set_xmm(2U, 0x2222'2222'2222'2222ULL, 0x2222'2222'2222'2222ULL);
+  run_xmm(X86SimdIntOp::BLENDVPS, 1U, 2U);
+  EXPECT_EQ(fx.cpu.fpr[1], 0x2222'2222'1111'1111ULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[1], 0x1111'1111'2222'2222ULL);
+
+  set_xmm(0U, 0ULL, uint64_t{1} << 63);
+  set_xmm(1U, 0xAAAAULL, 0xAAAAULL);
+  set_xmm(2U, 0xBBBBULL, 0xBBBBULL);
+  run_xmm(X86SimdIntOp::BLENDVPD, 1U, 2U);
+  EXPECT_EQ(fx.cpu.fpr[1], 0xAAAAULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[1], 0xBBBBULL);
+
+  // PMOVSXBD from unaligned m32.
+  const int8_t s8_mem[4] = {-1, 2, -128, 127};
+  fx.WriteBytes(0x1'0003ULL, s8_mem, 4U);
+  run_xmm(X86SimdIntOp::PMOVSXBD, 3U, 0U, 0U, true, 0x1'0003ULL);
+  ASSERT_FALSE(fx.cpu.trap_pending);
+  EXPECT_EQ(fx.cpu.fpr[3], 0x0000'0002'FFFF'FFFFULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[3], 0x0000'007F'FFFF'FF80ULL);
+
+  // PINSRD / PEXTRD / INSERTPS / EXTRACTPS.
+  fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RBX)] = 0xDEAD'BEEFULL;
+  set_xmm(4U, 0ULL, 0ULL);
+  run_xmm(X86SimdIntOp::PINSRD, 4U, static_cast<uint8_t>(prism::X86Gpr::RBX), 2U);
+  EXPECT_EQ(fx.cpu.vreg_hi[4], 0xDEAD'BEEFULL);
+  run_xmm(X86SimdIntOp::PEXTRD, static_cast<uint8_t>(prism::X86Gpr::RDX), 4U, 2U);
+  EXPECT_EQ(fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RDX)], 0xDEAD'BEEFULL);
+  run_xmm(X86SimdIntOp::INSERTPS, 4U, 4U, 0x95U);  // src[2]->dst[1], zero lanes 0 and 2.
+  EXPECT_EQ(fx.cpu.fpr[4], 0xDEAD'BEEF'0000'0000ULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[4], 0ULL);
+
+  // PTEST updates ZF and CF, clears OF/SF/AF/PF.
+  prism::X86Rflags(fx.cpu) = prism::kX86RflagsArithMask | prism::kX86RflagsReserved1;
+  set_xmm(1U, 0x0FULL, 0ULL);
+  set_xmm(2U, 0xF0ULL, 0ULL);
+  run_xmm(X86SimdIntOp::PTEST, 1U, 2U);
+  EXPECT_EQ(prism::X86Rflags(fx.cpu) & prism::kX86RflagsArithMask, prism::kX86RflagsZf);
+  run_xmm(X86SimdIntOp::PTEST, 1U, 1U);
+  EXPECT_EQ(prism::X86Rflags(fx.cpu) & prism::kX86RflagsArithMask, prism::kX86RflagsCf);
+
+  // MOVQ2DQ / MOVDQ2Q.
+  fx.sysregs.Fpu().WriteMmx(5U, 0x0123'4567'89AB'CDEFULL);
+  run_xmm(X86SimdIntOp::MOVQ2DQ, 5U, 5U);
+  EXPECT_EQ(fx.cpu.fpr[5], 0x0123'4567'89AB'CDEFULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[5], 0ULL);
+  fx.cpu.fpr[5] = 0xFEDC'BA98'7654'3210ULL;
+  run_xmm(X86SimdIntOp::MOVDQ2Q, 6U, 5U);
+  EXPECT_EQ(fx.sysregs.Fpu().ReadMmx(6U), 0xFEDC'BA98'7654'3210ULL);
+
+  // MASKMOVDQU: partial single-page write preserves untouched bytes; cross-page #PF is precise.
+  uint8_t init_mem[16];
+  std::memset(init_mem, 0xAA, sizeof(init_mem));
+  fx.WriteBytes(0x1'0100ULL, init_mem, 16U);
+  set_xmm(1U, 0x0706'0504'0302'0100ULL, 0x0F0E'0D0C'0B0A'0908ULL);
+  set_xmm(2U, 0x0000'0000'8000'0080ULL, 0x8000'0000'0000'0000ULL);
+  run_xmm(X86SimdIntOp::MASKMOVDQU, 1U, 2U, 0U, false, 0x1'0100ULL);
+  uint8_t out_mem[16]{};
+  fx.ReadBytes(0x1'0100ULL, out_mem, 16U);
+  EXPECT_EQ(out_mem[0], 0x00U);
+  EXPECT_EQ(out_mem[1], 0xAAU);
+  EXPECT_EQ(out_mem[3], 0x03U);
+  EXPECT_EQ(out_mem[15], 0x0FU);
+
+  fx.WriteBytes(0x1'0FF8ULL, init_mem, 8U);
+  run_xmm(X86SimdIntOp::MASKMOVDQU, 1U, 2U, 0U, false, 0x1'0FF8ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::PF));
+  fx.ReadBytes(0x1'0FF8ULL, out_mem, 8U);
+  EXPECT_EQ(out_mem[0], 0xAAU);
+  EXPECT_EQ(out_mem[3], 0xAAU);
+}
+
+TEST(X86SimdHelpersTest, Sse42PcmpStrAllFourFormsAndFlags) {
+  using prism::X86SimdIntOp;
+  SimdHelperFixture fx{};
+
+  auto load_str = [&](uint8_t r, const char* s, size_t n) {
+    uint8_t b[16]{};
+    std::memcpy(b, s, n);
+    std::memcpy(&fx.cpu.fpr[r], b, 8U);
+    std::memcpy(&fx.cpu.vreg_hi[r], b + 8U, 8U);
+  };
+  auto run_str = [&](X86SimdIntOp op, uint8_t d, uint8_t s, uint8_t imm, bool is64 = false) {
+    fx.helpers.simd_int_exec(&fx.cpu,
+                             prism::PackX86SimdIntArg(op, d, s, imm, false, false, false, is64),
+                             0ULL, 0x400ULL, 1ULL);
+  };
+
+  // 1. PCMPISTRI equal-ordered (0x0C): find "cd" in "abcdef".
+  load_str(1U, "cd", 2U);
+  load_str(2U, "abcdef", 6U);
+  run_str(X86SimdIntOp::PCMPISTRI, 1U, 2U, 0x0CU);
+  EXPECT_EQ(fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RCX)], 2ULL);
+  EXPECT_EQ(prism::X86Rflags(fx.cpu) & prism::kX86RflagsArithMask,
+            prism::kX86RflagsCf | prism::kX86RflagsZf | prism::kX86RflagsSf);
+
+  // 2. PCMPISTRM ranges (0x44: byte-mask output, unsigned byte, ranges).
+  load_str(1U, "az", 2U);
+  load_str(2U, "A1b!Z", 5U);
+  run_str(X86SimdIntOp::PCMPISTRM, 1U, 2U, 0x44U);
+  EXPECT_EQ(fx.cpu.fpr[0], 0x0000'0000'00FF'0000ULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[0], 0ULL);
+
+  // 3. PCMPESTRI equal-any masked-negative (0x30): first char in "abcde" NOT in "ab".
+  load_str(1U, "ab", 2U);
+  load_str(2U, "abcde", 5U);
+  fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RAX)] = 2ULL;
+  fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RDX)] = 5ULL;
+  run_str(X86SimdIntOp::PCMPESTRI, 1U, 2U, 0x30U);
+  EXPECT_EQ(fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RCX)], 2ULL);
+  EXPECT_EQ(prism::X86Rflags(fx.cpu) & prism::kX86RflagsArithMask,
+            prism::kX86RflagsCf | prism::kX86RflagsZf | prism::kX86RflagsSf);
+
+  // 4. PCMPESTRM equal-each MSB/bit-mask (0x08) with 64-bit INT64_MIN explicit length ->
+  // clamped 16.
+  load_str(1U, "0123456789abcdef", 16U);
+  load_str(2U, "0X23456789abcdef", 16U);
+  fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RAX)] = 0x8000'0000'0000'0000ULL;
+  fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RDX)] = 16ULL;
+  run_str(X86SimdIntOp::PCMPESTRM, 1U, 2U, 0x08U, /*is64=*/true);
+  EXPECT_EQ(fx.cpu.fpr[0], 0xFFFDU);
+  EXPECT_EQ(fx.cpu.vreg_hi[0], 0ULL);
+  EXPECT_EQ(prism::X86Rflags(fx.cpu) & prism::kX86RflagsArithMask,
+            prism::kX86RflagsCf | prism::kX86RflagsOf);
+}
+
+TEST(X86SimdHelpersTest, X87ExecFwaitMfFnsaveFrstorFxsave64AndClts) {
+  using prism::X86FxStateOp;
+  using prism::X86X87Op;
+  SimdHelperFixture fx(/*enable_paging=*/true);
+  constexpr uint64_t kMem = 0x1'0000ULL;
+
+  // x87: FLD m64, FILD m32, ARITH_REG, FISTTP m32, FBLD/FBSTP, FCOMI, FCMOVcc, FNSTSW AX.
+  const double d_val = 3.75;
+  fx.WriteBytes(kMem, &d_val, 8U);
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FLD_MEM, 0U, 8U, false, true), kMem,
+                      0x500ULL, 1ULL);
+  EXPECT_EQ(fx.sysregs.Fpu().fip, 0x500ULL);
+  EXPECT_EQ(fx.sysregs.Fpu().fdp, kMem);
+
+  const int32_t i_val = 2;
+  fx.WriteBytes(kMem + 16ULL, &i_val, 4U);
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FILD_MEM, 0U, 4U, false, true),
+                      kMem + 16ULL, 0x504ULL, 1ULL);
+  // ST(0) = 2.0, ST(1) = 3.75 -> FCOMI ST(1) sets CF=1 (2 < 3.75).
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FCOMI_REG, 1U, 0U, false, true), 0ULL,
+                      0x508ULL, 1ULL);
+  EXPECT_EQ(prism::X86Rflags(fx.cpu) & prism::kX86RflagsArithMask, prism::kX86RflagsCf);
+  // FCMOVB ST(0), ST(1) copies 3.75 into ST(0).
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FCMOV, 1U, 0U, false, false), 0ULL,
+                      0x50CULL, 1ULL);
+  EXPECT_DOUBLE_EQ(F80AsDouble(fx.sysregs.Fpu().ConstSt(0U)), 3.75);
+  // FISTTP m32 truncates 3.75 -> 3 and pops.
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FISTTP_MEM, 0U, 4U, false, true),
+                      kMem + 32ULL, 0x510ULL, 1ULL);
+  int32_t trunc_out = 0;
+  fx.ReadBytes(kMem + 32ULL, &trunc_out, 4U);
+  EXPECT_EQ(trunc_out, 3);
+
+  // FNSTSW AX preserves upper 48 bits of RAX.
+  fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RAX)] = 0x1122'3344'5566'FFFFULL;
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FNSTSW_AX, 0U, 0U, false, false),
+                      0ULL, 0x514ULL, 1ULL);
+  EXPECT_EQ(fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RAX)],
+            0x1122'3344'5566'0000ULL | fx.sysregs.Fpu().fsw);
+
+  // FBLD / FBSTP round-trip.
+  uint8_t bcd_in[10]{};
+  bcd_in[0] = 0x45U;
+  bcd_in[1] = 0x23U;
+  bcd_in[9] = 0x80U;  // -2345
+  fx.WriteBytes(kMem + 48ULL, bcd_in, 10U);
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FBLD_MEM, 0U, 10U, false, true),
+                      kMem + 48ULL, 0x518ULL, 1ULL);
+  uint8_t bcd_out[10]{};
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FBSTP_MEM, 0U, 10U, false, true),
+                      kMem + 64ULL, 0x51CULL, 1ULL);
+  fx.ReadBytes(kMem + 64ULL, bcd_out, 10U);
+  EXPECT_EQ(std::memcmp(bcd_in, bcd_out, 10U), 0);
+
+  // FNSAVE faulting #PF must NOT re-initialize FPU.
+  const uint16_t saved_fcw = fx.sysregs.Fpu().fcw;
+  fx.sysregs.Fpu().fcw = 0x027EU;
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FNSAVE, 0U, 108U, false, false),
+                      0x1'0FC0ULL, 0x520ULL, 1ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::PF));
+  EXPECT_EQ(fx.sysregs.Fpu().fcw, 0x027EU);
+  fx.ClearTrap();
+  fx.sysregs.Fpu().fcw = saved_fcw;
+
+  // FWAIT raises #MF when CR0.NE=1 and an unmasked exception is pending (ignored when NE=0).
+  fx.sysregs.WriteCr0(fx.sysregs.Cr0() | prism::kX86Cr0Ne);
+  fx.sysregs.Fpu().fcw = static_cast<uint16_t>(prism::kX86DefaultFcw & ~prism::kX86FcwIm);
+  fx.sysregs.Fpu().fsw = static_cast<uint16_t>(prism::kX86FswIe | prism::kX86FswEs);
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FWAIT, 0U, 0U, false, true), 0ULL,
+                      0x524ULL, 1ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::MF));
+  EXPECT_EQ(fx.cpu.pc, 0x524ULL);
+  fx.ClearTrap();
+
+  fx.sysregs.WriteCr0(fx.sysregs.Cr0() & ~prism::kX86Cr0Ne);
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FWAIT, 0U, 0U, false, true), 0ULL,
+                      0x526ULL, 1ULL);
+  EXPECT_FALSE(fx.cpu.trap_pending);
+  fx.sysregs.WriteCr0(fx.sysregs.Cr0() | prism::kX86Cr0Ne);
+
+  // EMMS via x87_exec clears ftw_abridged.
+  fx.sysregs.Fpu().WriteMmx(0U, 0x1234ULL);
+  EXPECT_EQ(fx.sysregs.Fpu().ftw_abridged, 0xFFU);
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::EMMS, 0U, 0U, false, false), 0ULL,
+                      0x527ULL, 1ULL);
+  EXPECT_EQ(fx.sysregs.Fpu().ftw_abridged, 0x00U);
+
+  // ARITH_MEM, ARITH_INT, ARITH_REG, and FNSTENV/FLDENV.
+  fx.sysregs.Fpu().Reset();
+  const double two = 2.0;
+  const int16_t three = 3;
+  fx.WriteBytes(kMem + 0x300ULL, &two, 8U);
+  fx.WriteBytes(kMem + 0x310ULL, &three, 2U);
+  prism::X87Push(fx.sysregs.Fpu(), MakeF80FromDouble(5.0));
+  fx.helpers.x87_exec(&fx.cpu,
+                      prism::PackX86X87Arg(X86X87Op::ARITH_MEM,
+                                           static_cast<uint8_t>(X87ArithOp::ADD), 8U, false, true),
+                      kMem + 0x300ULL, 0x528ULL, 1ULL);
+  fx.helpers.x87_exec(&fx.cpu,
+                      prism::PackX86X87Arg(X86X87Op::ARITH_INT,
+                                           static_cast<uint8_t>(X87ArithOp::MUL), 2U, false, true),
+                      kMem + 0x310ULL, 0x529ULL, 1ULL);
+  EXPECT_DOUBLE_EQ(F80AsDouble(fx.sysregs.Fpu().ConstSt(0U)), 21.0);
+  prism::X87Push(fx.sysregs.Fpu(), MakeF80FromDouble(1.0));
+  fx.helpers.x87_exec(
+      &fx.cpu,
+      prism::PackX86X87Arg(X86X87Op::ARITH_REG, static_cast<uint8_t>(X87ArithOp::SUB),
+                           prism::PackX87RegArithSub(1U, 0U, true), false, true),
+      0ULL, 0x52AULL, 1ULL);
+  EXPECT_DOUBLE_EQ(F80AsDouble(fx.sysregs.Fpu().ConstSt(0U)), 20.0);
+
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FNSTENV, 0U, 28U, false, false),
+                      kMem + 0x320ULL, 0x52BULL, 1ULL);
+  fx.sysregs.Fpu().fip = 0ULL;
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FLDENV, 0U, 28U, false, false),
+                      kMem + 0x320ULL, 0x52CULL, 1ULL);
+  EXPECT_EQ(fx.sysregs.Fpu().fip, 0x52AULL);
+
+  // Succeeding FNSAVE / FRSTOR round-trip.
+  fx.sysregs.Fpu().Reset();
+  prism::X87Push(fx.sysregs.Fpu(), MakeF80FromDouble(6.25));
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FNSAVE, 0U, 108U, false, false),
+                      kMem + 0x100ULL, 0x528ULL, 1ULL);
+  EXPECT_EQ(fx.sysregs.Fpu().ftw_abridged, 0U);
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FRSTOR, 0U, 108U, false, false),
+                      kMem + 0x100ULL, 0x52CULL, 1ULL);
+  EXPECT_DOUBLE_EQ(F80AsDouble(fx.sysregs.Fpu().ConstSt(0U)), 6.25);
+
+  // FXSAVE64 / FXRSTOR64 exact 512-byte layout & round-trip.
+  constexpr uint64_t kFxBuf = 0x1'0400ULL;
+  fx.sysregs.Fpu().fop = 0x035DU;
+  fx.sysregs.Fpu().fip = 0x0000'1234'5678'9ABCU;
+  fx.sysregs.Fpu().fdp = 0x0000'FEDC'BA98'7654ULL;
+  prism::X86Mxcsr(fx.cpu) = 0x9F80ULL;
+  fx.cpu.fpr[15] = 0xAABB'CCDD'EEFF'0011ULL;
+  fx.cpu.vreg_hi[15] = 0x2233'4455'6677'8899ULL;
+  const X86FpuState orig_fpu = fx.sysregs.Fpu();
+
+  fx.helpers.fxsave_fxrstor(&fx.cpu, prism::PackX86FxStateArg(X86FxStateOp::FXSAVE, true, false),
+                            kFxBuf, 0x600ULL, 1ULL);
+  ASSERT_FALSE(fx.cpu.trap_pending);
+  uint8_t fx_img[512]{};
+  fx.ReadBytes(kFxBuf, fx_img, sizeof(fx_img));
+  uint32_t mxcsr_mask = 0U;
+  std::memcpy(&mxcsr_mask, fx_img + 28, 4U);
+  EXPECT_EQ(mxcsr_mask, 0x0000'FFFFU);
+  uint64_t saved_fip = 0ULL;
+  std::memcpy(&saved_fip, fx_img + 8, 8U);
+  EXPECT_EQ(saved_fip, orig_fpu.fip);
+  EXPECT_EQ(fx_img[4], orig_fpu.ftw_abridged);
+
+  // Clobber state and restore via FXRSTOR64.
+  fx.sysregs.Fpu().Reset();
+  prism::X86Mxcsr(fx.cpu) = prism::kX86DefaultMxcsr;
+  fx.cpu.fpr[15] = 0ULL;
+  fx.cpu.vreg_hi[15] = 0ULL;
+  fx.helpers.fxsave_fxrstor(&fx.cpu, prism::PackX86FxStateArg(X86FxStateOp::FXRSTOR, true, false),
+                            kFxBuf, 0x604ULL, 1ULL);
+  ASSERT_FALSE(fx.cpu.trap_pending);
+  EXPECT_EQ(prism::X86Mxcsr(fx.cpu), 0x9F80ULL);
+  EXPECT_EQ(fx.sysregs.Fpu().fop, orig_fpu.fop);
+  EXPECT_EQ(fx.sysregs.Fpu().fip, orig_fpu.fip);
+  EXPECT_EQ(fx.sysregs.Fpu().fdp, orig_fpu.fdp);
+  EXPECT_EQ(fx.sysregs.Fpu().ConstSt(0U), orig_fpu.ConstSt(0U));
+  EXPECT_EQ(fx.cpu.fpr[15], 0xAABB'CCDD'EEFF'0011ULL);
+  EXPECT_EQ(fx.cpu.vreg_hi[15], 0x2233'4455'6677'8899ULL);
+
+  // Unaligned FXSAVE raises #GP(0).
+  fx.helpers.fxsave_fxrstor(&fx.cpu, prism::PackX86FxStateArg(X86FxStateOp::FXSAVE, true, false),
+                            kFxBuf + 8ULL, 0x608ULL, 1ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::GP));
+  fx.ClearTrap();
+
+  // Reserved MXCSR[31:16] raises #GP(0) on FXRSTOR and LDMXCSR without mutating state.
+  const uint32_t bad_mxcsr = 0x0001'1F80U;
+  fx.WriteBytes(kFxBuf + 24ULL, &bad_mxcsr, 4U);
+  fx.helpers.fxsave_fxrstor(&fx.cpu, prism::PackX86FxStateArg(X86FxStateOp::FXRSTOR, true, false),
+                            kFxBuf, 0x60CULL, 1ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::GP));
+  EXPECT_EQ(prism::X86Mxcsr(fx.cpu), 0x9F80ULL);
+  fx.ClearTrap();
+
+  fx.WriteBytes(kMem + 0x200ULL, &bad_mxcsr, 4U);
+  fx.helpers.fxsave_fxrstor(&fx.cpu, prism::PackX86FxStateArg(X86FxStateOp::LDMXCSR, false, false),
+                            kMem + 0x200ULL, 0x610ULL, 1ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::GP));
+  EXPECT_EQ(prism::X86Mxcsr(fx.cpu), 0x9F80ULL);
+  fx.ClearTrap();
+
+  // Valid STMXCSR + LDMXCSR round-trip and HelperX86Crc32 wiring.
+  fx.helpers.fxsave_fxrstor(&fx.cpu, prism::PackX86FxStateArg(X86FxStateOp::STMXCSR, false, false),
+                            kMem + 0x210ULL, 0x614ULL, 1ULL);
+  uint32_t stored_mxcsr = 0U;
+  fx.ReadBytes(kMem + 0x210ULL, &stored_mxcsr, 4U);
+  EXPECT_EQ(stored_mxcsr, 0x9F80U);
+  EXPECT_EQ(fx.helpers.crc32(&fx.cpu, 0xFFFF'FFFFULL, 0x31ULL, 1ULL, 0ULL),
+            prism::X86Crc32(0xFFFF'FFFFU, 0x31ULL, 1U));
+
+  // 32-bit FXSAVE/FXRSTOR layout stores FIP32+FCS and FDP32+FDS, ST(0..7) in logical order.
+  fx.sysregs.Fpu().fcs = 0x0010U;
+  fx.sysregs.Fpu().fds = 0x0018U;
+  fx.helpers.fxsave_fxrstor(&fx.cpu, prism::PackX86FxStateArg(X86FxStateOp::FXSAVE, false, false),
+                            kFxBuf, 0x618ULL, 1ULL);
+  fx.ReadBytes(kFxBuf, fx_img, sizeof(fx_img));
+  uint16_t saved_fcs = 0U;
+  uint16_t saved_fds = 0U;
+  std::memcpy(&saved_fcs, fx_img + 12, 2U);
+  std::memcpy(&saved_fds, fx_img + 20, 2U);
+  EXPECT_EQ(saved_fcs, 0x0010U);
+  EXPECT_EQ(saved_fds, 0x0018U);
+  EXPECT_EQ(prism::softfp::LoadFloat80(fx_img + 32), orig_fpu.ConstSt(0U));
+
+  // CLTS: CPL 3 -> #GP(0); CPL 0 -> clears CR0.TS, zeroes exec_budget, calls on_flush_spec_vaddr.
+  bool flushed_fp_only = false;
+  fx.env.on_flush_spec_vaddr = [&](bool user_only, bool fp_only) {
+    EXPECT_FALSE(user_only);
+    flushed_fp_only = fp_only;
+  };
+  fx.sysregs.WriteCr0(fx.sysregs.Cr0() | prism::kX86Cr0Ts);
+  fx.sysregs.SetCpl(3U);
+  fx.helpers.clts(&fx.cpu, 0x700ULL, 1ULL, 0ULL, 0ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::GP));
+  EXPECT_NE(fx.sysregs.Cr0() & prism::kX86Cr0Ts, 0ULL);
+  fx.ClearTrap();
+
+  fx.sysregs.SetCpl(0U);
+  fx.helpers.clts(&fx.cpu, 0x704ULL, 1ULL, 0ULL, 0ULL);
+  ASSERT_FALSE(fx.cpu.trap_pending);
+  EXPECT_EQ(fx.sysregs.Cr0() & prism::kX86Cr0Ts, 0ULL);
+  EXPECT_EQ(fx.cpu.exec_budget, 0);
+  EXPECT_TRUE(flushed_fp_only);
 }
 
 }  // namespace
