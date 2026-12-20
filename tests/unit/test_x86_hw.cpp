@@ -1,20 +1,34 @@
 // =============================================================================
-// tests/unit/test_x86_hw.cpp — Unit Tests for x86_64 APIC/IOAPIC/MSI Controller
+// tests/unit/test_x86_hw.cpp — Unit Tests for x86_64 APIC & Q35 I/O Peripherals
 // =============================================================================
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <functional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "core/mmu/address_space.hpp"
+#include "core/mmu/io_port_space.hpp"
 #include "hw/intc/x86_apic.hpp"
+#include "hw/pci/pci_host.hpp"
+#include "hw/x86/x86_acpi_pm.hpp"
+#include "hw/x86/x86_cmos_rtc.hpp"
+#include "hw/x86/x86_pci_io.hpp"
+#include "hw/x86/x86_uart_port.hpp"
 
 namespace {
 
 using prism::AddressSpace;
+using prism::IoPortSpace;
+using prism::PciHostBridge;
+using prism::X86AcpiPm;
 using prism::X86ApicController;
+using prism::X86CmosRtc;
+using prism::X86PciIo;
+using prism::X86UartPort;
 
 constexpr uint32_t kIoapicRegSel = 0x00U;
 constexpr uint32_t kIoapicWin = 0x10U;
@@ -532,6 +546,323 @@ TEST(X86ApicTest, WriteApicBasePreservesBspAndDisabledLapicBlocksIrrAndRemoteIrr
   EXPECT_EQ(vec, 0xECU);
   EXPECT_EQ(cpu0->ReadTscDeadline(), 0ULL);
   EXPECT_EQ(apic.TimerDeadline(0U), UINT64_MAX);
+}
+
+// =============================================================================
+// Q35 I/O Port Peripheral Tests (`X86HwTest`)
+// =============================================================================
+
+namespace {
+
+void WriteCmos(IoPortSpace& io, uint8_t reg, uint8_t val) {
+  io.Write(X86CmosRtc::kBasePort, 1U, reg);
+  io.Write(static_cast<uint16_t>(X86CmosRtc::kBasePort + 1U), 1U, val);
+}
+
+uint8_t ReadCmos(IoPortSpace& io, uint8_t reg) {
+  io.Write(X86CmosRtc::kBasePort, 1U, reg);
+  return static_cast<uint8_t>(io.Read(static_cast<uint16_t>(X86CmosRtc::kBasePort + 1U), 1U));
+}
+
+uint8_t PeekCmos(IoPortSpace& io, uint8_t reg) {
+  io.Write(X86CmosRtc::kBasePort, 1U, reg);
+  return static_cast<uint8_t>(io.Peek(static_cast<uint16_t>(X86CmosRtc::kBasePort + 1U), 1U));
+}
+
+}  // namespace
+
+TEST(X86HwTest, AllQ35PortPeripheralsRegisterDisjointlyAndResetCleanly) {
+  X86ApicController apic(/*num_cpus=*/1U);
+  PciHostBridge pci_host(
+      0xC000'0000ULL, 0x2FEF'0000ULL, 0x1'0000'0000ULL, 0x4'0000'0000ULL,
+      [&](uint32_t irq, bool level) { apic.SetIrq(irq, level); },
+      /*irq_base=*/16U);
+
+  X86UartPort com1(apic);
+  X86CmosRtc rtc(apic);
+  X86AcpiPm acpi_pm([]() { return 0ULL; }, 1'000'000'000ULL);
+  X86PciIo pci_io(pci_host);
+
+  IoPortSpace io;
+  ASSERT_TRUE(
+      io.RegisterPortRange(X86AcpiPm::kPitBase, X86AcpiPm::kPitSize, acpi_pm.PitDevice()).IsOk());
+  ASSERT_TRUE(
+      io.RegisterPortRange(X86AcpiPm::kPortBBase, X86AcpiPm::kPortBSize, acpi_pm.PortBDevice())
+          .IsOk());
+  ASSERT_TRUE(io.RegisterPortRange(X86CmosRtc::kBasePort, X86CmosRtc::kPortCount, &rtc).IsOk());
+  ASSERT_TRUE(io.RegisterPortRange(X86UartPort::kCom1Base, X86UartPort::kCom1Size, &com1).IsOk());
+  ASSERT_TRUE(
+      io.RegisterPortRange(X86AcpiPm::kAcpiPmBase, X86AcpiPm::kAcpiPmSize, acpi_pm.AcpiPmDevice())
+          .IsOk());
+  ASSERT_TRUE(io.RegisterPortRange(X86PciIo::kBasePort, X86PciIo::kPortCount, &pci_io).IsOk());
+
+  // Duplicate overlapping registration must be rejected.
+  EXPECT_FALSE(io.RegisterPortRange(0x0CF9U, 1U, &pci_io).IsOk());
+
+  // Dirty registers across all 4 peripherals, then reset all via `IoPortSpace::ResetAll()`.
+  io.Write(static_cast<uint16_t>(X86UartPort::kCom1Base + 7U), 1U, 0x5AU);  // COM1 SCR
+  WriteCmos(io, 0x20U, 0xABU);
+  io.Write(static_cast<uint16_t>(X86AcpiPm::kAcpiPmBase + X86AcpiPm::kRegPm1En), 2U, 0x1234U);
+  io.Write(X86AcpiPm::kPortBBase, 1U, 0x03U);
+  io.Write(X86PciIo::kBasePort, 4U, 0x8000'0000U);
+
+  io.ResetAll();
+
+  EXPECT_EQ(io.Read(static_cast<uint16_t>(X86UartPort::kCom1Base + 7U), 1U), 0U);
+  EXPECT_EQ(ReadCmos(io, 0x20U), 0U);
+  EXPECT_EQ(io.Read(static_cast<uint16_t>(X86AcpiPm::kAcpiPmBase + X86AcpiPm::kRegPm1En), 2U), 0U);
+  EXPECT_EQ(io.Read(X86AcpiPm::kPortBBase, 1U) & 0x03U, 0U);
+  EXPECT_EQ(io.Read(X86PciIo::kBasePort, 4U), 0U);
+}
+
+TEST(X86HwTest, UartPortCom1TxRxAndGsi4ThroughIoapic) {
+  X86ApicController apic(/*num_cpus=*/1U);
+  auto* cpu0 = apic.CpuApicTarget(0U);
+  ASSERT_NE(cpu0, nullptr);
+  cpu0->WriteMmio(kLapicRegSvr, 4U, kSvrEnable | 0xFFU);
+  ConfigureRedirEntry(apic, X86UartPort::kCom1Irq, 0x24U, 0U);
+
+  X86UartPort com1(apic);
+  std::string tx_out;
+  com1.Console()->SetTxCallback([&](uint8_t byte) { tx_out.push_back(static_cast<char>(byte)); });
+
+  IoPortSpace io;
+  ASSERT_TRUE(io.RegisterPortRange(X86UartPort::kCom1Base, X86UartPort::kCom1Size, &com1).IsOk());
+
+  // 1-byte and 4-byte little-endian TX writes.
+  io.Write(X86UartPort::kCom1Base, 1U, 'O');
+  io.Write(X86UartPort::kCom1Base, 1U, 'K');
+  EXPECT_EQ(tx_out, "OK");
+
+  // Enable RX interrupts (`IER.RX_ENABLE = 1`), verify `Peek` preserves RBR and `Read` pops it.
+  io.Write(static_cast<uint16_t>(X86UartPort::kCom1Base + 1U), 1U, 0x01U);
+  EXPECT_FALSE(cpu0->HasPendingInterrupt(true));
+
+  com1.Console()->PushRxByte('Q');
+  EXPECT_TRUE(cpu0->HasPendingInterrupt(true));
+  uint8_t vec = 0U;
+  ASSERT_TRUE(cpu0->AcknowledgePendingVector(vec));
+  EXPECT_EQ(vec, 0x24U);
+  cpu0->WriteMmio(kLapicRegEoi, 4U, 0U);
+
+  EXPECT_EQ(io.Peek(X86UartPort::kCom1Base, 1U), 'Q');
+  EXPECT_EQ(io.Read(static_cast<uint16_t>(X86UartPort::kCom1Base + 5U), 1U) & 0x61U, 0x61U);
+  EXPECT_EQ(io.Read(X86UartPort::kCom1Base, 1U), 'Q');
+  EXPECT_EQ(io.Read(static_cast<uint16_t>(X86UartPort::kCom1Base + 5U), 1U) & 0x01U, 0U);
+
+  // Verify 2-byte lane read merges `RBR`/`LSR` adjacent registers cleanly (`LSR` at +5, `MSR` +6).
+  io.Write(static_cast<uint16_t>(X86UartPort::kCom1Base + 7U), 1U, 0xA5U);
+  const uint32_t pair = io.Read(static_cast<uint16_t>(X86UartPort::kCom1Base + 5U), 2U);
+  EXPECT_EQ(pair & 0xFFU, 0x60U);
+  EXPECT_EQ(io.Read(static_cast<uint16_t>(X86UartPort::kCom1Base + 7U), 1U), 0xA5U);
+}
+
+TEST(X86HwTest, CmosRtcUtcBcdBinaryCenturyAndAlarmSchedulingWithGsi8) {
+  // 2026-12-20 14:35:50 UTC (Sunday -> weekday 1).
+  constexpr uint64_t kTestEpoch = 1797777350ULL;
+  uint64_t now_sec = kTestEpoch;
+
+  X86ApicController apic(/*num_cpus=*/1U);
+  auto* cpu0 = apic.CpuApicTarget(0U);
+  ASSERT_NE(cpu0, nullptr);
+  cpu0->WriteMmio(kLapicRegSvr, 4U, kSvrEnable | 0xFFU);
+  ConfigureRedirEntry(apic, X86CmosRtc::kDefaultIrq, 0x28U, 0U);
+
+  X86CmosRtc rtc(apic, X86CmosRtc::kDefaultIrq, [&]() { return now_sec; });
+  uint64_t next_tid = 1ULL;
+  uint64_t last_delay_ms = 0ULL;
+  uint64_t canceled_count = 0ULL;
+  std::function<void()> saved_on_fire;
+  rtc.SetAlarmScheduler(
+      [&](uint64_t delay_ms, std::function<void()> on_fire) {
+        last_delay_ms = delay_ms;
+        saved_on_fire = std::move(on_fire);
+        return next_tid++;
+      },
+      [&](uint64_t /*tid*/) { ++canceled_count; });
+
+  IoPortSpace io;
+  ASSERT_TRUE(io.RegisterPortRange(X86CmosRtc::kBasePort, X86CmosRtc::kPortCount, &rtc).IsOk());
+
+  // Port 0x70 is write-only and returns 0xFF.
+  EXPECT_EQ(io.Read(X86CmosRtc::kBasePort, 1U), 0xFFU);
+
+  // Verify default BCD UTC date/time, century 0x32, UIP=0, VRT=1.
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegA) & X86CmosRtc::kRegAUip, 0U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegD), X86CmosRtc::kRegDVrt);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegSeconds), 0x50U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegMinutes), 0x35U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegHours), 0x14U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegDayOfWeek), 0x01U);  // Sunday = 1
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegDayOfMonth), 0x20U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegMonth), 0x12U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegYear), 0x26U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegCentury), 0x20U);
+
+  // Switch to binary + 12-hour mode (`DM=1`, `24/12=0`).
+  WriteCmos(io, X86CmosRtc::kRegB, X86CmosRtc::kRegBDm);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegSeconds), 50U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegMinutes), 35U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegHours), 0x82U);  // 2 PM in 12-hour mode
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegYear), 26U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegCentury), 20U);
+
+  // Restore 24h BCD mode and test `SET` transaction updating year + century atomically.
+  WriteCmos(io, X86CmosRtc::kRegB, X86CmosRtc::kRegBSet | X86CmosRtc::kRegB24h);
+  WriteCmos(io, X86CmosRtc::kRegCentury, 0x21U);
+  WriteCmos(io, X86CmosRtc::kRegYear, 0x35U);
+  WriteCmos(io, X86CmosRtc::kRegMonth, 0x01U);
+  WriteCmos(io, X86CmosRtc::kRegDayOfMonth, 0x15U);
+  WriteCmos(io, X86CmosRtc::kRegHours, 0x08U);
+  WriteCmos(io, X86CmosRtc::kRegMinutes, 0x20U);
+  WriteCmos(io, X86CmosRtc::kRegSeconds, 0x00U);
+  WriteCmos(io, X86CmosRtc::kRegB, X86CmosRtc::kRegB24h);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegCentury), 0x21U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegYear), 0x35U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegMonth), 0x01U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegDayOfMonth), 0x15U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegHours), 0x08U);
+
+  // Arm alarm 5 seconds in the future using wildcard hour/minute.
+  WriteCmos(io, X86CmosRtc::kRegHoursAlarm, 0xFFU);
+  WriteCmos(io, X86CmosRtc::kRegMinutesAlarm, 0xFFU);
+  WriteCmos(io, X86CmosRtc::kRegSecondsAlarm, 0x05U);
+  WriteCmos(io, X86CmosRtc::kRegB, X86CmosRtc::kRegB24h | X86CmosRtc::kRegBAie);
+  EXPECT_EQ(last_delay_ms, 5000ULL);
+  ASSERT_TRUE(saved_on_fire);
+
+  // Advance clock by 5 seconds and fire the scheduled alarm callback.
+  now_sec += 5ULL;
+  saved_on_fire();
+  EXPECT_TRUE(cpu0->HasPendingInterrupt(true));
+  uint8_t vec = 0U;
+  ASSERT_TRUE(cpu0->AcknowledgePendingVector(vec));
+  EXPECT_EQ(vec, 0x28U);
+  cpu0->WriteMmio(kLapicRegEoi, 4U, 0U);
+
+  // `PeekPort` must preserve `RegC` and GSI 8; `ReadPort` clears both.
+  EXPECT_EQ(PeekCmos(io, X86CmosRtc::kRegC), X86CmosRtc::kRegCIrqf | X86CmosRtc::kRegCAf);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegC), X86CmosRtc::kRegCIrqf | X86CmosRtc::kRegCAf);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegC), 0U);
+
+  // Detaching scheduler drains and cancels the active timer.
+  rtc.SetAlarmScheduler({}, {});
+  EXPECT_GE(canceled_count, 1ULL);
+}
+
+TEST(X86HwTest, AcpiPmTimerScalingPoweroffOutsideLockAndPitCh2Calibration) {
+  constexpr uint64_t kCounterHz = 1'000'000'000ULL;
+  uint64_t ticks = 0ULL;
+  int poweroff_code = -1;
+
+  X86AcpiPm acpi_pm([&]() { return ticks; }, kCounterHz,
+                    [&](int code) {
+                      poweroff_code = code;
+                      // Re-entering `Reset()` inside the poweroff callback proves `mu_` is not
+                      // held.
+                      acpi_pm.Reset();
+                    });
+
+  IoPortSpace io;
+  ASSERT_TRUE(
+      io.RegisterPortRange(X86AcpiPm::kAcpiPmBase, X86AcpiPm::kAcpiPmSize, acpi_pm.AcpiPmDevice())
+          .IsOk());
+  ASSERT_TRUE(
+      io.RegisterPortRange(X86AcpiPm::kPitBase, X86AcpiPm::kPitSize, acpi_pm.PitDevice()).IsOk());
+  ASSERT_TRUE(
+      io.RegisterPortRange(X86AcpiPm::kPortBBase, X86AcpiPm::kPortBSize, acpi_pm.PortBDevice())
+          .IsOk());
+
+  // 1. Exact `3,579,545 Hz` `PM_TMR` scaling including large uptime without overflow.
+  ticks = 1'000'000'000ULL;  // 1 second
+  EXPECT_EQ(io.Read(static_cast<uint16_t>(X86AcpiPm::kAcpiPmBase + X86AcpiPm::kRegPmTmr), 4U),
+            X86AcpiPm::kPmTimerFreqHz);
+  ticks = 10'000'000'000'000ULL;  // 10,000 seconds (exceeds 64-bit `ticks * 3579545`!)
+  EXPECT_EQ(io.Read(static_cast<uint16_t>(X86AcpiPm::kAcpiPmBase + X86AcpiPm::kRegPmTmr), 4U),
+            static_cast<uint32_t>(10'000ULL * X86AcpiPm::kPmTimerFreqHz));
+
+  // 2. `PM1_EN` RW and `PM1a_CNT` S5 poweroff (`SLP_EN | SLP_TYP=5`).
+  io.Write(static_cast<uint16_t>(X86AcpiPm::kAcpiPmBase + X86AcpiPm::kRegPm1En), 2U, 0x0101U);
+  EXPECT_EQ(io.Read(static_cast<uint16_t>(X86AcpiPm::kAcpiPmBase + X86AcpiPm::kRegPm1En), 2U),
+            0x0101U);
+  // Non-S5 sleep type must NOT invoke poweroff callback.
+  io.Write(static_cast<uint16_t>(X86AcpiPm::kAcpiPmBase + X86AcpiPm::kRegPm1Cnt), 2U,
+           X86AcpiPm::kPm1CntSlpEn | (3U << X86AcpiPm::kPm1CntSlpTypShift));
+  EXPECT_EQ(poweroff_code, -1);
+  // S5 soft-off triggers callback outside lock and resets PM registers cleanly.
+  io.Write(static_cast<uint16_t>(X86AcpiPm::kAcpiPmBase + X86AcpiPm::kRegPm1Cnt), 2U,
+           X86AcpiPm::kPm1CntSlpEn | (X86AcpiPm::kSlpTypS5 << X86AcpiPm::kPm1CntSlpTypShift));
+  EXPECT_EQ(poweroff_code, 0);
+  EXPECT_EQ(io.Read(static_cast<uint16_t>(X86AcpiPm::kAcpiPmBase + X86AcpiPm::kRegPm1En), 2U), 0U);
+
+  // 3. PIT ch2 calibration: program mode 0 lo/hi reload = 1193 (~1 ms), toggle GATE2.
+  ticks = 5'000'000ULL;
+  io.Write(static_cast<uint16_t>(X86AcpiPm::kPitBase + 3U), 1U, 0xB0U);
+  io.Write(static_cast<uint16_t>(X86AcpiPm::kPitBase + 2U), 1U, 1193U & 0xFFU);
+  io.Write(static_cast<uint16_t>(X86AcpiPm::kPitBase + 2U), 1U, (1193U >> 8) & 0xFFU);
+  EXPECT_EQ(io.Read(X86AcpiPm::kPortBBase, 1U) & X86AcpiPm::kPortBOut2, 0U);
+
+  // Refresh bit (bit 4) toggles on ReadPort and remains stable on PeekPort.
+  const uint32_t pb_read1 = io.Read(X86AcpiPm::kPortBBase, 1U);
+  const uint32_t pb_peek = io.Peek(X86AcpiPm::kPortBBase, 1U);
+  const uint32_t pb_read2 = io.Read(X86AcpiPm::kPortBBase, 1U);
+  EXPECT_EQ(pb_peek & X86AcpiPm::kPortBRefresh, pb_read1 & X86AcpiPm::kPortBRefresh);
+  EXPECT_NE(pb_read2 & X86AcpiPm::kPortBRefresh, pb_read1 & X86AcpiPm::kPortBRefresh);
+
+  // Raise GATE2 and advance 500 us -> OUT2 still 0, latch reads ~597 remaining ticks.
+  io.Write(X86AcpiPm::kPortBBase, 1U, X86AcpiPm::kPortBGate2);
+  ticks += 500'000ULL;
+  EXPECT_EQ(io.Read(X86AcpiPm::kPortBBase, 1U) & X86AcpiPm::kPortBOut2, 0U);
+  io.Write(static_cast<uint16_t>(X86AcpiPm::kPitBase + 3U), 1U, 0x80U);  // Latch ch2.
+  const uint32_t lo = io.Read(static_cast<uint16_t>(X86AcpiPm::kPitBase + 2U), 1U);
+  const uint32_t hi = io.Read(static_cast<uint16_t>(X86AcpiPm::kPitBase + 2U), 1U);
+  EXPECT_EQ(lo | (hi << 8), 597U);
+
+  // Advance past 1 ms -> OUT2 latches 1.
+  ticks += 600'000ULL;
+  EXPECT_NE(io.Read(X86AcpiPm::kPortBBase, 1U) & X86AcpiPm::kPortBOut2, 0U);
+}
+
+TEST(X86HwTest, PciIoType1ConfigReadsHostBridgeAndTriggers0x0Cf9ResetOutsideLock) {
+  X86ApicController apic(/*num_cpus=*/1U);
+  PciHostBridge pci_host(
+      0xC000'0000ULL, 0x2FEF'0000ULL, 0x1'0000'0000ULL, 0x4'0000'0000ULL,
+      [&](uint32_t irq, bool level) { apic.SetIrq(irq, level); },
+      /*irq_base=*/16U);
+  int reset_count = 0;
+  X86PciIo pci_io(pci_host, [&]() {
+    ++reset_count;
+    // Re-entering `Reset()` inside `on_reset` proves `X86PciIo::mu_` is not held.
+    pci_io.Reset();
+  });
+
+  IoPortSpace io;
+  ASSERT_TRUE(io.RegisterPortRange(X86PciIo::kBasePort, X86PciIo::kPortCount, &pci_io).IsOk());
+
+  // With CONFIG_ADDRESS[31] == 0, reads float high (`0xFFFFFFFF`).
+  EXPECT_EQ(io.Read(0x0CFCU, 4U), 0xFFFF'FFFFU);
+  EXPECT_EQ(io.Read(0x0CFCU, 2U), 0xFFFFU);
+  EXPECT_EQ(io.Read(0x0CFCU, 1U), 0xFFU);
+
+  // Enable `00:00.0`, reg `0x00`: verify 4/2/1-byte lane reads of Red Hat `0x1B36:0x0008`.
+  io.Write(0x0CF8U, 4U, 0x8000'0003U);  // Low 2 bits must be masked off.
+  EXPECT_EQ(io.Read(0x0CF8U, 4U), 0x8000'0000U);
+  EXPECT_EQ(io.Read(0x0CFCU, 4U), 0x0008'1B36U);
+  EXPECT_EQ(io.Read(0x0CFCU, 2U), 0x1B36U);
+  EXPECT_EQ(io.Read(0x0CFEU, 2U), 0x0008U);
+  EXPECT_EQ(io.Read(0x0CFDU, 1U), 0x1BU);
+
+  // Non-existent function `00:01.0` returns all-1s via ECAM.
+  io.Write(0x0CF8U, 4U, 0x8000'0800U);
+  EXPECT_EQ(io.Read(0x0CFCU, 4U), 0xFFFF'FFFFU);
+
+  // Verify `0x0CF9` `SYS_RST` alone (0x02) does not reset; `RST_CPU` (0x06) triggers callback.
+  io.Write(0x0CF9U, 1U, 0x02U);
+  EXPECT_EQ(io.Read(0x0CF9U, 1U), 0x02U);
+  EXPECT_EQ(reset_count, 0);
+  io.Write(0x0CF9U, 1U, 0x06U);
+  EXPECT_EQ(reset_count, 1);
+  EXPECT_EQ(io.Read(0x0CF9U, 1U), 0U);  // Cleared by re-entrant `pci_io.Reset()`.
 }
 
 }  // namespace

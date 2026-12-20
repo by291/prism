@@ -60,6 +60,12 @@ add_library(prism_hw STATIC
   misc/pl011.cpp
   misc/pl031.cpp
   misc/uart16550.cpp
+
+  # x86_64 Q35 I/O port peripherals.
+  x86/x86_acpi_pm.cpp
+  x86/x86_cmos_rtc.cpp
+  x86/x86_pci_io.cpp
+  x86/x86_uart_port.cpp
 )
 
 target_link_libraries(prism_hw
