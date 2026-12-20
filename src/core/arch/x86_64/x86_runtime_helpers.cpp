@@ -376,6 +376,7 @@ X86HelperTable MakeDefaultX86Helpers() noexcept {
   t.syscall = &HelperX86Syscall;
   t.sysret = &HelperX86Sysret;
   t.iretq = &HelperX86Iretq;
+  t.retf = &HelperX86Retf;
   t.hlt = &HelperX86Hlt;
   t.lgdt_lidt = &HelperX86LgdtLidt;
   t.sgdt_sidt = &HelperX86SgdtSidt;
@@ -1186,6 +1187,26 @@ uint64_t HelperX86Iretq(CpuState* cpu, uint64_t pc, uint64_t insns, uint64_t /*u
   }
   const uint8_t old_cpl = env->sysregs->Cpl();
   if (!ExecuteX86Iretq(*cpu, *env->sysregs, *env->mmu)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+  if (old_cpl != env->sysregs->Cpl() && env->on_priv_change) {
+    env->on_priv_change((env->sysregs->Cpl() == 3U) ? 0U : 1U);
+  }
+  cpu->exec_budget = 0;
+  return cpu->pc;
+}
+
+uint64_t HelperX86Retf(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_t insns,
+                       uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr || env->mmu == nullptr) {
+    return 0ULL;
+  }
+  const uint8_t op_size = static_cast<uint8_t>(packed & 0xFFULL);
+  const uint16_t imm16 = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
+  const uint8_t old_cpl = env->sysregs->Cpl();
+  if (!ExecuteX86Retf(*cpu, *env->sysregs, *env->mmu, op_size, imm16)) {
     RecordTrapOrWatchExit(cpu, pc, insns);
     return 0ULL;
   }

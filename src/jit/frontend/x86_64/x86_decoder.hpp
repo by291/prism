@@ -168,6 +168,7 @@ enum class X86OpKind : uint16_t {
   LOOPNE,
   CALL,
   RET,
+  RETF,  // CA/CB (far return; `op_size` = 8 for RETFQ, 4 for RETFD, 2 for RETF).
   LEAVE,
   CMOVCC,
   SETCC,

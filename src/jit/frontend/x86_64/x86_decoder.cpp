@@ -544,6 +544,8 @@ consteval OpcodeTable BuildMap1() {
   t[0xC6] = Grp(EntryKind::GRP11, OpSizeRule::BYTE, ImmRule::IMM_8U);
   t[0xC7] = Grp(EntryKind::GRP11, OpSizeRule::FULL, ImmRule::IMM_Z);
   t[0xC9] = Direct(X86OpKind::LEAVE, X86OperandForm::NONE, OpSizeRule::DEFAULT_64_STACK);
+  t[0xCA] = Direct(X86OpKind::RETF, X86OperandForm::IMM_ONLY, OpSizeRule::FULL, ImmRule::IMM_16);
+  t[0xCB] = Direct(X86OpKind::RETF, X86OperandForm::NONE, OpSizeRule::FULL);
   t[0xCC] = Direct(X86OpKind::INT3, X86OperandForm::NONE, OpSizeRule::NONE);
   t[0xCD] = Direct(X86OpKind::INT, X86OperandForm::IMM_ONLY, OpSizeRule::NONE, ImmRule::IMM_8U);
   t[0xCF] = Direct(X86OpKind::IRET, X86OperandForm::NONE, OpSizeRule::FULL);

@@ -254,6 +254,26 @@ bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn) {
       }
       return true;
 
+    case X86OpKind::RETF:
+      if (!reject_lock()) {
+        ctx.FlushLazyCc();
+        const uint64_t imm16 = (insn.operand_form == X86OperandForm::IMM_ONLY)
+                                   ? (static_cast<uint64_t>(insn.imm) & 0xFFFFULL)
+                                   : 0ULL;
+        const uint64_t packed = static_cast<uint64_t>(insn.op_size) | (imm16 << 16);
+        const IrTemp args[3] = {
+            b.EmitConst(packed),
+            ctx.EmitPcAddr(0),
+            b.EmitConst(ctx.insns_so_far),
+        };
+        const IrTemp target = b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.retf), args, 3U,
+                                               /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
+        ctx.InvalidateLazyCc();
+        b.EmitExitIndirect(target, next_insns);
+        ctx.block_ended = true;
+      }
+      return true;
+
     case X86OpKind::CLTS:
       if (!reject_lock()) {
         if (ctx.spec.cpl != 0U) {

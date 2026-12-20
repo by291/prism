@@ -645,6 +645,161 @@ bool ExecuteX86Iretq(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu) noexcep
   return true;
 }
 
+bool ExecuteX86Retf(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint8_t op_size,
+                    uint16_t imm16) noexcept {
+  ClearTrap(cpu);
+
+  if (op_size != 2U && op_size != 4U && op_size != 8U) {
+    SetTrap(cpu, MakeX86Exception(X86Exception::UD));
+    return false;
+  }
+
+  auto read_slot = [op_size](const uint8_t* ptr) -> uint64_t {
+    if (op_size == 8U) {
+      return ReadLeU64(ptr);
+    }
+    if (op_size == 4U) {
+      uint32_t v = 0U;
+      std::memcpy(&v, ptr, 4U);
+      return static_cast<uint64_t>(v);
+    }
+    uint16_t v = 0U;
+    std::memcpy(&v, ptr, 2U);
+    return static_cast<uint64_t>(v);
+  };
+
+  const uint8_t old_cpl = sysregs.Cpl();
+  const uint64_t old_rsp = cpu.gpr[kRspIdx];
+
+  // 1. Pop target `RIP` and `CS` (`2 * op_size` bytes from `[RSP]`).
+  std::array<uint8_t, 16> frame_buf{};
+  const size_t pair_bytes = static_cast<size_t>(op_size) * 2U;
+  if (!mmu.LoadBytes(cpu, sysregs, old_rsp, frame_buf.data(), pair_bytes, /*is_ss_seg=*/true)) {
+    return false;
+  }
+
+  uint64_t new_rip = read_slot(frame_buf.data());
+  const uint16_t new_cs_sel =
+      static_cast<uint16_t>(read_slot(frame_buf.data() + op_size) & 0xFFFFU);
+
+  // 2. Validate target `CS` descriptor and privilege transition (`new_cpl >= old_cpl`).
+  if ((new_cs_sel & 0xFFFCU) == 0U) {
+    SetTrap(cpu, MakeX86Exception(X86Exception::GP, true, 0U));
+    return false;
+  }
+
+  X86SegDesc new_cs{};
+  TrapCause fault{};
+  if (!FetchLegacySegDesc(cpu, sysregs, mmu, new_cs_sel, /*is_ext=*/false, new_cs, fault)) {
+    SetTrap(cpu, fault);
+    return false;
+  }
+
+  const uint32_t cs_err = static_cast<uint32_t>(new_cs_sel & ~3U);
+  const uint8_t new_cpl = static_cast<uint8_t>(new_cs_sel & 3U);
+  const uint8_t cs_dpl =
+      static_cast<uint8_t>((new_cs.flags & x86_seg_flag::kDplMask) >> x86_seg_flag::kDplShift);
+  const bool cs_conforming = (new_cs.flags & kSegTypeConforming) != 0U;
+  const bool cs_is_64 = (new_cs.flags & x86_seg_flag::kL) != 0U;
+  const bool cs_dpl_ok = cs_conforming ? (cs_dpl <= new_cpl) : (cs_dpl == new_cpl);
+
+  if (new_cpl < old_cpl || ((new_cs.flags & x86_seg_flag::kS) == 0U) ||
+      ((new_cs.flags & kSegTypeExecutable) == 0U) || !cs_dpl_ok ||
+      (cs_is_64 && ((new_cs.flags & x86_seg_flag::kDb) != 0U))) {
+    SetTrap(cpu, MakeX86Exception(X86Exception::GP, true, cs_err));
+    return false;
+  }
+  if ((new_cs.flags & x86_seg_flag::kP) == 0U) {
+    SetTrap(cpu, MakeX86Exception(X86Exception::NP, true, cs_err));
+    return false;
+  }
+
+  // 3. Validate target `RIP` canonicality (64-bit) or truncate to 32 bits (compat).
+  if (cs_is_64) {
+    if (!IsCanonicalX86Addr(new_rip)) {
+      SetTrap(cpu, MakeX86Exception(X86Exception::GP, true, 0U));
+      return false;
+    }
+  } else {
+    new_rip &= 0xFFFF'FFFFULL;
+  }
+
+  // 4. Same-privilege far return: simply advance `RSP` past `RIP`/`CS` + `imm16`.
+  if (new_cpl == old_cpl) {
+    sysregs.SetSeg(X86Seg::CS, new_cs);
+    cpu.gpr[kRspIdx] = old_rsp + pair_bytes + static_cast<uint64_t>(imm16);
+    cpu.pc = new_rip;
+    cpu.next_pc = new_rip;
+    cpu.reservation_valid = false;
+    ClearTrap(cpu);
+    return true;
+  }
+
+  // 5. Outer-privilege far return (`new_cpl > old_cpl`): pop outer `RSP`/`SS`.
+  const uint64_t outer_ptr = old_rsp + pair_bytes + static_cast<uint64_t>(imm16);
+  std::array<uint8_t, 16> outer_buf{};
+  if (!mmu.LoadBytes(cpu, sysregs, outer_ptr, outer_buf.data(), pair_bytes, /*is_ss_seg=*/true)) {
+    return false;
+  }
+
+  const uint64_t popped_rsp = read_slot(outer_buf.data());
+  const uint16_t new_ss_sel =
+      static_cast<uint16_t>(read_slot(outer_buf.data() + op_size) & 0xFFFFU);
+
+  X86SegDesc new_ss{};
+  if ((new_ss_sel & 0xFFFCU) == 0U) {
+    if (new_cpl == 3U || (new_ss_sel & 3U) != new_cpl) {
+      SetTrap(cpu, MakeX86Exception(X86Exception::GP, true, 0U));
+      return false;
+    }
+    new_ss = MakeFlatNullStackDesc(new_cpl);
+  } else {
+    if (!FetchLegacySegDesc(cpu, sysregs, mmu, new_ss_sel, /*is_ext=*/false, new_ss, fault)) {
+      SetTrap(cpu, fault);
+      return false;
+    }
+    const uint32_t ss_err = static_cast<uint32_t>(new_ss_sel & ~3U);
+    const uint8_t ss_dpl =
+        static_cast<uint8_t>((new_ss.flags & x86_seg_flag::kDplMask) >> x86_seg_flag::kDplShift);
+    const bool ss_writable_data = ((new_ss.flags & x86_seg_flag::kS) != 0U) &&
+                                  ((new_ss.flags & kSegTypeExecutable) == 0U) &&
+                                  ((new_ss.flags & kSegTypeWritable) != 0U);
+    if ((new_ss_sel & 3U) != new_cpl || !ss_writable_data || ss_dpl != new_cpl) {
+      SetTrap(cpu, MakeX86Exception(X86Exception::GP, true, ss_err));
+      return false;
+    }
+    if ((new_ss.flags & x86_seg_flag::kP) == 0U) {
+      SetTrap(cpu, MakeX86Exception(X86Exception::SS, true, ss_err));
+      return false;
+    }
+  }
+
+  // Null out any data segment registers (`DS`/`ES`/`FS`/`GS`) whose DPL < `new_cpl`.
+  for (const X86Seg seg : {X86Seg::DS, X86Seg::ES, X86Seg::FS, X86Seg::GS}) {
+    const X86SegDesc cur = sysregs.Seg(seg);
+    const uint8_t seg_dpl =
+        static_cast<uint8_t>((cur.flags & x86_seg_flag::kDplMask) >> x86_seg_flag::kDplShift);
+    const bool is_conforming_code =
+        ((cur.flags & kSegTypeExecutable) != 0U) && ((cur.flags & kSegTypeConforming) != 0U);
+    if ((cur.selector & 0xFFFCU) != 0U && !is_conforming_code && seg_dpl < new_cpl) {
+      X86SegDesc nulled{};
+      sysregs.SetSeg(seg, nulled);
+    }
+  }
+
+  sysregs.SetSeg(X86Seg::CS, new_cs);
+  sysregs.SetSeg(X86Seg::SS, new_ss);
+  sysregs.SetCpl(new_cpl);
+  cpu.priv = (new_cpl == 3U) ? PrivMode::USER : PrivMode::SUPERVISOR;
+  cpu.gpr[kRspIdx] = popped_rsp + static_cast<uint64_t>(imm16);
+  cpu.pc = new_rip;
+  cpu.next_pc = new_rip;
+  cpu.reservation_valid = false;
+  ClearTrap(cpu);
+  mmu.SyncActiveTlb(cpu, sysregs);
+  return true;
+}
+
 bool ExecuteX86Syscall(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, Addr next_rip) noexcept {
   ClearTrap(cpu);
 

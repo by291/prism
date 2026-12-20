@@ -75,6 +75,14 @@ bool DeliverX86Trap(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu,
 // when the frame fetch or descriptor/canonical validation faults.
 bool ExecuteX86Iretq(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu) noexcept;
 
+// Executes a far return (`RETF` / `RETFQ`, opcodes `0xCA` / `0xCB`), popping
+// `RIP` and `CS` (`op_size` bytes each: 2, 4, or 8) from `RSP`, validating the
+// target code segment descriptor, and popping outer `RSP`/`SS` on an outer-
+// privilege return (`new_cpl > old_cpl`). Adds `imm16` to the restored stack
+// pointer. Returns `false` with `cpu.trap_pending` set on any fault.
+bool ExecuteX86Retf(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint8_t op_size,
+                    uint16_t imm16) noexcept;
+
 // Executes IA-32e `SYSCALL`, saving `RCX = next_rip` and `R11 = RFLAGS`,
 // masking `RFLAGS &= ~SFMASK`, loading `CS`/`SS` from `STAR[47:32]`, switching
 // to CPL 0 at `RIP = LSTAR`, and syncing `SoftTlb`. Returns `false` with `#UD`

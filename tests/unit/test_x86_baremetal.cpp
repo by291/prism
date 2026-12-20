@@ -60,6 +60,8 @@
 #include "common/x86_asm.hpp"
 #include "core/arch/x86_64/x86_apic_interface.hpp"
 #include "core/arch/x86_64/x86_defs.hpp"
+#include "core/arch/x86_64/x86_mmu.hpp"
+#include "core/arch/x86_64/x86_trap.hpp"
 #include "core/cpu/softfp_f80.hpp"
 #include "core/io_port_device.hpp"
 #include "core/mmu/address_space.hpp"
@@ -1960,6 +1962,109 @@ TEST(X86BareMetalTest, LinuxBootParamsHandoffAndNumCpusTopology) {
   EXPECT_EQ(raw->SysRegs().Gdtr().limit, 0xFFFFU);
   EXPECT_EQ(ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)], 0ULL);
   EXPECT_EQ(ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSI)], 0ULL);
+}
+
+TEST(X86BareMetalTest, RetfqSameAndOuterPrivilegeAndInvalidCsFault) {
+  auto bus_res = AddressSpace::Create(kDramBase, kDramSize);
+  ASSERT_TRUE(bus_res.IsOk()) << bus_res.GetStatus().Message();
+  AddressSpace bus = std::move(bus_res.Value());
+
+  constexpr Addr kGdtBase = 0x1000ULL;
+  constexpr Addr kCodePc = 0x2000ULL;
+  constexpr Addr kStackTop = 0x8000ULL;
+  constexpr Addr kUserStack = 0x9000ULL;
+
+  // GDT entries:
+  //   0x00: null
+  //   0x08: kernel 64-bit code (DPL 0)
+  //   0x10: kernel 64-bit code (DPL 0, Linux `__BOOT_CS` / `__KERNEL_CS`)
+  //   0x18: kernel data (DPL 0)
+  //   0x20: user data (DPL 3, selector 0x23)
+  //   0x28: user 64-bit code (DPL 3, selector 0x2B)
+  const uint64_t gdt[6] = {
+      0x0000'0000'0000'0000ULL, 0x00AF'9A00'0000'FFFFULL, 0x00AF'9A00'0000'FFFFULL,
+      0x00CF'9200'0000'FFFFULL, 0x00CF'F200'0000'FFFFULL, 0x00AF'FA00'0000'FFFFULL,
+  };
+  for (size_t i = 0; i < 6U; ++i) {
+    WriteU64Phys(bus, kGdtBase + i * 8U, gdt[i]);
+  }
+
+  // 1. Same-privilege `lretq` (`48 CB`) + `retfq 8` (`48 CA 08 00`) under both IR and JIT.
+  //    Code at `0x2000`:
+  //      0x2000: 6A 10                   push 0x10
+  //      0x2002: 48 8D 05 03 00 00 00    lea rax, [rip + 3]  ; -> 0x200C
+  //      0x2009: 50                      push rax
+  //      0x200A: 48 CB                   lretq
+  //      0x200C: 6A 00                   push 0              ; 8-byte arg discarded by `retfq 8`
+  //      0x200E: 6A 08                   push 0x08
+  //      0x2010: 48 8D 05 05 00 00 00    lea rax, [rip + 5]  ; -> 0x201C
+  //      0x2017: 50                      push rax
+  //      0x2018: 48 CA 08 00             retfq 8
+  //      0x201C: 48 C7 C3 42 00 00 00    mov rbx, 0x42
+  //      0x2023: F4                      hlt
+  const std::vector<uint8_t> same_priv_code = {
+      0x6A, 0x10, 0x48, 0x8D, 0x05, 0x03, 0x00, 0x00, 0x00, 0x50, 0x48, 0xCB,
+      0x6A, 0x00, 0x6A, 0x08, 0x48, 0x8D, 0x05, 0x05, 0x00, 0x00, 0x00, 0x50,
+      0x48, 0xCA, 0x08, 0x00, 0x48, 0xC7, 0xC3, 0x42, 0x00, 0x00, 0x00, 0xF4,
+  };
+  WriteBytesPhys(bus, kCodePc, same_priv_code);
+
+  for (const bool use_jit : {false, true}) {
+    X86TestHarness h(bus, /*io=*/nullptr, use_jit);
+    CpuBootParams boot{};
+    boot.entry_pc = kCodePc;
+    boot.arch_boot_args[2] = kGdtBase;
+    h.Boot(boot);
+    h.x86->SysRegs().SetGdtr(prism::X86DescTable{kGdtBase, 0x2FU});
+    h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)] = kStackTop;
+
+    h.RunUntilHlt();
+    EXPECT_TRUE(h.x86->IsWfiRequested()) << (use_jit ? "JIT" : "IR");
+    EXPECT_EQ(h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RBX)], 0x42ULL);
+    EXPECT_EQ(h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)], kStackTop);
+    EXPECT_EQ(h.x86->SysRegs().Seg(prism::X86Seg::CS).selector, 0x08U);
+    EXPECT_EQ(h.x86->SysRegs().Cpl(), 0U);
+  }
+
+  // 2. Outer-privilege `retfq` (CPL 0 -> CPL 3) and null CS `#GP(0)` via `ExecuteX86Retf`.
+  {
+    CpuContext ctx(0U);
+    auto cpu_up = std::make_unique<X86Cpu>(bus, ctx.tlb, /*cpu_id=*/0U);
+    X86Cpu* raw = cpu_up.get();
+    ctx.arch = std::move(cpu_up);
+    prism::X86Mmu mmu(bus, ctx.tlb);
+
+    CpuBootParams boot{};
+    boot.entry_pc = kCodePc;
+    boot.arch_boot_args[2] = kGdtBase;
+    ctx.ResetToBoot(boot, /*is_warm_reboot=*/false);
+    raw->SysRegs().SetGdtr(prism::X86DescTable{kGdtBase, 0x2FU});
+
+    // Stack frame for CPL 0 -> CPL 3 `retfq 0`: [RIP, CS=0x2B, RSP=kUserStack, SS=0x23].
+    const Addr frame = kStackTop - 32U;
+    WriteU64Phys(bus, frame + 0U, 0x3000ULL);
+    WriteU64Phys(bus, frame + 8U, 0x2BULL);
+    WriteU64Phys(bus, frame + 16U, kUserStack);
+    WriteU64Phys(bus, frame + 24U, 0x23ULL);
+    ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)] = frame;
+
+    ASSERT_TRUE(prism::ExecuteX86Retf(ctx.cpu, raw->SysRegs(), mmu, /*op_size=*/8U, /*imm16=*/0U));
+    EXPECT_EQ(ctx.cpu.pc, 0x3000ULL);
+    EXPECT_EQ(ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)], kUserStack);
+    EXPECT_EQ(raw->SysRegs().Cpl(), 3U);
+    EXPECT_EQ(raw->SysRegs().Seg(prism::X86Seg::CS).selector, 0x2BU);
+    EXPECT_EQ(raw->SysRegs().Seg(prism::X86Seg::SS).selector, 0x23U);
+    EXPECT_EQ(raw->SysRegs().Seg(prism::X86Seg::DS).selector, 0U);
+
+    // Null CS selector raises `#GP(0)`.
+    WriteU64Phys(bus, kUserStack - 16U, 0x3000ULL);
+    WriteU64Phys(bus, kUserStack - 8U, 0ULL);
+    ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)] = kUserStack - 16U;
+    EXPECT_FALSE(prism::ExecuteX86Retf(ctx.cpu, raw->SysRegs(), mmu, /*op_size=*/8U, /*imm16=*/0U));
+    EXPECT_TRUE(ctx.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(ctx.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::GP));
+  }
 }
 
 }  // namespace

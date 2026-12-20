@@ -184,6 +184,7 @@ struct X86HelperTable {
   HelperFn syscall = nullptr;
   HelperFn sysret = nullptr;
   HelperFn iretq = nullptr;
+  HelperFn retf = nullptr;
   HelperFn hlt = nullptr;
   HelperFn lgdt_lidt = nullptr;
   HelperFn sgdt_sidt = nullptr;
@@ -304,6 +305,9 @@ uint64_t HelperX86Sysret(CpuState* cpu, uint64_t is_64bit, uint64_t pc, uint64_t
 // `a0 = pc, a1 = insns, a2..a3 = unused -> target_rip`
 uint64_t HelperX86Iretq(CpuState* cpu, uint64_t pc, uint64_t insns, uint64_t unused1,
                         uint64_t unused2) noexcept;
+// `a0 = op_size | (imm16 << 16), a1 = pc, a2 = insns, a3 = unused -> target_rip`
+uint64_t HelperX86Retf(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_t insns,
+                       uint64_t unused) noexcept;
 // `a0 = next_rip, a1 = pc, a2 = insns, a3 = unused -> 0` (CPL 0)
 uint64_t HelperX86Hlt(CpuState* cpu, uint64_t next_rip, uint64_t pc, uint64_t insns,
                       uint64_t unused) noexcept;
