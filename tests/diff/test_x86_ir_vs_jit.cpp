@@ -2106,12 +2106,16 @@ TEST(X86IrVsJitDiffTest, SseScalarAndPackedFpParity) {
     a.Simd0FMem(0U, 0x51U, 3U, X86Gpr::R15, 0x040);  // SQRTPS m128
     EmitStoreXmmSnapshot(a, 0x150, 3U);
 
-    // Scalar SS preserving upper 96 bits of dst.
+    // Scalar SS preserving upper 96 bits of dst (snapshot every intermediate).
     a.MovapsLoad(4U, X86Gpr::R15, 0x000);
     a.Addss(4U, 1U);
+    EmitStoreXmmSnapshot(a, 0x320, 4U);
     a.Subss(4U, 1U);
+    EmitStoreXmmSnapshot(a, 0x330, 4U);
     a.Mulss(4U, 1U);
+    EmitStoreXmmSnapshot(a, 0x340, 4U);
     a.Divss(4U, 1U);
+    EmitStoreXmmSnapshot(a, 0x350, 4U);
     a.Sqrtss(4U, 3U);
     EmitStoreXmmSnapshot(a, 0x160, 4U);
 
@@ -2125,9 +2129,11 @@ TEST(X86IrVsJitDiffTest, SseScalarAndPackedFpParity) {
     a.Simd0F(0U, 0x5FU, 7U, 6U);  // MAXPS
     EmitStoreXmmSnapshot(a, 0x180, 7U);
 
-    // MINSS / MAXSS / MINSD / MAXSD scalar forms.
+    // MINSS / MAXSS scalar forms (separate snapshots so MAXSS does not mask MINSS).
     a.Movaps(7U, 5U);
     a.Simd0F(0xF3U, 0x5DU, 7U, 6U);  // MINSS
+    EmitStoreXmmSnapshot(a, 0x360, 7U);
+    a.Movaps(7U, 5U);
     a.Simd0F(0xF3U, 0x5FU, 7U, 6U);  // MAXSS
     EmitStoreXmmSnapshot(a, 0x190, 7U);
 
@@ -2140,7 +2146,7 @@ TEST(X86IrVsJitDiffTest, SseScalarAndPackedFpParity) {
     a.Simd0F(0xF3U, 0x52U, 10U, 8U);  // RSQRTSS XMM10, XMM8
     EmitStoreXmmSnapshot(a, 0x1B0, 10U);
 
-    // Packed f64 ADD/SUB/MUL/DIV/SQRT/MIN/MAX + scalar SD (preserving upper 64b).
+    // Packed f64 ADD/SUB/MUL/DIV/SQRT/MIN/MAX + scalar SD (snapshot every op).
     a.MovapsLoad(11U, X86Gpr::R15, 0x080);
     a.MovapsLoad(12U, X86Gpr::R15, 0x090);
     a.Movapd(13U, 11U);
@@ -2151,18 +2157,36 @@ TEST(X86IrVsJitDiffTest, SseScalarAndPackedFpParity) {
     EmitStoreXmmSnapshot(a, 0x1D0, 13U);
     a.Movapd(13U, 11U);
     a.Simd0F(0x66U, 0x59U, 13U, 12U);  // MULPD
-    a.Simd0F(0x66U, 0x5EU, 13U, 12U);  // DIVPD
+    EmitStoreXmmSnapshot(a, 0x370, 13U);
+    a.Movapd(13U, 11U);
+    a.Simd0F(0x66U, 0x5EU, 13U, 12U);  // DIVPD (Inf / Inf -> neg QNaN Indef)
+    EmitStoreXmmSnapshot(a, 0x380, 13U);
     a.Simd0F(0x66U, 0x51U, 13U, 11U);  // SQRTPD
     EmitStoreXmmSnapshot(a, 0x1E0, 13U);
     a.Movapd(13U, 11U);
     a.Simd0F(0x66U, 0x5DU, 13U, 12U);  // MINPD
+    EmitStoreXmmSnapshot(a, 0x390, 13U);
+    a.Movapd(13U, 11U);
     a.Simd0F(0x66U, 0x5FU, 13U, 12U);  // MAXPD
+    EmitStoreXmmSnapshot(a, 0x3A0, 13U);
+    a.Movapd(13U, 11U);
     a.Addsd(13U, 12U);
+    EmitStoreXmmSnapshot(a, 0x3B0, 13U);
+    a.Movapd(13U, 11U);
     a.Subsd(13U, 12U);
+    EmitStoreXmmSnapshot(a, 0x3C0, 13U);
+    a.Movapd(13U, 11U);
     a.Mulsd(13U, 12U);
+    EmitStoreXmmSnapshot(a, 0x3D0, 13U);
+    a.Movapd(13U, 11U);
     a.Divsd(13U, 12U);
+    EmitStoreXmmSnapshot(a, 0x3E0, 13U);
     a.Sqrtsd(13U, 11U);
+    EmitStoreXmmSnapshot(a, 0x3F0, 13U);
+    a.Movapd(13U, 11U);
     a.Simd0F(0xF2U, 0x5DU, 13U, 12U);  // MINSD
+    EmitStoreXmmSnapshot(a, 0x400, 13U);
+    a.Movapd(13U, 11U);
     a.Simd0F(0xF2U, 0x5FU, 13U, 12U);  // MAXSD
     EmitStoreXmmSnapshot(a, 0x1F0, 13U);
 
@@ -2195,17 +2219,21 @@ TEST(X86IrVsJitDiffTest, SseScalarAndPackedFpParity) {
     EmitStoreXmmSnapshot(a, 0x280, 5U);
 
     // SSE4.1 ROUND{SS,SD,PS,PD} including PE-suppress bit (imm8[3] = 1).
-    EmitLoadMxcsr(a, 0x300);                    // Clean MXCSR = 0x1F80
+    EmitLoadMxcsr(a, 0x300);   // Clean MXCSR = 0x1F80
     a.MovapsLoad(6U, X86Gpr::R15, 0x0C0);
-    a.Roundss(6U, 6U, 0x09U);                   // floor + suppress PE
+    a.Roundss(6U, 6U, 0x09U);  // floor(1.5f) = 1.0f + suppress PE
     a.Stmxcsr(X86Gpr::R15, 0x310);
-    a.Roundss(7U, 6U, 0x02U);                   // ceil (with PE allowed on next op)
     a.MovapsLoad(7U, X86Gpr::R15, 0x0C0);
-    a.Simd0F3A(0x66U, 0x08U, 8U, 7U, 0x01U);    // ROUNDPS floor
+    a.Roundss(7U, 7U, 0x02U);  // ceil(1.5f) = 2.0f (with PE allowed)
+    EmitStoreXmmSnapshot(a, 0x410, 7U);
+    a.MovapsLoad(7U, X86Gpr::R15, 0x0C0);
+    a.Simd0F3A(0x66U, 0x08U, 8U, 7U, 0x01U);  // ROUNDPS floor
     a.Stmxcsr(X86Gpr::R15, 0x314);
-    a.Simd0F3A(0x66U, 0x08U, 9U, 7U, 0x03U);    // ROUNDPS trunc
+    a.Simd0F3A(0x66U, 0x08U, 9U, 7U, 0x03U);  // ROUNDPS trunc
     a.MovapsLoad(10U, X86Gpr::R15, 0x0D0);
-    a.Simd0F3A(0x66U, 0x0BU, 11U, 10U, 0x02U);  // ROUNDSD ceil
+    a.MovapsLoad(11U, X86Gpr::R15, 0x0D0);
+    a.Simd0F3A(0x66U, 0x0BU, 11U, 10U, 0x02U);                    // ROUNDSD ceil(-2.5) = -2.0
+    EmitStoreXmmSnapshot(a, 0x420, 11U);
     a.Simd0F3AMem(0x66U, 0x09U, 12U, X86Gpr::R15, 0x0D0, 0x00U);  // ROUNDPD RN (mem)
     EmitStoreXmmSnapshot(a, 0x290, 6U);
     EmitStoreXmmSnapshot(a, 0x2A0, 8U);
@@ -2256,16 +2284,32 @@ TEST(X86IrVsJitDiffTest, SseScalarAndPackedFpParity) {
           // 0/0 -> negative QNaN Indefinite; sqrt(-1) -> negative QNaN Indefinite.
           EXPECT_EQ(e.ReadU32(kDataBase + 0x130 + 4), kF32Indef);
           EXPECT_EQ(e.ReadU32(kDataBase + 0x150 + 4), kF32Indef);
+          // Scalar SS intermediates + upper lane preservation.
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x320 + 0), F32Bits(4.75f));
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x330 + 0), F32Bits(3.5f));
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x340 + 0), F32Bits(4.375f));
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x350 + 0), F32Bits(3.5f));
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x160 + 0), F32Bits(std::sqrt(2.0f)));
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x160 + 4), kF32NegZero);
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x160 + 8), kF32PosInf);
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x160 + 12), kF32QnanA);
           // Dst-first qNaN precedence (ADDPS qNaN_A + qNaN_B == qNaN_A).
           EXPECT_EQ(e.ReadU32(kDataBase + 0x140 + 0), kF32QnanA);
           EXPECT_EQ(e.ReadU64(kDataBase + 0x1C0 + 8), kF64QnanA);
-          // Inf - Inf (f64) -> negative QNaN Indefinite.
+          // Inf - Inf / Inf / Inf (f64) -> negative QNaN Indefinite; MULPD(+Inf,+Inf)=+Inf.
           EXPECT_EQ(e.ReadU64(kDataBase + 0x1D0 + 0), kF64Indef);
-          // MINPS tie (+0, -0) returns operand 2 (-0); (qNaN, 1.5) returns 1.5; (sNaN, 2.5) -> 2.5.
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x370 + 0), kF64PosInf);
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x380 + 0), kF64Indef);
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x390 + 8), kF64QnanB);
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x3C0 + 0), kF64Indef);
+          // MINPS/MINSS tie (+0, -0) returns operand 2 (-0); (qNaN, 1.5) -> 1.5; (sNaN, 2.5)
+          // -> 2.5.
           EXPECT_EQ(e.ReadU32(kDataBase + 0x170 + 0), kF32NegZero);
           EXPECT_EQ(e.ReadU32(kDataBase + 0x170 + 4), 0U);
           EXPECT_EQ(e.ReadU32(kDataBase + 0x170 + 8), F32Bits(1.5f));
           EXPECT_EQ(e.ReadU32(kDataBase + 0x170 + 12), F32Bits(2.5f));
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x360 + 0), kF32NegZero);
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x360 + 4), kF32NegZero);
           // RCP(4.0) ≈ 0.25, RSQRT(4.0) ≈ 0.5 within 12-bit tolerance.
           EXPECT_NEAR(BitsF32(e.ReadU32(kDataBase + 0x1A0 + 0)), 0.25f, 1e-3f);
           EXPECT_NEAR(BitsF32(e.ReadU32(kDataBase + 0x1B0 + 0)), 0.5f, 1e-3f);
@@ -2282,8 +2326,11 @@ TEST(X86IrVsJitDiffTest, SseScalarAndPackedFpParity) {
           EXPECT_EQ(e.ReadU32(kDataBase + 0x310) & prism::kX86MxcsrPe, 0U);
           EXPECT_NE(e.ReadU32(kDataBase + 0x314) & prism::kX86MxcsrPe, 0U);
           EXPECT_EQ(e.ReadU32(kDataBase + 0x290 + 0), F32Bits(1.0f));
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x410 + 0), F32Bits(2.0f));
           EXPECT_EQ(e.ReadU32(kDataBase + 0x2A0 + 4), F32Bits(-2.0f));
           EXPECT_EQ(e.ReadU32(kDataBase + 0x2B0 + 12), F32Bits(-2.0f));
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x420 + 0), F64Bits(-2.0));
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x420 + 8), F64Bits(3.25));
           // DPPS: 1*5 + 2*6 + 3*7 + 4*8 = 70 in lanes 0 and 2, 0 in lanes 1 and 3.
           EXPECT_EQ(e.ReadU32(kDataBase + 0x2D0 + 0), F32Bits(70.0f));
           EXPECT_EQ(e.ReadU32(kDataBase + 0x2D0 + 4), 0U);
@@ -2581,6 +2628,7 @@ TEST(X86IrVsJitDiffTest, SimdPackedIntSsse3Sse4AndCrc32Parity) {
     a.Movaps(8U, 0U);
     a.Movapd(9U, 1U);
     a.Simd0F(0U, 0x10U, 10U, 0U);     // MOVUPS reg
+    EmitStoreXmmSnapshot(a, 0x190, 10U);
     a.Simd0F(0x66U, 0x10U, 11U, 1U);  // MOVUPD reg
     a.Movdqa(12U, 0U);
     a.Simd0F(0xF3U, 0x6FU, 13U, 1U);  // MOVDQU reg
@@ -2660,6 +2708,9 @@ TEST(X86IrVsJitDiffTest, SimdPackedIntSsse3Sse4AndCrc32Parity) {
           e.WriteU64(kDataBase + 0x030, 0x0123'4567'89AB'CDEFULL);
         },
         [&](const X86DiffEnv& e) {
+          // MOVUPS reg-reg copied full 128-bit XMM0 before XMM10 reuse.
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x190), 0x0102'0304'0506'0708ULL);
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x198), 0x1112'1314'1516'1718ULL);
           // MOVSS mem load zeroes [127:32]; MOVSD mem load zeroes [127:64].
           EXPECT_EQ(e.XmmLo(5U), 0x4433'2211ULL);
           EXPECT_EQ(e.XmmHi(5U), 0ULL);
@@ -2673,9 +2724,9 @@ TEST(X86IrVsJitDiffTest, SimdPackedIntSsse3Sse4AndCrc32Parity) {
           EXPECT_EQ(e.Gpr(X86Gpr::R9), 0x0000'0000'EFCD'AB89ULL);
           EXPECT_EQ(e.Gpr(X86Gpr::R10), 0xEFCD'AB89'6745'2301ULL);
           EXPECT_EQ(e.ReadU64(kDataBase + 0x188), 0x0123'4567'89AB'CDEFULL);
-          // CRC32 64-bit form yields a zero-extended 32-bit value.
-          EXPECT_EQ(e.Gpr(X86Gpr::R11) >> 32, 0ULL);
-          EXPECT_EQ(e.Gpr(X86Gpr::R12) >> 32, 0ULL);
+          // Exact golden Castagnoli CRC32C values (zero-extended to 64 bits).
+          EXPECT_EQ(e.Gpr(X86Gpr::R11), 0x168F'D0C4ULL);
+          EXPECT_EQ(e.Gpr(X86Gpr::R12), 0x9E9A'52E9ULL);
         });
   }
 
@@ -2892,7 +2943,7 @@ TEST(X86IrVsJitDiffTest, SimdPackedIntSsse3Sse4AndCrc32Parity) {
     EmitStoreXmmSnapshot(a, 0x140, 7U);
     EmitStoreXmmSnapshot(a, 0x150, 8U);
 
-    // PMOVSX* / PMOVZX* (both reg & unaligned narrow memory forms).
+    // PMOVSX* / PMOVZX* (both reg & unaligned narrow memory forms, all snapshotted).
     a.Simd0F38(0x66U, 0x20U, 9U, 1U);                      // PMOVSXBW
     a.Simd0F38Mem(0x66U, 0x21U, 10U, X86Gpr::R15, 0x001);  // PMOVSXBD m32 unaligned
     a.Simd0F38Mem(0x66U, 0x22U, 11U, X86Gpr::R15, 0x002);  // PMOVSXBQ m16 unaligned
@@ -2901,6 +2952,9 @@ TEST(X86IrVsJitDiffTest, SimdPackedIntSsse3Sse4AndCrc32Parity) {
     a.Simd0F38(0x66U, 0x25U, 14U, 1U);                     // PMOVSXDQ
     EmitStoreXmmSnapshot(a, 0x160, 9U);
     EmitStoreXmmSnapshot(a, 0x170, 10U);
+    EmitStoreXmmSnapshot(a, 0x2A0, 11U);
+    EmitStoreXmmSnapshot(a, 0x2B0, 12U);
+    EmitStoreXmmSnapshot(a, 0x2C0, 13U);
     EmitStoreXmmSnapshot(a, 0x180, 14U);
 
     a.Simd0F38(0x66U, 0x30U, 9U, 1U);                      // PMOVZXBW
@@ -2910,23 +2964,30 @@ TEST(X86IrVsJitDiffTest, SimdPackedIntSsse3Sse4AndCrc32Parity) {
     a.Simd0F38(0x66U, 0x34U, 13U, 1U);                     // PMOVZXWQ
     a.Simd0F38Mem(0x66U, 0x35U, 15U, X86Gpr::R15, 0x003);  // PMOVZXDQ m64 unaligned
     EmitStoreXmmSnapshot(a, 0x190, 9U);
+    EmitStoreXmmSnapshot(a, 0x2D0, 10U);
+    EmitStoreXmmSnapshot(a, 0x2E0, 11U);
+    EmitStoreXmmSnapshot(a, 0x2F0, 12U);
+    EmitStoreXmmSnapshot(a, 0x300, 13U);
     EmitStoreXmmSnapshot(a, 0x1A0, 15U);
 
-    // PINSR* / PEXTR* / INSERTPS / EXTRACTPS + PMOVMSKB / MOVMSK*.
+    // PINSR* / PEXTR* / EXTRACTPS / PMOVMSKB / MOVMSK*, then INSERTPS with zero-mask.
     a.MovRegImm64(X86Gpr::RAX, 0xCAFE'BABE'1234'5678ULL);
     a.Simd0F3A(0x66U, 0x20U, 9U, RegIdx(X86Gpr::RAX), 3U);         // PINSRB
     a.Simd0F(0x66U, 0xC4U, 9U, RegIdx(X86Gpr::RAX)).EmitByte(5U);  // PINSRW
     a.Simd0F3A(0x66U, 0x22U, 9U, RegIdx(X86Gpr::RAX), 2U, false);  // PINSRD
     a.Pinsrq(9U, X86Gpr::RAX, 1U);                                 // PINSRQ
-    a.Simd0F3A(0x66U, 0x21U, 9U, 1U, 0x55U);                       // INSERTPS (zero mask!)
     a.Simd0F3A(0x66U, 0x14U, 9U, RegIdx(X86Gpr::RBX), 3U);         // PEXTRB
     a.Simd0F(0x66U, 0xC5U, RegIdx(X86Gpr::RCX), 9U).EmitByte(5U);  // PEXTRW legacy
+    a.StoreMem(8U, X86Gpr::R15, 0x310, X86Gpr::RCX);               // save before PCMPISTRI
     a.Simd0F3A(0x66U, 0x16U, 9U, RegIdx(X86Gpr::RDX), 2U, false);  // PEXTRD
+    a.StoreMem(8U, X86Gpr::R15, 0x318, X86Gpr::RDX);               // save before PCMPESTRI/M
     a.Pextrq(X86Gpr::RSI, 9U, 1U);                                 // PEXTRQ
     a.Simd0F3AMem(0x66U, 0x17U, 9U, X86Gpr::R15, 0x1B0, 1U);       // EXTRACTPS m32
     a.Simd0F(0x66U, 0xD7U, RegIdx(X86Gpr::R8), 9U);                // PMOVMSKB
     a.Simd0F(0U, 0x50U, RegIdx(X86Gpr::R9), 9U);                   // MOVMSKPS
     a.Simd0F(0x66U, 0x50U, RegIdx(X86Gpr::R10), 9U);               // MOVMSKPD
+    a.Simd0F3A(0x66U, 0x21U, 9U, 1U, 0x55U);                       // INSERTPS (zeroes lanes 0 & 2)
+    EmitStoreXmmSnapshot(a, 0x320, 9U);
 
     // PTEST covering all 4 (ZF, CF) outcomes + Jcc verifying ResetLazyCc.
     a.Pxor(10U, 10U);
@@ -2939,13 +3000,11 @@ TEST(X86IrVsJitDiffTest, SimdPackedIntSsse3Sse4AndCrc32Parity) {
     EmitSnapshotFlags(a, fslot++);
     a.Ptest(11U, 11U);                      // ZF=0, CF=1 (subset)
     EmitSnapshotFlags(a, fslot++);
-    a.Ptest(12U, 11U);  // ZF=0, CF=0? No, wait: 11 & ~12 != 0 and 11 & 12 == 0 -> ZF=1, CF=0.
-    // Use XMM13 = 0xFFFF... so (11 & 13) != 0 and (~11 & 13) != 0 -> ZF=0, CF=0!
-    a.MovdqaLoad(13U, X86Gpr::R15, 0x050);
+    a.MovdqaLoad(13U, X86Gpr::R15, 0x050);  // 0xFFFF... -> (11 & 13) != 0 and (~11 & 13) != 0
     a.MovRegImm32(X86Gpr::R11, 0U);
-    a.Ptest(11U, 13U);    // ZF=0, CF=0
+    a.Ptest(11U, 13U);                      // ZF=0, CF=0
     const size_t ja_disp = a.Size() + 2U;
-    a.JccRel32(CC_A, 0);  // Above = (!CF && !ZF) -> taken!
+    a.JccRel32(CC_A, 0);                    // Above = (!CF && !ZF) -> taken
     a.MovRegImm32(X86Gpr::R11, 0xBADU);
     const size_t ja_target = a.Size();
     EmitSnapshotFlags(a, fslot++);
@@ -2961,9 +3020,7 @@ TEST(X86IrVsJitDiffTest, SimdPackedIntSsse3Sse4AndCrc32Parity) {
     a.StoreMem(8U, X86Gpr::R15, 0x200, X86Gpr::RCX);
     EmitSnapshotFlags(a, fslot++);
 
-    a.Pcmpistri(
-        14U, 15U,
-        0x0CU);  // equal-ordered substring ("cd" at index 2? No, "abcd" not in "zzcd" -> 16)
+    a.Pcmpistri(14U, 15U, 0x0CU);  // equal-ordered ("abcd" absent in "zzcdefgh" -> 16)
     a.StoreMem(8U, X86Gpr::R15, 0x208, X86Gpr::RCX);
     EmitSnapshotFlags(a, fslot++);
 
@@ -3015,10 +3072,17 @@ TEST(X86IrVsJitDiffTest, SimdPackedIntSsse3Sse4AndCrc32Parity) {
           EXPECT_EQ(e.ReadU64(kDataBase + 0x200), 2ULL);
           // PCMPISTRI equal-ordered ("abcd" not in "zzcdefgh") returns 16.
           EXPECT_EQ(e.ReadU64(kDataBase + 0x208), 16ULL);
-          // PEXTRQ extracted the value inserted by PINSRQ (before INSERTPS modified lanes 0/2?
-          // INSERTPS imm=0x55 puts lane 1 of XMM1 into lane 1 of XMM9 and zeroes lanes 0 & 2 ->
-          // lane 3 [127:96] stays 0xCAFEBABE).
-          EXPECT_EQ(e.Gpr(X86Gpr::RSI) >> 32, 0xCAFE'BABEULL);
+          // PINSR*/PEXTR*/EXTRACTPS verified prior to INSERTPS zero-masking.
+          EXPECT_EQ(e.Gpr(X86Gpr::RBX), 0x78ULL);
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x310), 0x1234ULL);
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x318), 0x1234'5678ULL);
+          EXPECT_EQ(e.Gpr(X86Gpr::RSI), 0xCAFE'BABE'1234'5678ULL);
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x1B0), 0x0045'0036U);
+          // INSERTPS imm=0x55 copies dword 1 of XMM1 into dword 1, zeroes dwords 0 & 2, keeps 3.
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x320 + 0), 0U);
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x320 + 4), 0x8172'6354U);
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x320 + 8), 0U);
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x320 + 12), 0xCAFE'BABEU);
         });
   }
 }
@@ -3202,7 +3266,7 @@ TEST(X86IrVsJitDiffTest, X87Extended80BitAndTranscendentalsParity) {
     a.X87Reg(0xD9U, 0xE5U);  // FXAM (+normal -> C3=0, C2=1, C1=0, C0=0)
     a.FnstswMem(X86Gpr::R15, 0x106);
 
-    // FCOM / FUCOM / FCOMPP / FUCOMPP.
+    // FCOM / FUCOM / FUCOMPP.
     a.X87Reg(0xD8U, 0xD1U);  // FCOM ST(1) (1.0 > -0.0)
     a.FnstswMem(X86Gpr::R15, 0x108);
     a.X87Reg(0xDDU, 0xE1U);  // FUCOM ST(1)
@@ -3390,27 +3454,34 @@ TEST(X86IrVsJitDiffTest, MmxAliasingEmmsAndFxsaveFxrstorParity) {
     a.PadddMm(0U, 2U);
     a.Simd0F(0U, 0xD5U, 1U, 2U);                  // PMULLW mm1, mm2
     a.Simd0F(0U, 0x70U, 3U, 0U).EmitByte(0x1BU);  // PSHUFW mm3, mm0, 0x1B
+    a.Simd0F(0U, 0x6FU, 4U, 0U);                  // MOVQ mm4, mm0 (non-zero src for PSHUFB)
     a.Simd0F38(0U, 0x00U, 4U, 1U);                // PSHUFB mm4, mm1
+    a.Simd0F(0U, 0x6FU, 5U, 1U);                  // MOVQ mm5, mm1 (non-zero dst for PALIGNR)
     a.Simd0F3A(0U, 0x0FU, 5U, 0U, 3U);            // PALIGNR mm5, mm0, 3
     a.MovqMmStore(X86Gpr::R15, 0x100, 0U);
+    a.MovqMmStore(X86Gpr::R15, 0x130, 1U);
+    a.MovqMmStore(X86Gpr::R15, 0x138, 3U);
+    a.MovqMmStore(X86Gpr::R15, 0x140, 4U);
+    a.MovqMmStore(X86Gpr::R15, 0x148, 5U);
 
     // MASKMOVQ writing masked-on bytes to pre-filled 0xCC buffer at [R15 + 0x110].
     a.MovqMmLoad(6U, X86Gpr::R15, 0x008);  // mask: bytes 0, 3, 7 have sign bit set
     a.LeaMem(X86Gpr::RDI, X86Gpr::R15, 0x110);
     a.Simd0F(0U, 0xF7U, 0U, 6U);           // MASKMOVQ mm0, mm6
 
-    // MOVQ2DQ / MOVDQ2Q and hybrid MMX <-> XMM FP conversions.
+    // MOVQ2DQ / MOVDQ2Q and hybrid MMX <-> XMM FP conversions (snapshot before EMMS).
     a.Simd0F(0xF3U, 0xD6U, 0U, 0U);  // MOVQ2DQ XMM0, MM0
     a.Simd0F(0xF2U, 0xD6U, 7U, 0U);  // MOVDQ2Q MM7, XMM0
     a.Simd0F(0U, 0x2AU, 1U, 7U);     // CVTPI2PS XMM1, MM7
     a.Simd0F(0x66U, 0x2AU, 2U, 7U);  // CVTPI2PD XMM2, MM7
     a.Simd0F(0U, 0x2DU, 3U, 1U);     // CVTPS2PI MM3, XMM1
     a.Simd0F(0x66U, 0x2DU, 4U, 2U);  // CVTPD2PI MM4, XMM2
+    a.MovqMmStore(X86Gpr::R15, 0x150, 3U);
+    a.MovqMmStore(X86Gpr::R15, 0x158, 4U);
 
     // Capture ST(0) metadata right before EMMS, then run EMMS and fill 8 x87 slots.
     a.FnstswMem(X86Gpr::R15, 0x120);
     a.Emms();
-    a.MovRegImm64(X86Gpr::R12, 0ULL);
     for (int i = 0; i < 8; ++i) {
       a.Fld1();
     }
@@ -3433,8 +3504,25 @@ TEST(X86IrVsJitDiffTest, MmxAliasingEmmsAndFxsaveFxrstorParity) {
         [&](const X86DiffEnv& e) {
           // TOP was reset to 0 on MMX entry.
           EXPECT_EQ((e.ReadU16(kDataBase + 0x120) >> prism::kX86FswTopShift) & 7U, 0U);
-          // PADDD result stored from MM0 (distinct non-zero byte at every position).
+          // PADDD / PMULLW / PSHUFW / PSHUFB / PALIGNR results stored before EMMS.
           EXPECT_EQ(e.ReadU64(kDataBase + 0x100), 0x0908'0706'0504'0302ULL);
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x130), 0x0505'0606'0707'0808ULL);
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x138), 0x0302'0504'0706'0908ULL);
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x140), 0x0707'0808'0909'0202ULL);
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x148), 0x0708'0809'0807'0605ULL);
+          // Hybrid MMX <-> XMM FP conversions (CVTPI2PS/PD and CVTPS/PD2PI).
+          const int32_t i0 = static_cast<int32_t>(0x0504'0302U);
+          const int32_t i1 = static_cast<int32_t>(0x0908'0706U);
+          EXPECT_EQ(XmmF32Lane(e, 1U, 0U), F32Bits(static_cast<float>(i0)));
+          EXPECT_EQ(XmmF32Lane(e, 1U, 1U), F32Bits(static_cast<float>(i1)));
+          EXPECT_EQ(e.XmmLo(2U), F64Bits(static_cast<double>(i0)));
+          EXPECT_EQ(e.XmmHi(2U), F64Bits(static_cast<double>(i1)));
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x150),
+                    static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(i0))));
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x154),
+                    static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(i1))));
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x158), static_cast<uint32_t>(i0));
+          EXPECT_EQ(e.ReadU32(kDataBase + 0x15C), static_cast<uint32_t>(i1));
           // MASKMOVQ updated only bytes 0, 3, and 7.
           EXPECT_EQ(e.ReadU8(kDataBase + 0x110 + 0), 0x02U);
           EXPECT_EQ(e.ReadU8(kDataBase + 0x110 + 1), 0xCCU);
@@ -3675,6 +3763,9 @@ TEST(X86IrVsJitDiffTest, FpSimdExceptionsAndGatingParity) {
           [&](X86DiffEnv& e) {
             SetupFpPagingAndIdt(e);
             e.WriteU32(H::kFpDataPa + 0x40, 0x0001'1F80U);  // reserved bit 16 set
+            // Sentinels at the unaligned FXSAVE64 target (`+8` FCW, `+8+24` MXCSR).
+            e.WriteU64(H::kFpDataPa + 0x08, 0xDEAD'BEEF'1234'5678ULL);
+            e.WriteU32(H::kFpDataPa + 0x20, 0x8765'4321U);
 
             X86Asm k;
             k.MovRegImm64(X86Gpr::RSP, P::kKernelStackTop);
@@ -3701,6 +3792,8 @@ TEST(X86IrVsJitDiffTest, FpSimdExceptionsAndGatingParity) {
             EXPECT_EQ(e.Gpr(X86Gpr::R14), 0ULL);
             EXPECT_EQ(e.XmmLo(0U), expected_xmm0_lo);
             EXPECT_EQ(prism::X86Mxcsr(e.ctx.cpu), expected_mxcsr);
+            EXPECT_EQ(e.ReadU64(H::kFpDataPa + 0x08), 0xDEAD'BEEF'1234'5678ULL);
+            EXPECT_EQ(e.ReadU32(H::kFpDataPa + 0x20), 0x8765'4321U);
           });
     };
 
