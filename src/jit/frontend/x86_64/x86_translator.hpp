@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <unordered_set>
+#include <vector>
 
 #include "core/arch/x86_64/x86_defs.hpp"
 #include "core/arch/x86_64/x86_mmu.hpp"
@@ -25,6 +26,7 @@
 #include "core/arch/x86_64/x86_sysregs.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/types.hpp"
+#include "jit/frontend/x86_64/x86_decoder.hpp"
 #include "jit/ir/ir_block.hpp"
 #include "jit/ir/ir_optimizer.hpp"
 
@@ -52,6 +54,13 @@ class X86Translator {
   X86HelperTable helpers_;
   uint32_t max_tb_insns_;
   IrOptScratch opt_scratch_;
+
+  // Reusable per-TB pre-decode and backward flag-liveness scratch buffers
+  // (avoids per-TB heap allocations and handles arbitrary `max_tb_insns_` +
+  // `STI` shadow `limit + 1` extensions without fixed-size stack arrays).
+  std::vector<X86DecodedInsn> pre_decoded_insns_;
+  std::vector<Addr> pre_decoded_pcs_;
+  std::vector<uint8_t> live_flags_after_;
 };
 
 }  // namespace prism

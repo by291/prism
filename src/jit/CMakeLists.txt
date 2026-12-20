@@ -168,6 +168,7 @@ add_library(prism_jit STATIC
   frontend/x86_64/trans_x86_fp_simd.cpp
   frontend/x86_64/trans_x86_sys.cpp
   frontend/x86_64/x86_decoder.cpp
+  frontend/x86_64/x86_flag_liveness.cpp
   frontend/x86_64/x86_translator.cpp
 
   # Host-independent JIT code cache, register allocator, TB store, and backend.

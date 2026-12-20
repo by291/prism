@@ -520,23 +520,49 @@ bool TranslateX86Ctrl(X86TransCtx& ctx, const X86DecodedInsn& insn) {
       return true;
 
     case X86OpKind::CLC:
-      if (!reject_lock()) {
-        const IrTemp rflags = ctx.EmitMaterializeRflags();
-        b.EmitWriteCpuU64(x86_slot::kRflags,
-                          b.EmitAlu(IrOp::AND, rflags, b.EmitConst(~kX86RflagsCf)));
+      if (!reject_lock() && (ctx.live_flags_after & X86FlagMask::kCf) != 0U) {
+        constexpr uint8_t kOtherArith =
+            static_cast<uint8_t>(X86FlagMask::kAllArith & ~X86FlagMask::kCf);
+        if ((ctx.live_flags_after & kOtherArith) == 0U) {
+          constexpr uint64_t kSysMask = kX86RflagsValidMask & ~kX86RflagsArithMask;
+          const IrTemp cur = b.EmitReadCpuU64(x86_slot::kRflags);
+          const IrTemp rflags =
+              b.EmitAlu(IrOp::OR, b.EmitAlu(IrOp::AND, cur, b.EmitConst(kSysMask)),
+                        b.EmitConst(kX86RflagsReserved1));
+          b.EmitWriteCpuU64(x86_slot::kRflags, rflags);
+          b.EmitWriteCpuU64(x86_slot::kCcOp, b.EmitConst(0ULL));
+          ctx.InvalidateLazyCc();
+        } else {
+          const IrTemp rflags = ctx.EmitMaterializeRflags();
+          b.EmitWriteCpuU64(x86_slot::kRflags,
+                            b.EmitAlu(IrOp::AND, rflags, b.EmitConst(~kX86RflagsCf)));
+        }
       }
       return true;
 
     case X86OpKind::STC:
-      if (!reject_lock()) {
-        const IrTemp rflags = ctx.EmitMaterializeRflags();
-        b.EmitWriteCpuU64(x86_slot::kRflags,
-                          b.EmitAlu(IrOp::OR, rflags, b.EmitConst(kX86RflagsCf)));
+      if (!reject_lock() && (ctx.live_flags_after & X86FlagMask::kCf) != 0U) {
+        constexpr uint8_t kOtherArith =
+            static_cast<uint8_t>(X86FlagMask::kAllArith & ~X86FlagMask::kCf);
+        if ((ctx.live_flags_after & kOtherArith) == 0U) {
+          constexpr uint64_t kSysMask = kX86RflagsValidMask & ~kX86RflagsArithMask;
+          const IrTemp cur = b.EmitReadCpuU64(x86_slot::kRflags);
+          const IrTemp rflags =
+              b.EmitAlu(IrOp::OR, b.EmitAlu(IrOp::AND, cur, b.EmitConst(kSysMask)),
+                        b.EmitConst(kX86RflagsReserved1 | kX86RflagsCf));
+          b.EmitWriteCpuU64(x86_slot::kRflags, rflags);
+          b.EmitWriteCpuU64(x86_slot::kCcOp, b.EmitConst(0ULL));
+          ctx.InvalidateLazyCc();
+        } else {
+          const IrTemp rflags = ctx.EmitMaterializeRflags();
+          b.EmitWriteCpuU64(x86_slot::kRflags,
+                            b.EmitAlu(IrOp::OR, rflags, b.EmitConst(kX86RflagsCf)));
+        }
       }
       return true;
 
     case X86OpKind::CMC:
-      if (!reject_lock()) {
+      if (!reject_lock() && (ctx.live_flags_after & X86FlagMask::kCf) != 0U) {
         const IrTemp rflags = ctx.EmitMaterializeRflags();
         b.EmitWriteCpuU64(x86_slot::kRflags,
                           b.EmitAlu(IrOp::XOR, rflags, b.EmitConst(kX86RflagsCf)));
@@ -571,12 +597,18 @@ bool TranslateX86Ctrl(X86TransCtx& ctx, const X86DecodedInsn& insn) {
 
     case X86OpKind::SAHF:
       if (!reject_lock()) {
-        const IrTemp ah = ctx.ReadGpr(4U, 1U, /*has_rex=*/false);
-        const IrTemp rflags = ctx.EmitMaterializeRflags();
-        const IrTemp kept = b.EmitAlu(IrOp::AND, rflags, b.EmitConst(~kSahfMask));
-        const IrTemp loaded = b.EmitAlu(IrOp::AND, ah, b.EmitConst(kSahfMask));
-        b.EmitWriteCpuU64(x86_slot::kRflags, b.EmitAlu(IrOp::OR, b.EmitAlu(IrOp::OR, kept, loaded),
-                                                       b.EmitConst(kX86RflagsReserved1)));
+        constexpr uint8_t kSahfArithMask =
+            static_cast<uint8_t>(X86FlagMask::kSf | X86FlagMask::kZf | X86FlagMask::kAf |
+                                 X86FlagMask::kPf | X86FlagMask::kCf);
+        if ((ctx.live_flags_after & kSahfArithMask) != 0U) {
+          const IrTemp ah = ctx.ReadGpr(4U, 1U, /*has_rex=*/false);
+          const IrTemp rflags = ctx.EmitMaterializeRflags();
+          const IrTemp kept = b.EmitAlu(IrOp::AND, rflags, b.EmitConst(~kSahfMask));
+          const IrTemp loaded = b.EmitAlu(IrOp::AND, ah, b.EmitConst(kSahfMask));
+          b.EmitWriteCpuU64(x86_slot::kRflags,
+                            b.EmitAlu(IrOp::OR, b.EmitAlu(IrOp::OR, kept, loaded),
+                                      b.EmitConst(kX86RflagsReserved1)));
+        }
       }
       return true;
 

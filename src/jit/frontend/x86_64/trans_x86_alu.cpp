@@ -93,19 +93,45 @@ IrTemp EmitAtomicRmw(X86TransCtx& ctx, IrTemp ea, uint8_t size, X86AtomicOp atom
 }
 
 // Updates a subset of `RFLAGS` bits while preserving all other architectural
-// and system flags (materializing any pending lazy CC first).
-void UpdateRflagsBits(X86TransCtx& ctx, uint64_t clear_mask, IrTemp set_bits) {
+// and system flags. Uses `ctx.live_flags_after` to elide dead flag updates
+// entirely and to skip `helpers.compute_rflags` when no arithmetic flag outside
+// `arith_def_mask` is live.
+void UpdateRflagsBits(X86TransCtx& ctx, uint64_t clear_mask, IrTemp set_bits,
+                      uint8_t arith_def_mask) {
+  if ((ctx.live_flags_after & arith_def_mask) == 0U) {
+    return;
+  }
+
+  IrBuilder& b = ctx.builder;
+  const uint8_t preserved_mask = static_cast<uint8_t>(X86FlagMask::kAllArith & ~arith_def_mask);
+  if ((ctx.live_flags_after & preserved_mask) == 0U) {
+    constexpr uint64_t kSysMask = kX86RflagsValidMask & ~kX86RflagsArithMask;
+    const IrTemp cur_rflags = b.EmitReadCpuU64(x86_slot::kRflags);
+    const IrTemp sys_bits = b.EmitAlu(IrOp::AND, cur_rflags, b.EmitConst(kSysMask));
+    const IrTemp updated = b.EmitAlu(IrOp::OR, b.EmitAlu(IrOp::OR, sys_bits, set_bits),
+                                     b.EmitConst(kX86RflagsReserved1));
+    b.EmitWriteCpuU64(x86_slot::kRflags, updated);
+    b.EmitWriteCpuU64(x86_slot::kCcOp, b.EmitConst(0ULL));
+    ctx.InvalidateLazyCc();
+    return;
+  }
+
   const IrTemp rflags = ctx.EmitMaterializeRflags();
-  const IrTemp cleared = ctx.builder.EmitAlu(IrOp::AND, rflags, ctx.builder.EmitConst(~clear_mask));
-  const IrTemp updated = ctx.builder.EmitAlu(IrOp::OR, cleared, set_bits);
-  ctx.builder.EmitWriteCpuU64(x86_slot::kRflags, updated);
+  const IrTemp cleared = b.EmitAlu(IrOp::AND, rflags, b.EmitConst(~clear_mask));
+  const IrTemp updated = b.EmitAlu(IrOp::OR, cleared, set_bits);
+  b.EmitWriteCpuU64(x86_slot::kRflags, updated);
 }
 
 // Sets `CF` and `OF` identically to `overflow_bit` (`0` or `1`).
 void UpdateMulCfOf(X86TransCtx& ctx, IrTemp overflow_bit) {
+  constexpr uint8_t kMulFlagMask = static_cast<uint8_t>(X86FlagMask::kCf | X86FlagMask::kOf);
+  if ((ctx.live_flags_after & kMulFlagMask) == 0U) {
+    return;
+  }
   const IrTemp cf = ctx.builder.EmitAlu(IrOp::AND, overflow_bit, ctx.builder.EmitConst(1ULL));
   const IrTemp of = ctx.builder.EmitAlu(IrOp::SHL, cf, ctx.builder.EmitConst(11ULL));
-  UpdateRflagsBits(ctx, kX86RflagsCf | kX86RflagsOf, ctx.builder.EmitAlu(IrOp::OR, cf, of));
+  UpdateRflagsBits(ctx, kX86RflagsCf | kX86RflagsOf, ctx.builder.EmitAlu(IrOp::OR, cf, of),
+                   kMulFlagMask);
 }
 
 // Computes even-parity `PF` bit (`kX86RflagsPf` or `0`) for `val & 0xFF`.
@@ -454,41 +480,55 @@ void TranslateAlu(X86TransCtx& ctx, const X86DecodedInsn& insn) {
     case X86OpKind::ADD: {
       const IrTemp res = ctx.MaskToWidth(b.EmitAlu(IrOp::ADD, lhs, rhs), sz);
       write_dst(res);
-      ctx.SetLazyCc(SelectX86CcOp(X86CcOp::ADD8, sz), res, lhs, rhs);
+      if (ctx.live_flags_after != 0U) {
+        ctx.SetLazyCc(SelectX86CcOp(X86CcOp::ADD8, sz), res, lhs, rhs);
+      }
       break;
     }
     case X86OpKind::SUB: {
       const IrTemp res = ctx.MaskToWidth(b.EmitAlu(IrOp::SUB, lhs, rhs), sz);
       write_dst(res);
-      ctx.SetLazyCc(SelectX86CcOp(X86CcOp::SUB8, sz), res, lhs, rhs);
+      if (ctx.live_flags_after != 0U) {
+        ctx.SetLazyCc(SelectX86CcOp(X86CcOp::SUB8, sz), res, lhs, rhs);
+      }
       break;
     }
     case X86OpKind::CMP: {
-      const IrTemp res = ctx.MaskToWidth(b.EmitAlu(IrOp::SUB, lhs, rhs), sz);
-      ctx.SetLazyCc(SelectX86CcOp(X86CcOp::SUB8, sz), res, lhs, rhs);
+      if (ctx.live_flags_after != 0U) {
+        const IrTemp res = ctx.MaskToWidth(b.EmitAlu(IrOp::SUB, lhs, rhs), sz);
+        ctx.SetLazyCc(SelectX86CcOp(X86CcOp::SUB8, sz), res, lhs, rhs);
+      }
       break;
     }
     case X86OpKind::AND: {
       const IrTemp res = ctx.MaskToWidth(b.EmitAlu(IrOp::AND, lhs, rhs), sz);
       write_dst(res);
-      ctx.SetLazyCc(SelectX86CcOp(X86CcOp::LOGIC8, sz), res, lhs, rhs);
+      if (ctx.live_flags_after != 0U) {
+        ctx.SetLazyCc(SelectX86CcOp(X86CcOp::LOGIC8, sz), res, lhs, rhs);
+      }
       break;
     }
     case X86OpKind::OR: {
       const IrTemp res = ctx.MaskToWidth(b.EmitAlu(IrOp::OR, lhs, rhs), sz);
       write_dst(res);
-      ctx.SetLazyCc(SelectX86CcOp(X86CcOp::LOGIC8, sz), res, lhs, rhs);
+      if (ctx.live_flags_after != 0U) {
+        ctx.SetLazyCc(SelectX86CcOp(X86CcOp::LOGIC8, sz), res, lhs, rhs);
+      }
       break;
     }
     case X86OpKind::XOR: {
       const IrTemp res = ctx.MaskToWidth(b.EmitAlu(IrOp::XOR, lhs, rhs), sz);
       write_dst(res);
-      ctx.SetLazyCc(SelectX86CcOp(X86CcOp::LOGIC8, sz), res, lhs, rhs);
+      if (ctx.live_flags_after != 0U) {
+        ctx.SetLazyCc(SelectX86CcOp(X86CcOp::LOGIC8, sz), res, lhs, rhs);
+      }
       break;
     }
     case X86OpKind::TEST: {
-      const IrTemp res = ctx.MaskToWidth(b.EmitAlu(IrOp::AND, lhs, rhs), sz);
-      ctx.SetLazyCc(SelectX86CcOp(X86CcOp::LOGIC8, sz), res, lhs, rhs);
+      if (ctx.live_flags_after != 0U) {
+        const IrTemp res = ctx.MaskToWidth(b.EmitAlu(IrOp::AND, lhs, rhs), sz);
+        ctx.SetLazyCc(SelectX86CcOp(X86CcOp::LOGIC8, sz), res, lhs, rhs);
+      }
       break;
     }
     case X86OpKind::NOT: {
@@ -500,34 +540,50 @@ void TranslateAlu(X86TransCtx& ctx, const X86DecodedInsn& insn) {
       const IrTemp zero = b.EmitConst(0ULL);
       const IrTemp res = ctx.MaskToWidth(b.EmitAlu(IrOp::SUB, zero, lhs), sz);
       write_dst(res);
-      ctx.SetLazyCc(SelectX86CcOp(X86CcOp::SUB8, sz), res, zero, lhs);
+      if (ctx.live_flags_after != 0U) {
+        ctx.SetLazyCc(SelectX86CcOp(X86CcOp::SUB8, sz), res, zero, lhs);
+      }
       break;
     }
     case X86OpKind::INC: {
-      const IrTemp cf = ctx.EmitReadCf();
+      constexpr uint8_t kIncDefMask =
+          static_cast<uint8_t>(X86FlagMask::kAllArith & ~X86FlagMask::kCf);
+      const bool need_def = (ctx.live_flags_after & kIncDefMask) != 0U;
+      const bool need_cf = (ctx.live_flags_after & X86FlagMask::kCf) != 0U;
+      const IrTemp cf = (need_def && need_cf) ? ctx.EmitReadCf() : b.EmitConst(0ULL);
       const IrTemp res = ctx.MaskToWidth(b.EmitAlu(IrOp::ADD, lhs, b.EmitConst(1ULL)), sz);
       write_dst(res);
-      ctx.SetLazyCc(SelectX86CcOp(X86CcOp::INC8, sz), res, lhs, cf);
+      if (need_def) {
+        ctx.SetLazyCc(SelectX86CcOp(X86CcOp::INC8, sz), res, lhs, cf);
+      }
       break;
     }
     case X86OpKind::DEC: {
-      const IrTemp cf = ctx.EmitReadCf();
+      constexpr uint8_t kDecDefMask =
+          static_cast<uint8_t>(X86FlagMask::kAllArith & ~X86FlagMask::kCf);
+      const bool need_def = (ctx.live_flags_after & kDecDefMask) != 0U;
+      const bool need_cf = (ctx.live_flags_after & X86FlagMask::kCf) != 0U;
+      const IrTemp cf = (need_def && need_cf) ? ctx.EmitReadCf() : b.EmitConst(0ULL);
       const IrTemp res = ctx.MaskToWidth(b.EmitAlu(IrOp::SUB, lhs, b.EmitConst(1ULL)), sz);
       write_dst(res);
-      ctx.SetLazyCc(SelectX86CcOp(X86CcOp::DEC8, sz), res, lhs, cf);
+      if (need_def) {
+        ctx.SetLazyCc(SelectX86CcOp(X86CcOp::DEC8, sz), res, lhs, cf);
+      }
       break;
     }
     case X86OpKind::ADC:
     case X86OpKind::SBB: {
       const bool is_sub = (insn.op == X86OpKind::SBB);
-      if (sz == 4U || sz == 8U) {
+      if (sz == 4U || sz == 8U || ctx.live_flags_after == 0U) {
         const IrTemp cf = ctx.EmitReadCf();
         const IrOp alu_op = is_sub ? IrOp::SUB : IrOp::ADD;
         const IrTemp res = ctx.MaskToWidth(b.EmitAlu(alu_op, b.EmitAlu(alu_op, lhs, rhs), cf), sz);
         write_dst(res);
-        const X86CcOp cc_op = is_sub ? ((sz == 4U) ? X86CcOp::SBB32 : X86CcOp::SBB64)
-                                     : ((sz == 4U) ? X86CcOp::ADC32 : X86CcOp::ADC64);
-        ctx.SetLazyCc(cc_op, res, lhs, cf);
+        if (ctx.live_flags_after != 0U) {
+          const X86CcOp cc_op = is_sub ? ((sz == 4U) ? X86CcOp::SBB32 : X86CcOp::SBB64)
+                                       : ((sz == 4U) ? X86CcOp::ADC32 : X86CcOp::ADC64);
+          ctx.SetLazyCc(cc_op, res, lhs, cf);
+        }
       } else {
         const SmallAdcSbbResult out = EmitSmallAdcSbb(ctx, sz, is_sub, lhs, rhs);
         write_dst(out.res);
@@ -586,9 +642,13 @@ void TranslateShiftOrRotate(X86TransCtx& ctx, const X86DecodedInsn& insn) {
     WriteRm(ctx, insn, sz, res, ea, is_ss);
 
     if (is_imm_count) {
-      if (imm_cnt != 0ULL) {
+      if (imm_cnt != 0ULL && ctx.live_flags_after != 0U) {
         ctx.SetLazyCc(SelectX86CcOp(base8, sz), res, lhs, b.EmitConst(imm_cnt));
       }
+      return;
+    }
+
+    if (ctx.live_flags_after == 0U) {
       return;
     }
 
@@ -626,7 +686,10 @@ void TranslateShiftOrRotate(X86TransCtx& ctx, const X86DecodedInsn& insn) {
     }
     WriteRm(ctx, insn, sz, res, ea, is_ss);
 
-    if (is_imm_count && imm_cnt == 0ULL) {
+    const uint8_t rot_def = (!is_imm_count || imm_cnt == 1ULL)
+                                ? static_cast<uint8_t>(X86FlagMask::kCf | X86FlagMask::kOf)
+                                : X86FlagMask::kCf;
+    if ((is_imm_count && imm_cnt == 0ULL) || (ctx.live_flags_after & rot_def) == 0U) {
       return;
     }
 
@@ -659,8 +722,14 @@ void TranslateShiftOrRotate(X86TransCtx& ctx, const X86DecodedInsn& insn) {
 
   // `RCL` / `RCR`: rotate `(bits + 1)`-bit value `(CF : lhs)`.
   const bool is_left = (insn.op == X86OpKind::RCL);
-  const IrTemp mat_rflags = ctx.EmitMaterializeRflags();
-  const IrTemp cf_in = b.EmitAlu(IrOp::AND, mat_rflags, b.EmitConst(1ULL));
+  const uint8_t rot_def = (!is_imm_count || imm_cnt == 1ULL)
+                              ? static_cast<uint8_t>(X86FlagMask::kCf | X86FlagMask::kOf)
+                              : X86FlagMask::kCf;
+  const bool need_flags =
+      !(is_imm_count && imm_cnt == 0ULL) && ((ctx.live_flags_after & rot_def) != 0U);
+  const IrTemp mat_rflags = need_flags ? ctx.EmitMaterializeRflags() : kInvalidTemp;
+  const IrTemp cf_in =
+      need_flags ? b.EmitAlu(IrOp::AND, mat_rflags, b.EmitConst(1ULL)) : ctx.EmitReadCf();
   const IrTemp eff_cnt = (sz == 8U) ? cnt : b.EmitAlu(IrOp::REM_U, cnt, b.EmitConst(bits + 1ULL));
 
   IrTemp res_nz = kInvalidTemp;
@@ -710,7 +779,7 @@ void TranslateShiftOrRotate(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   const IrTemp cf_out = ctx.SelectNonZero(eff_cnt, cf_nz, cf_in);
   WriteRm(ctx, insn, sz, res, ea, is_ss);
 
-  if (is_imm_count && imm_cnt == 0ULL) {
+  if (!need_flags) {
     return;
   }
 
@@ -792,7 +861,7 @@ void TranslateDoubleShift(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   const IrTemp res = ctx.SelectNonZero(cnt, res_nz, dst);
   WriteRm(ctx, insn, sz, res, ea, is_ss);
 
-  if (is_imm_count && imm_cnt == 0ULL) {
+  if ((is_imm_count && imm_cnt == 0ULL) || ctx.live_flags_after == 0U) {
     return;
   }
 
@@ -874,11 +943,15 @@ void TranslateMul(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   const uint8_t rdx = static_cast<uint8_t>(X86Gpr::RDX);
 
   if (sz == 8U) {
-    ctx.FlushLazyCc();
-    const IrTemp args[3] = {ctx.ReadGpr(rax, 8U, false), rhs, b.EmitConst(is_signed ? 1ULL : 0ULL)};
-    (void)b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.mul_128), args, 3U,
-                           /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
-    ctx.InvalidateLazyCc();
+    const IrTemp lhs = ctx.ReadGpr(rax, 8U, false);
+    const IrTemp lo = b.EmitAlu(IrOp::MUL, lhs, rhs);
+    const IrTemp hi = b.EmitAlu(is_signed ? IrOp::MUL_H : IrOp::MUL_HU, lhs, rhs);
+    ctx.WriteGpr(rax, lo, 8U, false);
+    ctx.WriteGpr(rdx, hi, 8U, false);
+    const IrTemp overflow =
+        is_signed ? b.EmitSetCond(CondCode::NE, hi, b.EmitAlu(IrOp::SHR_S, lo, b.EmitConst(63ULL)))
+                  : b.EmitSetCond(CondCode::NE, hi, b.EmitConst(0ULL));
+    UpdateMulCfOf(ctx, overflow);
     return;
   }
 
@@ -993,7 +1066,7 @@ void TranslateBitTest(X86TransCtx& ctx, const X86DecodedInsn& insn) {
     }
     WriteRm(ctx, insn, sz, ctx.MaskToWidth(new_val, sz), ea, is_ss);
   }
-  UpdateRflagsBits(ctx, kX86RflagsCf, old_cf);
+  UpdateRflagsBits(ctx, kX86RflagsCf, old_cf, X86FlagMask::kCf);
 }
 
 void TranslateBitScanOrCount(X86TransCtx& ctx, const X86DecodedInsn& insn) {
@@ -1022,13 +1095,15 @@ void TranslateBitScanOrCount(X86TransCtx& ctx, const X86DecodedInsn& insn) {
       }
       const IrTemp old_dst = ctx.ReadGpr(insn.reg, sz, rex);
       ctx.WriteGpr(insn.reg, ctx.SelectNonZero(src, idx, old_dst), sz, rex);
-      UpdateRflagsBits(ctx, kX86RflagsZf, b.EmitAlu(IrOp::SHL, is_zero, b.EmitConst(6ULL)));
+      UpdateRflagsBits(ctx, kX86RflagsZf, b.EmitAlu(IrOp::SHL, is_zero, b.EmitConst(6ULL)),
+                       X86FlagMask::kZf);
       break;
     }
     case X86OpKind::POPCNT: {
       const IrTemp cnt = b.EmitAlu((sz == 8U) ? IrOp::CPOP : IrOp::CPOP_W, src);
       ctx.WriteGpr(insn.reg, cnt, sz, rex);
-      UpdateRflagsBits(ctx, kX86RflagsArithMask, b.EmitAlu(IrOp::SHL, is_zero, b.EmitConst(6ULL)));
+      UpdateRflagsBits(ctx, kX86RflagsArithMask, b.EmitAlu(IrOp::SHL, is_zero, b.EmitConst(6ULL)),
+                       X86FlagMask::kAllArith);
       break;
     }
     case X86OpKind::TZCNT: {
@@ -1039,7 +1114,8 @@ void TranslateBitScanOrCount(X86TransCtx& ctx, const X86DecodedInsn& insn) {
       ctx.WriteGpr(insn.reg, cnt, sz, rex);
       const IrTemp zf = b.EmitAlu(IrOp::SHL, b.EmitSetCond(CondCode::EQ, cnt, b.EmitConst(0ULL)),
                                   b.EmitConst(6ULL));
-      UpdateRflagsBits(ctx, kX86RflagsArithMask, b.EmitAlu(IrOp::OR, zf, is_zero));
+      UpdateRflagsBits(ctx, kX86RflagsArithMask, b.EmitAlu(IrOp::OR, zf, is_zero),
+                       X86FlagMask::kAllArith);
       break;
     }
     case X86OpKind::LZCNT: {
@@ -1050,7 +1126,8 @@ void TranslateBitScanOrCount(X86TransCtx& ctx, const X86DecodedInsn& insn) {
       ctx.WriteGpr(insn.reg, cnt, sz, rex);
       const IrTemp zf = b.EmitAlu(IrOp::SHL, b.EmitSetCond(CondCode::EQ, cnt, b.EmitConst(0ULL)),
                                   b.EmitConst(6ULL));
-      UpdateRflagsBits(ctx, kX86RflagsArithMask, b.EmitAlu(IrOp::OR, zf, is_zero));
+      UpdateRflagsBits(ctx, kX86RflagsArithMask, b.EmitAlu(IrOp::OR, zf, is_zero),
+                       X86FlagMask::kAllArith);
       break;
     }
     default:
@@ -1081,7 +1158,9 @@ void TranslateXadd(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   // Write `src` before `dst` so `XADD r, r` stores `sum` per Intel SDM Vol. 2B.
   ctx.WriteGpr(insn.reg, a, sz, rex);
   ctx.WriteGpr(insn.rm, sum, sz, rex);
-  ctx.SetLazyCc(SelectX86CcOp(X86CcOp::ADD8, sz), sum, a, b);
+  if (ctx.live_flags_after != 0U) {
+    ctx.SetLazyCc(SelectX86CcOp(X86CcOp::ADD8, sz), sum, a, b);
+  }
 }
 
 void TranslateCmpxchg(X86TransCtx& ctx, const X86DecodedInsn& insn) {
@@ -1120,8 +1199,10 @@ void TranslateCmpxchg(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   // Write accumulator before `rm` so `CMPXCHG RAX, src` keeps `src` on match.
   ctx.WriteGpr(rax, new_acc, sz, rex);
   ctx.WriteGpr(insn.rm, new_dst, sz, rex);
-  const IrTemp diff = ctx.MaskToWidth(b.EmitAlu(IrOp::SUB, expected, dst_val), sz);
-  ctx.SetLazyCc(SelectX86CcOp(X86CcOp::SUB8, sz), diff, expected, dst_val);
+  if (ctx.live_flags_after != 0U) {
+    const IrTemp diff = ctx.MaskToWidth(b.EmitAlu(IrOp::SUB, expected, dst_val), sz);
+    ctx.SetLazyCc(SelectX86CcOp(X86CcOp::SUB8, sz), diff, expected, dst_val);
+  }
 }
 
 void TranslateCmpxchg8bOr16b(X86TransCtx& ctx, const X86DecodedInsn& insn) {

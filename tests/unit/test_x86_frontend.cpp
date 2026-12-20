@@ -29,6 +29,7 @@
 #include "jit/backend/jit_target.hpp"
 #include "jit/backend/jit_trampoline.hpp"
 #include "jit/frontend/x86_64/x86_decoder.hpp"
+#include "jit/frontend/x86_64/x86_flag_liveness.hpp"
 #include "jit/frontend/x86_64/x86_translator.hpp"
 #include "jit/frontend/x86_64/x86_translator_internal.hpp"
 #include "jit/ir/ir_builder.hpp"
@@ -4005,6 +4006,657 @@ TEST(X86TranslatorAluTest, SsSlowPathMemFlagsMinimalLazyCcFlushAndPureFlagHelper
       EXPECT_EQ(hj.Gpr(X86Gpr::RCX), h.Gpr(X86Gpr::RCX));
       EXPECT_EQ(hj.Gpr(X86Gpr::RDX), h.Gpr(X86Gpr::RDX));
     }
+  }
+}
+
+TEST(X86FlagLivenessTest, ClassifyAndBackwardDataflowInvariants) {
+  using namespace prism::X86FlagMask;
+
+  // 1. Condition-code flag masks for all 16 x86 condition codes.
+  EXPECT_EQ(prism::X86CondFlagMask(0U), kOf);
+  EXPECT_EQ(prism::X86CondFlagMask(1U), kOf);
+  EXPECT_EQ(prism::X86CondFlagMask(2U), kCf);
+  EXPECT_EQ(prism::X86CondFlagMask(3U), kCf);
+  EXPECT_EQ(prism::X86CondFlagMask(4U), kZf);
+  EXPECT_EQ(prism::X86CondFlagMask(5U), kZf);
+  EXPECT_EQ(prism::X86CondFlagMask(6U), static_cast<uint8_t>(kCf | kZf));
+  EXPECT_EQ(prism::X86CondFlagMask(7U), static_cast<uint8_t>(kCf | kZf));
+  EXPECT_EQ(prism::X86CondFlagMask(8U), kSf);
+  EXPECT_EQ(prism::X86CondFlagMask(9U), kSf);
+  EXPECT_EQ(prism::X86CondFlagMask(10U), kPf);
+  EXPECT_EQ(prism::X86CondFlagMask(11U), kPf);
+  EXPECT_EQ(prism::X86CondFlagMask(12U), static_cast<uint8_t>(kSf | kOf));
+  EXPECT_EQ(prism::X86CondFlagMask(13U), static_cast<uint8_t>(kSf | kOf));
+  EXPECT_EQ(prism::X86CondFlagMask(14U), static_cast<uint8_t>(kZf | kSf | kOf));
+  EXPECT_EQ(prism::X86CondFlagMask(15U), static_cast<uint8_t>(kZf | kSf | kOf));
+
+  // 2. Non-barrier reg-reg / non-faulting classifications.
+  {
+    const auto lea = Decode({0x48, 0x8D, 0x40, 0x10});  // lea rax, [rax+0x10]
+    ASSERT_TRUE(lea.is_mem);
+    const auto eff = prism::ClassifyX86InsnFlags(lea);
+    EXPECT_FALSE(eff.is_barrier);
+    EXPECT_EQ(eff.use_mask, 0U);
+    EXPECT_EQ(eff.def_mask, 0U);
+  }
+  {
+    const auto mb_nop = Decode({0x0F, 0x1F, 0x00});  // nop dword ptr [rax]
+    const auto eff = prism::ClassifyX86InsnFlags(mb_nop);
+    EXPECT_FALSE(eff.is_barrier);
+    EXPECT_EQ(eff.use_mask, 0U);
+    EXPECT_EQ(eff.def_mask, 0U);
+  }
+  {
+    X86Asm a;
+    a.Add(8U, X86Gpr::RAX, X86Gpr::RBX);
+    const auto eff = prism::ClassifyX86InsnFlags(DecodeVec(a.Bytes()));
+    EXPECT_FALSE(eff.is_barrier);
+    EXPECT_EQ(eff.use_mask, 0U);
+    EXPECT_EQ(eff.def_mask, kAllArith);
+  }
+  {
+    X86Asm a;
+    a.Adc(8U, X86Gpr::RAX, X86Gpr::RBX);
+    const auto eff = prism::ClassifyX86InsnFlags(DecodeVec(a.Bytes()));
+    EXPECT_FALSE(eff.is_barrier);
+    EXPECT_EQ(eff.use_mask, kCf);
+    EXPECT_EQ(eff.def_mask, kAllArith);
+  }
+  {
+    X86Asm a;
+    a.Inc(8U, X86Gpr::RAX);
+    const auto eff = prism::ClassifyX86InsnFlags(DecodeVec(a.Bytes()));
+    EXPECT_FALSE(eff.is_barrier);
+    EXPECT_EQ(eff.use_mask, 0U);
+    EXPECT_EQ(eff.def_mask, static_cast<uint8_t>(kAllArith & ~kCf));
+  }
+  {
+    X86Asm a;
+    a.ImulRegReg(8U, X86Gpr::RAX, X86Gpr::RBX);
+    const auto eff = prism::ClassifyX86InsnFlags(DecodeVec(a.Bytes()));
+    EXPECT_FALSE(eff.is_barrier);
+    EXPECT_EQ(eff.use_mask, 0U);
+    EXPECT_EQ(eff.def_mask, static_cast<uint8_t>(kCf | kOf));
+  }
+  {
+    const auto bsf = Decode({0x48, 0x0F, 0xBC, 0xC3});  // bsf rax, rbx
+    const auto eff = prism::ClassifyX86InsnFlags(bsf);
+    EXPECT_FALSE(eff.is_barrier);
+    EXPECT_EQ(eff.use_mask, 0U);
+    EXPECT_EQ(eff.def_mask, kZf);
+  }
+  {
+    const auto bt = Decode({0x48, 0x0F, 0xA3, 0xD8});  // bt rax, rbx
+    const auto eff = prism::ClassifyX86InsnFlags(bt);
+    EXPECT_FALSE(eff.is_barrier);
+    EXPECT_EQ(eff.use_mask, 0U);
+    EXPECT_EQ(eff.def_mask, kCf);
+  }
+  {
+    X86Asm a;
+    a.ShlImm(8U, X86Gpr::RAX, 1U);
+    EXPECT_EQ(prism::ClassifyX86InsnFlags(DecodeVec(a.Bytes())).def_mask, kAllArith);
+    a.Clear();
+    a.ShlImm(8U, X86Gpr::RAX, 0U);
+    EXPECT_EQ(prism::ClassifyX86InsnFlags(DecodeVec(a.Bytes())).def_mask, 0U);
+    a.Clear();
+    a.ShlCl(8U, X86Gpr::RAX);
+    const auto cl_eff = prism::ClassifyX86InsnFlags(DecodeVec(a.Bytes()));
+    EXPECT_FALSE(cl_eff.is_barrier);
+    EXPECT_EQ(cl_eff.def_mask, 0U);
+  }
+  {
+    const auto rol1 = Decode({0x48, 0xD1, 0xC0});        // rol rax, 1
+    const auto rol3 = Decode({0x48, 0xC1, 0xC0, 0x03});  // rol rax, 3
+    const auto rol0 = Decode({0x48, 0xC1, 0xC0, 0x00});  // rol rax, 0
+    const auto rol_cl = Decode({0x48, 0xD3, 0xC0});      // rol rax, cl
+    EXPECT_EQ(prism::ClassifyX86InsnFlags(rol1).def_mask, static_cast<uint8_t>(kCf | kOf));
+    EXPECT_EQ(prism::ClassifyX86InsnFlags(rol3).def_mask, kCf);
+    EXPECT_EQ(prism::ClassifyX86InsnFlags(rol0).def_mask, 0U);
+    EXPECT_EQ(prism::ClassifyX86InsnFlags(rol_cl).def_mask, 0U);
+  }
+
+  // 3. Strict trap-exact barrier classification for memory, stack, moffs, LOCK,
+  //    DIV, control flow, system, and FP/SIMD instructions.
+  const std::vector<std::vector<uint8_t>> barrier_insns = {
+      {0x48, 0x01, 0x18},                                            // add [rax], rbx
+      {0x48, 0x8B, 0x03},                                            // mov rax, [rbx]
+      {0x48, 0xA1, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // mov rax, moffs64
+      {0x48, 0xA3, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // mov moffs64, rax
+      {0xF0, 0x48, 0x01, 0x18},                                      // lock add [rax], rbx
+      {0x50},                                                        // push rax
+      {0x58},                                                        // pop rax
+      {0xC9},                                                        // leave
+      {0x9C},                                                        // pushfq
+      {0x9D},                                                        // popfq
+      {0x48, 0xF7, 0xF3},                                            // div rbx
+      {0x48, 0xF7, 0xFB},                                            // idiv rbx
+      {0x74, 0x05},                                                  // je +5
+      {0xEB, 0x05},                                                  // jmp +5
+      {0xC3},                                                        // ret
+      {0xA4},                                                        // movsb
+      {0xAA},                                                        // stosb
+      {0x0F, 0x05},                                                  // syscall
+      {0x0F, 0x0B},                                                  // ud2
+      {0x0F, 0x94, 0x00},                                            // sete byte ptr [rax]
+      {0x48, 0x0F, 0x44, 0x03},                                      // cmove rax, [rbx]
+      {0x0F, 0xAE, 0x00},                                            // fxsave [rax]
+      {0x66, 0x0F, 0xEF, 0xC0},  // pxor xmm0, xmm0 (can #NM/#UD)
+  };
+  for (size_t i = 0U; i < barrier_insns.size(); ++i) {
+    const auto d = DecodeVec(barrier_insns[i]);
+    EXPECT_TRUE(prism::ClassifyX86InsnFlags(d).is_barrier) << "barrier case " << i;
+  }
+
+  // 4. Multi-instruction backward liveness sweep.
+  {
+    std::vector<X86DecodedInsn> block;
+    // I0: add rax, rbx    (def = 0x3F) -> live_after = kCf (only CF needed by I2 via I1)
+    // I1: inc rcx         (def = 0x3E) -> live_after = kCf | kZf (CF for I2, ZF for I3? No, I2
+    // kills) Let's trace: I0: add rax, rbx    -> live_after = 0x00 (I1 kills 0x3E, I2 uses kZf
+    // only, I3 kills 0x3F) I1: inc rcx         -> live_after = kZf I2: sete dl         ->
+    // live_after = 0x00 I3: add r8, r9      -> live_after = kAllArith (barrier I4) I4: mov r10,
+    // [rsi]  -> live_after = kAllArith (block end)
+    X86Asm a;
+    a.Add(8U, X86Gpr::RAX, X86Gpr::RBX);
+    block.push_back(DecodeVec(a.Bytes()));
+    a.Clear();
+    a.Inc(8U, X86Gpr::RCX);
+    block.push_back(DecodeVec(a.Bytes()));
+    a.Clear();
+    a.Setcc(4U, X86Gpr::RDX);
+    block.push_back(DecodeVec(a.Bytes()));
+    a.Clear();
+    a.Add(8U, X86Gpr::R8, X86Gpr::R9);
+    block.push_back(DecodeVec(a.Bytes()));
+    a.Clear();
+    a.LoadMem(8U, X86Gpr::R10, X86Gpr::RSI, 0);
+    block.push_back(DecodeVec(a.Bytes()));
+
+    std::vector<uint8_t> live_after;
+    prism::ComputeX86BlockFlagLiveness(block, live_after);
+    ASSERT_EQ(live_after.size(), 5U);
+    EXPECT_EQ(live_after[0], 0U);
+    EXPECT_EQ(live_after[1], kZf);
+    EXPECT_EQ(live_after[2], 0U);
+    EXPECT_EQ(live_after[3], kAllArith);
+    EXPECT_EQ(live_after[4], kAllArith);
+  }
+}
+
+TEST(X86FlagLivenessTest, DeadFlagIrElisionFastIncDecClShiftAndPrecisePageFaultRflags) {
+  auto run_jit_block = [](X86FrontendHarness& h, const prism::IrBlock& raw_blk) {
+    prism::IrBlock opt = raw_blk;
+    prism::OptimizeIr(opt);
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(opt, &err)) << err;
+
+    auto tramp_res = prism::GetSharedHostTrampoline();
+    ASSERT_TRUE(tramp_res.IsOk()) << tramp_res.GetStatus().Message();
+    const prism::JitTrampoline& tramp = *tramp_res.Value();
+
+    auto cache_res = prism::CodeCache::Create(64U * 1024U);
+    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+    prism::CodeCache cache = std::move(cache_res).Value();
+
+    auto backend_res = prism::CreateHostJitBackend(tramp, h.helpers.SlowPathHelpers());
+    ASSERT_TRUE(backend_res.IsOk()) << backend_res.GetStatus().Message();
+    auto tb_res = backend_res.Value()->Compile(opt, cache);
+    ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+
+    h.cpu.exec_budget = 64;
+    h.cpu.slice_start_budget = 64;
+    h.cpu.trap_pending = false;
+    h.cpu.debug_exit_pending = false;
+    h.cpu.pending_trap = {};
+    h.mmu.SyncActiveTlb(h.cpu, h.sysregs);
+    ASSERT_TRUE(tramp.Enter(h.cpu, tb_res.Value().entry).IsOk());
+  };
+
+  // 1. Dead-flag IR elision: `add + imul + popcnt + bsf + ror + inc + xor` emits
+  //    ZERO `CALL_HELPER` (`compute_rflags`/`eval_cond`) and ONLY the final
+  //    `xor`'s 2 `WRITE_CPU_U64(kCcOp/kCcDst)` stores at TB exit.
+  {
+    X86Asm a;
+    a.Add(8U, X86Gpr::RAX, X86Gpr::RBX);
+    a.ImulRegReg(8U, X86Gpr::RCX, X86Gpr::RDX);
+    // popcnt r8, r9 (`F3 4D 0F B8 C1`)
+    a.EmitByte(0xF3U).EmitByte(0x4DU).EmitByte(0x0FU).EmitByte(0xB8U).EmitByte(0xC1U);
+    // bsf r10, r11 (`4D 0F BC D3`)
+    a.EmitByte(0x4DU).EmitByte(0x0FU).EmitByte(0xBCU).EmitByte(0xD3U);
+    // ror r12, 3 (`49 C1 CC 03`)
+    a.EmitByte(0x49U).EmitByte(0xC1U).EmitByte(0xCCU).EmitByte(0x03U);
+    a.Inc(8U, X86Gpr::R13);
+    a.Xor(8U, X86Gpr::R14, X86Gpr::R14);
+
+    auto init_state = [&](X86FrontendHarness& h) {
+      h.WriteBytes(kX86CodeBase, a.Bytes());
+      h.SetGpr(X86Gpr::RAX, 10ULL);
+      h.SetGpr(X86Gpr::RBX, 25ULL);
+      h.SetGpr(X86Gpr::RCX, 7ULL);
+      h.SetGpr(X86Gpr::RDX, 6ULL);
+      h.SetGpr(X86Gpr::R9, 0x0F0F'0000'0000'0003ULL);   // popcnt = 10
+      h.SetGpr(X86Gpr::R11, 0x0000'0000'0000'0040ULL);  // bsf = 6
+      h.SetGpr(X86Gpr::R12, 0x0000'0000'0000'0028ULL);  // ror 3 = 5
+      h.SetGpr(X86Gpr::R13, 99ULL);
+      h.SetGpr(X86Gpr::R14, 0xDEAD'BEEFULL);
+    };
+
+    X86FrontendHarness hi;
+    init_state(hi);
+    const prism::IrBlock blk = hi.RunAt(kX86CodeBase, 7U);
+
+    uint32_t helper_calls = 0U;
+    uint32_t cc_writes = 0U;
+    uint32_t rflags_writes = 0U;
+    for (const auto& inst : blk.insts) {
+      if (inst.op == prism::IrOp::CALL_HELPER) {
+        ++helper_calls;
+      } else if (inst.op == prism::IrOp::WRITE_CPU_U64) {
+        if (inst.subop < 4U) {
+          ++cc_writes;
+        } else if (inst.subop == prism::x86_slot::kRflags) {
+          ++rflags_writes;
+        }
+      }
+    }
+    EXPECT_EQ(helper_calls, 0U);
+    EXPECT_EQ(rflags_writes, 0U);
+    EXPECT_EQ(cc_writes, 2U);  // Final `xor r14, r14` (`kCcOp`, `kCcDst`) only.
+
+    EXPECT_EQ(hi.Gpr(X86Gpr::RAX), 35ULL);
+    EXPECT_EQ(hi.Gpr(X86Gpr::RCX), 42ULL);
+    EXPECT_EQ(hi.Gpr(X86Gpr::R8), 10ULL);
+    EXPECT_EQ(hi.Gpr(X86Gpr::R10), 6ULL);
+    EXPECT_EQ(hi.Gpr(X86Gpr::R12), 5ULL);
+    EXPECT_EQ(hi.Gpr(X86Gpr::R13), 100ULL);
+    EXPECT_EQ(hi.Gpr(X86Gpr::R14), 0ULL);
+    EXPECT_NE(prism::MaterializeRflags(hi.cpu) & prism::kX86RflagsZf, 0ULL);
+
+    X86FrontendHarness hj;
+    init_state(hj);
+    const prism::IrBlock jblk =
+        hj.translator.TranslateBlock(hj.cpu, hj.sysregs, hj.mmu, kX86CodeBase, nullptr, 7U, false);
+    run_jit_block(hj, jblk);
+    EXPECT_EQ(hj.Gpr(X86Gpr::RAX), hi.Gpr(X86Gpr::RAX));
+    EXPECT_EQ(hj.Gpr(X86Gpr::RCX), hi.Gpr(X86Gpr::RCX));
+    EXPECT_EQ(hj.Gpr(X86Gpr::R8), hi.Gpr(X86Gpr::R8));
+    EXPECT_EQ(hj.Gpr(X86Gpr::R10), hi.Gpr(X86Gpr::R10));
+    EXPECT_EQ(hj.Gpr(X86Gpr::R12), hi.Gpr(X86Gpr::R12));
+    EXPECT_EQ(hj.Gpr(X86Gpr::R13), hi.Gpr(X86Gpr::R13));
+    EXPECT_EQ(hj.Gpr(X86Gpr::R14), hi.Gpr(X86Gpr::R14));
+    EXPECT_EQ(prism::MaterializeRflags(hj.cpu), prism::MaterializeRflags(hi.cpu));
+  }
+
+  // 2. Fast `INC` without `EmitReadCf()` when `CF` is dead, and preserved `CF`
+  //    through `INC` when `ADC` consumes `CF` afterwards.
+  {
+    X86Asm a;
+    a.Inc(8U, X86Gpr::RAX);
+    a.Setcc(4U, X86Gpr::RBX);  // SETZ BL (uses ZF only, CF is dead!)
+    a.Xor(8U, X86Gpr::RCX, X86Gpr::RCX);
+
+    for (uint64_t init_rax : {~uint64_t{0}, 0ULL}) {
+      X86FrontendHarness h;
+      h.WriteBytes(kX86CodeBase, a.Bytes());
+      h.SetGpr(X86Gpr::RAX, init_rax);
+      h.SetGpr(X86Gpr::RBX, 0ULL);
+      const prism::IrBlock blk = h.RunAt(kX86CodeBase, 3U);
+      for (const auto& inst : blk.insts) {
+        EXPECT_NE(inst.op, prism::IrOp::CALL_HELPER);
+      }
+      EXPECT_EQ(h.Gpr(X86Gpr::RBX), (init_rax == ~uint64_t{0}) ? 1ULL : 0ULL);
+    }
+
+    // `CF` live across `INC`: `add rax, rbx; inc rcx; adc rdx, r8`
+    a.Clear();
+    a.Add(8U, X86Gpr::RAX, X86Gpr::RBX);  // wraps -> CF = 1
+    a.Inc(8U, X86Gpr::RCX);               // must preserve CF = 1!
+    a.Adc(8U, X86Gpr::RDX, X86Gpr::R8);   // rdx = 10 + 20 + 1 = 31
+    X86FrontendHarness h;
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RAX, ~uint64_t{0});
+    h.SetGpr(X86Gpr::RBX, 1ULL);
+    h.SetGpr(X86Gpr::RCX, 41ULL);
+    h.SetGpr(X86Gpr::RDX, 10ULL);
+    h.SetGpr(X86Gpr::R8, 20ULL);
+    h.RunAt(kX86CodeBase, 3U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RCX), 42ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RDX), 31ULL);
+  }
+
+  // 3. Variable `CL` shift with `count == 0` must NOT kill prior live flags.
+  {
+    X86Asm a;
+    a.Stc();                   // CF = 1
+    a.ShlCl(8U, X86Gpr::RAX);  // if CL == 0, CF must stay 1!
+    a.Setcc(2U, X86Gpr::RBX);  // SETC BL
+    a.Xor(8U, X86Gpr::RDX, X86Gpr::RDX);
+
+    for (uint8_t cl : {uint8_t{0}, uint8_t{1}}) {
+      X86FrontendHarness hi;
+      hi.WriteBytes(kX86CodeBase, a.Bytes());
+      hi.SetGpr(X86Gpr::RAX, 0ULL);
+      hi.SetGpr(X86Gpr::RCX, cl);
+      hi.SetGpr(X86Gpr::RBX, 0ULL);
+      hi.RunAt(kX86CodeBase, 4U);
+      EXPECT_EQ(hi.Gpr(X86Gpr::RBX), (cl == 0U) ? 1ULL : 0ULL);
+
+      X86FrontendHarness hj;
+      hj.WriteBytes(kX86CodeBase, a.Bytes());
+      hj.SetGpr(X86Gpr::RAX, 0ULL);
+      hj.SetGpr(X86Gpr::RCX, cl);
+      hj.SetGpr(X86Gpr::RBX, 0ULL);
+      const prism::IrBlock jblk = hj.translator.TranslateBlock(hj.cpu, hj.sysregs, hj.mmu,
+                                                               kX86CodeBase, nullptr, 4U, false);
+      run_jit_block(hj, jblk);
+      EXPECT_EQ(hj.Gpr(X86Gpr::RBX), hi.Gpr(X86Gpr::RBX));
+    }
+  }
+
+  // 4. Precise `#PF` RFLAGS preservation: an ALU op before a faulting memory
+  //    load MUST commit exact `RFLAGS` even when another ALU op follows the load
+  //    in the same TB.
+  {
+    auto setup_paged_harness = [](X86FrontendHarness& h) {
+      constexpr prism::Addr kPml4 = 0x20000ULL;
+      constexpr prism::Addr kPdpt = 0x21000ULL;
+      constexpr prism::Addr kPd = 0x22000ULL;
+      constexpr prism::Addr kPt = 0x23000ULL;
+      constexpr uint64_t kPteFlags =
+          (uint64_t{1} << 0) | (uint64_t{1} << 1) | (uint64_t{1} << 5) | (uint64_t{1} << 6);
+      h.WriteU64(kPml4, kPdpt | kPteFlags);
+      h.WriteU64(kPdpt, kPd | kPteFlags);
+      h.WriteU64(kPd, kPt | kPteFlags);
+      // Identity-map only pages `0x1000` (code) and `0x7000` (stack); leave `0x200000` unmapped.
+      h.WriteU64(kPt + (kX86CodeBase >> 12) * 8ULL, kX86CodeBase | kPteFlags);
+      h.WriteU64(kPt + ((kX86StackTop & ~prism::kPageMask) >> 12) * 8ULL,
+                 (kX86StackTop & ~prism::kPageMask) | kPteFlags);
+      ASSERT_TRUE(h.sysregs.WriteCr3(kPml4).ok);
+      ASSERT_TRUE(h.sysregs.WriteCr4(h.sysregs.Cr4() | prism::kX86Cr4Pae).ok);
+      ASSERT_TRUE(h.sysregs.WriteCr0(h.sysregs.Cr0() | prism::kX86Cr0Pe | prism::kX86Cr0Pg).ok);
+      h.mmu.FlushAllTlb();
+      h.mmu.SyncActiveTlb(h.cpu, h.sysregs);
+
+      X86Asm a;
+      a.Add(8U, X86Gpr::RAX, X86Gpr::RBX);  // 0x7FFF... + 1 -> SF=1, OF=1, AF=1, PF=1, CF=0, ZF=0
+      a.LoadMem(8U, X86Gpr::RCX, X86Gpr::RSI, 0);  // #PF at 0x200000!
+      a.Xor(8U, X86Gpr::RDX, X86Gpr::RDX);         // Dead-flag overwrite AFTER the faulting load
+      h.WriteBytes(kX86CodeBase, a.Bytes());
+
+      h.SetGpr(X86Gpr::RAX, 0x7FFF'FFFF'FFFF'FFFFULL);
+      h.SetGpr(X86Gpr::RBX, 1ULL);
+      h.SetGpr(X86Gpr::RSI, 0x0020'0000ULL);
+      prism::X86Rflags(h.cpu) =
+          prism::kX86DefaultRflags | prism::kX86RflagsCf | prism::kX86RflagsZf;
+      prism::X86CcOpSlot(h.cpu) = static_cast<uint64_t>(prism::X86CcOp::EFLAGS);
+    };
+
+    const uint64_t expected_arith =
+        prism::kX86RflagsSf | prism::kX86RflagsOf | prism::kX86RflagsAf | prism::kX86RflagsPf;
+
+    // `ir-interp`:
+    {
+      X86FrontendHarness hi;
+      setup_paged_harness(hi);
+      hi.RunAt(kX86CodeBase, 3U);
+      ASSERT_TRUE(hi.cpu.trap_pending);
+      EXPECT_EQ(prism::UnpackX86TrapVector(hi.cpu.pending_trap.code),
+                static_cast<uint8_t>(prism::X86Exception::PF));
+      EXPECT_EQ(hi.cpu.pending_trap.tval, 0x0020'0000ULL);
+      const uint64_t rflags = prism::MaterializeRflags(hi.cpu);
+      EXPECT_EQ(rflags & prism::kX86RflagsArithMask, expected_arith);
+    }
+    // Native host `jit`:
+    {
+      X86FrontendHarness hj;
+      setup_paged_harness(hj);
+      const prism::IrBlock jblk = hj.translator.TranslateBlock(hj.cpu, hj.sysregs, hj.mmu,
+                                                               kX86CodeBase, nullptr, 3U, false);
+      run_jit_block(hj, jblk);
+      ASSERT_TRUE(hj.cpu.trap_pending);
+      EXPECT_EQ(prism::UnpackX86TrapVector(hj.cpu.pending_trap.code),
+                static_cast<uint8_t>(prism::X86Exception::PF));
+      EXPECT_EQ(hj.cpu.pending_trap.tval, 0x0020'0000ULL);
+      const uint64_t rflags = prism::MaterializeRflags(hj.cpu);
+      EXPECT_EQ(rflags & prism::kX86RflagsArithMask, expected_arith);
+    }
+  }
+}
+
+TEST(X86TranslatorAluTest, ExtendedTryFuseCondExhaustiveAcrossAllWidthsIrAndJit) {
+  auto width_mask = [](uint8_t sz) -> uint64_t {
+    return (sz == 8U) ? ~uint64_t{0} : ((uint64_t{1} << (static_cast<unsigned>(sz) * 8U)) - 1ULL);
+  };
+  auto corner_vals = [](uint8_t sz) -> std::vector<uint64_t> {
+    const unsigned bits = static_cast<unsigned>(sz) * 8U;
+    const uint64_t mask = (sz == 8U) ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1ULL);
+    const uint64_t sign = uint64_t{1} << (bits - 1U);
+    return {
+        0ULL,
+        1ULL,
+        2ULL,
+        static_cast<uint64_t>(-1LL) & mask,
+        static_cast<uint64_t>(-2LL) & mask,
+        sign,                  // INT_MIN
+        (sign + 1ULL) & mask,  // INT_MIN + 1
+        (sign - 1ULL) & mask,  // INT_MAX
+        (sign - 2ULL) & mask,  // INT_MAX - 1
+    };
+  };
+
+  auto verify_fused = [](prism::X86CcOp cc_op, uint64_t dst, uint64_t src, uint64_t src2,
+                         std::initializer_list<uint8_t> ccs) {
+    prism::X86HelperTable helpers = prism::MakeDefaultX86Helpers();
+    prism::CpuState oracle{};
+    prism::X86CcOpSlot(oracle) = static_cast<uint64_t>(cc_op);
+    prism::X86CcDst(oracle) = dst;
+    prism::X86CcSrc(oracle) = src;
+    prism::X86CcSrc2(oracle) = src2;
+    prism::X86Rflags(oracle) = prism::kX86DefaultRflags;
+
+    for (uint8_t cc : ccs) {
+      prism::IrBuilder builder(kX86CodeBase);
+      builder.SetGpr0IsZero(false);
+      prism::X86TransCtx ctx{builder,      helpers,           prism::X86TbSpecFlags{},
+                             kX86CodeBase, kX86CodeBase + 1U, 0U};
+      ctx.SetLazyCc(cc_op, builder.EmitConst(dst), builder.EmitConst(src), builder.EmitConst(src2));
+
+      prism::X86FusedCond fused{};
+      ASSERT_TRUE(ctx.TryFuseCond(cc, fused))
+          << "cc_op=" << static_cast<int>(cc_op) << " cc=" << static_cast<int>(cc);
+      const prism::IrTemp bit = builder.EmitSetCond(fused.cond, fused.lhs, fused.rhs);
+      builder.EmitWriteGpr(0U, bit);
+      builder.EmitExitDirect(0U, kX86CodeBase + 1U, 1U);
+
+      prism::IrBlock blk = builder.TakeBlock();
+      ASSERT_TRUE(prism::VerifyIr(blk));
+      for (const auto& inst : blk.insts) {
+        EXPECT_NE(inst.op, prism::IrOp::CALL_HELPER);
+      }
+
+      prism::CpuState cpu{};
+      prism::RunIrBlock(blk, cpu, {});
+      EXPECT_EQ(cpu.gpr[0], prism::EvaluateX86Cond(cc, oracle) ? 1ULL : 0ULL)
+          << "cc_op=" << static_cast<int>(cc_op) << " cc=" << static_cast<int>(cc) << " dst=" << dst
+          << " src=" << src << " src2=" << src2;
+    }
+  };
+
+  const std::initializer_list<uint8_t> kAllNonParity = {0, 1, 2, 3,  4,  5,  6,
+                                                        7, 8, 9, 12, 13, 14, 15};
+  const std::initializer_list<uint8_t> kShiftCcs = {4, 5, 8, 9};
+
+  for (uint8_t sz : {uint8_t{1}, uint8_t{2}, uint8_t{4}, uint8_t{8}}) {
+    const uint64_t mask = width_mask(sz);
+    const std::vector<uint64_t> vals = corner_vals(sz);
+
+    // INC & DEC across all 4 widths, all corner values, both CF=0 and CF=1, all 14 CCs.
+    for (uint64_t a : vals) {
+      for (uint64_t cf : {0ULL, 1ULL}) {
+        verify_fused(prism::SelectX86CcOp(prism::X86CcOp::INC8, sz), (a + 1ULL) & mask, a, cf,
+                     kAllNonParity);
+        verify_fused(prism::SelectX86CcOp(prism::X86CcOp::DEC8, sz), (a - 1ULL) & mask, a, cf,
+                     kAllNonParity);
+      }
+    }
+
+    // ADD, SUB, LOGIC across all 4 widths and all corner-value pairs, all 14 CCs.
+    for (uint64_t a : vals) {
+      for (uint64_t b : vals) {
+        verify_fused(prism::SelectX86CcOp(prism::X86CcOp::ADD8, sz), (a + b) & mask, a, b,
+                     kAllNonParity);
+        verify_fused(prism::SelectX86CcOp(prism::X86CcOp::SUB8, sz), (a - b) & mask, a, b,
+                     kAllNonParity);
+        verify_fused(prism::SelectX86CcOp(prism::X86CcOp::LOGIC8, sz), (a & b) & mask, a, b,
+                     kAllNonParity);
+      }
+    }
+
+    // SHL, SHR, SAR (immediate non-zero counts) across all 4 widths, E/NE/S/NS.
+    const unsigned bits = static_cast<unsigned>(sz) * 8U;
+    for (uint64_t a : vals) {
+      for (uint64_t cnt : {1ULL, 3ULL, static_cast<uint64_t>(bits - 1U)}) {
+        const uint64_t shl_res = (a << cnt) & mask;
+        const uint64_t shr_res = (a >> cnt) & mask;
+        const int64_t sa = static_cast<int64_t>(a << (64U - bits)) >> (64U - bits);
+        const uint64_t sar_res = static_cast<uint64_t>(sa >> cnt) & mask;
+        verify_fused(prism::SelectX86CcOp(prism::X86CcOp::SHL8, sz), shl_res, a, cnt, kShiftCcs);
+        verify_fused(prism::SelectX86CcOp(prism::X86CcOp::SHR8, sz), shr_res, a, cnt, kShiftCcs);
+        verify_fused(prism::SelectX86CcOp(prism::X86CcOp::SAR8, sz), sar_res, a, cnt, kShiftCcs);
+      }
+    }
+  }
+
+  // End-to-end `ir-interp` vs native host `jit` verification of fused `INC`/`DEC`/`ADD`/`SUB`/`SHL`
+  // + `Jcc` with ZERO `CALL_HELPER` in the emitted TB.
+  auto run_jit = [](X86FrontendHarness& h, const prism::IrBlock& raw_blk) {
+    prism::IrBlock opt = raw_blk;
+    prism::OptimizeIr(opt);
+    ASSERT_TRUE(prism::VerifyIr(opt));
+    auto tramp_res = prism::GetSharedHostTrampoline();
+    ASSERT_TRUE(tramp_res.IsOk());
+    auto cache_res = prism::CodeCache::Create(64U * 1024U);
+    ASSERT_TRUE(cache_res.IsOk());
+    prism::CodeCache cache = std::move(cache_res).Value();
+    auto backend_res = prism::CreateHostJitBackend(*tramp_res.Value(), h.helpers.SlowPathHelpers());
+    ASSERT_TRUE(backend_res.IsOk());
+    auto tb_res = backend_res.Value()->Compile(opt, cache);
+    ASSERT_TRUE(tb_res.IsOk());
+    h.cpu.exec_budget = 64;
+    h.cpu.slice_start_budget = 64;
+    h.mmu.SyncActiveTlb(h.cpu, h.sysregs);
+    ASSERT_TRUE(tramp_res.Value()->Enter(h.cpu, tb_res.Value().entry).IsOk());
+  };
+
+  struct FusedBranchCase {
+    std::vector<uint8_t> code;
+    uint64_t rax;
+    uint64_t rbx;
+    bool expect_taken;
+  };
+  auto make_inc_jcc = [](uint8_t cc) {
+    X86Asm a;
+    a.Xor(8U, X86Gpr::RDX, X86Gpr::RDX);  // Establishes known CF=0 so INC's EmitReadCf fuses.
+    a.Inc(8U, X86Gpr::RAX);
+    a.JccRel8(cc, 16);
+    return a.Bytes();
+  };
+  auto make_dec_jcc = [](uint8_t cc) {
+    X86Asm a;
+    a.Xor(8U, X86Gpr::RDX, X86Gpr::RDX);  // Establishes known CF=0 so DEC's EmitReadCf fuses.
+    a.Dec(8U, X86Gpr::RAX);
+    a.JccRel8(cc, 16);
+    return a.Bytes();
+  };
+  auto make_add_jcc = [](uint8_t cc) {
+    X86Asm a;
+    a.Add(8U, X86Gpr::RAX, X86Gpr::RBX);
+    a.JccRel8(cc, 16);
+    return a.Bytes();
+  };
+  auto make_sub_jcc = [](uint8_t cc) {
+    X86Asm a;
+    a.Sub(8U, X86Gpr::RAX, X86Gpr::RBX);
+    a.JccRel8(cc, 16);
+    return a.Bytes();
+  };
+  auto make_shl_jcc = [](uint8_t cc) {
+    X86Asm a;
+    a.ShlImm(8U, X86Gpr::RAX, 1U);
+    a.JccRel8(cc, 16);
+    return a.Bytes();
+  };
+
+  const std::vector<FusedBranchCase> branch_cases = {
+      {make_inc_jcc(0U), 0x7FFF'FFFF'FFFF'FFFFULL, 0ULL, true},  // INC INT64_MAX -> JO taken
+      {make_inc_jcc(12U), 0x7FFF'FFFF'FFFF'FFFFULL, 0ULL,
+       false},                                        // INC INT64_MAX -> JL not taken (SF=1,OF=1)
+      {make_inc_jcc(14U), ~uint64_t{0}, 0ULL, true},  // INC -1 -> 0 -> JLE taken (ZF=1)
+      {make_dec_jcc(0U), 0x8000'0000'0000'0000ULL, 0ULL, true},  // DEC INT64_MIN -> JO taken
+      {make_dec_jcc(12U), 0x8000'0000'0000'0000ULL, 0ULL,
+       true},                                  // DEC INT64_MIN -> JL taken (SF=0,OF=1)
+      {make_dec_jcc(15U), 1ULL, 0ULL, false},  // DEC 1 -> 0 -> JG not taken
+      {make_dec_jcc(15U), 2ULL, 0ULL, true},   // DEC 2 -> 1 -> JG taken
+      {make_add_jcc(0U), 0x7FFF'FFFF'FFFF'FFFFULL, 1ULL, true},  // ADD overflow -> JO taken
+      {make_add_jcc(2U), 0xFFFF'FFFF'FFFF'FFFFULL, 1ULL, true},  // ADD wrap -> JB taken
+      {make_add_jcc(12U), 0x7FFF'FFFF'FFFF'FFFFULL, 1ULL,
+       false},                                                   // ADD INT64_MAX+1 -> JL not taken
+      {make_add_jcc(14U), 0x8000'0000'0000'0000ULL, 0x8000'0000'0000'0000ULL, true},  // JLE taken
+      {make_sub_jcc(0U), 0x8000'0000'0000'0000ULL, 1ULL, true},  // SUB INT64_MIN-1 -> JO taken
+      {make_shl_jcc(4U), 0x8000'0000'0000'0000ULL, 0ULL, true},  // SHL 1 -> 0 -> JE taken
+      {make_shl_jcc(8U), 0x4000'0000'0000'0000ULL, 0ULL, true},  // SHL 1 -> sign bit -> JS taken
+  };
+
+  for (size_t idx = 0U; idx < branch_cases.size(); ++idx) {
+    const FusedBranchCase& bc = branch_cases[idx];
+    const prism::Addr expected_pc =
+        kX86CodeBase + bc.code.size() + (bc.expect_taken ? 16ULL : 0ULL);
+
+    X86FrontendHarness hi;
+    hi.WriteBytes(kX86CodeBase, bc.code);
+    hi.SetGpr(X86Gpr::RAX, bc.rax);
+    hi.SetGpr(X86Gpr::RBX, bc.rbx);
+    const prism::IrBlock blk = hi.RunAt(kX86CodeBase, 3U);
+    for (const auto& inst : blk.insts) {
+      EXPECT_NE(inst.op, prism::IrOp::CALL_HELPER) << "branch case " << idx;
+    }
+    EXPECT_EQ(hi.cpu.pc, expected_pc) << "ir-interp branch case " << idx;
+
+    X86FrontendHarness hj;
+    hj.WriteBytes(kX86CodeBase, bc.code);
+    hj.SetGpr(X86Gpr::RAX, bc.rax);
+    hj.SetGpr(X86Gpr::RBX, bc.rbx);
+    const prism::IrBlock jblk =
+        hj.translator.TranslateBlock(hj.cpu, hj.sysregs, hj.mmu, kX86CodeBase, nullptr, 3U, false);
+    run_jit(hj, jblk);
+    EXPECT_EQ(hj.cpu.pc, expected_pc) << "jit branch case " << idx;
+    EXPECT_EQ(prism::MaterializeRflags(hj.cpu), prism::MaterializeRflags(hi.cpu))
+        << "flags mismatch on branch case " << idx;
+  }
+
+  // Standalone TB-entry `inc rax; jle +16` preserves incoming `CF = 1` across
+  // TB exit while still fusing `jle` inline (exactly 1 helper call for `EmitReadCf`).
+  {
+    X86Asm a;
+    a.Inc(8U, X86Gpr::RAX);
+    a.JccRel8(14U, 16);
+    X86FrontendHarness h;
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetGpr(X86Gpr::RAX, ~uint64_t{0});
+    prism::X86Rflags(h.cpu) = prism::kX86DefaultRflags | prism::kX86RflagsCf;
+    prism::X86CcOpSlot(h.cpu) = static_cast<uint64_t>(prism::X86CcOp::EFLAGS);
+    const prism::IrBlock blk = h.RunAt(kX86CodeBase, 2U);
+    uint32_t helper_calls = 0U;
+    for (const auto& inst : blk.insts) {
+      if (inst.op == prism::IrOp::CALL_HELPER) {
+        ++helper_calls;
+      }
+    }
+    EXPECT_EQ(helper_calls, 1U);
+    EXPECT_EQ(h.cpu.pc, kX86CodeBase + a.Size() + 16ULL);
+    EXPECT_NE(prism::MaterializeRflags(h.cpu) & prism::kX86RflagsCf, 0ULL);
+    EXPECT_NE(prism::MaterializeRflags(h.cpu) & prism::kX86RflagsZf, 0ULL);
   }
 }
 

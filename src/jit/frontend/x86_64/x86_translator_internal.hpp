@@ -33,6 +33,7 @@
 #include "core/arch/x86_64/x86_runtime_helpers.hpp"
 #include "core/types.hpp"
 #include "jit/frontend/x86_64/x86_decoder.hpp"
+#include "jit/frontend/x86_64/x86_flag_liveness.hpp"
 #include "jit/ir/ir_builder.hpp"
 
 namespace prism {
@@ -80,6 +81,9 @@ struct X86TransCtx {
   IrTemp live_cc_dst = kInvalidTemp;
   IrTemp live_cc_src = kInvalidTemp;
   IrTemp live_cc_src2 = kInvalidTemp;
+  // 6-bit mask (`X86FlagMask`) of arithmetic flags live immediately after the
+  // current instruction. Defaults to `kAllArith` (`0x3F`) for standalone callers.
+  uint8_t live_flags_after = X86FlagMask::kAllArith;
 
   // ---------------------------------------------------------------------------
   // Width masking & sign/zero extension helpers
@@ -363,14 +367,25 @@ struct X86TransCtx {
   }
 
   // Attempts to fuse x86 condition code `cc` (`0..15`) onto live lazy-CC SSA
-  // temps (`SUB`/`CMP`, `LOGIC`/`TEST`, `ADD`) without emitting any helper call.
-  // Leaves `builder` untouched when returning `false`.
+  // temps (`SUB`/`CMP`, `LOGIC`/`TEST`, `ADD`, `INC`/`DEC`, `SHL`/`SHR`/`SAR`)
+  // without emitting any helper call. Leaves `builder` untouched when returning
+  // `false`.
   bool TryFuseCond(uint8_t cc_raw, X86FusedCond& out) const {
     const uint8_t cc = static_cast<uint8_t>(cc_raw & 0x0FU);
     if (live_cc_op >= X86CcOp::SUB8 && live_cc_op <= X86CcOp::SUB64) {
       const uint8_t sz = static_cast<uint8_t>(
           1U << (static_cast<uint8_t>(live_cc_op) - static_cast<uint8_t>(X86CcOp::SUB8)));
       switch (cc) {
+        case 0x0U:  // O: sign_bit((a ^ b) & (a ^ dst)) == 1
+        case 0x1U:  // NO: sign_bit((a ^ b) & (a ^ dst)) == 0
+        {
+          const IrTemp ovf_raw =
+              builder.EmitAlu(IrOp::AND, builder.EmitAlu(IrOp::XOR, live_cc_src, live_cc_src2),
+                              builder.EmitAlu(IrOp::XOR, live_cc_src, live_cc_dst));
+          out = {true, (cc == 0x0U) ? CondCode::LT : CondCode::GE, SextFromWidth(ovf_raw, sz),
+                 builder.EmitConst(0ULL)};
+          return true;
+        }
         case 0x2U:  // B: a <_u b
           out = {true, CondCode::LT_U, MaskToWidth(live_cc_src, sz), MaskToWidth(live_cc_src2, sz)};
           return true;
@@ -429,16 +444,26 @@ struct X86TransCtx {
           out = {true, CondCode::EQ, builder.EmitConst(0ULL), builder.EmitConst(0ULL)};
           return true;
         case 0x4U:  // E: dst == 0
+        case 0x6U:  // BE: CF(0) || ZF  <=>  dst == 0
           out = {true, CondCode::EQ, MaskToWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
           return true;
         case 0x5U:  // NE: dst != 0
+        case 0x7U:  // A: !CF(1) && !ZF  <=>  dst != 0
           out = {true, CondCode::NE, MaskToWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
           return true;
         case 0x8U:  // S: sext(dst) < 0
+        case 0xCU:  // L: SF != OF(0)  <=>  sext(dst) < 0
           out = {true, CondCode::LT, SextFromWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
           return true;
         case 0x9U:  // NS: sext(dst) >= 0
+        case 0xDU:  // GE: SF == OF(0)  <=>  sext(dst) >= 0
           out = {true, CondCode::GE, SextFromWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
+          return true;
+        case 0xEU:  // LE: ZF || SF  <=>  sext(dst) <= 0  <=>  0 >=_s sext(dst)
+          out = {true, CondCode::GE, builder.EmitConst(0ULL), SextFromWidth(live_cc_dst, sz)};
+          return true;
+        case 0xFU:  // G: !ZF && !SF  <=>  sext(dst) > 0  <=>  0 <_s sext(dst)
+          out = {true, CondCode::LT, builder.EmitConst(0ULL), SextFromWidth(live_cc_dst, sz)};
           return true;
         default:
           return false;
@@ -448,6 +473,141 @@ struct X86TransCtx {
     if (live_cc_op >= X86CcOp::ADD8 && live_cc_op <= X86CcOp::ADD64) {
       const uint8_t sz = static_cast<uint8_t>(
           1U << (static_cast<uint8_t>(live_cc_op) - static_cast<uint8_t>(X86CcOp::ADD8)));
+      switch (cc) {
+        case 0x0U:  // O: sign_bit((dst ^ a) & (dst ^ b)) == 1
+        case 0x1U:  // NO: sign_bit((dst ^ a) & (dst ^ b)) == 0
+        {
+          const IrTemp ovf_raw =
+              builder.EmitAlu(IrOp::AND, builder.EmitAlu(IrOp::XOR, live_cc_dst, live_cc_src),
+                              builder.EmitAlu(IrOp::XOR, live_cc_dst, live_cc_src2));
+          out = {true, (cc == 0x0U) ? CondCode::LT : CondCode::GE, SextFromWidth(ovf_raw, sz),
+                 builder.EmitConst(0ULL)};
+          return true;
+        }
+        case 0x2U:  // B: dst <_u a
+          out = {true, CondCode::LT_U, MaskToWidth(live_cc_dst, sz), MaskToWidth(live_cc_src, sz)};
+          return true;
+        case 0x3U:  // AE: dst >=_u a
+          out = {true, CondCode::GE_U, MaskToWidth(live_cc_dst, sz), MaskToWidth(live_cc_src, sz)};
+          return true;
+        case 0x4U:  // E: dst == 0
+          out = {true, CondCode::EQ, MaskToWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
+          return true;
+        case 0x5U:  // NE: dst != 0
+          out = {true, CondCode::NE, MaskToWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
+          return true;
+        case 0x6U:  // BE: (dst <_u a) || (dst == 0)
+        case 0x7U:  // A: !(dst <_u a) && (dst != 0)
+        {
+          const IrTemp d = MaskToWidth(live_cc_dst, sz);
+          const IrTemp a = MaskToWidth(live_cc_src, sz);
+          const IrTemp zero = builder.EmitConst(0ULL);
+          const IrTemp cf = builder.EmitSetCond(CondCode::LT_U, d, a);
+          const IrTemp zf = builder.EmitSetCond(CondCode::EQ, d, zero);
+          out = {true, (cc == 0x6U) ? CondCode::NE : CondCode::EQ,
+                 builder.EmitAlu(IrOp::OR, cf, zf), zero};
+          return true;
+        }
+        case 0x8U:  // S: sext(dst) < 0
+          out = {true, CondCode::LT, SextFromWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
+          return true;
+        case 0x9U:  // NS: sext(dst) >= 0
+          out = {true, CondCode::GE, SextFromWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
+          return true;
+        case 0xCU:  // L: SF ^ OF = sign_bit(dst ^ ((dst ^ a) & (dst ^ b)))
+        case 0xDU:  // GE: !(SF ^ OF)
+        {
+          const IrTemp ovf_raw =
+              builder.EmitAlu(IrOp::AND, builder.EmitAlu(IrOp::XOR, live_cc_dst, live_cc_src),
+                              builder.EmitAlu(IrOp::XOR, live_cc_dst, live_cc_src2));
+          const IrTemp sf_xor_of =
+              SextFromWidth(builder.EmitAlu(IrOp::XOR, live_cc_dst, ovf_raw), sz);
+          out = {true, (cc == 0xCU) ? CondCode::LT : CondCode::GE, sf_xor_of,
+                 builder.EmitConst(0ULL)};
+          return true;
+        }
+        case 0xEU:  // LE: ZF || (SF ^ OF)
+        case 0xFU:  // G: !ZF && !(SF ^ OF)
+        {
+          const IrTemp zero = builder.EmitConst(0ULL);
+          const IrTemp ovf_raw =
+              builder.EmitAlu(IrOp::AND, builder.EmitAlu(IrOp::XOR, live_cc_dst, live_cc_src),
+                              builder.EmitAlu(IrOp::XOR, live_cc_dst, live_cc_src2));
+          const IrTemp sf_xor_of =
+              SextFromWidth(builder.EmitAlu(IrOp::XOR, live_cc_dst, ovf_raw), sz);
+          const IrTemp lt = builder.EmitSetCond(CondCode::LT, sf_xor_of, zero);
+          const IrTemp zf = builder.EmitSetCond(CondCode::EQ, MaskToWidth(live_cc_dst, sz), zero);
+          out = {true, (cc == 0xEU) ? CondCode::NE : CondCode::EQ,
+                 builder.EmitAlu(IrOp::OR, lt, zf), zero};
+          return true;
+        }
+        default:
+          return false;
+      }
+    }
+
+    if (live_cc_op >= X86CcOp::INC8 && live_cc_op <= X86CcOp::DEC64) {
+      const bool is_dec = (live_cc_op >= X86CcOp::DEC8);
+      const X86CcOp base8 = is_dec ? X86CcOp::DEC8 : X86CcOp::INC8;
+      const uint8_t sz = static_cast<uint8_t>(
+          1U << (static_cast<uint8_t>(live_cc_op) - static_cast<uint8_t>(base8)));
+      const uint64_t sign_bit = uint64_t{1} << (static_cast<unsigned>(sz) * 8U - 1U);
+      switch (cc) {
+        case 0x0U:  // O: INC -> dst == sign_bit; DEC -> dst == sign_bit - 1
+        case 0x1U:  // NO
+          out = {true, (cc == 0x0U) ? CondCode::EQ : CondCode::NE, MaskToWidth(live_cc_dst, sz),
+                 builder.EmitConst(is_dec ? (sign_bit - 1ULL) : sign_bit)};
+          return true;
+        case 0x2U:  // B: preserved CF == 1
+        case 0x3U:  // AE: preserved CF == 0
+          out = {true, (cc == 0x2U) ? CondCode::NE : CondCode::EQ,
+                 builder.EmitAlu(IrOp::AND, live_cc_src2, builder.EmitConst(kX86RflagsCf)),
+                 builder.EmitConst(0ULL)};
+          return true;
+        case 0x4U:  // E: dst == 0
+          out = {true, CondCode::EQ, MaskToWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
+          return true;
+        case 0x5U:  // NE: dst != 0
+          out = {true, CondCode::NE, MaskToWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
+          return true;
+        case 0x6U:  // BE: CF || (dst == 0)
+        case 0x7U:  // A: !CF && (dst != 0)
+        {
+          const IrTemp zero = builder.EmitConst(0ULL);
+          const IrTemp cf =
+              builder.EmitAlu(IrOp::AND, live_cc_src2, builder.EmitConst(kX86RflagsCf));
+          const IrTemp zf = builder.EmitSetCond(CondCode::EQ, MaskToWidth(live_cc_dst, sz), zero);
+          out = {true, (cc == 0x6U) ? CondCode::NE : CondCode::EQ,
+                 builder.EmitAlu(IrOp::OR, cf, zf), zero};
+          return true;
+        }
+        case 0x8U:  // S: sext(dst) < 0
+          out = {true, CondCode::LT, SextFromWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
+          return true;
+        case 0x9U:  // NS: sext(dst) >= 0
+          out = {true, CondCode::GE, SextFromWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
+          return true;
+        case 0xCU:  // L: INC -> sext(lhs) <_s -1; DEC -> sext(lhs) <_s 1
+        case 0xDU:  // GE: INC -> sext(lhs) >=_s -1; DEC -> sext(lhs) >=_s 1
+          out = {true, (cc == 0xCU) ? CondCode::LT : CondCode::GE, SextFromWidth(live_cc_src, sz),
+                 builder.EmitConst(is_dec ? 1ULL : ~uint64_t{0})};
+          return true;
+        case 0xEU:  // LE: INC -> sext(lhs) <_s 0; DEC -> sext(lhs) <_s 2
+        case 0xFU:  // G: INC -> sext(lhs) >=_s 0; DEC -> sext(lhs) >=_s 2
+          out = {true, (cc == 0xEU) ? CondCode::LT : CondCode::GE, SextFromWidth(live_cc_src, sz),
+                 builder.EmitConst(is_dec ? 2ULL : 0ULL)};
+          return true;
+        default:
+          return false;
+      }
+    }
+
+    // Immediate non-zero shifts (`SHL`/`SHR`/`SAR`): `trans_x86_alu.cpp` sets
+    // these lazy tags strictly for `imm_cnt != 0`, so `ZF` and `SF` always
+    // reflect `live_cc_dst`.
+    if (live_cc_op >= X86CcOp::SHL8 && live_cc_op <= X86CcOp::SAR64) {
+      const uint8_t sz = static_cast<uint8_t>(
+          1U << ((static_cast<uint8_t>(live_cc_op) - static_cast<uint8_t>(X86CcOp::SHL8)) & 3U));
       switch (cc) {
         case 0x4U:  // E: dst == 0
           out = {true, CondCode::EQ, MaskToWidth(live_cc_dst, sz), builder.EmitConst(0ULL)};
