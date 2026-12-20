@@ -1327,6 +1327,27 @@ TEST(X86TranslatorAluTest, PartialRegsLazyCcDceShiftsMulDivBitOpsAndLockAtomics)
     EXPECT_EQ(h.Gpr(X86Gpr::RDX), 0x0000'0000'4444'4444ULL);
     EXPECT_EQ(h.Rflags() & prism::kX86RflagsZf, 0ULL);
 
+    // LOCK CMPXCHG8B on a present read-only page must raise #PF(P|W) with RAX/RDX/RFLAGS intact.
+    ASSERT_TRUE(h.bus.WritePhys(0x32000ULL + 8ULL, 8U, (1ULL << 0) | (1ULL << 5) | (1ULL << 7)));
+    h.mmu.FlushPagedTlb();
+    const uint64_t ro_va = 0x20'0000ULL + kX86DataBase;
+    const uint64_t pre_flags =
+        prism::kX86RflagsCf | prism::kX86RflagsSf | prism::kX86RflagsReserved1;
+    h.SetRflags(pre_flags);
+    h.SetGpr(X86Gpr::RDI, ro_va);
+    h.SetGpr(X86Gpr::RAX, 0xFFFF'0000'1111'1111ULL);
+    h.SetGpr(X86Gpr::RDX, 0xFFFF'0000'2222'2222ULL);
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::PF));
+    EXPECT_TRUE(prism::UnpackX86TrapHasErrorCode(h.cpu.pending_trap.code));
+    EXPECT_EQ(prism::UnpackX86TrapErrorCode(h.cpu.pending_trap.code), 0x3U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0xFFFF'0000'1111'1111ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RDX), 0xFFFF'0000'2222'2222ULL);
+    EXPECT_EQ(h.Rflags(), pre_flags);
+    h.SetGpr(X86Gpr::RDI, kX86DataBase);
+
     // LOCK ADD, LOCK INC (preserves CF), and LOCK BTS on memory.
     h.WriteU64(kX86DataBase, 10ULL);
     h.WriteBytes(kX86CodeBase, {0xF0, 0x48, 0x01, 0x37,                // LOCK ADD [RDI], RSI

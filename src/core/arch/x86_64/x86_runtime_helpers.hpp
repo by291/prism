@@ -67,9 +67,10 @@ constexpr uint64_t PackX86CmpxchgArg(uint8_t size, bool is_ss_seg, uint16_t insn
          (static_cast<uint64_t>(insns) << 16);
 }
 
-// `HelperX86Cmpxchg16b` `a1`: [0] is_ss_seg, [31:16] insns.
-constexpr uint64_t PackX86Cmpxchg16bArg(bool is_ss_seg, uint16_t insns) noexcept {
-  return (is_ss_seg ? 1ULL : 0ULL) | (static_cast<uint64_t>(insns) << 16);
+// `HelperX86Cmpxchg16b` `a1`: [0] is_ss_seg, [1] is_8b, [31:16] insns.
+constexpr uint64_t PackX86Cmpxchg16bArg(bool is_ss_seg, uint16_t insns,
+                                        bool is_8b = false) noexcept {
+  return (is_ss_seg ? 1ULL : 0ULL) | (is_8b ? 2ULL : 0ULL) | (static_cast<uint64_t>(insns) << 16);
 }
 
 // `HelperX86RepString` `a0`:

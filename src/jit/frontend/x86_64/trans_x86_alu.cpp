@@ -1114,61 +1114,17 @@ void TranslateCmpxchg8bOr16b(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   IrBuilder& b = ctx.builder;
   bool is_ss = false;
   const IrTemp ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss);
+  const bool is_8b = (insn.op == X86OpKind::CMPXCHG8B);
 
-  if (insn.op == X86OpKind::CMPXCHG16B) {
-    ctx.FlushLazyCc();
-    const IrTemp args[3] = {
-        ea,
-        b.EmitConst(PackX86Cmpxchg16bArg(is_ss, ctx.insns_so_far)),
-        ctx.EmitPcAddr(0),
-    };
-    (void)b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.cmpxchg16b), args, 3U,
-                           /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
-    ctx.InvalidateLazyCc();
-    return;
-  }
-
-  // `CMPXCHG8B`: preserve all flags except `ZF`, and leave `RAX`/`RDX` intact
-  // on a match (or fault) while zero-extending observed `EDX:EAX` on mismatch.
-  const uint8_t rax = static_cast<uint8_t>(X86Gpr::RAX);
-  const uint8_t rcx = static_cast<uint8_t>(X86Gpr::RCX);
-  const uint8_t rdx = static_cast<uint8_t>(X86Gpr::RDX);
-  const uint8_t rbx = static_cast<uint8_t>(X86Gpr::RBX);
-
-  const IrTemp mat_rflags = ctx.EmitMaterializeRflags();
-  const IrTemp old_rax = ctx.ReadGpr(rax, 8U, false);
-  const IrTemp old_rdx = ctx.ReadGpr(rdx, 8U, false);
-  const IrTemp expected =
-      b.EmitAlu(IrOp::OR, b.EmitAlu(IrOp::SHL, ctx.ReadGpr(rdx, 4U, false), b.EmitConst(32ULL)),
-                ctx.ReadGpr(rax, 4U, false));
-  const IrTemp desired =
-      b.EmitAlu(IrOp::OR, b.EmitAlu(IrOp::SHL, ctx.ReadGpr(rcx, 4U, false), b.EmitConst(32ULL)),
-                ctx.ReadGpr(rbx, 4U, false));
-
-  // Pre-validate address before staging `expected` into `RAX` for `helpers.cmpxchg`.
-  (void)ctx.EmitLoadMem(ea, 8U, /*sign_extend=*/false, is_ss);
-  b.EmitWriteGpr(rax, expected);
-  const IrTemp args[4] = {
+  ctx.FlushLazyCc();
+  const IrTemp args[3] = {
       ea,
-      b.EmitConst(PackX86CmpxchgArg(8U, is_ss, ctx.insns_so_far)),
-      desired,
+      b.EmitConst(PackX86Cmpxchg16bArg(is_ss, ctx.insns_so_far, is_8b)),
       ctx.EmitPcAddr(0),
   };
-  const IrTemp matched = b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.cmpxchg), args, 4U,
-                                          /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
+  (void)b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.cmpxchg16b), args, 3U,
+                         /*has_ret=*/true, CallHelperEffect::CLOBBER_ALL);
   ctx.InvalidateLazyCc();
-
-  const IrTemp observed = b.EmitReadGpr(rax);
-  const IrTemp next_rax = ctx.SelectNonZero(matched, old_rax, ctx.MaskToWidth(observed, 4U));
-  const IrTemp next_rdx =
-      ctx.SelectNonZero(matched, old_rdx, b.EmitAlu(IrOp::SHR_U, observed, b.EmitConst(32ULL)));
-  b.EmitWriteGpr(rax, next_rax);
-  b.EmitWriteGpr(rdx, next_rdx);
-
-  const IrTemp cleared = b.EmitAlu(IrOp::AND, mat_rflags, b.EmitConst(~kX86RflagsZf));
-  const IrTemp zf_bit = b.EmitAlu(IrOp::SHL, matched, b.EmitConst(6ULL));
-  b.EmitWriteCpuU64(x86_slot::kRflags, b.EmitAlu(IrOp::OR, cleared, zf_bit));
-  b.EmitWriteCpuU64(x86_slot::kCcOp, b.EmitConst(0ULL));
 }
 
 }  // namespace

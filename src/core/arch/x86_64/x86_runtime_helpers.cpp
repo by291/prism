@@ -728,26 +728,49 @@ uint64_t HelperX86Cmpxchg16b(CpuState* cpu, uint64_t vaddr, uint64_t packed, uin
   }
 
   const bool is_ss_seg = (packed & 1ULL) != 0ULL;
+  const bool is_8b = ((packed >> 1) & 1ULL) != 0ULL;
   const uint16_t insns = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
-  uint64_t old_lo = 0ULL;
-  uint64_t old_hi = 0ULL;
   bool matched = false;
 
-  if (!env->mmu->AtomicCmpxchg16b(*cpu, *env->sysregs, vaddr, cpu->gpr[kRax], cpu->gpr[kRdx],
-                                  cpu->gpr[kRbx], cpu->gpr[kRcx], old_lo, old_hi, matched,
-                                  env->mmio_amo_mutex, is_ss_seg, &env->gdb_watch_info)) {
-    RecordTrapOrWatchExit(cpu, pc, insns);
-    return 0ULL;
-  }
+  if (is_8b) {
+    const uint64_t expected =
+        ((cpu->gpr[kRdx] & 0xFFFF'FFFFULL) << 32) | (cpu->gpr[kRax] & 0xFFFF'FFFFULL);
+    const uint64_t desired =
+        ((cpu->gpr[kRcx] & 0xFFFF'FFFFULL) << 32) | (cpu->gpr[kRbx] & 0xFFFF'FFFFULL);
+    uint64_t old_val = 0ULL;
+    if (!env->mmu->AtomicCmpxchg(*cpu, *env->sysregs, vaddr, 8U, expected, desired, old_val,
+                                 matched, env->mmio_amo_mutex, is_ss_seg, &env->gdb_watch_info)) {
+      RecordTrapOrWatchExit(cpu, pc, insns);
+      return 0ULL;
+    }
 
-  uint64_t rflags = MaterializeRflags(*cpu) & ~kX86RflagsZf;
-  if (matched) {
-    rflags |= kX86RflagsZf;
+    uint64_t rflags = MaterializeRflags(*cpu) & ~kX86RflagsZf;
+    if (matched) {
+      rflags |= kX86RflagsZf;
+    } else {
+      cpu->gpr[kRax] = old_val & 0xFFFF'FFFFULL;
+      cpu->gpr[kRdx] = old_val >> 32;
+    }
+    X86Rflags(*cpu) = rflags;
   } else {
-    cpu->gpr[kRax] = old_lo;
-    cpu->gpr[kRdx] = old_hi;
+    uint64_t old_lo = 0ULL;
+    uint64_t old_hi = 0ULL;
+    if (!env->mmu->AtomicCmpxchg16b(*cpu, *env->sysregs, vaddr, cpu->gpr[kRax], cpu->gpr[kRdx],
+                                    cpu->gpr[kRbx], cpu->gpr[kRcx], old_lo, old_hi, matched,
+                                    env->mmio_amo_mutex, is_ss_seg, &env->gdb_watch_info)) {
+      RecordTrapOrWatchExit(cpu, pc, insns);
+      return 0ULL;
+    }
+
+    uint64_t rflags = MaterializeRflags(*cpu) & ~kX86RflagsZf;
+    if (matched) {
+      rflags |= kX86RflagsZf;
+    } else {
+      cpu->gpr[kRax] = old_lo;
+      cpu->gpr[kRdx] = old_hi;
+    }
+    X86Rflags(*cpu) = rflags;
   }
-  X86Rflags(*cpu) = rflags;
   if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
     cpu->exec_budget = 0;
   }
