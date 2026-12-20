@@ -212,11 +212,6 @@ struct X86DiffEnv {
   void SetGpr(X86Gpr reg, uint64_t val) { ctx.cpu.gpr[static_cast<size_t>(reg)] = val; }
   uint64_t Gpr(X86Gpr reg) const { return ctx.cpu.gpr[static_cast<size_t>(reg)]; }
 
-  void SetRflags(uint64_t rflags) {
-    prism::X86CcOpSlot(ctx.cpu) = static_cast<uint64_t>(prism::X86CcOp::EFLAGS);
-    prism::X86Rflags(ctx.cpu) = rflags | prism::kX86RflagsReserved1;
-  }
-
   void WriteBytes(Addr paddr, const std::vector<uint8_t>& bytes) {
     uint8_t* dst = bus.DramHostPtr(paddr, bytes.size());
     ASSERT_NE(dst, nullptr);
@@ -265,6 +260,8 @@ void CompareX86(const std::function<void(X86DiffEnv&)>& setup,
 
   EXPECT_EQ(jit.x86->IsWfiRequested(), ir.x86->IsWfiRequested());
   EXPECT_EQ(jit.x86->IsTripleFaulted(), ir.x86->IsTripleFaulted());
+  EXPECT_FALSE(ir.x86->IsTripleFaulted()) << "ir-interp triple-faulted";
+  EXPECT_FALSE(jit.x86->IsTripleFaulted()) << "JIT triple-faulted";
   ASSERT_TRUE(ir.x86->IsWfiRequested()) << "ir-interp did not reach HLT";
   ASSERT_TRUE(jit.x86->IsWfiRequested()) << "JIT did not reach HLT";
 
@@ -1002,7 +999,10 @@ TEST(X86IrVsJitDiffTest, BitmanipAndLockAtomicsParity) {
   {
     X86Asm a;
     int32_t fslot = 0;
-    a.MovRegImm64(X86Gpr::R15, kDataBase + 0x100);  // room for negative bit offsets
+    // Keep flag snapshots (`[R15..]` at `0x8300..0x8367`) strictly disjoint from
+    // the memory `BT*` region (`[RBP-12..RBP+15]` = `0x80F4..0x810F`).
+    a.MovRegImm64(X86Gpr::R15, kDataBase + 0x300);
+    a.MovRegImm64(X86Gpr::RBP, kDataBase + 0x100);
 
     // Register form BT/BTS/BTR/BTC.
     a.MovRegImm32(X86Gpr::RCX, 5U);
@@ -1017,17 +1017,17 @@ TEST(X86IrVsJitDiffTest, BitmanipAndLockAtomicsParity) {
 
     // Memory form BT/BTS/BTR/BTC with positive (+73) and negative (-1, -67) offsets.
     a.MovRegImm64(X86Gpr::RCX, 73ULL);
-    EmitBitOpMem(a, 0xABU /*BTS*/, 8U, X86Gpr::R15, 0, X86Gpr::RCX);
+    EmitBitOpMem(a, 0xABU /*BTS*/, 8U, X86Gpr::RBP, 0, X86Gpr::RCX);
     EmitSnapshotFlags(a, fslot++);
-    EmitBitOpMem(a, 0xA3U /*BT*/, 8U, X86Gpr::R15, 0, X86Gpr::RCX);
+    EmitBitOpMem(a, 0xA3U /*BT*/, 8U, X86Gpr::RBP, 0, X86Gpr::RCX);
     EmitSnapshotFlags(a, fslot++);
     a.MovRegImm64(X86Gpr::RCX, static_cast<uint64_t>(-1));
-    EmitBitOpMem(a, 0xABU /*BTS*/, 8U, X86Gpr::R15, 0, X86Gpr::RCX);
+    EmitBitOpMem(a, 0xABU /*BTS*/, 8U, X86Gpr::RBP, 0, X86Gpr::RCX);
     EmitSnapshotFlags(a, fslot++);
     a.MovRegImm64(X86Gpr::RCX, static_cast<uint64_t>(-67));
-    EmitBitOpMem(a, 0xBBU /*BTC*/, 4U, X86Gpr::R15, 0, X86Gpr::RCX);
+    EmitBitOpMem(a, 0xBBU /*BTC*/, 4U, X86Gpr::RBP, 0, X86Gpr::RCX);
     EmitSnapshotFlags(a, fslot++);
-    EmitBitOpMem(a, 0xB3U /*BTR*/, 4U, X86Gpr::R15, 0, X86Gpr::RCX);
+    EmitBitOpMem(a, 0xB3U /*BTR*/, 4U, X86Gpr::RBP, 0, X86Gpr::RCX);
     EmitSnapshotFlags(a, fslot++);
 
     // BSF / BSR (nonzero & zero).
@@ -1050,7 +1050,7 @@ TEST(X86IrVsJitDiffTest, BitmanipAndLockAtomicsParity) {
 
     // BSWAP 32-bit (zero-ext) and 64-bit.
     EmitBswap(a, 4U, X86Gpr::R14);
-    a.StoreMem(8U, X86Gpr::R15, 0x100, X86Gpr::R14);
+    a.StoreMem(8U, X86Gpr::RBP, 0x100, X86Gpr::R14);  // kDataBase + 0x200
     EmitBswap(a, 8U, X86Gpr::RBX);
     a.Hlt();
 
@@ -1069,11 +1069,17 @@ TEST(X86IrVsJitDiffTest, BitmanipAndLockAtomicsParity) {
           EXPECT_EQ(e.ReadU8(kDataBase + 0xFF), 0x80U);
           // Positive offset +73 set byte +9 bit 1 (`0x02`).
           EXPECT_EQ(e.ReadU8(kDataBase + 0x109), 0x02U);
-          EXPECT_EQ(e.Gpr(X86Gpr::R8), 7ULL);    // BSF
-          EXPECT_EQ(e.Gpr(X86Gpr::R9), 52ULL);   // BSR
+          // Verify CF transitions on the clean zero-initialized BT* buffer.
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x300 + 4 * 8) & prism::kX86RflagsCf, 0ULL);  // BTS +73
+          EXPECT_NE(e.ReadU64(kDataBase + 0x300 + 5 * 8) & prism::kX86RflagsCf, 0ULL);  // BT +73
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x300 + 6 * 8) & prism::kX86RflagsCf, 0ULL);  // BTS -1
+          EXPECT_EQ(e.ReadU64(kDataBase + 0x300 + 7 * 8) & prism::kX86RflagsCf, 0ULL);  // BTC -67
+          EXPECT_NE(e.ReadU64(kDataBase + 0x300 + 8 * 8) & prism::kX86RflagsCf, 0ULL);  // BTR -67
+          EXPECT_EQ(e.Gpr(X86Gpr::R8), 7ULL);                                           // BSF
+          EXPECT_EQ(e.Gpr(X86Gpr::R9), 52ULL);                                          // BSR
           EXPECT_EQ(e.Gpr(X86Gpr::R10), 0x5555ULL);
-          EXPECT_EQ(e.Gpr(X86Gpr::R12), 7ULL);   // TZCNT32
-          EXPECT_EQ(e.Gpr(X86Gpr::R13), 11ULL);  // LZCNT64
+          EXPECT_EQ(e.Gpr(X86Gpr::R12), 7ULL);                                          // TZCNT32
+          EXPECT_EQ(e.Gpr(X86Gpr::R13), 11ULL);                                         // LZCNT64
           EXPECT_EQ(e.Gpr(X86Gpr::RSI), 64ULL);  // TZCNT64(0)
           EXPECT_EQ(e.Gpr(X86Gpr::RDI), 0xDEAD'BEEF'CAFE'0010ULL);
           EXPECT_EQ(e.ReadU64(kDataBase + 0x200), 0x0000'0000'7856'3412ULL);
@@ -1202,6 +1208,8 @@ TEST(X86IrVsJitDiffTest, ControlFlowAll16CondsLoopsAndRepStringsParity) {
     a.MovRegImm64(X86Gpr::R15, kDataBase);
     a.MovRegImm32(X86Gpr::R11, 1U);  // CMOV true sentinel
 
+    std::vector<std::pair<size_t, uint8_t>> rel8_patches;
+
     // Part I: unfused Jcc + CMOVcc + SETcc for every flag vector and all 16 CCs.
     for (size_t vi = 0U; vi < flag_vecs.size(); ++vi) {
       a.PushImm(static_cast<int32_t>(flag_vecs[vi]));
@@ -1218,9 +1226,8 @@ TEST(X86IrVsJitDiffTest, ControlFlowAll16CondsLoopsAndRepStringsParity) {
         a.OrImm(8U, X86Gpr::R8, int32_t{1} << cc);
         const int8_t skip_len = static_cast<int8_t>(a.Size() - set_bit_start);
         a.EmitByte(0x90U);  // harmless landing pad avoided by patching below
-        // Overwrite JmpRel8 displacement to skip exact length of `OR` + `NOP`.
-        const_cast<std::vector<uint8_t>&>(a.Bytes())[jmp_off + 1U] =
-            static_cast<uint8_t>(skip_len + 1);
+        // Defer patching JmpRel8 displacement to skip exact length of `OR` + `NOP`.
+        rel8_patches.emplace_back(jmp_off + 1U, static_cast<uint8_t>(skip_len + 1));
 
         // Re-materialize exact flags right before CMOVcc and SETcc (neither modifies flags).
         a.PushImm(static_cast<int32_t>(flag_vecs[vi]));
@@ -1255,15 +1262,20 @@ TEST(X86IrVsJitDiffTest, ControlFlowAll16CondsLoopsAndRepStringsParity) {
         const size_t set_bit_start = a.Size();
         a.OrImm(4U, X86Gpr::R13, int32_t{1} << cc);
         const int8_t skip_len = static_cast<int8_t>(a.Size() - set_bit_start);
-        const_cast<std::vector<uint8_t>&>(a.Bytes())[jmp_off + 1U] = static_cast<uint8_t>(skip_len);
+        rel8_patches.emplace_back(jmp_off + 1U, static_cast<uint8_t>(skip_len));
       }
       a.StoreMem(8U, X86Gpr::R15, static_cast<int32_t>(0x300 + pi * 8U), X86Gpr::R13);
     }
     a.Hlt();
 
+    std::vector<uint8_t> code = a.Bytes();
+    for (const auto& [off, disp] : rel8_patches) {
+      code[off] = disp;
+    }
+
     CompareX86(
         [&](X86DiffEnv& e) {
-          e.WriteBytes(kCodeBase, a.Bytes());
+          e.WriteBytes(kCodeBase, code);
           e.Boot(kCodeBase);
         },
         [&](const X86DiffEnv& e) {
