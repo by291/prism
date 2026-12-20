@@ -95,10 +95,15 @@ Three architectural approaches were evaluated before selecting Approach 1:
 ### 5.1 Directory & File Map
 
 ```text
+src/core/
+  io_port_device.hpp         # Arch-neutral Layer 0 16-bit I/O port device contract (counterpart to mmio_device.hpp)
+
+src/core/mmu/
+  io_port_space.{hpp,cpp}    # Disjoint sorted 16-bit I/O port bus (0x0000..0xFFFF, 1/2/4B Read/Peek/Write, RAZ/WI)
+
 src/core/arch/x86_64/
-  x86_defs.hpp               # Arch constants, reg IDs, EFLAGS/CR/MSR/CPUID defs, X86TbSpecFlags, CcOp enum
+  x86_defs.hpp               # Arch constants, reg IDs, X86HotSlot (CpuState::arch_u64[0..7]), EFLAGS/CR/MSR/CPUID defs, X86TbSpecFlags, X86CcOp enum
   x86_apic_interface.hpp     # Abstract X86ApicTarget (LAPIC MMIO/MSR/IPI/timer/IRQ ack) used by hw/intc/
-  x86_io_port.hpp            # Abstract IoPortDevice & IoPortSpace (16-bit 0x0000..0xFFFF port bus)
   x86_sysregs.{hpp,cpp}      # CR0/2/3/4/8, EFER, GDT/IDT/LDT/TSS, SegmentCache, MSRs, CPUID
   x86_flags.{hpp,cpp}        # Lazy RFLAGS evaluator (ComputeRflags, EvaluateCc, parity/AF/OF/CF tables)
   x86_trap.{hpp,cpp}         # IDT64 vectoring (#DE..#XF, IRQ, NMI, INT n, IST, Ring 3<->0 stack switch)
@@ -143,30 +148,27 @@ src/machine/boards/x86_q35/
 
 1. **`src/core/types.hpp`:**
    - Add `GuestArch::X86_64 = 2` (`"x86_64"`).
-2. **`src/core/cpu/cpu_state.hpp`:**
+2. **`src/core/cpu/cpu_state.hpp` (Arch-Neutral Hot-Slot Bank):**
    - Reuse `gpr[0..15]` for `RAX..R15` (architectural encoding order `0=RAX, 1=RCX, 2=RDX, 3=RBX, 4=RSP, 5=RBP, 6=RSI, 7=RDI, 8..15=R8..R15`), `fpr[0..15]` + `vreg_hi[0..15]` for `XMM0..XMM15` (128-bit), and `pc` for `RIP`.
-   - Append x86_64 hot fields strictly after existing AArch64 fields (zero offset shifts, total `sizeof(CpuState)` stays ~1.1 KiB << 4 KiB):
-     - `uint64_t x86_cc_op = 0;`
-     - `uint64_t x86_cc_dst = 0;`
-     - `uint64_t x86_cc_src = 0;`
-     - `uint64_t x86_cc_src2 = 0;` (for carry-in ops like `ADC`/`SBB` and shift count)
-     - `uint64_t x86_rflags = 0x2ULL;` (architectural non-lazy bits `IF`, `DF`, `AC`, `TF`, `IOPL`, `ID`, plus materialized CC bits when `x86_cc_op == CC_OP_EFLAGS`)
-     - `uint64_t x86_fs_base = 0;`
-     - `uint64_t x86_gs_base = 0;`
-     - `uint32_t x86_mxcsr = 0x1F80U;`
-   - Extend `CpuFieldId` enum with `X86_CC_OP`, `X86_CC_DST`, `X86_CC_SRC`, `X86_CC_SRC2`, `X86_RFLAGS`, `X86_FS_BASE`, `X86_GS_BASE` so `IrOp::READ_CPU_U64` / `WRITE_CPU_U64` lower directly to single `[x19, #off]` / `[r12 + disp]` loads/stores with zero backend opcode churn.
-3. **`src/core/mmu/address_space.{hpp,cpp}`:**
-   - Support an optional second `DramSegment` (`high_dram_` at `0x1'0000'0000` when Q35 `--ram-mb > 2048`), keeping the primary `dram_` fast path untouched. Code-page tracking covers both low and high DRAM segments cleanly.
-4. **`src/jit/backend/tb_types.hpp`:**
-   - Generalize `ClassifyTbChain()` straddle detection from `(start_pc & kPageMask) == kStraddlePageOffset` to `from_tb.phys_page1 != kInvalidPhysPage || to_tb.phys_page1 != kInvalidPhysPage`, and include `GuestArch::X86_64` straddle flag masking in `spec_mask`.
+   - Replace per-arch named fields (`pstate`, `tpidr_el0`, `tpidr_el1`, `tpidrro_el0`, `sp_el0`) and the arch-specific `CpuFieldId` switch in `ir_interpreter.cpp` with a universal **16-slot arch-neutral `uint64_t arch_u64[kNumArchHotU64]{}`** bank (`kNumArchHotU64 = 16`, 128 B, total `sizeof(CpuState)` ~1.1 KiB << 4 KiB).
+   - `IrOp::READ_CPU_U64` / `WRITE_CPU_U64` address `arch_u64[slot]` (`0..15`) uniformly across `ir_interpreter`, `ir_optimizer` (`RegCacheBank`), `arm64_lower`, and `x86_64_lower` with zero arch-specific names or switches in shared Layer 0/1 code:
+     - AArch64 maps `PSTATE`, `TPIDR_EL0`, `TPIDR_EL1`, `TPIDRRO_EL0`, `SP_EL0` onto `arch_u64[0..4]` via typed inline accessors in `a64_defs.hpp`.
+     - `x86_64` maps `CC_OP`, `CC_DST`, `CC_SRC`, `CC_SRC2`, `RFLAGS`, `FS_BASE`, `GS_BASE`, `MXCSR` onto `arch_u64[0..7]` via typed inline accessors in `x86_defs.hpp`.
+3. **`src/core/mmu/address_space.{hpp,cpp}` (Multi-Segment DRAM):**
+   - Generalize `AddressSpace` to hold up to `kMaxDramSegments = 4` disjoint DRAM segments (`AddDramSegment(base, size)`, `DramSegments()` span, `TotalDramSize()`), keeping segment 0 checked first so single-segment RV64/AArch64 boards incur zero overhead. Each segment owns its own `AlignedDramBuffer` and atomic code-page bitmap. Hypervisor memory mapping iterates `bus.DramSegments()` cleanly.
+4. **`src/core/io_port_device.hpp` & `src/core/mmu/io_port_space.{hpp,cpp}`:**
+   - First-class Layer 0 16-bit I/O port bus (`0x0000..0xFFFF`, 1/2/4-byte `Read`/`Peek`/`Write`, RAZ/WI unmapped ports) decoupled from `core/arch/x86_64/` so `hw/x86/*`, `core/arch/x86_64/*`, `machine/boards/x86_q35/*`, and future `x86_64` KVM `KVM_EXIT_IO` share one contract.
+5. **`src/core/mmu/soft_tlb.{hpp,cpp}` & `src/jit/backend/tb_types.hpp`:**
+   - Rename legacy RISC-V `SoftTlb::FlushSv39()` / `FlushNonGlobalSv39()` / `kSv39BankCount` to arch-neutral `FlushPaged()` / `FlushNonGlobalPaged()` / `kPagedBankCount`.
+   - Define universal `kTbSpecFlagStraddle = uint32_t{1} << 31` in Layer 0 `src/core/types.hpp` (shared by `core/arch/riscv/tb_spec_flags.hpp`, `core/arch/x86_64/x86_defs.hpp`, and `jit/backend/tb_types.hpp`) so `ClassifyTbChain()` has zero `GuestArch` branching: it unconditionally masks `~kTbSpecFlagStraddle` and treats any TB with `phys_page1 != kInvalidPhysPage` or `(flags & kTbSpecFlagStraddle) != 0` as a cross-page straddle.
    - `TbKey::priv_bank` maps `CPL == 3` → `kPrivBankUser (0)` and `CPL == 0` → `kPrivBankSupervisor (1)` (plus `CR0.PG == 0` / real-mode trampoline → `kPrivBankMachine (2)`).
-   - `X86TbSpecFlags` packs: `cs_mode` (`0=64-bit`, `1=32-bit`, `2=16-bit`), `cpl` (`0|3`), `pg` (`CR0.PG`), `sse_en` (`!CR0.EM && !CR0.TS && CR4.OSFXSR`), `fsgsbase_en`, `straddle`, `pcrel`, and `isa_profile`.
-5. **`src/machine/platform_config.hpp` & `src/machine/board_factory.cpp` & `src/main.cpp`:**
-   - Add `BoardKind::Q35 = 2` (`"q35"`).
-   - When `--arch x86_64` is passed without `-M`, default board to `BoardKind::Q35` (preserving `VIRT` default for `riscv64`/`aarch64`).
-   - Early CLI validation rejects `--bios`, `--aia`, `--exec hvf`, `--exec kvm`, and `--virtio-transport mmio` (or supports PCI-only on `q35`, matching real QEMU `q35`).
-6. **`scripts/check_include_dag.py`:**
-   - Verify `core/arch/x86_64`, `jit/frontend/x86_64`, `machine/arch/x86_64`, `machine/boards/x86_q35`, and `hw/x86` follow all existing isolation rules automatically (and add `hw/x86` under `hw/`).
+   - `X86TbSpecFlags` packs: `cpl` (`[0]`), `mode` (`[2:1]`), `pg` (`[3]`), `sse_en` (`[4]`), `fsgsbase_en` (`[5]`), `pcrel` (`[6]`), `isa_profile` (`[23:16]`), and `straddle` (`[31]` = `kTbSpecFlagStraddle`).
+6. **`src/machine/platform_config.hpp`, `platform_board.hpp`, `cpu_context.hpp`, `board_factory.cpp`, `main.cpp`:**
+   - Generalize `PlatformBootInfo` & `CpuBootParams` with arch-neutral `boot_args[4]` (alongside typed accessors) so RV64 (`dtb`/`fw_dynamic`), AArch64 (`dtb`), and `x86_64` (`boot_params`/`CR3`/`GDTR`) share one boot & warm-reboot handoff contract.
+   - Add `BoardKind::Q35 = 2` (`"q35"`) and centralize `DefaultBoardKindForArch(arch)` / `DefaultIsaForArch(arch)` so `src/main.cpp` has no hardcoded RV64 defaults.
+   - Early CLI validation rejects `--bios`, `--aia`, `--exec hvf`, `--exec kvm`, and `--virtio-transport mmio` on `x86_64 q35`.
+7. **`scripts/check_include_dag.py`:**
+   - Verify `core/arch/x86_64`, `jit/frontend/x86_64`, `machine/arch/x86_64`, `machine/boards/x86_q35`, and `hw/x86` follow all existing isolation rules automatically.
 
 ### 5.3 Lazy RFLAGS & Flat SSA IR Strategy
 
@@ -241,7 +243,7 @@ Each phase ends with a clean, mergeable state where all existing tests + new pha
 
 | Phase | Milestone Name | Scope & Exit Criteria |
 |---|---|---|
-| **Phase 0** | **Shared Runtime Generalization & Scaffolding** | Add `GuestArch::X86_64`, `BoardKind::Q35`, `CpuState` x86_64 hot fields + `CpuFieldId`, `AddressSpace` optional high-DRAM segment, `ClassifyTbChain` generic `phys_page1` straddling, CMake & `check_include_dag.py` registration. Existing 478 tests stay green. |
+| **Phase 0** | **Long-Term Multi-Arch Shared Substrate & Scaffolding** | Refactor `CpuState` to an arch-neutral 16-slot `arch_u64[]` hot bank (migrating AArch64 off arch-specific `CpuFieldId`), generalize `AddressSpace` to multi-segment `DramSegment` (with multi-slot hypervisor mapping), add Layer 0 `IoPortDevice` + `IoPortSpace`, rename `SoftTlb::FlushSv39` → `FlushPaged`, remove arch branching from `ClassifyTbChain` via universal `kTbSpecFlagStraddle`, generalize `PlatformBootInfo`/`CpuBootParams` + per-arch CLI defaults (`GuestArch::X86_64`, `BoardKind::Q35`, `EM_X86_64`), and establish `x86_defs.hpp` + DAG gates. Existing 478 tests stay green. |
 | **Phase 1** | **x86_64 Integer Core, MMU & Bare-Metal ELF64** | Table-driven 64-bit integer decoder & translator, lazy RFLAGS + in-block fusion, `X86SysRegs`, `X86Trap` (IDT64), 4-level `X86Mmu` + `SoftTlb` (`SMAP`/`AC` banking), `X86Cpu`, bare-metal `EM_X86_64` ELF64 loader. Unit tests + `test_x86_ir_vs_jit.cpp` differential tests green. |
 | **Phase 2** | **Floating-Point & SIMD (`x86-64-v2` + 80-bit `x87` + `MMX`)** | Extend `prism::softfp` with pure-C++20 `Float80`, add SSE scalar adapter (`MXCSR` FTZ/DAZ/RM) + HardFloat fast path, 80-bit `x87` (arithmetic, compare, load/store, control/status, transcendentals), `MMX` aliasing `ST(0..7)` (`EMMS`/`FXSAVE`/`FXRSTOR`), and 128-bit `XMM0..15` (`SSE`..`SSE4.2`). FP/SIMD unit & differential tests green. |
 | **Phase 3** | **Single-CPU `q35` Platform, ACPI & Linux 6.12 Boot** | `IoPortSpace`, `X86ApicController` (LAPIC + Timer/TSC-Deadline + IOAPIC + MSI), COM1 `Uart16550`, `X86CmosRtc`, `X86AcpiPm` + PIT ch2 stub, `X86PciIo` (`0xCF8/0xCFC`), arch-neutral `AcpiBuilder` + Q35 `x86_acpi` (RSDP/XSDT/FADT/MADT/MCFG/DSDT), `bzImage` 64-bit loader. Upstream Alpine Linux 6.12 `x86_64` boots cleanly on `--smp 1` to interactive shell (`ttyS0`), ACPI S5 poweroff, and `0x0CF9` warm reboot. |
