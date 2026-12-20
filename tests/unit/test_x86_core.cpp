@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -830,6 +831,38 @@ TEST(X86TrapTest, Idt64Ring3To0IstIretqSyscallSysretAndNonCanonicalSysret) {
   EXPECT_TRUE(rig.cpu.trap_pending);
   EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
             static_cast<uint8_t>(X86Exception::GP));
+  rig.cpu.trap_pending = false;
+
+  // 8. Implicit supervisor accesses enforce SMAP even when `RFLAGS.AC == 1`.
+  //    (a) `U=1` `TSS.RSP0` page faults with `#PF` during Ring 3 -> Ring 0 push
+  //        and escalates to `#DF(0)` on supervisor (`U=0`) `IST1`.
+  ASSERT_TRUE(rig.sysregs.WriteCr4(rig.sysregs.Cr4() | prism::kX86Cr4Smap).ok);
+  ASSERT_TRUE(rig.bus.WritePhys(X86TestRig::kTssPa + 4U, 8U, X86TestRig::kUserStackTop));
+  rig.EnterRing3(X86TestRig::kUserRip, X86TestRig::kUserStackTop,
+                 prism::kX86RflagsReserved1 | prism::kX86RflagsIf | prism::kX86RflagsAc);
+  ASSERT_TRUE(prism::DeliverX86Trap(
+      rig.cpu, rig.sysregs, rig.mmu,
+      prism::MakeX86Exception(X86Exception::PF, true, 0x05U, 0xBADC'0000ULL)));
+  EXPECT_EQ(rig.cpu.pc, X86TestRig::kDfHandler);
+  EXPECT_EQ(rig.cpu.gpr[kRsp], X86TestRig::kIst1Top - 48ULL);
+  EXPECT_EQ(rig.sysregs.Cr2(), X86TestRig::kUserStackTop - 48ULL);
+  EXPECT_EQ(prism::X86Rflags(rig.cpu) & prism::kX86RflagsAc, 0ULL);
+
+  //    (b) `U=1` IDT page fails SMAP even when caller runs at CPL 0 with `AC = 1`
+  //        (escalates `#PF` -> `#DF` -> triple fault returning `false`, and
+  //        restores `RFLAGS.AC` on scope exit without leaking cleared `AC`).
+  ASSERT_TRUE(rig.bus.WritePhys(X86TestRig::kTssPa + 4U, 8U, X86TestRig::kRsp0Top));
+  Map4kPage(rig.bus, X86TestRig::kPtPa, X86TestRig::kIdtPa, X86TestRig::kIdtPa,
+            kTestPteP | kTestPteW | kTestPteU);
+  rig.mmu.FlushPagedTlb();
+  prism::X86Rflags(rig.cpu) = prism::kX86RflagsReserved1 | prism::kX86RflagsAc;
+  rig.mmu.SyncActiveTlb(rig.cpu, rig.sysregs);
+  EXPECT_FALSE(prism::DeliverX86Trap(
+      rig.cpu, rig.sysregs, rig.mmu,
+      prism::MakeX86Exception(X86Exception::PF, true, 0x05U, 0xBADC'0001ULL)));
+  EXPECT_FALSE(rig.cpu.trap_pending);
+  EXPECT_NE(prism::X86Rflags(rig.cpu) & prism::kX86RflagsAc, 0ULL);
+  EXPECT_EQ(rig.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR_SUM);
 }
 
 TEST(X86RuntimeHelpersTest, IoPortsDivMulRepStringAtomicsMsrAndCr) {
@@ -1026,6 +1059,43 @@ TEST(X86RuntimeHelpersTest, IoPortsDivMulRepStringAtomicsMsrAndCr) {
       0x1000ULL, 0U, 0U);
   EXPECT_EQ(rig.cpu.gpr[kRax], 0x1234'5678'9ABC'CAFEULL);
   EXPECT_EQ(rig.cpu.gpr[kRsi], kSrcBuf + 2ULL);
+
+  // `stop_requested` mid-`REP` yields with return value `1`, rewinds `cpu.pc`,
+  // retires `insns`, zeros `exec_budget`, and leaves remaining `RCX > 0`.
+  std::atomic<bool> stop_flag{true};
+  rig.env.stop_requested = &stop_flag;
+  rig.cpu.pc = 0x9000ULL;
+  rig.cpu.instret = 10ULL;
+  rig.cpu.exec_budget = 50;
+  rig.cpu.gpr[kRdi] = kDstBuf;
+  rig.cpu.gpr[kRax] = 0x5AULL;
+  rig.cpu.gpr[kRcx] = 4ULL;
+  EXPECT_EQ(prism::HelperX86RepString(&rig.cpu,
+                                      prism::PackX86RepStringArg(prism::X86StringOp::STOS, 1U,
+                                                                 prism::X86RepPrefix::REP, 8U, 3U),
+                                      0x1234ULL, 0U, 0U),
+            1ULL);
+  EXPECT_EQ(rig.cpu.pc, 0x1234ULL);
+  EXPECT_EQ(rig.cpu.instret, 13ULL);
+  EXPECT_EQ(rig.cpu.exec_budget, 0);
+  EXPECT_EQ(rig.cpu.gpr[kRcx], 3ULL);
+  EXPECT_EQ(rig.cpu.gpr[kRdi], kDstBuf + 1ULL);
+
+  // `stop_requested` observed on the final iteration (`RCX == 0`) completes
+  // cleanly with return value `0` without rewinding `cpu.pc`.
+  rig.cpu.pc = 0x9000ULL;
+  rig.cpu.exec_budget = 50;
+  rig.cpu.gpr[kRdi] = kDstBuf;
+  rig.cpu.gpr[kRcx] = 1ULL;
+  EXPECT_EQ(prism::HelperX86RepString(&rig.cpu,
+                                      prism::PackX86RepStringArg(prism::X86StringOp::STOS, 1U,
+                                                                 prism::X86RepPrefix::REP, 8U, 3U),
+                                      0x1234ULL, 0U, 0U),
+            0ULL);
+  EXPECT_EQ(rig.cpu.pc, 0x9000ULL);
+  EXPECT_EQ(rig.cpu.exec_budget, 0);
+  EXPECT_EQ(rig.cpu.gpr[kRcx], 0ULL);
+  rig.env.stop_requested = nullptr;
 
   // 4. `AtomicRmw` / `Cmpxchg` / `Cmpxchg16b`.
   constexpr uint64_t kAmoAddr = 0x16000ULL;

@@ -786,6 +786,16 @@ uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_
 
   uint64_t rsi = ReadIndexReg(*cpu, kRsi, addr32);
   uint64_t rdi = ReadIndexReg(*cpu, kRdi, addr32);
+  auto should_yield = [&]() noexcept -> bool {
+    if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
+      if (count > 0ULL) {
+        RecordTrapOrWatchExit(cpu, pc, insns);
+        return true;
+      }
+      cpu->exec_budget = 0;
+    }
+    return false;
+  };
 
   while (count > 0ULL) {
     switch (op) {
@@ -845,10 +855,8 @@ uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_
             return 0ULL;
           }
         }
-        if (env->stop_requested != nullptr &&
-            env->stop_requested->load(std::memory_order_acquire)) {
-          cpu->exec_budget = 0;
-          return 0ULL;
+        if (should_yield()) {
+          return 1ULL;
         }
         continue;
       }
@@ -871,10 +879,8 @@ uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_
             return 0ULL;
           }
         }
-        if (env->stop_requested != nullptr &&
-            env->stop_requested->load(std::memory_order_acquire)) {
-          cpu->exec_budget = 0;
-          return 0ULL;
+        if (should_yield()) {
+          return 1ULL;
         }
         continue;
       }
@@ -884,9 +890,8 @@ uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_
     if (has_rep) {
       WriteIndexReg(*cpu, kRcx, count, addr32);
     }
-    if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
-      cpu->exec_budget = 0;
-      return 0ULL;
+    if (should_yield()) {
+      return 1ULL;
     }
   }
   return 0ULL;

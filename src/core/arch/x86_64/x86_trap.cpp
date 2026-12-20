@@ -83,16 +83,32 @@ void ClearTrap(CpuState& cpu) noexcept {
   cpu.pending_trap = TrapCause{};
 }
 
-// Temporarily switches `CPL` and `SoftTlb` bank to `target_cpl` for descriptor
-// table / TSS / interrupt-frame accesses, restoring the caller's exact state on
-// scope exit unless `Dismiss()` is called on final commit.
+// Temporarily switches `CPL` and `SoftTlb` bank to `target_cpl` for implicit
+// descriptor-table, TSS, and interrupt-frame accesses, clearing `RFLAGS.AC`
+// whenever `target_cpl < 3` so `CR4.SMAP` blocks supervisor access to `U=1`
+// pages even if the interrupted context had `AC = 1` (Intel SDM Vol. 3A §4.6).
+// Restores the caller's exact `CPL`, `CpuState::priv`, `RFLAGS.AC`, and active
+// `SoftTlb` bank on scope exit.
 class ScopedCplSwitch {
  public:
   ScopedCplSwitch(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint8_t target_cpl) noexcept
-      : cpu_(cpu), sysregs_(sysregs), mmu_(mmu), saved_cpl_(sysregs.Cpl()), saved_priv_(cpu.priv) {
-    if (saved_cpl_ != target_cpl) {
-      sysregs_.SetCpl(target_cpl);
-      cpu_.priv = (target_cpl == 3U) ? PrivMode::USER : PrivMode::SUPERVISOR;
+      : cpu_(cpu),
+        sysregs_(sysregs),
+        mmu_(mmu),
+        saved_cpl_(sysregs.Cpl()),
+        saved_priv_(cpu.priv),
+        saved_ac_(X86Rflags(cpu) & kX86RflagsAc) {
+    const bool cpl_changed = (saved_cpl_ != target_cpl);
+    const bool clear_ac = (target_cpl < 3U) && (saved_ac_ != 0ULL);
+    if (cpl_changed || clear_ac) {
+      if (cpl_changed) {
+        sysregs_.SetCpl(target_cpl);
+        cpu_.priv = (target_cpl == 3U) ? PrivMode::USER : PrivMode::SUPERVISOR;
+      }
+      if (clear_ac) {
+        // Safe while lazy `kCcOp` is active because `AC` is bit 18.
+        X86Rflags(cpu_) &= ~kX86RflagsAc;
+      }
       mmu_.SyncActiveTlb(cpu_, sysregs_);
       switched_ = true;
     }
@@ -102,6 +118,9 @@ class ScopedCplSwitch {
     if (switched_) {
       sysregs_.SetCpl(saved_cpl_);
       cpu_.priv = saved_priv_;
+      if (saved_ac_ != 0ULL) {
+        X86Rflags(cpu_) |= saved_ac_;
+      }
       mmu_.SyncActiveTlb(cpu_, sysregs_);
     }
   }
@@ -115,6 +134,7 @@ class ScopedCplSwitch {
   X86Mmu& mmu_;
   uint8_t saved_cpl_ = 0U;
   PrivMode saved_priv_ = PrivMode::SUPERVISOR;
+  uint64_t saved_ac_ = 0ULL;
   bool switched_ = false;
 };
 

@@ -222,7 +222,10 @@ uint64_t HelperX86Cmpxchg(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64
 uint64_t HelperX86Cmpxchg16b(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64_t pc,
                              uint64_t unused) noexcept;
 
-// `a0 = PackX86RepStringArg(...), a1 = pc, a2..a3 = unused -> 0`
+// `a0 = PackX86RepStringArg(...), a1 = pc, a2..a3 = unused -> 0` on completion
+// or fault, or `1` when yielded mid-loop on `stop_requested` with `RCX > 0`
+// (rewinding `cpu->pc = pc`, retiring `insns`, and zeroing `exec_budget` so
+// the translator can branch to `EXIT_DIRECT(pc)`).
 uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_t unused1,
                             uint64_t unused2) noexcept;
 
