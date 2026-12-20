@@ -104,6 +104,7 @@ prism_add_unit_test_target(prism_hw_host_tests
     unit/test_pci.cpp
     unit/test_sifive_u.cpp
     unit/test_virtio_fs.cpp
+    unit/test_x86_hw.cpp
   LIBS
     prism_hw
     prism_host

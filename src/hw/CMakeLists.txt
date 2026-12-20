@@ -19,6 +19,7 @@ add_library(prism_hw STATIC
   intc/gicv3_its.cpp
   intc/imsic.cpp
   intc/plic.cpp
+  intc/x86_apic.cpp
 
   # PCIe ECAM host bridge & Type 0 device infrastructure.
   pci/pci_device.cpp
