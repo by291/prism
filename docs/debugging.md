@@ -113,6 +113,21 @@ All `x86_64` Target XML and register serialization lives in `machine/arch/x86_64
   - *Execute:* Host GDB breakpoint (`Z0`/`Z1`) > Guest `Sdtrig` `execute=1` > IALIGN / Fetch fault.
   - *Data:* Illegal instruction > Host GDB watchpoint (`debug_exit_pending`, preserves reservation) > Guest `Sdtrig` `load`/`store` (`ExceptionCode::BREAKPOINT`, latches `hit0`, clears reservation) > Misaligned > Access / Page Fault.
 
+### Guest-Internal Hardware Debug Exceptions (`ptrace`, In-Guest `gdb`, `hw_breakpoint`)
+
+All three architectures implement self-hosted guest hardware debugging for `--exec jit` and `--exec ir-interp` with **0.0% idle JIT hot-path overhead** (zero new fields in `CpuState`, single O(1) cold-state checks in `HasExecTriggerOnPage` and `IsPageWatchedForData`) via arch-neutral `ArchCpu` hooks (`HasExecTriggerOnPage`, `SetGuestDebugSingleStep`, `CheckAndDeliverExecTrigger`, `CheckAndDeliverPostInsnDebug`, `NeedsPostAccessDebugReplay`):
+
+- **RISC-V (`Sdtrig`, `src/core/arch/riscv/trigger_unit.{hpp,cpp}`):** 4 `mcontrol6` execute/load/store triggers (`tselect`, `tdata1..3`, `tinfo`).
+- **`x86_64` (`#DB`, `src/core/arch/x86_64/x86_debug_unit.{hpp,cpp}`):**
+  - `RFLAGS.TF` single-step `#DB` (honoring `POPF`/`IRETQ`/`SYSRET` `TF: 0→1` delay, `SYSCALL`+`SFMASK` suppression, `HLT` wake, `MOV SS`/`POP SS` 1-instruction shadow, and per-iteration `REP` stepping), `RFLAGS.RF` fault-resume suppression and auto-clear (preserved on `IRETQ`), `DR7.GD` General Detect (`#DB` + `DR6.BD`), `CR4.DE` (`CPUID.01H:EDX[2]`, `DR4`/`DR5` `#UD`, and I/O port watchpoints), and `IA32_DEBUGCTL` (`0x1D9`).
+  - 4 hardware slots (`DR0..DR3`, `DR6` sticky latch with fixed bits, `DR7` fixed bits): execution breakpoints (`R/W=00`, fault-class `#DB` pushing `RF=1` on the IDT64 frame) and 1/2/4/8-byte data write / read-write watchpoints (`R/W=01/11`, post-access trap-class `#DB` via single-instruction replay in both `jit` and `ir-interp`).
+  - **Priority:** Host GDB (`Z0`–`Z4`, `s`) > Fetch / Memory Faults (`#PF`/`#GP`/`#SS`) > Guest `#DB`.
+- **`aarch64` (ARMv8 Debug Exceptions, `src/core/arch/aarch64/a64_debug_unit.{hpp,cpp}`):**
+  - `MDSCR_EL1` (`SS`, `TDCC`, `KDE`, `MDE` mask `0x0000'B001`), `OSLAR_EL1`/`OSLSR_EL1.OSLK`, `OSDLR_EL1.DLK`, `EL0` unmasked vs `EL1` `KDE && !PSTATE.D` gating, and `ID_AA64DFR0_EL1` advertising 4 BRPs and 4 WRPs.
+  - **Software Step (`EC=0x32`/`0x33`):** Full `Active-not-pending` (`PSTATE.SS=1`) → `Active-pending` (`PSTATE.SS=0`) state machine (preserving `PSTATE.SS` on `ERET`, clearing `SPSR_EL1.SS` on completed `SVC` per ARMv8-A §D2.12.3, preserving `SPSR_EL1.SS` on synchronous faults, and prioritizing `Active-pending` over `DBGBVR`).
+  - **Hardware Breakpoints (`DBGBVR/BCR 0..3`, `EC=0x30`/`0x31`) & Watchpoints (`DBGWVR/WCR 0..3`, `EC=0x34`/`0x35`):** TBI canonicalization with raw VA written to `FAR_EL1`, `BAS` 8-byte masks and `MASK` `3..31` power-of-2 ranges (`MASK=1..2` & `WT=1` disabled), `FEAT_LSE` RMW/CAS matching both load and store watchpoints, `DC ZVA` (`WnR=1, CM=0`), and synchronous pre-access delivery across all `A64Mmu` paths.
+  - **Priority:** Host GDB (`Z0`–`Z4`, `s`, with TBI canonicalization and LSE dual read/write matching) > Alignment / Translation / Permission Faults (`Data`/`Insn Abort`, `PC_ALIGN`) > Guest Debug Exceptions.
+
 ### `x86_64` Q35 SMP GDB Session Example
 
 ```bash
