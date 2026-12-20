@@ -23,12 +23,29 @@
 //   4. `X86CpuGdbContractAndSipiReset`:
 //      Verifies `X86Cpu` GDB core register contract (`RAX..R15`, `RIP`,
 //      `EFLAGS`, `target.xml`, debug memory) and AP `WAIT_FOR_SIPI` startup.
+//   5. `X87LongDoubleAndFxsave64ContextSwitch`:
+//      Exercises true 80-bit `x87` arithmetic/transcendentals (`FLD`/`FMUL`/
+//      `FADD`/`FSQRT`/`FSIN`/`FCOS`/`FYL2X`/`FPREM1`/`FISTP`) and a full
+//      512-byte `FXSAVE64` -> clobber (`PXOR`/`FNINIT`/`LDMXCSR`) -> `FXRSTOR64`
+//      round-trip, plus `ResetToBoot` FP/SIMD hygiene.
+//   6. `OsLazyFpuContextSwitchViaNmAndClts`:
+//      Tests Ring 3 lazy FPU switching in paged Long Mode (`CR0.TS = 1` ->
+//      `#NM` vector 7 at exact faulting RIP -> Ring 0 `CLTS` + `FXRSTOR64` ->
+//      `IRETQ`), verifying `LocalVaddrCache` invalidates the stale `fp_ts = 1`
+//      TB via `on_flush_spec_vaddr(/*user_only=*/false, /*fp_only=*/true)`.
+//   7. `MmxAliasingEmmsAndSse42StrAndCrc32Kernel`:
+//      Verifies `MM0..2` <-> `ST(0..2)` physical aliasing + `sign_exp == 0xFFFF`,
+//      `EMMS` restoring a full clean 8-slot `x87` stack, SSE4.2 `PCMPISTRI`
+//      `strlen`/`strchr` over a >32-byte string, and multi-width Castagnoli
+//      `CRC32` (64/32/16/8-bit).
 // =============================================================================
 
 #include <gtest/gtest.h>
 
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -43,6 +60,7 @@
 #include "common/x86_asm.hpp"
 #include "core/arch/x86_64/x86_apic_interface.hpp"
 #include "core/arch/x86_64/x86_defs.hpp"
+#include "core/cpu/softfp_f80.hpp"
 #include "core/io_port_device.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/mmu/io_port_space.hpp"
@@ -172,8 +190,77 @@ void WriteBytesPhys(AddressSpace& bus, Addr paddr, const std::vector<uint8_t>& b
   std::memcpy(dst, bytes.data(), bytes.size());
 }
 
+void WriteBytesPhys(AddressSpace& bus, Addr paddr, const void* data, size_t len) {
+  uint8_t* dst = bus.DramHostPtr(paddr, len);
+  ASSERT_NE(dst, nullptr);
+  std::memcpy(dst, data, len);
+}
+
+void ReadBytesPhys(const AddressSpace& bus, Addr paddr, void* dst, size_t len) {
+  const uint8_t* src = const_cast<AddressSpace&>(bus).DramHostPtr(paddr, len);
+  ASSERT_NE(src, nullptr);
+  std::memcpy(dst, src, len);
+}
+
 void WriteU64Phys(AddressSpace& bus, Addr paddr, uint64_t val) {
   ASSERT_TRUE(bus.WritePhys(paddr, 8U, val));
+}
+
+void WriteF64Phys(AddressSpace& bus, Addr paddr, double val) {
+  uint64_t bits = 0ULL;
+  std::memcpy(&bits, &val, sizeof(bits));
+  WriteU64Phys(bus, paddr, bits);
+}
+
+void WriteF80Phys(AddressSpace& bus, Addr paddr, prism::softfp::Float80 val) {
+  std::array<uint8_t, 10> bytes{};
+  prism::softfp::StoreFloat80(val, bytes.data());
+  WriteBytesPhys(bus, paddr, bytes.data(), bytes.size());
+}
+
+prism::softfp::Float80 ReadF80Phys(const AddressSpace& bus, Addr paddr) {
+  std::array<uint8_t, 10> bytes{};
+  ReadBytesPhys(bus, paddr, bytes.data(), bytes.size());
+  return prism::softfp::LoadFloat80(bytes.data());
+}
+
+uint16_t ReadU16Phys(const AddressSpace& bus, Addr paddr) {
+  uint16_t val = 0U;
+  ReadBytesPhys(bus, paddr, &val, sizeof(val));
+  return val;
+}
+
+uint32_t ReadU32Phys(const AddressSpace& bus, Addr paddr) {
+  uint32_t val = 0U;
+  ReadBytesPhys(bus, paddr, &val, sizeof(val));
+  return val;
+}
+
+uint64_t ReadU64Phys(const AddressSpace& bus, Addr paddr) {
+  uint64_t val = 0ULL;
+  ReadBytesPhys(bus, paddr, &val, sizeof(val));
+  return val;
+}
+
+double ReadF64Phys(const AddressSpace& bus, Addr paddr) {
+  const uint64_t bits = ReadU64Phys(bus, paddr);
+  double val = 0.0;
+  std::memcpy(&val, &bits, sizeof(val));
+  return val;
+}
+
+// Independent bitwise reference implementation of reflected Castagnoli CRC-32C
+// (polynomial `0x82F6'3B78U`) for verifying guest SSE4.2 `CRC32` sequences.
+uint32_t ReferenceCrc32c(uint32_t init, std::span<const uint8_t> data) noexcept {
+  uint32_t crc = init;
+  for (uint8_t byte : data) {
+    crc ^= static_cast<uint32_t>(byte);
+    for (unsigned bit = 0U; bit < 8U; ++bit) {
+      const uint32_t mask = uint32_t{0} - (crc & 1U);
+      crc = (crc >> 1) ^ (0x82F6'3B78U & mask);
+    }
+  }
+  return crc;
 }
 
 void WriteRel32(std::vector<uint8_t>& code, size_t disp_offset, size_t target_offset) {
@@ -1036,6 +1123,756 @@ TEST(X86BareMetalTest, HltWakeIrqTripleFaultAndAtomicSipi) {
     // Second consume and SIPI while running must both fail cleanly.
     EXPECT_FALSE(ap->ConsumePendingPowerOn(ap_ctx));
     EXPECT_FALSE(ap->RequestSipi(0x0CU));
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Test 5: 80-Bit `x87` `long double` + 512-Byte `FXSAVE64` / `FXRSTOR64`
+// -----------------------------------------------------------------------------
+
+struct X87FxsaveResult {
+  bool halted = false;
+  bool reset_hygiene_ok = false;
+  int64_t ext_i64 = 0;
+  prism::softfp::Float80 sqrt2_f80{};
+  double sin_half = 0.0;
+  double cos_half = 0.0;
+  int64_t fyl2x_i64 = 0;
+  int64_t fprem1_i64 = 0;
+  uint16_t fxsave_fcw = 0U;
+  uint16_t fxsave_fsw = 0U;
+  uint8_t fxsave_ftw_abridged = 0U;
+  uint32_t fxsave_mxcsr = 0U;
+  prism::softfp::Float80 fxsave_st0{};
+  prism::softfp::Float80 fxsave_st1{};
+  std::array<std::array<uint64_t, 2>, 4> fxsave_xmm{};
+  uint16_t fsw_pre = 0U;
+  uint16_t fcw_after = 0U;
+  uint16_t fsw_after = 0U;
+  uint32_t mxcsr_after = 0U;
+  prism::softfp::Float80 st0_restored{};
+  prism::softfp::Float80 st1_restored{};
+  prism::softfp::Float80 final_sum{};
+  std::array<std::array<uint64_t, 2>, 4> xmm_after{};
+  prism::CpuState cpu{};
+};
+
+X87FxsaveResult RunX87LongDoubleAndFxsave64(bool use_jit) {
+  constexpr Addr kCodePc = 0x1000ULL;
+  constexpr Addr kDataBase = 0x4000ULL;
+
+  // Input offsets relative to `kDataBase` (all 16-byte buffers aligned).
+  constexpr int32_t kOffAF80 = 0x000;          // 1.0 + 2^-60 (vanishes in IEEE f64)
+  constexpr int32_t kOffBF80 = 0x010;          // 2^60
+  constexpr int32_t kOffTwoF64 = 0x020;        // 2.0
+  constexpr int32_t kOffHalfF64 = 0x028;       // 0.5
+  constexpr int32_t kOffThreeF64 = 0x030;      // 3.0
+  constexpr int32_t kOffFiveF64 = 0x038;       // 5.0
+  constexpr int32_t kOffEightF64 = 0x040;      // 8.0
+  constexpr int32_t kOffSavedMxcsr = 0x050;    // 0x3F80 (RC=RDN, all masked)
+  constexpr int32_t kOffClobberMxcsr = 0x054;  // 0x5F80 (RC=RUP, all masked)
+  constexpr int32_t kOffSavedFcw = 0x058;      // 0x077F (PC=64b, RC=RDN, all masked)
+  constexpr int32_t kOffXmmInit = 0x060;       // 4 * 16 bytes
+  constexpr int32_t kOffFxsaveBuf = 0x100;     // 512 bytes, 16-byte aligned
+
+  // Output offsets relative to `kDataBase`.
+  constexpr int32_t kOffOutExtI64 = 0x300;
+  constexpr int32_t kOffOutSqrt2F80 = 0x310;
+  constexpr int32_t kOffOutSinF64 = 0x320;
+  constexpr int32_t kOffOutCosF64 = 0x328;
+  constexpr int32_t kOffOutFyl2xI64 = 0x330;
+  constexpr int32_t kOffOutFprem1I64 = 0x338;
+  constexpr int32_t kOffOutFcwAfter = 0x340;
+  constexpr int32_t kOffOutFswAfter = 0x342;
+  constexpr int32_t kOffOutMxcsrAfter = 0x344;
+  constexpr int32_t kOffOutSt0Restored = 0x350;
+  constexpr int32_t kOffOutSt1Restored = 0x360;
+  constexpr int32_t kOffOutFinalSum = 0x370;
+  constexpr int32_t kOffOutXmmAfter = 0x380;
+  constexpr int32_t kOffOutFswPre = 0x3C0;
+
+  constexpr prism::softfp::Float80 kValA{0x8000'0000'0000'0008ULL, 0x3FFFU};  // 1 + 2^-60
+  constexpr prism::softfp::Float80 kValB{0x8000'0000'0000'0000ULL, 0x403BU};  // 2^60
+  constexpr uint32_t kSavedMxcsr = 0x3F80U;
+  constexpr uint32_t kClobberMxcsr = 0x5F80U;
+  constexpr uint16_t kSavedFcw = 0x077FU;
+  constexpr std::array<std::array<uint64_t, 2>, 4> kXmmInit = {{
+      {0x0123'4567'89AB'CDEFULL, 0xFEDC'BA98'7654'3210ULL},
+      {0x1111'2222'3333'4444ULL, 0x5555'6666'7777'8888ULL},
+      {0xAAAA'BBBB'CCCC'DDDDULL, 0xDEAD'BEEF'CAFE'BABEULL},
+      {0x3FF0'0000'0000'0000ULL, 0x4008'0000'0000'0000ULL},
+  }};
+
+  AddressSpace bus(kDramBase, kDramSize);
+  WriteF80Phys(bus, kDataBase + kOffAF80, kValA);
+  WriteF80Phys(bus, kDataBase + kOffBF80, kValB);
+  WriteF64Phys(bus, kDataBase + kOffTwoF64, 2.0);
+  WriteF64Phys(bus, kDataBase + kOffHalfF64, 0.5);
+  WriteF64Phys(bus, kDataBase + kOffThreeF64, 3.0);
+  WriteF64Phys(bus, kDataBase + kOffFiveF64, 5.0);
+  WriteF64Phys(bus, kDataBase + kOffEightF64, 8.0);
+  WriteBytesPhys(bus, kDataBase + kOffSavedMxcsr, &kSavedMxcsr, sizeof(kSavedMxcsr));
+  WriteBytesPhys(bus, kDataBase + kOffClobberMxcsr, &kClobberMxcsr, sizeof(kClobberMxcsr));
+  WriteBytesPhys(bus, kDataBase + kOffSavedFcw, &kSavedFcw, sizeof(kSavedFcw));
+  for (size_t i = 0U; i < 4U; ++i) {
+    WriteU64Phys(bus, kDataBase + kOffXmmInit + i * 16U, kXmmInit[i][0]);
+    WriteU64Phys(bus, kDataBase + kOffXmmInit + i * 16U + 8U, kXmmInit[i][1]);
+  }
+
+  X86Asm a;
+  a.MovRegImm64(X86Gpr::RBX, kDataBase);
+
+  // 1. Extended 80-bit arithmetic beyond IEEE f64 53-bit significand precision:
+  //    ((1 + 2^-60) * 2^60) + 2.0 = 2^60 + 3 = 0x1000'0000'0000'0003.
+  a.Fninit();
+  a.FldMem80(X86Gpr::RBX, kOffAF80);
+  a.FldMem80(X86Gpr::RBX, kOffBF80);
+  a.Fmulp(1U);
+  a.FaddMem64(X86Gpr::RBX, kOffTwoF64);
+  a.FistpMem64(X86Gpr::RBX, kOffOutExtI64);
+
+  // 2. `FSQRT`, `FSIN`, `FCOS`, `FYL2X`, and `FPREM1`.
+  a.FldMem64(X86Gpr::RBX, kOffTwoF64);
+  a.Fsqrt();
+  a.FstpMem80(X86Gpr::RBX, kOffOutSqrt2F80);
+
+  a.FldMem64(X86Gpr::RBX, kOffHalfF64);
+  a.Fsin();
+  a.FstpMem64(X86Gpr::RBX, kOffOutSinF64);
+
+  a.FldMem64(X86Gpr::RBX, kOffHalfF64);
+  a.Fcos();
+  a.FstpMem64(X86Gpr::RBX, kOffOutCosF64);
+
+  // `FYL2X`: ST(1) * log2(ST(0)) = 3.0 * log2(8.0) = 9.0 (pops ST(0)).
+  a.FldMem64(X86Gpr::RBX, kOffThreeF64);
+  a.FldMem64(X86Gpr::RBX, kOffEightF64);
+  a.Fyl2x();
+  a.FistpMem64(X86Gpr::RBX, kOffOutFyl2xI64);
+
+  // `FPREM1`: IEEE nearest-even remainder of 5.0 / 3.0 = -1.0 (not +2.0).
+  a.FldMem64(X86Gpr::RBX, kOffThreeF64);
+  a.FldMem64(X86Gpr::RBX, kOffFiveF64);
+  a.Fprem1();
+  a.FistpMem64(X86Gpr::RBX, kOffOutFprem1I64);
+  a.FstpSt(0U);
+
+  // 3. Populate distinctive x87 (`TOP = 6`, `FCW = 0x077F`), `MXCSR = 0x3F80`,
+  //    and `XMM0..XMM3`, then snapshot with 512-byte `FXSAVE64`.
+  a.Fninit();
+  a.Fldcw(X86Gpr::RBX, kOffSavedFcw);
+  a.FldMem80(X86Gpr::RBX, kOffAF80);         // ST(1) = 1 + 2^-60 (TOP = 7)
+  a.FldMem80(X86Gpr::RBX, kOffOutSqrt2F80);  // ST(0) = sqrt(2)   (TOP = 6)
+  a.Ldmxcsr(X86Gpr::RBX, kOffSavedMxcsr);
+  for (uint8_t i = 0U; i < 4U; ++i) {
+    a.MovdqaLoad(i, X86Gpr::RBX, kOffXmmInit + static_cast<int32_t>(i) * 16);
+  }
+  a.FnstswMem(X86Gpr::RBX, kOffOutFswPre);
+  a.Fxsave(X86Gpr::RBX, kOffFxsaveBuf, /*is_64=*/true);
+
+  // 4. Clobber `XMM0..XMM3`, x87 state, and `MXCSR`.
+  for (uint8_t i = 0U; i < 4U; ++i) {
+    a.Pxor(i, i);
+  }
+  a.Fninit();
+  a.Ldmxcsr(X86Gpr::RBX, kOffClobberMxcsr);
+
+  // 5. Restore full 512-byte state with `FXRSTOR64` and verify live state +
+  //    subsequent 80-bit `FADD` using the restored `FCW.RC = RDN`.
+  a.Fxrstor(X86Gpr::RBX, kOffFxsaveBuf, /*is_64=*/true);
+  a.Fnstcw(X86Gpr::RBX, kOffOutFcwAfter);
+  a.FnstswMem(X86Gpr::RBX, kOffOutFswAfter);
+  a.Stmxcsr(X86Gpr::RBX, kOffOutMxcsrAfter);
+  for (uint8_t i = 0U; i < 4U; ++i) {
+    a.MovdqaStore(X86Gpr::RBX, kOffOutXmmAfter + static_cast<int32_t>(i) * 16, i);
+  }
+  a.FldSt(1U);    // ST(0) = 1 + 2^-60, ST(1) = sqrt(2), ST(2) = 1 + 2^-60
+  a.FaddSt0(1U);  // ST(0) = (1 + 2^-60) + sqrt(2) rounded down (`FCW = 0x077F`)
+  a.FstpMem80(X86Gpr::RBX, kOffOutFinalSum);
+  a.FstpMem80(X86Gpr::RBX, kOffOutSt0Restored);
+  a.FstpMem80(X86Gpr::RBX, kOffOutSt1Restored);
+  a.Hlt();
+
+  WriteBytesPhys(bus, kCodePc, a.Bytes());
+
+  X86TestHarness h(bus, /*io=*/nullptr, use_jit);
+  // Dirty FP/SIMD state prior to `ResetToBoot` to verify full reset hygiene.
+  h.ctx.cpu.fpr[0] = 0xDEAD'BEEF'1234'5678ULL;
+  h.ctx.cpu.vreg_hi[0] = 0xCAFE'BABE'8765'4321ULL;
+  prism::X86Mxcsr(h.ctx.cpu) = 0x5FBFULL;
+  h.x86->SysRegs().Fpu().fcw = 0x0C00U;
+  h.x86->SysRegs().Fpu().fsw = 0x38FFU;
+  h.x86->SysRegs().Fpu().ftw_abridged = 0xFFU;
+
+  CpuBootParams boot{};
+  boot.entry_pc = kCodePc;
+  h.Boot(boot);
+
+  X87FxsaveResult out{};
+  out.reset_hygiene_ok = (prism::X86Mxcsr(h.ctx.cpu) == prism::kX86DefaultMxcsr) &&
+                         (h.x86->SysRegs().Fpu().fcw == prism::kX86DefaultFcw) &&
+                         (h.x86->SysRegs().Fpu().fsw == 0U) &&
+                         (h.x86->SysRegs().Fpu().ftw_abridged == 0U);
+  for (size_t i = 0U; i < 16U; ++i) {
+    if (h.ctx.cpu.fpr[i] != 0ULL || h.ctx.cpu.vreg_hi[i] != 0ULL) {
+      out.reset_hygiene_ok = false;
+    }
+  }
+
+  h.RunUntilHlt();
+  out.halted = h.x86->IsWfiRequested();
+  out.cpu = h.ctx.cpu;
+  out.ext_i64 = static_cast<int64_t>(ReadU64Phys(bus, kDataBase + kOffOutExtI64));
+  out.sqrt2_f80 = ReadF80Phys(bus, kDataBase + kOffOutSqrt2F80);
+  out.sin_half = ReadF64Phys(bus, kDataBase + kOffOutSinF64);
+  out.cos_half = ReadF64Phys(bus, kDataBase + kOffOutCosF64);
+  out.fyl2x_i64 = static_cast<int64_t>(ReadU64Phys(bus, kDataBase + kOffOutFyl2xI64));
+  out.fprem1_i64 = static_cast<int64_t>(ReadU64Phys(bus, kDataBase + kOffOutFprem1I64));
+
+  const Addr fx = kDataBase + kOffFxsaveBuf;
+  out.fxsave_fcw = ReadU16Phys(bus, fx + 0U);
+  out.fxsave_fsw = ReadU16Phys(bus, fx + 2U);
+  out.fxsave_ftw_abridged = bus.DramHostPtr(fx + 4U, 1U)[0];
+  out.fxsave_mxcsr = ReadU32Phys(bus, fx + 24U);
+  out.fxsave_st0 = ReadF80Phys(bus, fx + 32U);
+  out.fxsave_st1 = ReadF80Phys(bus, fx + 48U);
+  for (size_t i = 0U; i < 4U; ++i) {
+    out.fxsave_xmm[i][0] = ReadU64Phys(bus, fx + 160U + i * 16U);
+    out.fxsave_xmm[i][1] = ReadU64Phys(bus, fx + 168U + i * 16U);
+    out.xmm_after[i][0] = ReadU64Phys(bus, kDataBase + kOffOutXmmAfter + i * 16U);
+    out.xmm_after[i][1] = ReadU64Phys(bus, kDataBase + kOffOutXmmAfter + i * 16U + 8U);
+  }
+
+  out.fsw_pre = ReadU16Phys(bus, kDataBase + kOffOutFswPre);
+  out.fcw_after = ReadU16Phys(bus, kDataBase + kOffOutFcwAfter);
+  out.fsw_after = ReadU16Phys(bus, kDataBase + kOffOutFswAfter);
+  out.mxcsr_after = ReadU32Phys(bus, kDataBase + kOffOutMxcsrAfter);
+  out.st0_restored = ReadF80Phys(bus, kDataBase + kOffOutSt0Restored);
+  out.st1_restored = ReadF80Phys(bus, kDataBase + kOffOutSt1Restored);
+  out.final_sum = ReadF80Phys(bus, kDataBase + kOffOutFinalSum);
+  return out;
+}
+
+TEST(X86BareMetalTest, X87LongDoubleAndFxsave64ContextSwitch) {
+  constexpr prism::softfp::Float80 kValA{0x8000'0000'0000'0008ULL, 0x3FFFU};
+  constexpr std::array<std::array<uint64_t, 2>, 4> kXmmInit = {{
+      {0x0123'4567'89AB'CDEFULL, 0xFEDC'BA98'7654'3210ULL},
+      {0x1111'2222'3333'4444ULL, 0x5555'6666'7777'8888ULL},
+      {0xAAAA'BBBB'CCCC'DDDDULL, 0xDEAD'BEEF'CAFE'BABEULL},
+      {0x3FF0'0000'0000'0000ULL, 0x4008'0000'0000'0000ULL},
+  }};
+  uint32_t ref_flags = 0U;
+  const prism::softfp::Float80 kTwoF80 = prism::softfp::Int64ToF80(2);
+  const prism::softfp::Float80 kRefSqrt2 = prism::softfp::F80Sqrt(
+      kTwoF80, prism::softfp::RoundMode::TIE_EVEN, prism::softfp::F80Precision::PC_64, ref_flags);
+  const prism::softfp::Float80 kRefSum =
+      prism::softfp::F80Add(kValA, kRefSqrt2, prism::softfp::RoundMode::NEG_INF,
+                            prism::softfp::F80Precision::PC_64, ref_flags);
+
+  const X87FxsaveResult ir = RunX87LongDoubleAndFxsave64(/*use_jit=*/false);
+  const X87FxsaveResult jit = RunX87LongDoubleAndFxsave64(/*use_jit=*/true);
+
+  ASSERT_TRUE(ir.halted);
+  ASSERT_TRUE(jit.halted);
+  EXPECT_TRUE(ir.reset_hygiene_ok);
+  EXPECT_TRUE(jit.reset_hygiene_ok);
+
+  // Extended precision and transcendental assertions.
+  EXPECT_EQ(ir.ext_i64, int64_t{0x1000'0000'0000'0003LL});
+  EXPECT_EQ(ir.sqrt2_f80, kRefSqrt2);
+  EXPECT_NE(ir.sqrt2_f80.mant & 0x7FFULL, 0ULL);  // Preserves bits below f64 53-bit significand.
+  EXPECT_NEAR(ir.sin_half, std::sin(0.5), 1e-15);
+  EXPECT_NEAR(ir.cos_half, std::cos(0.5), 1e-15);
+  EXPECT_EQ(ir.fyl2x_i64, 9);
+  EXPECT_EQ(ir.fprem1_i64, -1);
+
+  // `FXSAVE64` image and post-`FXRSTOR64` live restoration assertions.
+  EXPECT_EQ(ir.fxsave_fcw, 0x077FU);
+  EXPECT_EQ(ir.fxsave_fsw, ir.fsw_pre);
+  EXPECT_EQ((ir.fxsave_fsw >> prism::kX86FswTopShift) & 7U, 6U);
+  EXPECT_EQ(ir.fxsave_ftw_abridged, 0xC0U);  // Physical R6 and R7 occupied.
+  EXPECT_EQ(ir.fxsave_mxcsr, 0x3F80U);
+  EXPECT_EQ(ir.fxsave_st0, kRefSqrt2);
+  EXPECT_EQ(ir.fxsave_st1, kValA);
+  EXPECT_EQ(ir.fcw_after, 0x077FU);
+  EXPECT_EQ(ir.fsw_after, ir.fsw_pre);
+  EXPECT_EQ(ir.mxcsr_after, 0x3F80U);
+  EXPECT_EQ(ir.st0_restored, kRefSqrt2);
+  EXPECT_EQ(ir.st1_restored, kValA);
+  EXPECT_EQ(ir.final_sum, kRefSum);
+  for (size_t i = 0U; i < 4U; ++i) {
+    EXPECT_EQ(ir.fxsave_xmm[i], kXmmInit[i]) << "FXSAVE XMM mismatch at " << i;
+    EXPECT_EQ(ir.xmm_after[i], kXmmInit[i]) << "FXRSTOR XMM mismatch at " << i;
+  }
+
+  // Bit-exact `ir-interp` vs `jit` parity.
+  EXPECT_EQ(jit.ext_i64, ir.ext_i64);
+  EXPECT_EQ(jit.sqrt2_f80, ir.sqrt2_f80);
+  EXPECT_EQ(std::bit_cast<uint64_t>(jit.sin_half), std::bit_cast<uint64_t>(ir.sin_half));
+  EXPECT_EQ(std::bit_cast<uint64_t>(jit.cos_half), std::bit_cast<uint64_t>(ir.cos_half));
+  EXPECT_EQ(jit.fyl2x_i64, ir.fyl2x_i64);
+  EXPECT_EQ(jit.fprem1_i64, ir.fprem1_i64);
+  EXPECT_EQ(jit.fcw_after, ir.fcw_after);
+  EXPECT_EQ(jit.fsw_after, ir.fsw_after);
+  EXPECT_EQ(jit.mxcsr_after, ir.mxcsr_after);
+  EXPECT_EQ(jit.st0_restored, ir.st0_restored);
+  EXPECT_EQ(jit.st1_restored, ir.st1_restored);
+  EXPECT_EQ(jit.final_sum, ir.final_sum);
+  EXPECT_EQ(jit.xmm_after, ir.xmm_after);
+  EXPECT_EQ(prism::X86Mxcsr(jit.cpu), prism::X86Mxcsr(ir.cpu));
+}
+
+// -----------------------------------------------------------------------------
+// Test 6: OS Lazy FPU Context Switch (`CR0.TS = 1` -> `#NM` -> `CLTS` + `FXRSTOR64`)
+// -----------------------------------------------------------------------------
+
+struct LazyFpuResult {
+  bool halted = false;
+  bool triple_faulted = false;
+  uint8_t final_cpl = 0xFFU;
+  uint64_t final_cr0 = 0ULL;
+  uint64_t expected_fault_rip = 0ULL;
+  uint64_t tbs_compiled = 0ULL;
+  std::array<uint64_t, 2> out_addps{};
+  std::array<uint64_t, 2> out_addsd{};
+  prism::CpuState cpu{};
+};
+
+LazyFpuResult RunLazyFpuContextSwitch(bool use_jit) {
+  constexpr uint64_t kPteP = uint64_t{1} << 0;
+  constexpr uint64_t kPteRw = uint64_t{1} << 1;
+  constexpr uint64_t kPteU = uint64_t{1} << 2;
+
+  constexpr Addr kKernelEntry = 0x1000ULL;
+  constexpr Addr kNmHandler = 0x2000ULL;
+  constexpr Addr kDoneHandler = 0x3000ULL;
+  constexpr Addr kUserEntry = 0x4000ULL;
+  constexpr Addr kKernelStackTop = 0x5FF0ULL;
+  constexpr Addr kTablesPage = 0x6000ULL;
+  constexpr Addr kGdtBase = kTablesPage + 0x000ULL;
+  constexpr Addr kIdtBase = kTablesPage + 0x100ULL;
+  constexpr Addr kIdtrDesc = kTablesPage + 0xA00ULL;
+  constexpr Addr kTssBase = kTablesPage + 0xB00ULL;
+  constexpr Addr kUserData = 0x7000ULL;
+  constexpr Addr kUserStackTop = 0x7FF0ULL;
+
+  constexpr Addr kPml4 = 0x8000ULL;
+  constexpr Addr kPdpt = 0x9000ULL;
+  constexpr Addr kPd = 0xA000ULL;
+  constexpr Addr kPt = 0xB000ULL;
+  constexpr Addr kFxsaveArea = 0xC000ULL;     // Ring 0 only, 16-byte aligned.
+  constexpr Addr kKernelXmmInit = 0xC200ULL;  // 4 * 16 bytes, Ring 0 only.
+
+  const std::array<float, 4> kXmm0Init = {1.5f, 2.25f, 3.5f, -4.0f};
+  const std::array<float, 4> kXmm1Init = {0.5f, 1.75f, 2.5f, 10.0f};
+  const std::array<double, 2> kXmm2Init = {10.25, 20.5};
+  const std::array<double, 2> kXmm3Init = {0.75, -0.5};
+
+  AddressSpace bus(kDramBase, kDramSize);
+  WriteBytesPhys(bus, kKernelXmmInit + 0U, kXmm0Init.data(), sizeof(kXmm0Init));
+  WriteBytesPhys(bus, kKernelXmmInit + 16U, kXmm1Init.data(), sizeof(kXmm1Init));
+  WriteBytesPhys(bus, kKernelXmmInit + 32U, kXmm2Init.data(), sizeof(kXmm2Init));
+  WriteBytesPhys(bus, kKernelXmmInit + 48U, kXmm3Init.data(), sizeof(kXmm3Init));
+
+  // Identity-mapped 4-level page tables covering pages `0x1..0xC`.
+  WriteU64Phys(bus, kPml4, kPdpt | kPteP | kPteRw | kPteU);
+  WriteU64Phys(bus, kPdpt, kPd | kPteP | kPteRw | kPteU);
+  WriteU64Phys(bus, kPd, kPt | kPteP | kPteRw | kPteU);
+  for (Addr p = 0x1ULL; p <= 0xCULL; ++p) {
+    uint64_t flags = kPteP | kPteRw;
+    if (p == 0x4ULL || p == 0x7ULL) {
+      flags |= kPteU;  // Ring 3 code (`0x4000`) and data/stack (`0x7000`).
+    }
+    WriteU64Phys(bus, kPt + p * 8U, (p << 12) | flags);
+  }
+
+  // GDT with Ring 0 code/data, Ring 3 data/code, and 64-bit TSS descriptor.
+  WriteU64Phys(bus, kGdtBase + 0x08ULL, MakeSegDesc64(0x9BU, 0xA0U));
+  WriteU64Phys(bus, kGdtBase + 0x10ULL, MakeSegDesc64(0x93U, 0xC0U));
+  WriteU64Phys(bus, kGdtBase + 0x18ULL, MakeSegDesc64(0xF3U, 0xC0U));
+  WriteU64Phys(bus, kGdtBase + 0x20ULL, MakeSegDesc64(0xFBU, 0xA0U));
+  const uint64_t tss_lo = 0x67ULL | ((kTssBase & 0xFFFFULL) << 16) |
+                          (((kTssBase >> 16) & 0xFFULL) << 32) | (uint64_t{0x89} << 40) |
+                          (((kTssBase >> 24) & 0xFFULL) << 56);
+  const uint64_t tss_hi = (kTssBase >> 32) & 0xFFFF'FFFFULL;
+  WriteU64Phys(bus, kGdtBase + 0x28ULL, tss_lo);
+  WriteU64Phys(bus, kGdtBase + 0x30ULL, tss_hi);
+  WriteU64Phys(bus, kTssBase + 4U, kKernelStackTop);  // TSS64.RSP0.
+
+  // IDT64: `#NM` (vector 7, DPL=0 gate `0x8E`) and `INT 0x80` (DPL=3 gate `0xEE`).
+  WriteIdtGate64(bus, kIdtBase, static_cast<uint8_t>(prism::X86Exception::NM), kNmHandler, 0x08U,
+                 0x8EU);
+  WriteIdtGate64(bus, kIdtBase, 0x80U, kDoneHandler, 0x08U, 0xEEU);
+  const uint16_t idtr_limit = 0x08FFU;
+  WriteBytesPhys(bus, kIdtrDesc, &idtr_limit, sizeof(idtr_limit));
+  WriteBytesPhys(bus, kIdtrDesc + 2U, &kIdtBase, sizeof(kIdtBase));
+
+  // Kernel entry (`0x1000`): save initial XMM context via `FXSAVE64`, clobber
+  // live `XMM0..XMM3`, set `CR0.TS = 1`, and enter Ring 3 via `IRETQ`.
+  {
+    X86Asm a;
+    a.MovRegImm64(X86Gpr::RSP, kKernelStackTop);
+    a.MovRegImm64(X86Gpr::RAX, kIdtrDesc);
+    EmitLidtRax(a);
+    a.MovRegImm32(X86Gpr::RAX, 0x28U);
+    EmitLtrAx(a);
+
+    a.MovRegImm64(X86Gpr::RSI, kKernelXmmInit);
+    for (uint8_t i = 0U; i < 4U; ++i) {
+      a.MovdqaLoad(i, X86Gpr::RSI, static_cast<int32_t>(i) * 16);
+    }
+    a.MovRegImm64(X86Gpr::RDI, kFxsaveArea);
+    a.Fxsave(X86Gpr::RDI, 0, /*is_64=*/true);
+    for (uint8_t i = 0U; i < 4U; ++i) {
+      a.Pxor(i, i);
+    }
+
+    // Set `CR0.TS = 1` before transferring control to Ring 3.
+    a.MovFromCr(X86Gpr::RAX, 0U);
+    a.OrImm(8U, X86Gpr::RAX, static_cast<int32_t>(prism::kX86Cr0Ts));
+    a.MovToCr(0U, X86Gpr::RAX);
+
+    a.Xor(4U, X86Gpr::R12, X86Gpr::R12);  // #NM trap counter.
+    a.Xor(4U, X86Gpr::R13, X86Gpr::R13);  // Saved faulting RIP.
+    a.Xor(4U, X86Gpr::R14, X86Gpr::R14);  // Saved CR0 observed inside #NM handler.
+
+    a.PushImm(0x1B);
+    a.MovRegImm64(X86Gpr::RAX, kUserStackTop);
+    a.Push(X86Gpr::RAX);
+    a.PushImm(0x202);
+    a.PushImm(0x23);
+    a.MovRegImm64(X86Gpr::RAX, kUserEntry);
+    a.Push(X86Gpr::RAX);
+    a.Iretq();
+    WriteBytesPhys(bus, kKernelEntry, a.Bytes());
+  }
+
+  // Ring 0 `#NM` handler (`0x2000`): records faulting RIP (`[RSP]`, no error
+  // code on `#NM`), increments `R12`, captures `CR0` with `TS = 1`, runs `CLTS`
+  // (flushing the stale `fp_ts = 1` TB from `LocalVaddrCache`), restores the
+  // saved context via `FXRSTOR64`, and resumes Ring 3 with `IRETQ`.
+  {
+    X86Asm a;
+    a.LoadMem(8U, X86Gpr::R13, X86Gpr::RSP, 0);
+    a.Inc(8U, X86Gpr::R12);
+    a.CmpImm(8U, X86Gpr::R12, 4);
+    const size_t jne_disp = a.Size() + 2U;
+    a.JccRel32(5U /*JNE*/, 0);
+    a.Hlt();
+
+    const size_t ok_off = a.Size();
+    a.Push(X86Gpr::RAX);
+    a.Push(X86Gpr::RDI);
+    a.MovFromCr(X86Gpr::RAX, 0U);
+    a.MovRegReg(8U, X86Gpr::R14, X86Gpr::RAX);
+    a.Clts();
+    a.MovRegImm64(X86Gpr::RDI, kFxsaveArea);
+    a.Fxrstor(X86Gpr::RDI, 0, /*is_64=*/true);
+    a.Pop(X86Gpr::RDI);
+    a.Pop(X86Gpr::RAX);
+    a.Iretq();
+
+    std::vector<uint8_t> code = a.Bytes();
+    WriteRel32(code, jne_disp, ok_off);
+    WriteBytesPhys(bus, kNmHandler, code);
+  }
+
+  // Ring 0 completion gate (`INT 0x80` -> `0x3000`).
+  {
+    X86Asm a;
+    a.Hlt();
+    WriteBytesPhys(bus, kDoneHandler, a.Bytes());
+  }
+
+  // Ring 3 user task (`0x4000`): split with `JMP +0` so `ADDPS XMM0, XMM1`
+  // begins its own TB in `LocalVaddrCache` with `fp_ts = true` and `uses_fp = true`.
+  Addr expected_fault_rip = 0ULL;
+  {
+    X86Asm a;
+    a.MovRegImm64(X86Gpr::RBX, kUserData);
+    a.JmpRel8(0);
+    expected_fault_rip = kUserEntry + a.Size();
+    a.Addps(0U, 1U);
+    a.Addsd(2U, 3U);
+    a.MovdqaStore(X86Gpr::RBX, 0, 0U);
+    a.MovdqaStore(X86Gpr::RBX, 16, 2U);
+    a.Int(0x80U);
+    WriteBytesPhys(bus, kUserEntry, a.Bytes());
+  }
+
+  X86TestHarness h(bus, /*io=*/nullptr, use_jit);
+  CpuBootParams boot{};
+  boot.entry_pc = kKernelEntry;
+  boot.arch_boot_args[1] = kPml4;
+  boot.arch_boot_args[2] = kGdtBase;
+  h.Boot(boot);
+  h.RunUntilHlt();
+
+  LazyFpuResult out{};
+  out.halted = h.x86->IsWfiRequested();
+  out.triple_faulted = h.x86->IsTripleFaulted();
+  out.final_cpl = h.x86->SysRegs().Cpl();
+  out.final_cr0 = h.x86->SysRegs().Cr0();
+  out.expected_fault_rip = expected_fault_rip;
+  out.tbs_compiled = h.ctx.stats.tbs_compiled;
+  out.out_addps = {ReadU64Phys(bus, kUserData + 0U), ReadU64Phys(bus, kUserData + 8U)};
+  out.out_addsd = {ReadU64Phys(bus, kUserData + 16U), ReadU64Phys(bus, kUserData + 24U)};
+  out.cpu = h.ctx.cpu;
+  return out;
+}
+
+TEST(X86BareMetalTest, OsLazyFpuContextSwitchViaNmAndClts) {
+  const LazyFpuResult ir = RunLazyFpuContextSwitch(/*use_jit=*/false);
+  const LazyFpuResult jit = RunLazyFpuContextSwitch(/*use_jit=*/true);
+
+  const std::array<float, 4> expected_ps = {2.0f, 4.0f, 6.0f, 6.0f};
+  const std::array<double, 2> expected_sd = {11.0, 20.5};
+  std::array<uint64_t, 2> exp_ps_u64{};
+  std::array<uint64_t, 2> exp_sd_u64{};
+  std::memcpy(exp_ps_u64.data(), expected_ps.data(), sizeof(exp_ps_u64));
+  std::memcpy(exp_sd_u64.data(), expected_sd.data(), sizeof(exp_sd_u64));
+
+  ASSERT_TRUE(ir.halted);
+  ASSERT_TRUE(jit.halted);
+  EXPECT_FALSE(ir.triple_faulted);
+  EXPECT_FALSE(jit.triple_faulted);
+  EXPECT_EQ(ir.final_cpl, 0U);
+  EXPECT_EQ(jit.final_cpl, 0U);
+  EXPECT_GT(jit.tbs_compiled, 0ULL);
+
+  // `#NM` fired exactly once at `ADDPS`, observed `CR0.TS = 1`, and `CLTS` cleared it.
+  EXPECT_EQ(ir.cpu.gpr[static_cast<size_t>(X86Gpr::R12)], 1ULL);
+  EXPECT_EQ(jit.cpu.gpr[static_cast<size_t>(X86Gpr::R12)], 1ULL);
+  EXPECT_EQ(ir.cpu.gpr[static_cast<size_t>(X86Gpr::R13)], ir.expected_fault_rip);
+  EXPECT_EQ(jit.cpu.gpr[static_cast<size_t>(X86Gpr::R13)], jit.expected_fault_rip);
+  EXPECT_NE(ir.cpu.gpr[static_cast<size_t>(X86Gpr::R14)] & prism::kX86Cr0Ts, 0ULL);
+  EXPECT_NE(jit.cpu.gpr[static_cast<size_t>(X86Gpr::R14)] & prism::kX86Cr0Ts, 0ULL);
+  EXPECT_EQ(ir.final_cr0 & prism::kX86Cr0Ts, 0ULL);
+  EXPECT_EQ(jit.final_cr0 & prism::kX86Cr0Ts, 0ULL);
+
+  EXPECT_EQ(ir.out_addps, exp_ps_u64);
+  EXPECT_EQ(ir.out_addsd, exp_sd_u64);
+  EXPECT_EQ(jit.out_addps, exp_ps_u64);
+  EXPECT_EQ(jit.out_addsd, exp_sd_u64);
+
+  for (size_t r = 0U; r < 16U; ++r) {
+    EXPECT_EQ(jit.cpu.gpr[r], ir.cpu.gpr[r]) << "GPR mismatch at reg " << r;
+  }
+  for (size_t i = 0U; i < 4U; ++i) {
+    EXPECT_EQ(jit.cpu.fpr[i], ir.cpu.fpr[i]) << "XMM lo mismatch at " << i;
+    EXPECT_EQ(jit.cpu.vreg_hi[i], ir.cpu.vreg_hi[i]) << "XMM hi mismatch at " << i;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Test 7: `MMX`/`EMMS`/`x87` Aliasing + SSE4.2 `PCMPISTRI` & Castagnoli `CRC32`
+// -----------------------------------------------------------------------------
+
+struct MmxSse42Result {
+  bool halted = false;
+  uint64_t mm_paddd = 0ULL;
+  uint64_t mm_pmullw = 0ULL;
+  uint16_t fxsave_fsw = 0U;
+  uint8_t fxsave_ftw_abridged = 0U;
+  prism::softfp::Float80 alias_st0{};
+  prism::softfp::Float80 alias_st1{};
+  prism::softfp::Float80 alias_st2{};
+  uint64_t x87_sum_after_emms = 0ULL;
+  uint16_t fsw_after_x87 = 0U;
+  prism::CpuState cpu{};
+};
+
+MmxSse42Result RunMmxAliasingAndSse42Kernel(bool use_jit) {
+  constexpr Addr kCodePc = 0x1000ULL;
+  constexpr Addr kDataBase = 0x4000ULL;
+
+  constexpr int32_t kOffMmIn0 = 0x000;
+  constexpr int32_t kOffMmIn1 = 0x008;
+  constexpr int32_t kOffMmMulA = 0x010;
+  constexpr int32_t kOffMmMulB = 0x018;
+  constexpr int32_t kOffStr = 0x040;     // 64B zero-padded (>32B string).
+  constexpr int32_t kOffNeedle = 0x080;  // 16B zero-padded needle.
+  constexpr int32_t kOffCrcBuf = 0x090;  // 15 bytes = 8 + 4 + 2 + 1.
+  constexpr int32_t kOffOutPaddd = 0x200;
+  constexpr int32_t kOffOutPmullw = 0x208;
+  constexpr int32_t kOffOutX87Sum = 0x210;
+  constexpr int32_t kOffOutFsw = 0x218;
+  constexpr int32_t kOffOutFxsave = 0x300;  // 512 bytes, 16-byte aligned.
+
+  constexpr uint64_t kMmIn0 = 0x0003'0004'0001'0002ULL;
+  constexpr uint64_t kMmIn1 = 0x0000'0020'0000'0010ULL;
+  constexpr std::array<int16_t, 4> kMulA = {-3, 100, 200, -10};
+  constexpr std::array<int16_t, 4> kMulB = {7, -4, 5, -6};
+  constexpr char kTestStr[] = "prism-rv x86_64 SSE4.2 PCMPISTRI strlen/strchr kernel!";
+  constexpr char kNeedle[] = "/";
+  constexpr std::array<uint8_t, 15> kCrcBytes = {
+      '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+  };
+
+  AddressSpace bus(kDramBase, kDramSize);
+  WriteU64Phys(bus, kDataBase + kOffMmIn0, kMmIn0);
+  WriteU64Phys(bus, kDataBase + kOffMmIn1, kMmIn1);
+  WriteBytesPhys(bus, kDataBase + kOffMmMulA, kMulA.data(), sizeof(kMulA));
+  WriteBytesPhys(bus, kDataBase + kOffMmMulB, kMulB.data(), sizeof(kMulB));
+  WriteBytesPhys(bus, kDataBase + kOffStr, kTestStr, std::strlen(kTestStr));
+  WriteBytesPhys(bus, kDataBase + kOffNeedle, kNeedle, 1U);
+  WriteBytesPhys(bus, kDataBase + kOffCrcBuf, kCrcBytes.data(), kCrcBytes.size());
+
+  X86Asm a;
+  a.MovRegImm64(X86Gpr::RBX, kDataBase);
+
+  // 1. MMX packed arithmetic (`PADDD` / `PMULLW`) + `FXSAVE64` snapshot of
+  //    physically aliased `ST(0..2)` (`mant == MM0..2`, `sign_exp == 0xFFFF`).
+  a.MovqMmLoad(0U, X86Gpr::RBX, kOffMmIn0);
+  a.MovqMmLoad(1U, X86Gpr::RBX, kOffMmMulA);
+  a.MovqMmLoad(2U, X86Gpr::RBX, kOffMmIn1);
+  a.PadddMm(0U, 2U);
+  a.MovqMmLoad(3U, X86Gpr::RBX, kOffMmMulB);
+  a.Simd0F(0U, 0xD5U, 1U, 3U);  // `PMULLW MM1, MM3`
+  a.MovqMmStore(X86Gpr::RBX, kOffOutPaddd, 0U);
+  a.MovqMmStore(X86Gpr::RBX, kOffOutPmullw, 1U);
+  a.Fxsave(X86Gpr::RBX, kOffOutFxsave, /*is_64=*/true);
+
+  // 2. `EMMS` clears all 8 abridged tag bits so a full 8-deep x87 calculation
+  //    succeeds without `#IS` stack overflow.
+  a.Emms();
+  for (int i = 0; i < 8; ++i) {
+    a.Fld1();
+  }
+  for (int i = 0; i < 7; ++i) {
+    a.Faddp(1U);
+  }
+  a.FistpMem64(X86Gpr::RBX, kOffOutX87Sum);
+  a.FnstswMem(X86Gpr::RBX, kOffOutFsw);
+
+  // 3. SSE4.2 `PCMPISTRI` `strlen` (`imm8 = 0x08`: ubyte, equal-each, positive, LS index).
+  a.Pxor(0U, 0U);
+  a.LeaMem(X86Gpr::RSI, X86Gpr::RBX, kOffStr - 16);
+  a.MovRegImm64(X86Gpr::RAX, static_cast<uint64_t>(int64_t{-16}));
+  const size_t strlen_loop = a.Size();
+  a.AddImm(8U, X86Gpr::RSI, 16);
+  a.AddImm(8U, X86Gpr::RAX, 16);
+  a.Simd0F3AMem(0x66U, 0x63U, 0U, X86Gpr::RSI, 0, 0x08U);
+  const int8_t strlen_rel =
+      static_cast<int8_t>(static_cast<int64_t>(strlen_loop) - static_cast<int64_t>(a.Size() + 2U));
+  a.JccRel8(5U /*JNE*/, strlen_rel);
+  a.Add(8U, X86Gpr::RAX, X86Gpr::RCX);
+  a.MovRegReg(8U, X86Gpr::R12, X86Gpr::RAX);  // R12 = strlen
+
+  // 4. SSE4.2 `PCMPISTRI` `strchr` (`imm8 = 0x00`: ubyte, equal-any, positive, LS index).
+  a.MovdquLoad(0U, X86Gpr::RBX, kOffNeedle);
+  a.LeaMem(X86Gpr::RSI, X86Gpr::RBX, kOffStr - 16);
+  a.MovRegImm64(X86Gpr::RAX, static_cast<uint64_t>(int64_t{-16}));
+  const size_t strchr_loop = a.Size();
+  a.AddImm(8U, X86Gpr::RSI, 16);
+  a.AddImm(8U, X86Gpr::RAX, 16);
+  a.Simd0F3AMem(0x66U, 0x63U, 0U, X86Gpr::RSI, 0, 0x00U);
+  const int8_t strchr_rel =
+      static_cast<int8_t>(static_cast<int64_t>(strchr_loop) - static_cast<int64_t>(a.Size() + 2U));
+  a.JccRel8(7U /*JA: CF==0 && ZF==0*/, strchr_rel);
+  const size_t jc_off = a.Size();
+  a.JccRel8(2U /*JC: match found*/, 0);
+  a.MovRegImm64(X86Gpr::R13, ~uint64_t{0});
+  const size_t jmp_done_off = a.Size();
+  a.JmpRel8(0);
+  const size_t found_off = a.Size();
+  a.Add(8U, X86Gpr::RAX, X86Gpr::RCX);
+  a.MovRegReg(8U, X86Gpr::R13, X86Gpr::RAX);  // R13 = strchr index
+  const size_t crc_off = a.Size();
+
+  // 5. Multi-width SSE4.2 Castagnoli `CRC32` over 15 bytes (`8 + 4 + 2 + 1`).
+  a.MovRegImm32(X86Gpr::R14, 0xFFFF'FFFFU);
+  a.Crc32Mem(8U, 8U, X86Gpr::R14, X86Gpr::RBX, kOffCrcBuf + 0);
+  a.Crc32Mem(4U, 4U, X86Gpr::R14, X86Gpr::RBX, kOffCrcBuf + 8);
+  a.Crc32Mem(4U, 2U, X86Gpr::R14, X86Gpr::RBX, kOffCrcBuf + 12);
+  a.Crc32Mem(4U, 1U, X86Gpr::R14, X86Gpr::RBX, kOffCrcBuf + 14);
+  a.Not(4U, X86Gpr::R14);
+  a.Hlt();
+
+  std::vector<uint8_t> code = a.Bytes();
+  code[jc_off + 1U] = static_cast<uint8_t>(static_cast<int8_t>(found_off - (jc_off + 2U)));
+  code[jmp_done_off + 1U] =
+      static_cast<uint8_t>(static_cast<int8_t>(crc_off - (jmp_done_off + 2U)));
+  WriteBytesPhys(bus, kCodePc, code);
+
+  X86TestHarness h(bus, /*io=*/nullptr, use_jit);
+  CpuBootParams boot{};
+  boot.entry_pc = kCodePc;
+  h.Boot(boot);
+  h.RunUntilHlt();
+
+  MmxSse42Result out{};
+  out.halted = h.x86->IsWfiRequested();
+  out.mm_paddd = ReadU64Phys(bus, kDataBase + kOffOutPaddd);
+  out.mm_pmullw = ReadU64Phys(bus, kDataBase + kOffOutPmullw);
+  out.fxsave_fsw = ReadU16Phys(bus, kDataBase + kOffOutFxsave + 2U);
+  out.fxsave_ftw_abridged = bus.DramHostPtr(kDataBase + kOffOutFxsave + 4U, 1U)[0];
+  out.alias_st0 = ReadF80Phys(bus, kDataBase + kOffOutFxsave + 32U);
+  out.alias_st1 = ReadF80Phys(bus, kDataBase + kOffOutFxsave + 48U);
+  out.alias_st2 = ReadF80Phys(bus, kDataBase + kOffOutFxsave + 64U);
+  out.x87_sum_after_emms = ReadU64Phys(bus, kDataBase + kOffOutX87Sum);
+  out.fsw_after_x87 = ReadU16Phys(bus, kDataBase + kOffOutFsw);
+  out.cpu = h.ctx.cpu;
+  return out;
+}
+
+TEST(X86BareMetalTest, MmxAliasingEmmsAndSse42StrAndCrc32Kernel) {
+  constexpr uint64_t kExpectedPaddd = 0x0003'0024'0001'0012ULL;
+  constexpr uint64_t kMmIn1 = 0x0000'0020'0000'0010ULL;
+  constexpr std::array<int16_t, 4> kExpectedPmullwWords = {-21, -400, 1000, 60};
+  uint64_t expected_pmullw = 0ULL;
+  std::memcpy(&expected_pmullw, kExpectedPmullwWords.data(), sizeof(expected_pmullw));
+
+  constexpr char kTestStr[] = "prism-rv x86_64 SSE4.2 PCMPISTRI strlen/strchr kernel!";
+  const uint64_t expected_strlen = std::strlen(kTestStr);
+  const uint64_t expected_strchr = static_cast<uint64_t>(std::strchr(kTestStr, '/') - kTestStr);
+  constexpr std::array<uint8_t, 15> kCrcBytes = {
+      '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+  };
+  const uint64_t expected_crc = ~ReferenceCrc32c(0xFFFF'FFFFU, kCrcBytes);
+
+  ASSERT_GT(expected_strlen, 32ULL);
+  ASSERT_GT(expected_strchr, 32ULL);
+
+  const MmxSse42Result ir = RunMmxAliasingAndSse42Kernel(/*use_jit=*/false);
+  const MmxSse42Result jit = RunMmxAliasingAndSse42Kernel(/*use_jit=*/true);
+
+  ASSERT_TRUE(ir.halted);
+  ASSERT_TRUE(jit.halted);
+
+  // MMX arithmetic and physical `ST(0..2)` aliasing with `sign_exp == 0xFFFF`.
+  EXPECT_EQ(ir.mm_paddd, kExpectedPaddd);
+  EXPECT_EQ(ir.mm_pmullw, expected_pmullw);
+  EXPECT_EQ((ir.fxsave_fsw >> prism::kX86FswTopShift) & 7U, 0U);
+  EXPECT_EQ(ir.fxsave_ftw_abridged, 0xFFU);
+  EXPECT_EQ(ir.alias_st0.mant, kExpectedPaddd);
+  EXPECT_EQ(ir.alias_st0.sign_exp, 0xFFFFU);
+  EXPECT_EQ(ir.alias_st1.mant, expected_pmullw);
+  EXPECT_EQ(ir.alias_st1.sign_exp, 0xFFFFU);
+  EXPECT_EQ(ir.alias_st2.mant, kMmIn1);
+  EXPECT_EQ(ir.alias_st2.sign_exp, 0xFFFFU);
+
+  // Clean switch back to 80-bit x87 after `EMMS` (zero `#IS` stack fault).
+  EXPECT_EQ(ir.x87_sum_after_emms, 8ULL);
+  EXPECT_EQ(ir.fsw_after_x87 & (prism::kX86FswIe | prism::kX86FswSf), 0U);
+
+  // SSE4.2 `PCMPISTRI` string ops and Castagnoli `CRC32`.
+  EXPECT_EQ(ir.cpu.gpr[static_cast<size_t>(X86Gpr::R12)], expected_strlen);
+  EXPECT_EQ(ir.cpu.gpr[static_cast<size_t>(X86Gpr::R13)], expected_strchr);
+  EXPECT_EQ(ir.cpu.gpr[static_cast<size_t>(X86Gpr::R14)], expected_crc);
+
+  // Bit-exact `ir-interp` vs `jit` parity.
+  EXPECT_EQ(jit.mm_paddd, ir.mm_paddd);
+  EXPECT_EQ(jit.mm_pmullw, ir.mm_pmullw);
+  EXPECT_EQ(jit.fxsave_fsw, ir.fxsave_fsw);
+  EXPECT_EQ(jit.fxsave_ftw_abridged, ir.fxsave_ftw_abridged);
+  EXPECT_EQ(jit.alias_st0, ir.alias_st0);
+  EXPECT_EQ(jit.alias_st1, ir.alias_st1);
+  EXPECT_EQ(jit.alias_st2, ir.alias_st2);
+  EXPECT_EQ(jit.x87_sum_after_emms, ir.x87_sum_after_emms);
+  EXPECT_EQ(jit.fsw_after_x87, ir.fsw_after_x87);
+  for (size_t r = 0U; r < 16U; ++r) {
+    EXPECT_EQ(jit.cpu.gpr[r], ir.cpu.gpr[r]) << "GPR mismatch at reg " << r;
   }
 }
 
