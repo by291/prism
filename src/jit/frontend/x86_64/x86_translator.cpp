@@ -77,7 +77,8 @@ IrBlock X86Translator::TranslateBlock(const CpuState& cpu, const X86SysRegBank& 
   bool terminated = false;
   X86TransCtx ctx{builder, helpers_, spec, start_pc, start_pc, 0U};
 
-  while (insns < limit) {
+  const bool allow_sti_shadow_ext = !spec.straddle && (max_insns_override != 1U);
+  while (insns < limit || (ctx.sti_shadow_pending && allow_sti_shadow_ext)) {
     // Stop before a debugger breakpoint on any instruction after index 0.
     if (insns > 0U && breakpoints != nullptr && breakpoints->contains(pc)) {
       break;
@@ -121,6 +122,8 @@ IrBlock X86Translator::TranslateBlock(const CpuState& cpu, const X86SysRegBank& 
     ctx.pc = pc;
     ctx.insns_so_far = insns;
     ctx.block_ended = false;
+    const bool stop_after_this_insn = ctx.sti_shadow_pending;
+    ctx.sti_shadow_pending = false;
 
     if (decoded.status == X86DecodeStatus::TOO_LONG_GP) {
       ctx.EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::GP), true, 0U), 0ULL);
@@ -161,6 +164,12 @@ IrBlock X86Translator::TranslateBlock(const CpuState& cpu, const X86SysRegBank& 
 
     if (ctx.block_ended) {
       terminated = true;
+      break;
+    }
+
+    // End the TB immediately after the 1-instruction `STI` interrupt shadow so
+    // any pending maskable IRQ is checked right after the shadowed instruction.
+    if (stop_after_this_insn) {
       break;
     }
 

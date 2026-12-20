@@ -1823,25 +1823,25 @@ std::vector<uint8_t> BuildEndToEndQ35Payload() {
       a.MovRegImm32(X86Gpr::RAX, static_cast<uint8_t>(ch)).OutDx(1U);
     }
 
-    // 6. Enable interrupts and wait in `HLT` until host injects a byte on COM1
-    // and GSI 4 ISR fires. Arm a generous 2 s TSC-Deadline watchdog solely so
-    // `SmpCoordinator` keeps headless `--enable-stdin=false` execution live while
-    // the host thread posts `PushRxByte('Z')`; disarm immediately once
-    // `com1_isr` sets `[R15 + 0x38]`. Putting `STI` outside the loop keeps
-    // `LoadMem; Test; JNZ; Hlt` in one TB so `DeliverPendingIrq` cannot fire
-    // between `STI` and `HLT` (missing 1-insn `STI` shadow noted for Task 7).
+    // 6. Wait in `STI; HLT` until host injects a byte on COM1 and GSI 4 ISR
+    // fires. Arm a generous 2 s TSC-Deadline watchdog solely so `SmpCoordinator`
+    // keeps headless `--enable-stdin=false` execution live while the host thread
+    // posts `PushRxByte('Z')`. Using the canonical Linux `cli; check; jnz; sti;
+    // hlt` loop relies on Intel's 1-instruction `STI` interrupt shadow so the
+    // COM1 IRQ can never slip between `STI` and `HLT` and stall on the watchdog.
     a.Rdtsc();
     a.ShlImm(8U, X86Gpr::RDX, 32U).Or(8U, X86Gpr::RAX, X86Gpr::RDX);
     a.AddImm(8U, X86Gpr::RAX, 2'000'000'000);  // 2 s at 1,000 MHz TSC
     a.MovRegReg(8U, X86Gpr::RDX, X86Gpr::RAX).ShrImm(8U, X86Gpr::RDX, 32U);
     a.MovRegImm32(X86Gpr::RCX, prism::kX86MsrTscDeadline).Wrmsr();
-    a.Sti();
 
     const size_t com1_loop = a.Size();
+    a.Cli();
     a.LoadMem(8U, X86Gpr::RAX, X86Gpr::R15, 0x38);
     a.Test(8U, X86Gpr::RAX, X86Gpr::RAX);
     const size_t com1_jnz = a.Size();
     a.JccRel8(5U, 0);  // JNZ done_com1
+    a.Sti();
     a.Hlt();
     a.JmpRel8(static_cast<int8_t>(static_cast<int>(com1_loop) - static_cast<int>(a.Size() + 2U)));
     const size_t com1_done = a.Size();
@@ -1873,12 +1873,13 @@ std::vector<uint8_t> BuildEndToEndQ35Payload() {
     a.MovRegReg(8U, X86Gpr::RDX, X86Gpr::RAX).ShrImm(8U, X86Gpr::RDX, 32U);
     a.MovRegImm32(X86Gpr::RCX, prism::kX86MsrTscDeadline).Wrmsr();
 
-    a.Sti();
     const size_t tmr_loop = a.Size();
+    a.Cli();
     a.LoadMem(8U, X86Gpr::RAX, X86Gpr::R15, 0x48);
     a.Test(8U, X86Gpr::RAX, X86Gpr::RAX);
     const size_t tmr_jnz = a.Size();
     a.JccRel8(5U, 0);
+    a.Sti();
     a.Hlt();
     a.JmpRel8(static_cast<int8_t>(static_cast<int>(tmr_loop) - static_cast<int>(a.Size() + 2U)));
     const size_t tmr_done = a.Size();

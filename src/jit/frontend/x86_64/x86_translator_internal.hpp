@@ -63,6 +63,10 @@ struct X86TransCtx {
   Addr next_rip = 0ULL;
   uint16_t insns_so_far = 0U;
   bool block_ended = false;
+  // Set by `STI` to inhibit maskable IRQ delivery until after the immediately
+  // following instruction completes (Intel SDM Vol. 2B `STI` interrupt shadow,
+  // relied upon by Linux `native_safe_halt()`'s `sti; hlt` sequence).
+  bool sti_shadow_pending = false;
 
   // Live lazy condition-code state kept strictly in translation-time SSA temps
   // so overwritten intermediate ALU flags never emit `WRITE_CPU_U64`.

@@ -308,9 +308,11 @@ bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn) {
         b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.cli_sti), args, 3U, /*has_ret=*/false,
                          CallHelperEffect::CLOBBER_ALL);
         if (is_sti) {
-          // Yield budget and end TB so deliverable IRQs are checked promptly.
-          b.EmitExitDirect(/*exit_slot=*/0U, ctx.next_rip, next_insns);
-          ctx.block_ended = true;
+          // Enforce Intel's 1-instruction `STI` interrupt shadow by keeping the
+          // immediately following instruction (e.g., `HLT` in `sti; hlt`) inside
+          // this TB and terminating the TB immediately after it (`exec_budget`
+          // is zeroed inside `HelperX86CliSti` so IRQs are checked promptly).
+          ctx.sti_shadow_pending = true;
         }
       }
       return true;

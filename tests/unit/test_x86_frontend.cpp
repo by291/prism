@@ -2663,16 +2663,30 @@ TEST(X86TranslatorCtrlSysTest, FusedJccCmovSetccCallRetRepStringsAndSysOps) {
               static_cast<uint8_t>(prism::X86Exception::GP));
     EXPECT_EQ(h.sysregs.Cpl(), 0U);
 
-    // `STI` sets `IF`, yields `exec_budget = 0`, and terminates the TB.
+    // `STI` sets `IF`, yields `exec_budget = 0`, and enforces Intel's
+    // 1-instruction interrupt shadow by keeping exactly 1 following instruction
+    // inside the TB before terminating.
     h.cpu.exec_budget = 100;
     h.SetRflags(prism::kX86RflagsReserved1);
     a.Clear();
-    a.Sti().Nop();
+    a.Sti().Nop().Nop();
     h.WriteBytes(kX86CodeBase, a.Bytes());
     const prism::IrBlock sti_blk = h.RunAt(kX86CodeBase);
-    EXPECT_EQ(sti_blk.guest_insn_count, 1U);
+    EXPECT_EQ(sti_blk.guest_insn_count, 2U);
     EXPECT_NE(h.Rflags() & prism::kX86RflagsIf, 0ULL);
     EXPECT_EQ(h.cpu.exec_budget, 0);
+
+    // `STI; HLT` (`native_safe_halt`) stays in a single TB with `hlt_if_enabled = true`.
+    h.env.hlt_requested = false;
+    h.env.hlt_if_enabled = false;
+    h.SetRflags(prism::kX86RflagsReserved1);
+    a.Clear();
+    a.Sti().Hlt();
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    const prism::IrBlock sti_hlt_blk = h.RunAt(kX86CodeBase);
+    EXPECT_EQ(sti_hlt_blk.guest_insn_count, 2U);
+    EXPECT_TRUE(h.env.hlt_requested);
+    EXPECT_TRUE(h.env.hlt_if_enabled);
 
     // `HLT` at CPL 0 sets `hlt_requested`; at CPL 3 raises `#GP(0)`.
     h.env.hlt_requested = false;
