@@ -129,6 +129,7 @@ class X86Cpu final : public ArchCpu {
   void SetGdbWatchpoints(const std::vector<Watchpoint>* watchpoints) override;
   void SetSuppressWatchpointsOnce(bool suppress) noexcept override;
   bool IsSuppressWatchpointsOnce() const noexcept override { return suppress_watchpoints_once_; }
+  bool GdbWatchpointPostAccess() const noexcept override { return true; }
   WatchpointHit LastWatchpointHit() const noexcept override { return env_.gdb_watch_info; }
 
   std::unordered_map<std::string, std::string> BuildGdbTargetXmlMap() const override;

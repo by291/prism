@@ -3360,15 +3360,19 @@ TEST(GdbX86MachineTest, BreakpointsSingleStepAndWatchpointsWithStepOver) {
     ASSERT_TRUE(client.Exchange("p10", reply));
     EXPECT_EQ(reply, EncodeRegLe64(kEntry + off_swbp));
 
-    // Remove `Z0`, continue -> pre-access `Z2` write watchpoint on `[rbx]`.
+    // Remove `Z0`, continue -> post-access `Z2` write watchpoint on `[rbx]`
+    // (matching x86 `DR0..DR3` / GNU GDB `amd64-tdep.c`: store has already
+    // committed `0x42` and `$rip` points to the following instruction).
     ASSERT_TRUE(client.Exchange(fmt::format("z0,{:x},1", kEntry + off_swbp), reply));
     EXPECT_EQ(reply, "OK");
     ASSERT_TRUE(client.Exchange("c", reply));
     EXPECT_EQ(reply, fmt::format("T05watch:{:x};thread:01;", kDataAddr));
+    ASSERT_TRUE(client.Exchange("p10", reply));
+    EXPECT_EQ(reply, EncodeRegLe64(kEntry + off_hwbp));
     ASSERT_TRUE(client.Exchange(fmt::format("m{:x},8", kDataAddr), reply));
-    EXPECT_EQ(reply, EncodeRegLe64(0ULL));  // Pre-access: store has not committed yet!
+    EXPECT_EQ(reply, EncodeRegLe64(0x42ULL));
 
-    // Continue WITHOUT removing `Z2` -> step-over commits `0x42`, then hits `Z1` at `off_hwbp`.
+    // Continue WITHOUT removing `Z2` -> hits unreported `Z1` at `off_hwbp`.
     ASSERT_TRUE(client.Exchange("c", reply));
     EXPECT_EQ(reply, "T05hwbreak:;thread:01;");
     ASSERT_TRUE(client.Exchange("p10", reply));
@@ -3376,23 +3380,25 @@ TEST(GdbX86MachineTest, BreakpointsSingleStepAndWatchpointsWithStepOver) {
     ASSERT_TRUE(client.Exchange(fmt::format("m{:x},8", kDataAddr), reply));
     EXPECT_EQ(reply, EncodeRegLe64(0x42ULL));
 
-    // Remove `Z1`, continue -> hits `Z3` read watchpoint at `off_hwbp`.
+    // Remove `Z1`, continue -> post-access `Z3` read watchpoint at `off_hwbp`
+    // (`rcx` has loaded `0x42` and `$rip` points to `off_awp`).
     ASSERT_TRUE(client.Exchange(fmt::format("z1,{:x},1", kEntry + off_hwbp), reply));
     EXPECT_EQ(reply, "OK");
     ASSERT_TRUE(client.Exchange("c", reply));
     EXPECT_EQ(reply, fmt::format("T05rwatch:{:x};thread:01;", kDataAddr));
-
-    // Continue WITHOUT removing `Z3` -> step-over reads `0x42` into `rcx`, then
-    // hits `Z4` access watchpoint at `off_awp` (`kDataAddr + 8`).
-    ASSERT_TRUE(client.Exchange("c", reply));
-    EXPECT_EQ(reply, fmt::format("T05awatch:{:x};thread:01;", kDataAddr + 8ULL));
     ASSERT_TRUE(client.Exchange("p10", reply));
     EXPECT_EQ(reply, EncodeRegLe64(kEntry + off_awp));
     ASSERT_TRUE(client.Exchange("p2", reply));  // `rcx` = regnum 2!
     EXPECT_EQ(reply, EncodeRegLe64(0x42ULL));
 
-    // Continue WITHOUT removing `Z4` -> step-over commits `0x42` to `kDataAddr + 8`
-    // and powers off cleanly (`W00`).
+    // Continue WITHOUT removing `Z3` -> executes `off_awp` and stops post-access
+    // on `Z4` access watchpoint (`kDataAddr + 8` already holds `0x42`).
+    ASSERT_TRUE(client.Exchange("c", reply));
+    EXPECT_EQ(reply, fmt::format("T05awatch:{:x};thread:01;", kDataAddr + 8ULL));
+    ASSERT_TRUE(client.Exchange(fmt::format("m{:x},8", kDataAddr + 8ULL), reply));
+    EXPECT_EQ(reply, EncodeRegLe64(0x42ULL));
+
+    // Continue WITHOUT removing `Z4` -> executes `mov r8d, 0x99` and powers off cleanly (`W00`).
     ASSERT_TRUE(client.Exchange("c", reply));
     EXPECT_EQ(reply, "W00");
 

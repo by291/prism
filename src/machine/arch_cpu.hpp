@@ -169,6 +169,12 @@ class ArchCpu {
   virtual void SetGdbWatchpoints(const std::vector<Watchpoint>* watchpoints) = 0;
   virtual void SetSuppressWatchpointsOnce(bool suppress) noexcept = 0;
   virtual bool IsSuppressWatchpointsOnce() const noexcept { return false; }
+  // Returns `true` when GNU GDB treats hardware watchpoints on this ISA as
+  // post-access / continuable (e.g., x86_64 `DR0..DR3`, where the watched store
+  // has already committed to memory and `$rip` points to the following
+  // instruction), or `false` for pre-access / non-steppable architectures
+  // (RISC-V, AArch64).
+  virtual bool GdbWatchpointPostAccess() const noexcept { return false; }
   virtual WatchpointHit LastWatchpointHit() const noexcept = 0;
 
   // Dispatches a guest hypercall (`HVC` / `SMC`) trapped by a hardware

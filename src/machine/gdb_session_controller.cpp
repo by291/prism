@@ -259,14 +259,14 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
   // Track CPUs that reported stopping on a breakpoint or pre-access watchpoint
   // during this session. Keying watchpoint stops on the exact stopped `pc`
   // ensures editing `$pc` never leaks watchpoint or IRQ suppression onto the
-  // newly selected instruction.
+  // newly selected instruction. `post_access_watch_stop[cid]` marks CPUs that
+  // just retired a post-access watched instruction (`GdbWatchpointPostAccess()`)
+  // and landed on the next PC without having reported any breakpoint there yet.
   std::array<bool, kMaxCpus> reported_bp_cpus{};
+  std::array<bool, kMaxCpus> post_access_watch_stop{};
   std::array<std::optional<Addr>, kMaxCpus> reported_watch_pc{};
   if (initial_reason == GdbStopReason::SW_BREAK || initial_reason == GdbStopReason::HW_BREAK) {
     reported_bp_cpus[cur_cpu] = true;
-  }
-  if (IsWatchStopReason(initial_reason)) {
-    reported_watch_pc[cur_cpu] = cpus_[cur_cpu]->cpu.pc;
   }
 
   auto is_at_reported_watch = [&](uint32_t cid) noexcept {
@@ -293,6 +293,42 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
     return exited;
   };
 
+  // Finalizes a watchpoint trap before reporting `T05watch`/`rwatch`/`awatch`:
+  // on post-access architectures (x86_64 `DR0..DR3`), retires the watched
+  // instruction immediately so guest memory reflects the store and `$rip`
+  // points to the following instruction (matching GNU GDB `amd64-tdep.c`).
+  // On pre-access architectures (RISC-V, AArch64), records `reported_watch_pc`
+  // so GDB's `have_nonsteppable_watchpoint` step or raw `c` retires it next.
+  auto finalize_watch_stop = [&](uint32_t cid) -> bool {
+    if (cid >= cpus_.size()) {
+      return false;
+    }
+    CpuContext& target = *cpus_[cid];
+    if (!target.arch->GdbWatchpointPostAccess()) {
+      reported_watch_pc[cid] = target.cpu.pc;
+      post_access_watch_stop[cid] = false;
+      return false;
+    }
+
+    reported_watch_pc[cid].reset();
+    reported_bp_cpus[cid] = false;
+    target.arch->ClearWfiRequested();
+    target.arch->SetSuppressWatchpointsOnce(true);
+    bool step_hit_watch = false;
+    const bool exited = run_step_on_owner(target, step_hit_watch);
+    target.arch->SetSuppressWatchpointsOnce(false);
+    if (exited) {
+      notify_exit_once(exit_code);
+      return true;
+    }
+    post_access_watch_stop[cid] = true;
+    return false;
+  };
+
+  if (IsWatchStopReason(initial_reason) && finalize_watch_stop(cur_cpu)) {
+    return;
+  }
+
   auto step_over_if_bp_or_watch = [&](uint32_t cid, bool& hit_new_watch,
                                       WatchpointHit& new_watch) -> bool {
     hit_new_watch = false;
@@ -301,6 +337,13 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
     }
 
     CpuContext& target = *cpus_[cid];
+    if (post_access_watch_stop[cid]) {
+      // Do not step past an unreported breakpoint sitting at the instruction
+      // immediately following a post-access watchpoint.
+      post_access_watch_stop[cid] = false;
+      return false;
+    }
+
     if (is_at_reported_watch(cid)) {
       reported_watch_pc[cid].reset();
       reported_bp_cpus[cid] = false;
@@ -363,6 +406,7 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
       }
       const bool stepping_reported_watch = is_at_reported_watch(target_id);
       reported_bp_cpus[target_id] = false;
+      post_access_watch_stop[target_id] = false;
       reported_watch_pc[target_id].reset();
 
       // Suppress pending IRQ delivery specifically when stepping over a
@@ -386,10 +430,12 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
 
       if (step_hit_watch) {
         const WatchpointHit hit = target.arch->LastWatchpointHit();
+        if (finalize_watch_stop(target_id)) {
+          return;
+        }
         cur_cpu = target_id;
         reason = WatchStopReasonFor(hit.type);
         watch_addr = hit.addr;
-        reported_watch_pc[target_id] = target.cpu.pc;
         continue;
       }
 
@@ -411,9 +457,11 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
         return;
       }
       if (hit_new_watch) {
+        if (finalize_watch_stop(cur_cpu)) {
+          return;
+        }
         reason = WatchStopReasonFor(new_watch.type);
         watch_addr = new_watch.addr;
-        reported_watch_pc[cur_cpu] = cpus_[cur_cpu]->cpu.pc;
         continue;
       }
 
@@ -428,10 +476,12 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
           return;
         }
         if (hit_new_watch) {
+          if (finalize_watch_stop(cid)) {
+            return;
+          }
           cur_cpu = cid;
           reason = WatchStopReasonFor(new_watch.type);
           watch_addr = new_watch.addr;
-          reported_watch_pc[cid] = cpus_[cid]->cpu.pc;
           break;
         }
       }
