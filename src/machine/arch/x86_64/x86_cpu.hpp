@@ -15,9 +15,9 @@
 //     tracking, set `phys_page1`, and pack `kTbSpecFlagStraddle`.
 //   - IDT64 trap delivery, triple-fault halt, LAPIC NMI/IRQ delegation, `HLT`
 //     wake/timer deadline hooks, and thread-safe AP `WAIT_FOR_SIPI` startup.
-//   - Core GDB register contract (`RAX..R15`, `RIP = 16`, 32-bit `EFLAGS = 17`)
-//     and side-effect-free debug memory inspection. Full Target XML and
-//     SSE/x87 register serialization extend this stub in Phase 5.
+//   - Canonical `i386:x86-64` GDB Target XML (`target.xml` + 4 feature annexes),
+//     full register serialization (`0..70` delegated to `x86_gdb.{hpp,cpp}`),
+//     and atomic side-effect-free debug memory inspection.
 // =============================================================================
 
 #include <atomic>
@@ -38,6 +38,7 @@
 #include "core/arch/x86_64/x86_sysregs.hpp"
 #include "core/types.hpp"
 #include "jit/frontend/x86_64/x86_translator.hpp"
+#include "machine/arch/x86_64/x86_gdb.hpp"
 #include "machine/arch_cpu.hpp"
 
 namespace prism {
@@ -49,11 +50,6 @@ class SoftTlb;
 // Concrete x86_64 (IA-32e Long Mode + Real Mode reset/SIPI) `ArchCpu` plugin.
 class X86Cpu final : public ArchCpu {
  public:
-  // Baseline x86_64 GDB core register numbers (Phase 5 adds FPU/SSE/segment XML).
-  static constexpr uint32_t kGdbRegCountCore = 18U;  // RAX..R15 (0..15), RIP (16), EFLAGS (17).
-  static constexpr uint32_t kGdbRegRip = 16U;
-  static constexpr uint32_t kGdbRegEflags = 17U;
-
   X86Cpu(AddressSpace& bus, SoftTlb& tlb, uint32_t cpu_id, IoPortSpace* io_ports = nullptr,
          std::function<void(uint64_t)> on_code_page_write = {}, bool smp_mode = false,
          std::function<uint64_t()> tsc_source = {}, X86ApicTarget* apic_target = nullptr,
@@ -136,11 +132,11 @@ class X86Cpu final : public ArchCpu {
   WatchpointHit LastWatchpointHit() const noexcept override { return env_.gdb_watch_info; }
 
   std::unordered_map<std::string, std::string> BuildGdbTargetXmlMap() const override;
-  uint32_t GdbCoreRegCount() const noexcept override { return kGdbRegCountCore; }
+  uint32_t GdbCoreRegCount() const noexcept override { return kX86GdbCoreRegCount; }
   size_t GdbCoreRegByteSize(uint32_t regnum) const noexcept override {
-    return (regnum == kGdbRegEflags) ? 4U : 8U;
+    return X86GdbCoreRegByteSize(regnum);
   }
-  uint32_t GdbPcRegNum() const noexcept override { return kGdbRegRip; }
+  uint32_t GdbPcRegNum() const noexcept override { return kX86GdbRegRip; }
   bool ReadGdbReg(const CpuContext& ctx, uint32_t regnum, std::vector<uint8_t>& out) const override;
   bool WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const uint8_t> data) override;
   bool DebugReadMemory(const CpuContext& ctx, Addr vaddr, size_t len,

@@ -23,36 +23,6 @@
 namespace prism {
 namespace {
 
-void StoreLe64(uint64_t val, std::vector<uint8_t>& out) {
-  out.resize(8U);
-  for (size_t i = 0U; i < 8U; ++i) {
-    out[i] = static_cast<uint8_t>((val >> (i * 8U)) & 0xFFULL);
-  }
-}
-
-void StoreLe32(uint32_t val, std::vector<uint8_t>& out) {
-  out.resize(4U);
-  for (size_t i = 0U; i < 4U; ++i) {
-    out[i] = static_cast<uint8_t>((val >> (i * 8U)) & 0xFFU);
-  }
-}
-
-uint64_t LoadLe64(std::span<const uint8_t> data) noexcept {
-  uint64_t val = 0ULL;
-  for (size_t i = 0U; i < 8U; ++i) {
-    val |= static_cast<uint64_t>(data[i]) << (i * 8U);
-  }
-  return val;
-}
-
-uint32_t LoadLe32(std::span<const uint8_t> data) noexcept {
-  uint32_t val = 0U;
-  for (size_t i = 0U; i < 4U; ++i) {
-    val |= static_cast<uint32_t>(data[i]) << (i * 8U);
-  }
-  return val;
-}
-
 const IrRuntimeHooks& SharedX86IrHooks() {
   static const IrRuntimeHooks kHooks = []() {
     IrRuntimeHooks h{};
@@ -600,77 +570,15 @@ void X86Cpu::SetSuppressWatchpointsOnce(bool suppress) noexcept {
 }
 
 std::unordered_map<std::string, std::string> X86Cpu::BuildGdbTargetXmlMap() const {
-  // Minimal x86_64 core Target XML stub; Phase 5 extends this with segment,
-  // x87/FPU, SSE/XMM, MXCSR, and system register features.
-  static constexpr std::array<std::string_view, 16> kGprNames = {
-      "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
-      "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15",
-  };
-  std::string target_xml =
-      "<?xml version=\"1.0\"?>\n"
-      "<!DOCTYPE target SYSTEM \"gdb-target.dtd\">\n"
-      "<target version=\"1.0\">\n"
-      "  <architecture>i386:x86-64</architecture>\n"
-      "  <feature name=\"org.gnu.gdb.i386.core\">\n";
-  for (uint32_t i = 0U; i < 16U; ++i) {
-    const char* type_attr = (i == 4U || i == 5U) ? " type=\"data_ptr\"" : "";
-    target_xml += fmt::format("    <reg name=\"{}\" bitsize=\"64\"{} regnum=\"{}\"/>\n",
-                              kGprNames[i], type_attr, i);
-  }
-  target_xml +=
-      "    <reg name=\"rip\" bitsize=\"64\" type=\"code_ptr\" regnum=\"16\"/>\n"
-      "    <reg name=\"eflags\" bitsize=\"32\" regnum=\"17\"/>\n"
-      "  </feature>\n"
-      "</target>\n";
-
-  return {
-      {"target.xml", std::move(target_xml)},
-  };
+  return BuildX86GdbTargetXmlMap();
 }
 
 bool X86Cpu::ReadGdbReg(const CpuContext& ctx, uint32_t regnum, std::vector<uint8_t>& out) const {
-  if (regnum < 16U) {
-    StoreLe64(ctx.cpu.gpr[regnum], out);
-    return true;
-  }
-  if (regnum == kGdbRegRip) {
-    StoreLe64(ctx.cpu.pc, out);
-    return true;
-  }
-  if (regnum == kGdbRegEflags) {
-    StoreLe32(static_cast<uint32_t>(ReadMaterializedRflags(ctx.cpu)), out);
-    return true;
-  }
-  return false;
+  return ReadX86GdbReg(ctx, sysregs_, env_, regnum, out);
 }
 
 bool X86Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const uint8_t> data) {
-  if (regnum < 16U) {
-    if (data.size() != 8U) {
-      return false;
-    }
-    ctx.cpu.gpr[regnum] = LoadLe64(data);
-    return true;
-  }
-  if (regnum == kGdbRegRip) {
-    if (data.size() != 8U) {
-      return false;
-    }
-    ctx.cpu.pc = LoadLe64(data);
-    ctx.cpu.next_pc = ctx.cpu.pc;
-    return true;
-  }
-  if (regnum == kGdbRegEflags) {
-    if (data.size() != 4U) {
-      return false;
-    }
-    const uint64_t next_low = static_cast<uint64_t>(LoadLe32(data));
-    X86Rflags(ctx.cpu) = ((X86Rflags(ctx.cpu) & ~0xFFFF'FFFFULL) | next_low) | kX86RflagsReserved1;
-    X86CcOpSlot(ctx.cpu) = static_cast<uint64_t>(X86CcOp::EFLAGS);
-    mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
-    return true;
-  }
-  return false;
+  return WriteX86GdbReg(ctx, sysregs_, mmu_, regnum, data);
 }
 
 bool X86Cpu::DebugReadMemory(const CpuContext& ctx, Addr vaddr, size_t len,

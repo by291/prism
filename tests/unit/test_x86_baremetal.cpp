@@ -908,16 +908,26 @@ TEST(X86BareMetalTest, X86CpuGdbContractAndSipiReset) {
   EXPECT_EQ(raw->SysRegs().Seg(prism::X86Seg::CS).base, 0x8000ULL);
   EXPECT_EQ(ctx.cpu.pc, 0x8000ULL);
 
-  // Core GDB register contract (`RAX..R15`, `RIP = 16`, `EFLAGS = 17`).
+  // Canonical i386:x86-64 GDB register contract (`0..56`, 536 bytes total).
   EXPECT_EQ(raw->Arch(), GuestArch::X86_64);
-  EXPECT_EQ(raw->GdbCoreRegCount(), 18U);
+  EXPECT_EQ(raw->GdbCoreRegCount(), 57U);
   EXPECT_EQ(raw->GdbPcRegNum(), 16U);
   EXPECT_EQ(raw->GdbCoreRegByteSize(0U), 8U);
   EXPECT_EQ(raw->GdbCoreRegByteSize(16U), 8U);
   EXPECT_EQ(raw->GdbCoreRegByteSize(17U), 4U);
+  EXPECT_EQ(raw->GdbCoreRegByteSize(18U), 4U);
+  EXPECT_EQ(raw->GdbCoreRegByteSize(24U), 10U);
+  EXPECT_EQ(raw->GdbCoreRegByteSize(32U), 4U);
+  EXPECT_EQ(raw->GdbCoreRegByteSize(40U), 16U);
+  EXPECT_EQ(raw->GdbCoreRegByteSize(56U), 4U);
 
   const auto xml = raw->BuildGdbTargetXmlMap();
+  ASSERT_EQ(xml.size(), 5U);
   ASSERT_TRUE(xml.contains("target.xml"));
+  ASSERT_TRUE(xml.contains("64bit-core.xml"));
+  ASSERT_TRUE(xml.contains("64bit-sse.xml"));
+  ASSERT_TRUE(xml.contains("64bit-segments.xml"));
+  ASSERT_TRUE(xml.contains("x86_64-sysregs.xml"));
   EXPECT_NE(xml.at("target.xml").find("i386:x86-64"), std::string::npos);
 
   const std::vector<uint8_t> rax_in = {0x78, 0x56, 0x34, 0x12, 0xEF, 0xCD, 0xAB, 0x90};

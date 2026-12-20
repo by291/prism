@@ -28,6 +28,7 @@ add_library(prism_machine STATIC
   arch/aarch64/aarch64_cpu.cpp
   arch/riscv/riscv_cpu.cpp
   arch/x86_64/x86_cpu.cpp
+  arch/x86_64/x86_gdb.cpp
 
   # Firmware/ELF64 boot image loaders, `libfdt` v17 builder, and ACPI/AML encoder.
   boot/acpi_builder.cpp

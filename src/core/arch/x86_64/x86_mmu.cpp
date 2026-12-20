@@ -1543,7 +1543,7 @@ bool X86Mmu::DebugWrite(const CpuState& cpu, const X86SysRegBank& sysregs, Addr 
   if (len == 0U) {
     return true;
   }
-  if ((vaddr + (len - 1U)) < vaddr) {
+  if (src == nullptr || (vaddr + (len - 1U)) < vaddr) {
     return false;
   }
 
@@ -1551,6 +1551,20 @@ bool X86Mmu::DebugWrite(const CpuState& cpu, const X86SysRegBank& sysregs, Addr 
   X86SysRegBank dbg_sys = sysregs;
   dbg_sys.SetCpl(0U);
   const uint64_t dbg_rflags = X86Rflags(cpu) | kX86RflagsAc;
+
+  struct DebugWriteChunk {
+    Addr paddr = 0ULL;
+    size_t src_offset = 0U;
+    size_t len = 0U;
+    uint8_t* dram_ptr = nullptr;
+    bool is_lapic = false;
+  };
+
+  // Phase 1: pre-validate canonicality, page translations, and physical
+  // writability across ALL touched pages before mutating any guest byte or
+  // firing SMC callbacks, guaranteeing atomic cross-page failure semantics.
+  std::vector<DebugWriteChunk> chunks;
+  chunks.reserve((len / kPageSize) + 2U);
 
   size_t done = 0U;
   while (done < len) {
@@ -1573,19 +1587,46 @@ bool X86Mmu::DebugWrite(const CpuState& cpu, const X86SysRegBank& sysregs, Addr 
       return false;
     }
 
-    if (IsLocalApicPage(sysregs, pa)) {
-      WriteApicBytes(*sysregs.ApicTarget(), pa, src + done, chunk);
-      done += chunk;
-      continue;
-    }
-
-    for (size_t i = 0U; i < chunk; ++i) {
-      if (!bus_.WritePhys(pa + i, 1U, src[done + i])) {
-        return false;
+    const bool is_lapic = IsLocalApicPage(sysregs, pa);
+    uint8_t* dram_ptr = nullptr;
+    if (!is_lapic) {
+      dram_ptr = bus_.DramHostPtr(pa, chunk);
+      if (dram_ptr == nullptr) {
+        for (size_t i = 0U; i < chunk; ++i) {
+          if (!bus_.IsPhysMapped(pa + i, 1U)) {
+            return false;
+          }
+        }
       }
     }
-    NotifyCodePageWrite(pa);
+
+    chunks.push_back(DebugWriteChunk{
+        .paddr = pa,
+        .src_offset = done,
+        .len = chunk,
+        .dram_ptr = dram_ptr,
+        .is_lapic = is_lapic,
+    });
     done += chunk;
+  }
+
+  // Phase 2: all touched pages validated — commit bytes and notify SMC once
+  // per committed non-LAPIC page.
+  for (const DebugWriteChunk& c : chunks) {
+    if (c.is_lapic) {
+      WriteApicBytes(*sysregs.ApicTarget(), c.paddr, src + c.src_offset, c.len);
+      continue;
+    }
+    if (c.dram_ptr != nullptr) {
+      std::memcpy(c.dram_ptr, src + c.src_offset, c.len);
+    } else {
+      for (size_t i = 0U; i < c.len; ++i) {
+        if (!bus_.WritePhys(c.paddr + i, 1U, src[c.src_offset + i])) {
+          return false;
+        }
+      }
+    }
+    NotifyCodePageWrite(c.paddr);
   }
   return true;
 }
