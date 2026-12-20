@@ -3006,6 +3006,11 @@ TEST(X86TranslatorFpSimdTest, Cr0Cr4TrapGatingAndClts) {
     h.WriteBytes(kX86CodeBase, X86Asm().Fxsave(X86Gpr::RDI, 0, true).Bytes());
     h.RunAt(kX86CodeBase, 1U);
     EXPECT_FALSE(h.cpu.trap_pending);
+
+    // CR0.EM = 1 && CR4.OSFXSR = 0 must raise #UD on FXSAVE/FXRSTOR.
+    ASSERT_TRUE(h.sysregs.WriteCr4(h.sysregs.Cr4() & ~prism::kX86Cr4Osfxsr).ok);
+    expect_vec(h, X86Asm().Fxsave(X86Gpr::RDI, 0, true).Bytes(), prism::X86Exception::UD);
+    expect_vec(h, X86Asm().Fxrstor(X86Gpr::RDI, 0, true).Bytes(), prism::X86Exception::UD);
   }
 
   // 3. CR0.EM = 0 && CR4.OSFXSR = 0: SSE/FXSAVE/LDMXCSR -> #UD, MMX succeeds!
@@ -3281,6 +3286,27 @@ TEST(X86TranslatorFpSimdTest, MovbeCrc32MmxEmmsAndX87Sequences) {
     h.WriteBytes(kX86CodeBase, X86Asm().Simd0F3AMem(0x66U, 0x15U, 0U, X86Gpr::RDI, 16, 2U).Bytes());
     h.RunAt(kX86CodeBase, 1U);
     EXPECT_EQ(h.ReadU64(kX86DataBase + 16ULL) & 0xFFFFULL, 0x3344ULL);
+
+    // Pure MMX reg-reg `MOVQ mm3, mm1`, `MOVD r9d, mm3`, `PSHUFW mm4, mm3, 0x1B`, and
+    // XMM byte shifts `PSLLDQ` / `PSRLDQ`.
+    h.sysregs.Fpu().WriteMmx(1U, 0x1122'3344'5566'7788ULL);
+    h.SetGpr(X86Gpr::R9, 0xFFFF'FFFF'FFFF'FFFFULL);
+    h.cpu.fpr[2] = 0x0807'0605'0403'0201ULL;
+    h.cpu.vreg_hi[2] = 0x100F'0E0D'0C0B'0A09ULL;
+    a.Clear();
+    a.Simd0F(0U, 0x6FU, 3U, 1U, false)                                   // MOVQ mm3, mm1
+        .Simd0F(0U, 0x7EU, 3U, static_cast<uint8_t>(X86Gpr::R9), false)  // MOVD r9d, mm3
+        .Simd0F(0U, 0x70U, 4U, 3U, false)                                // PSHUFW mm4, mm3, 0x1B
+        .EmitByte(0x1BU)
+        .Pslldq(2U, 2U)
+        .Psrldq(2U, 1U);
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.RunAt(kX86CodeBase, 5U);
+    EXPECT_EQ(h.sysregs.Fpu().ReadMmx(3U), 0x1122'3344'5566'7788ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::R9), 0x0000'0000'5566'7788ULL);
+    EXPECT_EQ(h.sysregs.Fpu().ReadMmx(4U), 0x7788'5566'3344'1122ULL);
+    EXPECT_EQ(h.cpu.fpr[2], 0x0706'0504'0302'0100ULL);
+    EXPECT_EQ(h.cpu.vreg_hi[2], 0x000E'0D0C'0B0A'0908ULL);
   }
 
   // 4. x87 sequences (`FLD`/`FMUL`/`FCOMI`+`FCMOV`/`FNSTSW AX`/`FPREM1`/`FSIN`).

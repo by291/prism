@@ -204,8 +204,6 @@ struct X86TransCtx {
 
   void EmitUd() { EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::UD), false, 0U)); }
 
-  void ResetLazyCc() noexcept { InvalidateLazyCc(); }
-
   // ---------------------------------------------------------------------------
   // XMM Register Helpers (`fpr[0..15]` = low 64b, `vreg_hi[0..15]` = high 64b)
   // ---------------------------------------------------------------------------
@@ -225,6 +223,12 @@ struct X86TransCtx {
   void WriteXmmHi(uint8_t xmm, IrTemp val) const {
     builder.EmitWriteVregHi(static_cast<RegIdx>(xmm & 15U), val);
   }
+
+  // ---------------------------------------------------------------------------
+  // Lazy Condition-Code Tracking, Materialization & Fusion
+  // ---------------------------------------------------------------------------
+
+  void ResetLazyCc() noexcept { InvalidateLazyCc(); }
 
   void SetLazyCc(X86CcOp op, IrTemp dst, IrTemp src, IrTemp src2) noexcept {
     live_cc_op = op;

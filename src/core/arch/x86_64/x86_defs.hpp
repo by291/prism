@@ -421,6 +421,7 @@ constexpr TrapCause MakeX86Exception(X86Exception vec, bool has_err = false, uin
 //   - Bit 7       (`fp_ts`):       Task Switched (`CR0.TS == 1`).
 //   - Bit 8       (`fp_em`):       FPU Emulation (`CR0.EM == 1`).
 //   - Bit 9       (`fp_mp`):       Monitor Coprocessor (`CR0.MP == 1`).
+//   - Bit 10      (`osfxsr`):      OS FXSAVE/FXRSTOR support (`CR4.OSFXSR == 1`).
 //   - Bits 23:16  (`isa_profile`): Board-assigned CPU feature profile (`0..255`).
 //   - Bit 31      (`straddle`):    Universal `kTbSpecFlagStraddle` (page-crossing TB).
 struct X86TbSpecFlags {
@@ -433,9 +434,10 @@ struct X86TbSpecFlags {
   uint8_t isa_profile = 0U;                 // Board-assigned CPU profile (`0..255`).
   bool straddle = false;                    // Page-straddling TB (universal bit 31).
   // Appended after `straddle` to keep existing C++20 designated initializers valid.
-  bool fp_ts = false;  // Bit 7: `CR0.TS == 1`.
-  bool fp_em = false;  // Bit 8: `CR0.EM == 1`.
-  bool fp_mp = false;  // Bit 9: `CR0.MP == 1`.
+  bool fp_ts = false;   // Bit 7: `CR0.TS == 1`.
+  bool fp_em = false;   // Bit 8: `CR0.EM == 1`.
+  bool fp_mp = false;   // Bit 9: `CR0.MP == 1`.
+  bool osfxsr = false;  // Bit 10: `CR4.OSFXSR == 1`.
 
   static constexpr uint32_t kCplShift = 0U;
   static constexpr uint32_t kCplMask = uint32_t{1} << kCplShift;
@@ -448,6 +450,7 @@ struct X86TbSpecFlags {
   static constexpr uint32_t kFpTsMask = uint32_t{1} << 7;
   static constexpr uint32_t kFpEmMask = uint32_t{1} << 8;
   static constexpr uint32_t kFpMpMask = uint32_t{1} << 9;
+  static constexpr uint32_t kOsfxsrMask = uint32_t{1} << 10;
   static constexpr uint32_t kIsaProfileShift = 16U;
   static constexpr uint32_t kIsaProfileMask = uint32_t{0xFF} << kIsaProfileShift;
   static constexpr uint32_t kStraddleMask = kTbSpecFlagStraddle;
@@ -455,10 +458,10 @@ struct X86TbSpecFlags {
   // Compile-time invariants: all specialization fields must be pairwise disjoint
   // and `straddle` must occupy universal bit 31 (`kTbSpecFlagStraddle`).
   static_assert((uint64_t{kCplMask} + kModeMask + kPgMask + kSseEnMask + kFsgsbaseEnMask +
-                 kPcrelMask + kFpTsMask + kFpEmMask + kFpMpMask + kIsaProfileMask +
+                 kPcrelMask + kFpTsMask + kFpEmMask + kFpMpMask + kOsfxsrMask + kIsaProfileMask +
                  kStraddleMask) == (uint64_t{kCplMask} | kModeMask | kPgMask | kSseEnMask |
                                     kFsgsbaseEnMask | kPcrelMask | kFpTsMask | kFpEmMask |
-                                    kFpMpMask | kIsaProfileMask | kStraddleMask),
+                                    kFpMpMask | kOsfxsrMask | kIsaProfileMask | kStraddleMask),
                 "X86TbSpecFlags bitfields must not overlap");
   static_assert(kStraddleMask == kTbSpecFlagStraddle,
                 "X86TbSpecFlags::straddle must align with kTbSpecFlagStraddle");
@@ -470,7 +473,7 @@ struct X86TbSpecFlags {
            ((static_cast<uint32_t>(mode) << kModeShift) & kModeMask) | (pg ? kPgMask : 0U) |
            (sse_en ? kSseEnMask : 0U) | (fsgsbase_en ? kFsgsbaseEnMask : 0U) |
            (pcrel ? kPcrelMask : 0U) | (fp_ts ? kFpTsMask : 0U) | (fp_em ? kFpEmMask : 0U) |
-           (fp_mp ? kFpMpMask : 0U) |
+           (fp_mp ? kFpMpMask : 0U) | (osfxsr ? kOsfxsrMask : 0U) |
            ((static_cast<uint32_t>(isa_profile) << kIsaProfileShift) & kIsaProfileMask) |
            (straddle ? kStraddleMask : 0U);
   }
@@ -486,6 +489,7 @@ struct X86TbSpecFlags {
     f.fp_ts = (bits & kFpTsMask) != 0U;
     f.fp_em = (bits & kFpEmMask) != 0U;
     f.fp_mp = (bits & kFpMpMask) != 0U;
+    f.osfxsr = (bits & kOsfxsrMask) != 0U;
     f.isa_profile = static_cast<uint8_t>((bits & kIsaProfileMask) >> kIsaProfileShift);
     f.straddle = (bits & kStraddleMask) != 0U;
     return f;

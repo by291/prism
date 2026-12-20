@@ -706,6 +706,7 @@ X86TbSpecFlags X86SysRegBank::CaptureSpecFlags(const CpuState& /*cpu*/, bool is_
   flags.fp_ts = (cr0_ & kX86Cr0Ts) != 0ULL;
   flags.fp_em = (cr0_ & kX86Cr0Em) != 0ULL;
   flags.fp_mp = (cr0_ & kX86Cr0Mp) != 0ULL;
+  flags.osfxsr = (cr4_ & kX86Cr4Osfxsr) != 0ULL;
   flags.isa_profile = isa_profile;
   flags.straddle = is_straddle;
   return flags;

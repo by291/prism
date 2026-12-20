@@ -14,11 +14,8 @@
 //       * Pure MMX: `fp_em` -> `#UD`; else `fp_ts` -> `#NM`.
 //       * Hybrid MMX+SSE, SSE..SSE4.2, `LDMXCSR`/`STMXCSR`: `!sse_en` -> `#UD`;
 //         else `fp_ts` -> `#NM`.
-//       * `FXSAVE`/`FXRSTOR`: `(!sse_en && !fp_em)` -> `#UD`; else `fp_ts` ->
-//         `#NM` (`CR0.EM == 1` alone does not fault `FXSAVE`/`FXRSTOR`).
-//         Note: `X86TbSpecFlags` does not yet carry an independent `osfxsr` bit,
-//         so `CR0.EM == 1 && CR4.OSFXSR == 0` is conservatively indistinguishable
-//         from `CR0.EM == 1 && CR4.OSFXSR == 1` at translate time.
+//       * `FXSAVE`/`FXRSTOR`: `!osfxsr` -> `#UD`; else `fp_ts` -> `#NM`
+//         (`CR0.EM == 1` alone does not fault `FXSAVE`/`FXRSTOR`).
 //       * `CRC32`, `MOVNTI`, `PREFETCH`: unaffected by CR0/CR4 FP gates.
 //   - Hot reg-reg XMM moves, 128-bit bitwise ops, and 4/8-byte scalar XMM loads
 //     and stores lower purely inline without helper calls.
@@ -95,7 +92,7 @@ bool CheckSseGate(X86TransCtx& ctx) {
 
 bool CheckFxStateGate(X86TransCtx& ctx) {
   ctx.builder.SetUsesFp(true);
-  if (!ctx.spec.sse_en && !ctx.spec.fp_em) {
+  if (!ctx.spec.osfxsr) {
     ctx.EmitUd();
     return false;
   }
