@@ -444,8 +444,8 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
   // Single-slot cache bank (`subop == 0`) for hot AArch64 `CpuState::nzcv`
   // forwarding and intra-TB dead-flag elimination.
   RegCacheBank nzcv_bank{IrOp::WRITE_NZCV, /*skip_reg0=*/false};
-  // Multi-field cache bank indexed by `CpuFieldId` (`pstate`, `tpidr*`, `sp_el0`)
-  // so repeated inline `MRS`/`MSR` (e.g. Linux `get_current()` / `per_cpu`) CSE
+  // Multi-field cache bank indexed by arch-neutral `CpuState::arch_u64` slot
+  // (`0..kNumArchHotU64 - 1`) so repeated hot control/TLS reads and writes CSE
   // and forward within straight-line TB segments.
   RegCacheBank cpu_field_bank{IrOp::WRITE_CPU_U64, /*skip_reg0=*/false};
 

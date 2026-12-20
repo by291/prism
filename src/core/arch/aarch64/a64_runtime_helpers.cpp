@@ -445,7 +445,7 @@ uint64_t HelperA64Mrs(CpuState* cpu, uint64_t sysreg_key, uint64_t rd_and_insns,
 
   // Accessing `FPCR`/`FPSR` while FP/ASIMD is disabled traps with `FP_ASIMD_ACCESS`.
   if (key == a64_sysreg::kFpcr || key == a64_sysreg::kFpsr) {
-    if (!a64::IsFpAsimdEnabled(env->sysregs->CpacrEl1(), a64::CurrentEl(cpu->pstate))) {
+    if (!a64::IsFpAsimdEnabled(env->sysregs->CpacrEl1(), a64::CurrentEl(A64Pstate(*cpu)))) {
       cpu->trap_pending = true;
       cpu->pending_trap = MakeA64SyncTrap(A64Ec::FP_ASIMD_ACCESS, 0x01E0'0000U);
       RecordTrapOrWatchExit(cpu, pc, insns);
@@ -476,7 +476,7 @@ uint64_t HelperA64Msr(CpuState* cpu, uint64_t sysreg_key, uint64_t val, uint64_t
 
   const uint16_t key = static_cast<uint16_t>(sysreg_key & 0xFFFFULL);
   if (key == a64_sysreg::kFpcr || key == a64_sysreg::kFpsr) {
-    if (!a64::IsFpAsimdEnabled(env->sysregs->CpacrEl1(), a64::CurrentEl(cpu->pstate))) {
+    if (!a64::IsFpAsimdEnabled(env->sysregs->CpacrEl1(), a64::CurrentEl(A64Pstate(*cpu)))) {
       cpu->trap_pending = true;
       cpu->pending_trap = MakeA64SyncTrap(A64Ec::FP_ASIMD_ACCESS, 0x01E0'0000U);
       RecordTrapOrWatchExit(cpu, pc, insns);
@@ -506,7 +506,7 @@ uint64_t HelperA64MsrPstateImm(CpuState* cpu, uint64_t packed_op, uint64_t insns
   const uint8_t op1 = static_cast<uint8_t>((packed_op >> 8) & 7U);
   const uint8_t crm = static_cast<uint8_t>((packed_op >> 4) & 15U);
   const uint8_t op2 = static_cast<uint8_t>(packed_op & 7U);
-  const uint8_t el = a64::CurrentEl(cpu->pstate);
+  const uint8_t el = a64::CurrentEl(A64Pstate(*cpu));
 
   if (el == 0U) {
     cpu->trap_pending = true;
@@ -530,12 +530,12 @@ uint64_t HelperA64MsrPstateImm(CpuState* cpu, uint64_t packed_op, uint64_t insns
   }
   if (op1 == 3U && op2 == 6U) {
     // `MSR DAIFSet, #imm`
-    cpu->pstate |= (static_cast<uint64_t>(crm & 0xFU) << 6);
+    A64Pstate(*cpu) |= (static_cast<uint64_t>(crm & 0xFU) << 6);
     return 0ULL;
   }
   if (op1 == 3U && op2 == 7U) {
     // `MSR DAIFClr, #imm`
-    cpu->pstate &= ~(static_cast<uint64_t>(crm & 0xFU) << 6);
+    A64Pstate(*cpu) &= ~(static_cast<uint64_t>(crm & 0xFU) << 6);
     cpu->exec_budget = 0;  // Unmasking IRQs must exit slice promptly.
     return 0ULL;
   }
@@ -558,7 +558,7 @@ uint64_t HelperA64Sys(CpuState* cpu, uint64_t sys_key, uint64_t val, uint64_t in
   const uint8_t crn = static_cast<uint8_t>((sys_key >> 7) & 15U);
   const uint8_t crm = static_cast<uint8_t>((sys_key >> 3) & 15U);
   const uint8_t op2 = static_cast<uint8_t>(sys_key & 7U);
-  const uint8_t el = a64::CurrentEl(cpu->pstate);
+  const uint8_t el = a64::CurrentEl(A64Pstate(*cpu));
 
   // `CLREX` (`op0=0, op1=3, CRn=3, CRm=*, op2=2`): clear local exclusive monitor.
   if (op0 == 0U && op1 == 3U && crn == 3U && op2 == 2U) {
@@ -747,7 +747,7 @@ uint64_t HelperA64Eret(CpuState* cpu, uint64_t insns, uint64_t pc, uint64_t /*un
     return 0ULL;
   }
 
-  if (a64::CurrentEl(cpu->pstate) == 0U) {
+  if (a64::CurrentEl(A64Pstate(*cpu)) == 0U) {
     cpu->trap_pending = true;
     cpu->pending_trap = MakeA64SyncTrap(A64Ec::UNKNOWN, 0U);
     RecordTrapOrWatchExit(cpu, pc, insns);
@@ -757,7 +757,7 @@ uint64_t HelperA64Eret(CpuState* cpu, uint64_t insns, uint64_t pc, uint64_t /*un
   const bool changed = ExecuteA64Eret(*cpu, *env->sysregs);
   env->mmu->SyncActiveTlb(*cpu, *env->sysregs);
   if (changed && env->on_priv_change) {
-    const uint8_t bank = (a64::CurrentEl(cpu->pstate) == 0U) ? 0U : 1U;
+    const uint8_t bank = (a64::CurrentEl(A64Pstate(*cpu)) == 0U) ? 0U : 1U;
     env->on_priv_change(bank);
   }
   cpu->exec_budget = 0;

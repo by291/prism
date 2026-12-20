@@ -113,7 +113,7 @@ TEST(A64CoreTest, SysRegBankIdsPrivilegesDczidTimerAndGicDelegation) {
   sysregs.SetGicTarget(&gic);
 
   CpuState cpu{};
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
 
   // ID registers reflect Cortex-A57, CPU ID 3, LSE, CRC32, PAN, and GICv3.
   uint64_t val = 0ULL;
@@ -132,25 +132,25 @@ TEST(A64CoreTest, SysRegBankIdsPrivilegesDczidTimerAndGicDelegation) {
   ASSERT_TRUE(sysregs.Read(sys::kDczidEl0, cpu, val));
   EXPECT_EQ(val, 0x4ULL);
 
-  cpu.pstate = a64::kPstateEl0;
+  prism::A64Pstate(cpu) = a64::kPstateEl0;
   ASSERT_TRUE(sysregs.Read(sys::kDczidEl0, cpu, val));
   EXPECT_EQ(val, 0x14ULL);                             // DZP=1 at EL0 without DZE.
   EXPECT_FALSE(sysregs.Read(sys::kSctlrEl1, cpu, val));
   EXPECT_FALSE(sysregs.Read(sys::kCtrEl0, cpu, val));  // UCT=0 traps EL0.
 
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
   auto wr = sysregs.Write(sys::kSctlrEl1, cpu, a64::kSctlrDze | a64::kSctlrUct | a64::kSctlrSpan);
   ASSERT_TRUE(wr.ok);
   EXPECT_NE(wr.change_flags & chg::kSpecFlagsChanged, 0U);
 
-  cpu.pstate = a64::kPstateEl0;
+  prism::A64Pstate(cpu) = a64::kPstateEl0;
   ASSERT_TRUE(sysregs.Read(sys::kDczidEl0, cpu, val));
   EXPECT_EQ(val, 0x4ULL);  // DZP=0 now that DZE=1.
   ASSERT_TRUE(sysregs.Read(sys::kCtrEl0, cpu, val));
   EXPECT_NE(val, 0ULL);
 
   // Generic Timer virtual countdown & deadline tracking.
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
   EXPECT_EQ(sysregs.NextEnabledTimerDeadline(), std::numeric_limits<uint64_t>::max());
   ASSERT_TRUE(sysregs.Write(sys::kCntvTvalEl0, cpu, 250ULL).ok);
   ASSERT_TRUE(sysregs.Write(sys::kCntvCtlEl0, cpu, a64::kTimerCtlEnable).ok);
@@ -182,7 +182,7 @@ TEST(A64CoreTest, SysRegBankIdsPrivilegesDczidTimerAndGicDelegation) {
   val = 0xDEADULL;
   ASSERT_TRUE(sysregs.Read(kIdAa64Mmfr3El1, cpu, val));
   EXPECT_EQ(val, 0ULL);
-  cpu.pstate = a64::kPstateEl0;
+  prism::A64Pstate(cpu) = a64::kPstateEl0;
   EXPECT_FALSE(sysregs.Read(kIdAa64Mmfr3El1, cpu, val));
 }
 
@@ -193,9 +193,9 @@ TEST(A64CoreTest, ExceptionDeliveryEretSpBankingSpanAndAsyncIrqEsrPreservation) 
 
   CpuState cpu{};
   cpu.pc = 0x0000'0000'0040'0100ULL;
-  cpu.pstate = a64::kPstateEl0;            // EL0t with PAN=0.
+  prism::A64Pstate(cpu) = a64::kPstateEl0;  // EL0t with PAN=0.
   cpu.nzcv = a64::kPstateN | a64::kPstateC;
-  cpu.gpr[31] = 0x0000'7FFF'FFFF'0000ULL;  // Active SP_EL0.
+  cpu.gpr[31] = 0x0000'7FFF'FFFF'0000ULL;   // Active SP_EL0.
   cpu.reservation_valid = true;
 
   // 1. Synchronous SVC from EL0 with `SCTLR_EL1.SPAN == 1` (reset default) must:
@@ -205,12 +205,12 @@ TEST(A64CoreTest, ExceptionDeliveryEretSpBankingSpanAndAsyncIrqEsrPreservation) 
   const auto svc_trap = prism::MakeA64SyncTrap(A64Ec::SVC_A64, /*iss=*/0x12U);
   EXPECT_TRUE(prism::DeliverA64Exception(cpu, sysregs, svc_trap));
   EXPECT_EQ(cpu.pc, 0xFFFF'0000'0000'8400ULL);
-  EXPECT_EQ(a64::CurrentEl(cpu.pstate), 1U);
-  EXPECT_TRUE(a64::UsesSpElx(cpu.pstate));
-  EXPECT_EQ(cpu.pstate & a64::kPstateDaifMask, a64::kPstateDaifMask);
-  EXPECT_EQ(cpu.pstate & a64::kPstatePan, 0ULL);  // SPAN=1 preserved old PAN=0.
+  EXPECT_EQ(a64::CurrentEl(prism::A64Pstate(cpu)), 1U);
+  EXPECT_TRUE(a64::UsesSpElx(prism::A64Pstate(cpu)));
+  EXPECT_EQ(prism::A64Pstate(cpu) & a64::kPstateDaifMask, a64::kPstateDaifMask);
+  EXPECT_EQ(prism::A64Pstate(cpu) & a64::kPstatePan, 0ULL);  // SPAN=1 preserved old PAN=0.
   EXPECT_EQ(cpu.gpr[31], 0xFFFF'0000'1000'0000ULL);
-  EXPECT_EQ(cpu.sp_el0, 0x0000'7FFF'FFFF'0000ULL);
+  EXPECT_EQ(prism::A64SpEl0(cpu), 0x0000'7FFF'FFFF'0000ULL);
   EXPECT_EQ(sysregs.ElrEl1(), 0x0000'0000'0040'0100ULL);
   EXPECT_EQ(sysregs.SpsrEl1(), a64::kPstateEl0 | a64::kPstateN | a64::kPstateC);
   EXPECT_EQ(sysregs.EsrEl1(), prism::PackA64Esr(A64Ec::SVC_A64, 0x12U));
@@ -222,11 +222,11 @@ TEST(A64CoreTest, ExceptionDeliveryEretSpBankingSpanAndAsyncIrqEsrPreservation) 
   ASSERT_TRUE(sysregs.Write(sys::kSctlrEl1, cpu, 0ULL).ok);
   const uint64_t prev_esr = sysregs.EsrEl1();
   cpu.pc = 0xFFFF'0000'0000'9000ULL;
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;  // PAN=0, IRQs unmasked.
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;  // PAN=0, IRQs unmasked.
   EXPECT_TRUE(prism::DeliverA64Exception(cpu, sysregs, prism::MakeA64IrqTrap(false)));
   EXPECT_EQ(cpu.pc, 0xFFFF'0000'0000'8280ULL);
-  EXPECT_EQ(cpu.pstate & a64::kPstatePan, a64::kPstatePan);  // SPAN=0 forced PAN=1.
-  EXPECT_EQ(sysregs.EsrEl1(), prev_esr);                     // Async IRQ leaves ESR_EL1 intact!
+  EXPECT_EQ(prism::A64Pstate(cpu) & a64::kPstatePan, a64::kPstatePan);  // SPAN=0 forced PAN=1.
+  EXPECT_EQ(sysregs.EsrEl1(), prev_esr);  // Async IRQ leaves ESR_EL1 intact!
 
   // 3. `ERET` back to EL0 restores `EL0t`, `NZCV`, `SP_EL0`, and canonicalizes
   //    tagged `ELR_EL1` when `TCR_EL1.TBI0 == 1 && TBID0 == 0`.
@@ -234,13 +234,13 @@ TEST(A64CoreTest, ExceptionDeliveryEretSpBankingSpanAndAsyncIrqEsrPreservation) 
   sysregs.SetElrEl1(0xAB00'0000'0040'0200ULL);
   sysregs.SetSpsrEl1(a64::kPstateEl0 | a64::kPstateZ | a64::kPstateV);
   EXPECT_TRUE(prism::ExecuteA64Eret(cpu, sysregs));
-  EXPECT_EQ(a64::CurrentEl(cpu.pstate), 0U);
+  EXPECT_EQ(a64::CurrentEl(prism::A64Pstate(cpu)), 0U);
   EXPECT_EQ(cpu.nzcv, a64::kPstateZ | a64::kPstateV);
   EXPECT_EQ(cpu.gpr[31], 0x0000'7FFF'FFFF'0000ULL);
   EXPECT_EQ(cpu.pc, 0x0000'0000'0040'0200ULL);  // TBI0 stripped top tag byte!
 
   // 4. Synchronous Data Abort from EL1 writes `FAR_EL1`.
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
   const auto dabort =
       prism::MakeA64SyncTrap(A64Ec::DATA_ABORT_SAME, static_cast<uint32_t>(A64Fsc::ALIGNMENT),
                              /*far=*/0xAB00'0000'0000'1235ULL);
@@ -435,7 +435,7 @@ TEST(A64CoreTest, AsimdNeonVectorOpsAndStructureLdSt) {
   env.bus = &bus;
 
   CpuState cpu{};
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
   cpu.machine_ptr = &env;
 
   // 1. `DUP V0.4S, W1` (`01001110 00000100 000011 00001 00000` = 0x4E040C20).
@@ -529,7 +529,7 @@ TEST(A64CoreTest, RuntimeHelpersMrsMsrSysDcZvaPsciAndLse) {
   };
 
   CpuState cpu{};
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
   cpu.machine_ptr = &env;
 
   // `MSR VBAR_EL1, X0` + `MRS X1, VBAR_EL1`.
@@ -583,7 +583,7 @@ TEST(A64CoreTest, RuntimeHelpersMrsMsrSysDcZvaPsciAndLse) {
 
 TEST(A64CoreTest, ScopedCpacrFpenAndTtbr0FlushFlagsAndLowHalfSoftTlb) {
   CpuState cpu{};
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
   A64SysRegBank sysregs{0U};
 
   // 1. `CPACR_EL1.FPEN` transitioning `0b00 -> 0b01` changes EL1 FP enable,

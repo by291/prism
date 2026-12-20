@@ -112,16 +112,16 @@ void A64SysRegBank::SwapSpForTransition(CpuState& cpu, uint8_t old_el, bool old_
   // into `cpu.gpr[31]` so JIT always accesses active SP at `[x19, #31*8]`.
   if (old_uses_sp1) {
     sp_el1_ = cpu.gpr[31];
-    cpu.gpr[31] = cpu.sp_el0;
+    cpu.gpr[31] = A64SpEl0(cpu);
   } else {
-    cpu.sp_el0 = cpu.gpr[31];
+    A64SpEl0(cpu) = cpu.gpr[31];
     cpu.gpr[31] = sp_el1_;
   }
 }
 
 A64TbSpecFlags A64SysRegBank::CaptureTbSpecFlags(const CpuState& cpu, uint8_t isa_profile,
                                                  bool pcrel) const noexcept {
-  const uint8_t el = a64::CurrentEl(cpu.pstate);
+  const uint8_t el = a64::CurrentEl(A64Pstate(cpu));
   A64TbSpecFlags flags{};
   flags.el = el;
   flags.fp_en = a64::IsFpAsimdEnabled(cpacr_el1_, el);
@@ -168,7 +168,7 @@ uint64_t A64SysRegBank::NextEnabledTimerDeadline() const noexcept {
 }
 
 bool A64SysRegBank::Read(uint16_t key, const CpuState& cpu, uint64_t& val_out) const noexcept {
-  const uint8_t el = a64::CurrentEl(cpu.pstate);
+  const uint8_t el = a64::CurrentEl(A64Pstate(cpu));
   const uint8_t op1 = SysRegKeyOp1(key);
 
   // Only `op1 == 3` (`*_EL0`) registers may ever be accessed from EL0.
@@ -345,13 +345,13 @@ bool A64SysRegBank::Read(uint16_t key, const CpuState& cpu, uint64_t& val_out) c
       val_out = contextidr_el1_;
       return true;
     case a64_sysreg::kTpidrEl1:
-      val_out = cpu.tpidr_el1;
+      val_out = A64TpidrEl1(cpu);
       return true;
     case a64_sysreg::kTpidrEl0:
-      val_out = cpu.tpidr_el0;
+      val_out = A64TpidrEl0(cpu);
       return true;
     case a64_sysreg::kTpidrroEl0:
-      val_out = cpu.tpidrro_el0;
+      val_out = A64TpidrroEl0(cpu);
       return true;
 
     // -------------------------------------------------------------------------
@@ -365,16 +365,16 @@ bool A64SysRegBank::Read(uint16_t key, const CpuState& cpu, uint64_t& val_out) c
       return true;
     case a64_sysreg::kSpEl0:
       // If currently executing on `SP_EL0`, live value resides in `cpu.gpr[31]`.
-      val_out = a64::UsesSpElx(cpu.pstate) ? cpu.sp_el0 : cpu.gpr[31];
+      val_out = a64::UsesSpElx(A64Pstate(cpu)) ? A64SpEl0(cpu) : cpu.gpr[31];
       return true;
     case a64_sysreg::kSpSel:
-      val_out = cpu.pstate & a64::kPstateSpSel;
+      val_out = A64Pstate(cpu) & a64::kPstateSpSel;
       return true;
     case a64_sysreg::kCurrentEl:
-      val_out = cpu.pstate & a64::kPstateElMask;
+      val_out = A64Pstate(cpu) & a64::kPstateElMask;
       return true;
     case a64_sysreg::kPan:
-      val_out = cpu.pstate & a64::kPstatePan;
+      val_out = A64Pstate(cpu) & a64::kPstatePan;
       return true;
     case a64_sysreg::kNzcv:
       val_out = cpu.nzcv & a64::kPstateNzcvMask;
@@ -383,7 +383,7 @@ bool A64SysRegBank::Read(uint16_t key, const CpuState& cpu, uint64_t& val_out) c
       if (el == 0U) {
         return false;
       }
-      val_out = cpu.pstate & a64::kPstateDaifMask;
+      val_out = A64Pstate(cpu) & a64::kPstateDaifMask;
       return true;
     case a64_sysreg::kFpcr:
       val_out = static_cast<uint64_t>(cpu.fpcr);
@@ -525,7 +525,7 @@ bool A64SysRegBank::Read(uint16_t key, const CpuState& cpu, uint64_t& val_out) c
 }
 
 A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t val) noexcept {
-  const uint8_t el = a64::CurrentEl(cpu.pstate);
+  const uint8_t el = a64::CurrentEl(A64Pstate(cpu));
   const uint8_t op1 = SysRegKeyOp1(key);
 
   if (el == 0U && op1 != 3U) {
@@ -707,18 +707,18 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     case a64_sysreg::kTpidrEl1:
-      cpu.tpidr_el1 = val;
+      A64TpidrEl1(cpu) = val;
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     case a64_sysreg::kTpidrEl0:
-      cpu.tpidr_el0 = val;
+      A64TpidrEl0(cpu) = val;
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     case a64_sysreg::kTpidrroEl0:
       if (el == 0U) {
         return A64SysRegWriteResult{false, a64_sysreg_change::kNone};
       }
-      cpu.tpidrro_el0 = val;
+      A64TpidrroEl0(cpu) = val;
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     case a64_sysreg::kSpsrEl1:
@@ -730,25 +730,27 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     case a64_sysreg::kSpEl0:
-      if (a64::UsesSpElx(cpu.pstate)) {
-        cpu.sp_el0 = val;
+      if (a64::UsesSpElx(A64Pstate(cpu))) {
+        A64SpEl0(cpu) = val;
       } else {
         cpu.gpr[31] = val;
       }
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     case a64_sysreg::kSpSel: {
-      const bool old_spsel = (cpu.pstate & a64::kPstateSpSel) != 0ULL;
+      uint64_t& pstate = A64Pstate(cpu);
+      const bool old_spsel = (pstate & a64::kPstateSpSel) != 0ULL;
       const bool new_spsel = (val & 1ULL) != 0ULL;
       SwapSpForTransition(cpu, el, old_spsel, el, new_spsel);
-      cpu.pstate = (cpu.pstate & ~a64::kPstateSpSel) | (new_spsel ? a64::kPstateSpSel : 0ULL);
+      pstate = (pstate & ~a64::kPstateSpSel) | (new_spsel ? a64::kPstateSpSel : 0ULL);
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
     }
 
     case a64_sysreg::kPan: {
+      uint64_t& pstate = A64Pstate(cpu);
       const uint64_t new_pan = ((val & a64::kPstatePan) != 0ULL) ? a64::kPstatePan : 0ULL;
-      const bool changed = ((cpu.pstate & a64::kPstatePan) != new_pan);
-      cpu.pstate = (cpu.pstate & ~a64::kPstatePan) | new_pan;
+      const bool changed = ((pstate & a64::kPstatePan) != new_pan);
+      pstate = (pstate & ~a64::kPstatePan) | new_pan;
       return A64SysRegWriteResult{
           true, changed ? a64_sysreg_change::kTlbBankSwitch : a64_sysreg_change::kNone};
     }
@@ -757,12 +759,14 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
       cpu.nzcv = val & a64::kPstateNzcvMask;
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
-    case a64_sysreg::kDaif:
+    case a64_sysreg::kDaif: {
       if (el == 0U) {
         return A64SysRegWriteResult{false, a64_sysreg_change::kNone};
       }
-      cpu.pstate = (cpu.pstate & ~a64::kPstateDaifMask) | (val & a64::kPstateDaifMask);
+      uint64_t& pstate = A64Pstate(cpu);
+      pstate = (pstate & ~a64::kPstateDaifMask) | (val & a64::kPstateDaifMask);
       return A64SysRegWriteResult{true, a64_sysreg_change::kIrqStateChanged};
+    }
 
     case a64_sysreg::kFpcr:
       cpu.fpcr = static_cast<uint32_t>(val & 0x07C0'0000ULL);

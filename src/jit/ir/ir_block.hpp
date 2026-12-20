@@ -19,8 +19,8 @@
 // - `WRITE_VREG_HI`:`src1 = value`, `subop = RegIdx (0..31)`
 // - `READ_NZCV`:    `dst`, `subop = 0` (loads `cpu.nzcv` bits `[31:28]`)
 // - `WRITE_NZCV`:   `src1 = value`, `subop = 0` (stores `cpu.nzcv`)
-// - `READ_CPU_U64`: `dst`, `subop = uint8_t(CpuFieldId)` (loads hot `CpuState` field)
-// - `WRITE_CPU_U64`:`src1 = value`, `subop = uint8_t(CpuFieldId)` (stores hot `CpuState` field)
+// - `READ_CPU_U64`: `dst`, `subop = arch_u64 slot (0..kNumArchHotU64-1)`
+// - `WRITE_CPU_U64`:`src1 = value`, `subop = arch_u64 slot (0..kNumArchHotU64-1)`
 // - `READ_PC_PAGE_BASE`: `dst` (loads `cpu.pc_page_base`, invariant within a TB)
 // - Binary ALU:     `dst`, `src1`, `src2`
 // - Unary ALU (`SEXT*`/`ZEXT*`/`CLZ*`/`CTZ*`/`CPOP*`/`REV8`/`ORC_B`): `dst`, `src1`

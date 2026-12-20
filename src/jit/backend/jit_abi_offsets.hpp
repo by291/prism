@@ -54,7 +54,7 @@ inline constexpr int32_t kIndirectCacheHitsOffset =
     static_cast<int32_t>(offsetof(CpuState, indirect_cache_hits));
 inline constexpr int32_t kFprOffset = static_cast<int32_t>(offsetof(CpuState, fpr));
 inline constexpr int32_t kVregHiOffset = static_cast<int32_t>(offsetof(CpuState, vreg_hi));
-inline constexpr int32_t kPstateOffset = static_cast<int32_t>(offsetof(CpuState, pstate));
+inline constexpr int32_t kArchU64Offset = static_cast<int32_t>(offsetof(CpuState, arch_u64));
 inline constexpr int32_t kNzcvOffset = static_cast<int32_t>(offsetof(CpuState, nzcv));
 inline constexpr int32_t kFpcrOffset = static_cast<int32_t>(offsetof(CpuState, fpcr));
 inline constexpr int32_t kFpsrOffset = static_cast<int32_t>(offsetof(CpuState, fpsr));
@@ -107,8 +107,9 @@ static_assert(kFprOffset % 8 == 0 && kFprOffset + 8 <= 4096 &&
               "CpuState::fpr must be 8-byte aligned and fit single-insn [x19, #off]");
 static_assert(kVregHiOffset % 8 == 0 && kVregHiOffset + static_cast<int32_t>(kNumFprs) * 8 <= 4096,
               "CpuState::vreg_hi must be 8-byte aligned and fit single-insn [x19, #off]");
-static_assert(kPstateOffset % 8 == 0 && kPstateOffset + 8 <= 4096,
-              "CpuState::pstate must be 8-byte aligned and fit single-insn [x19, #off]");
+static_assert(kArchU64Offset % 8 == 0 &&
+                  kArchU64Offset + static_cast<int32_t>(kNumArchHotU64) * 8 <= 4096,
+              "CpuState::arch_u64 must be 8-byte aligned and fit single-insn [x19, #off]");
 static_assert(kNzcvOffset % 8 == 0 && kNzcvOffset + 8 <= 4096,
               "CpuState::nzcv must be 8-byte aligned and fit single-insn [x19, #off]");
 static_assert(kFpcrOffset % 4 == 0 && kFpcrOffset + 4 <= 4096 && kFpsrOffset % 4 == 0 &&

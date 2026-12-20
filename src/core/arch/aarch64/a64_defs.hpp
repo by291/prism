@@ -7,6 +7,8 @@
 // Defines the foundational AArch64 EL1/EL0 architectural bitfields, condition
 // codes, exception classes (`ESR_EL1.EC`), fault status codes (`DFSC`/`IFSC`),
 // system-register encoding keys, and Translation Block specialization flags:
+//   - `a64_slot::*` & `A64*` inline accessors: AArch64 slot assignments into
+//     the arch-neutral `CpuState::arch_u64` hot register bank.
 //   - `a64::kPstate*`: PSTATE bitmasks (`NZCV`, `PAN`, `DAIF`, `EL`, `SPSEL`).
 //   - `A64Cond` & `EvalA64Cond`: 4-bit A64 condition codes (`EQ`..`NV`).
 //   - `A64Ec` & `A64Fsc`: exact ARMv8-A `ESR_EL1` syndrome encodings.
@@ -20,7 +22,60 @@
 
 #include <cstdint>
 
+#include "core/cpu/cpu_state.hpp"
+
 namespace prism {
+
+// -----------------------------------------------------------------------------
+// AArch64 hot-slot mapping into `CpuState::arch_u64[kNumArchHotU64]`
+// -----------------------------------------------------------------------------
+
+namespace a64_slot {
+
+inline constexpr uint8_t kPstate = 0;    // Cold PSTATE bits: DAIF[9:6], EL[3:2], SPSEL[0], PAN[22]
+inline constexpr uint8_t kTpidrEl0 = 1;  // `TPIDR_EL0` (user TLS base)
+inline constexpr uint8_t kTpidrEl1 = 2;  // `TPIDR_EL1` (Linux per-CPU offset)
+inline constexpr uint8_t kTpidrroEl0 = 3;  // `TPIDRRO_EL0` (EL0 read-only TLS)
+inline constexpr uint8_t kSpEl0 = 4;       // Shadow `SP_EL0` (Linux `current` task pointer in EL1)
+
+static_assert(kPstate < kNumArchHotU64 && kTpidrEl0 < kNumArchHotU64 &&
+                  kTpidrEl1 < kNumArchHotU64 && kTpidrroEl0 < kNumArchHotU64 &&
+                  kSpEl0 < kNumArchHotU64,
+              "AArch64 hot slots must fit within CpuState::arch_u64");
+
+}  // namespace a64_slot
+
+// Typed inline accessors for AArch64 registers stored in `CpuState::arch_u64`.
+inline constexpr uint64_t& A64Pstate(CpuState& cpu) noexcept {
+  return cpu.arch_u64[a64_slot::kPstate];
+}
+inline constexpr const uint64_t& A64Pstate(const CpuState& cpu) noexcept {
+  return cpu.arch_u64[a64_slot::kPstate];
+}
+inline constexpr uint64_t& A64TpidrEl0(CpuState& cpu) noexcept {
+  return cpu.arch_u64[a64_slot::kTpidrEl0];
+}
+inline constexpr const uint64_t& A64TpidrEl0(const CpuState& cpu) noexcept {
+  return cpu.arch_u64[a64_slot::kTpidrEl0];
+}
+inline constexpr uint64_t& A64TpidrEl1(CpuState& cpu) noexcept {
+  return cpu.arch_u64[a64_slot::kTpidrEl1];
+}
+inline constexpr const uint64_t& A64TpidrEl1(const CpuState& cpu) noexcept {
+  return cpu.arch_u64[a64_slot::kTpidrEl1];
+}
+inline constexpr uint64_t& A64TpidrroEl0(CpuState& cpu) noexcept {
+  return cpu.arch_u64[a64_slot::kTpidrroEl0];
+}
+inline constexpr const uint64_t& A64TpidrroEl0(const CpuState& cpu) noexcept {
+  return cpu.arch_u64[a64_slot::kTpidrroEl0];
+}
+inline constexpr uint64_t& A64SpEl0(CpuState& cpu) noexcept {
+  return cpu.arch_u64[a64_slot::kSpEl0];
+}
+inline constexpr const uint64_t& A64SpEl0(const CpuState& cpu) noexcept {
+  return cpu.arch_u64[a64_slot::kSpEl0];
+}
 
 namespace a64 {
 

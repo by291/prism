@@ -62,7 +62,7 @@ class A64SysRegBank {
   void SwapSpForTransition(CpuState& cpu, uint8_t old_el, bool old_spsel, uint8_t new_el,
                            bool new_spsel) noexcept;
 
-  // Captures live `A64TbSpecFlags` from `cpu.pstate` and current system registers.
+  // Captures live `A64TbSpecFlags` from `A64Pstate(cpu)` and current system registers.
   A64TbSpecFlags CaptureTbSpecFlags(const CpuState& cpu, uint8_t isa_profile = 0U,
                                     bool pcrel = false) const noexcept;
 

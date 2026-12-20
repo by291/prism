@@ -147,30 +147,30 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       // `CLOBBER_ALL` register flushes, and `A64SysRegBank::Read` dispatch).
       switch (key) {
         case sys::kTpidrEl0:
-          ctx.WriteRegOrZero(insn.rd, b.EmitReadCpuU64(CpuFieldId::TPIDR_EL0), /*is_64=*/true);
+          ctx.WriteRegOrZero(insn.rd, b.EmitReadCpuU64(a64_slot::kTpidrEl0), /*is_64=*/true);
           return A64TransStatus::CONTINUE;
         case sys::kTpidrroEl0:
-          ctx.WriteRegOrZero(insn.rd, b.EmitReadCpuU64(CpuFieldId::TPIDRRO_EL0), /*is_64=*/true);
+          ctx.WriteRegOrZero(insn.rd, b.EmitReadCpuU64(a64_slot::kTpidrroEl0), /*is_64=*/true);
           return A64TransStatus::CONTINUE;
         case sys::kNzcv:
           ctx.WriteRegOrZero(insn.rd, b.EmitReadNzcv(), /*is_64=*/true);
           return A64TransStatus::CONTINUE;
         case sys::kTpidrEl1:
           if (ctx.spec.el >= 1U) {
-            ctx.WriteRegOrZero(insn.rd, b.EmitReadCpuU64(CpuFieldId::TPIDR_EL1), /*is_64=*/true);
+            ctx.WriteRegOrZero(insn.rd, b.EmitReadCpuU64(a64_slot::kTpidrEl1), /*is_64=*/true);
             return A64TransStatus::CONTINUE;
           }
           break;
         case sys::kSpEl0:
           if (ctx.spec.el >= 1U) {
             // ARM64 Linux `get_current()` executes `MRS Xn, SP_EL0` in almost
-            // every kernel function. Branchlessly select shadow `cpu.sp_el0`
+            // every kernel function. Branchlessly select shadow `A64SpEl0(cpu)`
             // when `PSTATE.SP == 1` (EL1h) or live `gpr[31]` when `SP == 0`
             // (EL1t) so `SPSel` does not need to enter `A64TbSpecFlags`.
-            const IrTemp spsel = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(CpuFieldId::PSTATE),
+            const IrTemp spsel = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(a64_slot::kPstate),
                                            b.EmitConst(a64::kPstateSpSel));
             const IrTemp from_shadow =
-                b.EmitAlu(IrOp::CZERO_EQZ, b.EmitReadCpuU64(CpuFieldId::SP_EL0), spsel);
+                b.EmitAlu(IrOp::CZERO_EQZ, b.EmitReadCpuU64(a64_slot::kSpEl0), spsel);
             const IrTemp from_gpr = b.EmitAlu(IrOp::CZERO_NEZ, b.EmitReadGpr(31U), spsel);
             ctx.WriteRegOrZero(insn.rd, b.EmitAlu(IrOp::OR, from_shadow, from_gpr), /*is_64=*/true);
             return A64TransStatus::CONTINUE;
@@ -185,7 +185,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
           break;
         case sys::kDaif:
           if (ctx.spec.el >= 1U) {
-            const IrTemp daif = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(CpuFieldId::PSTATE),
+            const IrTemp daif = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(a64_slot::kPstate),
                                           b.EmitConst(a64::kPstateDaifMask));
             ctx.WriteRegOrZero(insn.rd, daif, /*is_64=*/true);
             return A64TransStatus::CONTINUE;
@@ -193,7 +193,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
           break;
         case sys::kPan:
           if (ctx.spec.el >= 1U) {
-            const IrTemp pan = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(CpuFieldId::PSTATE),
+            const IrTemp pan = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(a64_slot::kPstate),
                                          b.EmitConst(a64::kPstatePan));
             ctx.WriteRegOrZero(insn.rd, pan, /*is_64=*/true);
             return A64TransStatus::CONTINUE;
@@ -201,7 +201,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
           break;
         case sys::kSpSel:
           if (ctx.spec.el >= 1U) {
-            const IrTemp spsel = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(CpuFieldId::PSTATE),
+            const IrTemp spsel = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(a64_slot::kPstate),
                                            b.EmitConst(a64::kPstateSpSel));
             ctx.WriteRegOrZero(insn.rd, spsel, /*is_64=*/true);
             return A64TransStatus::CONTINUE;
@@ -233,20 +233,20 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       // (preserving `sp_known_aligned` and continuing the active TB).
       switch (key) {
         case sys::kTpidrEl0:
-          b.EmitWriteCpuU64(CpuFieldId::TPIDR_EL0, val);
+          b.EmitWriteCpuU64(a64_slot::kTpidrEl0, val);
           return A64TransStatus::CONTINUE;
         case sys::kNzcv:
           b.EmitWriteNzcv(b.EmitAlu(IrOp::AND, val, b.EmitConst(a64::kPstateNzcvMask)));
           return A64TransStatus::CONTINUE;
         case sys::kTpidrEl1:
           if (ctx.spec.el >= 1U) {
-            b.EmitWriteCpuU64(CpuFieldId::TPIDR_EL1, val);
+            b.EmitWriteCpuU64(a64_slot::kTpidrEl1, val);
             return A64TransStatus::CONTINUE;
           }
           break;
         case sys::kTpidrroEl0:
           if (ctx.spec.el >= 1U) {
-            b.EmitWriteCpuU64(CpuFieldId::TPIDRRO_EL0, val);
+            b.EmitWriteCpuU64(a64_slot::kTpidrroEl0, val);
             return A64TransStatus::CONTINUE;
           }
           break;
@@ -275,9 +275,9 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       // (`PSTATE[9:6] |= imm`), never unmasks pending IRQs, and never needs to
       // exit the Translation Block.
       if (ctx.spec.el >= 1U && op1 == 3U && op2 == 6U) {
-        const IrTemp updated = b.EmitAlu(IrOp::OR, b.EmitReadCpuU64(CpuFieldId::PSTATE),
+        const IrTemp updated = b.EmitAlu(IrOp::OR, b.EmitReadCpuU64(a64_slot::kPstate),
                                          b.EmitConst((crm & 0xFULL) << 6));
-        b.EmitWriteCpuU64(CpuFieldId::PSTATE, updated);
+        b.EmitWriteCpuU64(a64_slot::kPstate, updated);
         return A64TransStatus::CONTINUE;
       }
 

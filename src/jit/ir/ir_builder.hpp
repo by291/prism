@@ -55,8 +55,8 @@ class IrBuilder {
   void EmitWriteVregHi(RegIdx reg, IrTemp val);
   IrTemp EmitReadNzcv();
   void EmitWriteNzcv(IrTemp val);
-  IrTemp EmitReadCpuU64(CpuFieldId field);
-  void EmitWriteCpuU64(CpuFieldId field, IrTemp val);
+  IrTemp EmitReadCpuU64(uint8_t slot);
+  void EmitWriteCpuU64(uint8_t slot, IrTemp val);
   IrTemp EmitReadPcPageBase();
 
   // Integer ALU and 32-bit extension ops (`src2` ignored for unary ops).

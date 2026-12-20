@@ -13,8 +13,9 @@
 //     entire struct stays well under 4 KiB for single-instruction addressing.
 //   - Holds hot JIT runtime pointers (`tlb_ptr`, `jump_cache_ptr`,
 //     `machine_ptr`), exit/trap handoff fields (`exec_budget`, `exit_reason`,
-//     `exit_slot_addr`, `next_pc`, `pending_trap`), and both RV64 (`fpr`,
-//     `fcsr`) and AArch64 (`vreg_hi`, `pstate`, `fpcr`, `fpsr`) hot registers.
+//     `exit_slot_addr`, `next_pc`, `pending_trap`), RV64 (`fpr`, `fcsr`) and
+//     SIMD/flag state (`vreg_hi`, `nzcv`, `fpcr`, `fpsr`), and the arch-neutral
+//     `arch_u64[kNumArchHotU64]` hot register slot bank.
 // =============================================================================
 
 #include <cstddef>
@@ -66,7 +67,12 @@ static_assert(std::is_standard_layout_v<TrapCause>,
               "TrapCause must remain standard-layout for embedding in CpuState");
 static_assert(std::is_trivially_copyable_v<TrapCause>, "TrapCause must remain trivially copyable");
 
-// Architectural and JIT-runtime state for a single guest CPU (RV64 or AArch64).
+// Number of arch-neutral 64-bit hot register slots stored directly in
+// `CpuState::arch_u64` and addressed inline by `IrOp::READ_CPU_U64` /
+// `IrOp::WRITE_CPU_U64` (`IrInst::subop` in `0..kNumArchHotU64 - 1`).
+inline constexpr size_t kNumArchHotU64 = 16;
+
+// Architectural and JIT-runtime state for a single guest CPU (RV64, AArch64, or x86_64).
 //
 // ARCHITECTURAL & ABI INVARIANTS:
 // 1. `CpuState` MUST stay strictly standard-layout and trivially copyable so
@@ -117,72 +123,25 @@ struct CpuState {
   uint64_t fpr[kNumFprs]{};          // FP / SIMD low 64-bit lanes (`f0..f31` on RV64; `V0..V31` lo)
   uint32_t fcsr = 0;                 // RV64 FP control/status: `frm[7:5] | fflags[4:0]`
 
-  // AArch64 hot architectural state appended after existing RV64 fields so no
-  // existing JIT `offsetof` shifts while keeping `sizeof(CpuState) <= 4096`.
-  uint64_t vreg_hi[kNumFprs]{};       // High 64 bits of AArch64 128-bit `V0..V31`
-  uint64_t pstate = 0;                // Cold PSTATE bits: DAIF[9:6], EL[3:2], SPSEL[0], PAN[22]
-  uint64_t nzcv = 0;                  // Hot AArch64 NZCV flags in bits [31:28] (other bits 0)
+  // Extended SIMD/flag/exclusive state appended after RV64 fields so existing
+  // JIT `offsetof` values stay stable while keeping `sizeof(CpuState) <= 4096`.
+  uint64_t vreg_hi[kNumFprs]{};       // High 64 bits of 128-bit vector regs `V0..V31`
+  uint64_t nzcv = 0;                  // Hot condition flags (AArch64 NZCV bits [31:28]; others 0)
   uint32_t fpcr = 0;                  // AArch64 floating-point control register
   uint32_t fpsr = 0;                  // AArch64 floating-point status register
-  uint64_t reservation_value_hi = 0;  // High 64 bits for 128-bit AArch64 `LDXP`/`STXP` exclusives
+  uint64_t reservation_value_hi = 0;  // High 64 bits for 128-bit `LDXP`/`STXP` exclusives
 
-  // Hot AArch64 thread-ID and shadow stack pointer registers stored directly in
-  // `CpuState` as the single source of truth so JIT `READ_CPU_U64`/`WRITE_CPU_U64`
-  // lowers `MRS`/`MSR` on `TPIDR_EL0`/`TPIDR_EL1`/`TPIDRRO_EL0`/`SP_EL0` to a
-  // single `[x19, #off]` load/store with zero C-ABI helper calls.
-  uint64_t tpidr_el0 = 0;    // AArch64 `TPIDR_EL0` (user TLS base)
-  uint64_t tpidr_el1 = 0;    // AArch64 `TPIDR_EL1` (Linux per-CPU offset)
-  uint64_t tpidrro_el0 = 0;  // AArch64 `TPIDRRO_EL0` (EL0 read-only TLS)
-  uint64_t sp_el0 = 0;       // AArch64 shadow `SP_EL0` (Linux `current` task pointer in EL1)
+  // Arch-neutral bank of hot 64-bit per-ISA control/TLS/shadow registers
+  // (e.g. AArch64 `PSTATE`, `TPIDR*`, `SP_EL0` via `a64_slot::*`; x86_64
+  // segment bases/CRs/MSR mirrors) so `READ_CPU_U64`/`WRITE_CPU_U64` lowers to
+  // a single `[base, #offset]` load/store with zero C-ABI helper calls.
+  uint64_t arch_u64[kNumArchHotU64]{};
 };
 
-// Typed identifier for 64-bit `CpuState` fields accessible inline via
-// `IrOp::READ_CPU_U64` and `IrOp::WRITE_CPU_U64` (`IrInst::subop`).
-enum class CpuFieldId : uint8_t {
-  PSTATE = 0,       // `CpuState::pstate`
-  TPIDR_EL0 = 1,    // `CpuState::tpidr_el0`
-  TPIDR_EL1 = 2,    // `CpuState::tpidr_el1`
-  TPIDRRO_EL0 = 3,  // `CpuState::tpidrro_el0`
-  SP_EL0 = 4,       // `CpuState::sp_el0`
-  COUNT = 5,
-};
-
-// Returns the validated byte offset of a `CpuFieldId` inside `CpuState`.
-constexpr int32_t CpuFieldOffset(CpuFieldId id) noexcept {
-  switch (id) {
-    case CpuFieldId::PSTATE:
-      return static_cast<int32_t>(offsetof(CpuState, pstate));
-    case CpuFieldId::TPIDR_EL0:
-      return static_cast<int32_t>(offsetof(CpuState, tpidr_el0));
-    case CpuFieldId::TPIDR_EL1:
-      return static_cast<int32_t>(offsetof(CpuState, tpidr_el1));
-    case CpuFieldId::TPIDRRO_EL0:
-      return static_cast<int32_t>(offsetof(CpuState, tpidrro_el0));
-    case CpuFieldId::SP_EL0:
-      return static_cast<int32_t>(offsetof(CpuState, sp_el0));
-    case CpuFieldId::COUNT:
-      return 0;
-  }
-  return 0;
-}
-
-// Human-readable name for `IrPrinter` diagnostics.
-constexpr const char* CpuFieldName(CpuFieldId id) noexcept {
-  switch (id) {
-    case CpuFieldId::PSTATE:
-      return "pstate";
-    case CpuFieldId::TPIDR_EL0:
-      return "tpidr_el0";
-    case CpuFieldId::TPIDR_EL1:
-      return "tpidr_el1";
-    case CpuFieldId::TPIDRRO_EL0:
-      return "tpidrro_el0";
-    case CpuFieldId::SP_EL0:
-      return "sp_el0";
-    case CpuFieldId::COUNT:
-      return "invalid";
-  }
-  return "invalid";
+// Returns the byte offset of `CpuState::arch_u64[slot]` for JIT addressing.
+constexpr int32_t CpuArchU64Offset(uint8_t slot) noexcept {
+  return static_cast<int32_t>(offsetof(CpuState, arch_u64) +
+                              static_cast<size_t>(slot) * sizeof(uint64_t));
 }
 
 static_assert(std::is_standard_layout_v<CpuState>,
@@ -193,14 +152,11 @@ static_assert(offsetof(CpuState, gpr) == 0,
               "CpuState::gpr must reside at offset 0 for ARM64 [x19, #reg*8]");
 static_assert(offsetof(CpuState, fpr) % 8 == 0 && offsetof(CpuState, fcsr) % 4 == 0,
               "CpuState::fpr and fcsr must remain naturally aligned for JIT addressing");
-static_assert(offsetof(CpuState, vreg_hi) % 8 == 0 && offsetof(CpuState, pstate) % 8 == 0 &&
-                  offsetof(CpuState, nzcv) % 8 == 0 && offsetof(CpuState, fpcr) % 4 == 0 &&
-                  offsetof(CpuState, fpsr) % 4 == 0 &&
+static_assert(offsetof(CpuState, vreg_hi) % 8 == 0 && offsetof(CpuState, nzcv) % 8 == 0 &&
+                  offsetof(CpuState, fpcr) % 4 == 0 && offsetof(CpuState, fpsr) % 4 == 0 &&
                   offsetof(CpuState, reservation_value_hi) % 8 == 0 &&
-                  offsetof(CpuState, tpidr_el0) % 8 == 0 &&
-                  offsetof(CpuState, tpidr_el1) % 8 == 0 &&
-                  offsetof(CpuState, tpidrro_el0) % 8 == 0 && offsetof(CpuState, sp_el0) % 8 == 0,
-              "AArch64 CpuState fields must remain naturally aligned for JIT addressing");
+                  offsetof(CpuState, arch_u64) % 8 == 0,
+              "Extended CpuState fields must remain naturally aligned for JIT addressing");
 static_assert(sizeof(CpuState) <= 4096,
               "CpuState must fit within 4 KiB for single-instruction ARM64 [x19, #off]");
 

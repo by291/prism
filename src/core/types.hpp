@@ -29,6 +29,7 @@ namespace prism {
 enum class GuestArch : uint8_t {
   RISCV64 = 0,
   AARCH64 = 1,
+  X86_64 = 2,
 };
 
 // Returns the canonical lowercase CLI name for `arch`.
@@ -38,18 +39,23 @@ constexpr std::string_view GuestArchName(GuestArch arch) noexcept {
       return "riscv64";
     case GuestArch::AARCH64:
       return "aarch64";
+    case GuestArch::X86_64:
+      return "x86_64";
   }
 
   return "unknown";
 }
 
-// Parses a canonical `--arch` CLI value (`"riscv64"` or `"aarch64"`).
+// Parses a canonical `--arch` CLI value (`"riscv64"`, `"aarch64"`, or `"x86_64"`).
 constexpr std::optional<GuestArch> ParseGuestArch(std::string_view name) noexcept {
   if (name == "riscv64") {
     return GuestArch::RISCV64;
   }
   if (name == "aarch64") {
     return GuestArch::AARCH64;
+  }
+  if (name == "x86_64") {
+    return GuestArch::X86_64;
   }
 
   return std::nullopt;

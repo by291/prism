@@ -85,14 +85,11 @@ std::string PrintIr(const IrBlock& block) {
         break;
 
       case IrOp::READ_CPU_U64:
-        out += fmt::format("{} = read_cpu_u64 {}\n", FormatTemp(inst.dst),
-                           CpuFieldName(static_cast<CpuFieldId>(inst.subop)));
+        out += fmt::format("{} = read_cpu_u64 arch_u64[{}]\n", FormatTemp(inst.dst), inst.subop);
         break;
 
       case IrOp::WRITE_CPU_U64:
-        out +=
-            fmt::format("write_cpu_u64 {}, {}\n", CpuFieldName(static_cast<CpuFieldId>(inst.subop)),
-                        FormatTemp(inst.src1));
+        out += fmt::format("write_cpu_u64 arch_u64[{}], {}\n", inst.subop, FormatTemp(inst.src1));
         break;
 
       case IrOp::READ_PC_PAGE_BASE:

@@ -79,7 +79,7 @@ struct A64DiffEnv {
     env.tlb = &tlb;
     env.bus = &bus;
 
-    cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+    prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
     cpu.machine_ptr = &env;
     cpu.tlb_ptr = tlb.Data();
     mmu.SyncActiveTlb(cpu, sysregs);
@@ -165,7 +165,7 @@ void RunAndCompareA64(const std::function<void(A64DiffEnv&)>& setup, Addr start_
       EXPECT_EQ(jit_env.cpu.vreg_hi[r], ir_env.cpu.vreg_hi[r])
           << "V.hi mismatch at V" << r << " step " << step;
     }
-    EXPECT_EQ(jit_env.cpu.pstate, ir_env.cpu.pstate) << "step " << step;
+    EXPECT_EQ(prism::A64Pstate(jit_env.cpu), prism::A64Pstate(ir_env.cpu)) << "step " << step;
     EXPECT_EQ(jit_env.cpu.nzcv, ir_env.cpu.nzcv) << "step " << step;
     EXPECT_EQ(jit_env.cpu.fpcr, ir_env.cpu.fpcr) << "step " << step;
     EXPECT_EQ(jit_env.cpu.fpsr, ir_env.cpu.fpsr) << "step " << step;

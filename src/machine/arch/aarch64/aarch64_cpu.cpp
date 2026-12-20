@@ -99,11 +99,11 @@ Aarch64Cpu::Aarch64Cpu(AddressSpace& bus, SoftTlb& tlb, uint32_t cpu_id,
 }
 
 uint8_t Aarch64Cpu::ActivePrivBank(const CpuState& cpu) const noexcept {
-  return (a64::CurrentEl(cpu.pstate) == 0U) ? 0U : 1U;
+  return (a64::CurrentEl(A64Pstate(cpu)) == 0U) ? 0U : 1U;
 }
 
 std::string_view Aarch64Cpu::PrivModeLabel(const CpuState& cpu) const noexcept {
-  return (a64::CurrentEl(cpu.pstate) == 0U) ? "EL0" : "EL1";
+  return (a64::CurrentEl(A64Pstate(cpu)) == 0U) ? "EL0" : "EL1";
 }
 
 const IrRuntimeHooks& Aarch64Cpu::IrHooks() const noexcept {
@@ -149,7 +149,7 @@ TbFetchResult Aarch64Cpu::PrepareTbFetch(
   }
 
   if (!bus_.IsPhysMapped(tr.paddr, 4U)) {
-    const bool from_el0 = (a64::CurrentEl(ctx.cpu.pstate) == 0U);
+    const bool from_el0 = (a64::CurrentEl(A64Pstate(ctx.cpu)) == 0U);
     DeliverPendingTrap(ctx,
                        MakeA64SyncTrap(from_el0 ? A64Ec::INSN_ABORT_LOWER : A64Ec::INSN_ABORT_SAME,
                                        static_cast<uint32_t>(A64Fsc::SYNC_EXTERNAL), pc),
@@ -172,8 +172,8 @@ TbFetchResult Aarch64Cpu::PrepareTbFetch(
   // Enable VA-page-independent `pcrel` TBs in paged EL0 user mode (mirroring
   // RV64 `RiscvCpu::PrepareTbFetch`) so shared PIE executables & `musl` pages
   // reuse compiled TBs in `PhysTbIndex` across `fork`/`exec` ASLR addresses.
-  const bool allow_pcrel =
-      !has_breakpoints && (a64::CurrentEl(ctx.cpu.pstate) == 0U) && sysregs_.SctlrEl1MmuEnabled();
+  const bool allow_pcrel = !has_breakpoints && (a64::CurrentEl(A64Pstate(ctx.cpu)) == 0U) &&
+                           sysregs_.SctlrEl1MmuEnabled();
   A64TbSpecFlags spec = sysregs_.CaptureTbSpecFlags(ctx.cpu, isa_profile, allow_pcrel);
   TbFetchResult ready{};
   ready.outcome = TbFetchResult::Outcome::READY;
@@ -203,7 +203,7 @@ IrBlock Aarch64Cpu::TranslateBlock(CpuContext& ctx, Addr pc,
 
 void Aarch64Cpu::DeliverPendingTrap(CpuContext& ctx, const TrapCause& trap, bool trace_trap,
                                     spdlog::logger* logger) {
-  const uint8_t old_el = a64::CurrentEl(ctx.cpu.pstate);
+  const uint8_t old_el = a64::CurrentEl(A64Pstate(ctx.cpu));
   const Addr old_pc = ctx.cpu.pc;
 
   const bool priv_changed = DeliverA64Exception(ctx.cpu, sysregs_, trap);
@@ -216,15 +216,15 @@ void Aarch64Cpu::DeliverPendingTrap(CpuContext& ctx, const TrapCause& trap, bool
   if (trace_trap && logger != nullptr) {
     logger->info("[cpu{}] A64 trap pc=0x{:x} el={} esr=0x{:x} far=0x{:x} -> pc=0x{:x} el={}",
                  ctx.cpu_id, old_pc, old_el, trap.code, trap.tval, ctx.cpu.pc,
-                 a64::CurrentEl(ctx.cpu.pstate));
+                 a64::CurrentEl(A64Pstate(ctx.cpu)));
   }
 }
 
 bool Aarch64Cpu::DeliverPendingIrq(CpuContext& ctx, bool trace_irq, spdlog::logger* logger) {
-  const bool fiq =
-      pending_fiq_.load(std::memory_order_acquire) && ((ctx.cpu.pstate & a64::kPstateF) == 0ULL);
-  const bool irq =
-      pending_irq_.load(std::memory_order_acquire) && ((ctx.cpu.pstate & a64::kPstateI) == 0ULL);
+  const bool fiq = pending_fiq_.load(std::memory_order_acquire) &&
+                   ((A64Pstate(ctx.cpu) & a64::kPstateF) == 0ULL);
+  const bool irq = pending_irq_.load(std::memory_order_acquire) &&
+                   ((A64Pstate(ctx.cpu) & a64::kPstateI) == 0ULL);
   if (!fiq && !irq) {
     return false;
   }
@@ -312,7 +312,7 @@ void Aarch64Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*
   //   - `PSTATE = EL1h | DAIF masked` (`0x3C5`), `NZCV = 0`
   ctx.cpu.pc = boot.entry_pc;
   ctx.cpu.next_pc = boot.entry_pc;
-  ctx.cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel | a64::kPstateDaifMask;
+  A64Pstate(ctx.cpu) = a64::kPstateEl1 | a64::kPstateSpSel | a64::kPstateDaifMask;
   ctx.cpu.nzcv = 0ULL;
   ctx.cpu.fpcr = 0U;
   ctx.cpu.fpsr = 0U;
@@ -468,7 +468,7 @@ bool Aarch64Cpu::ReadGdbReg(const CpuContext& ctx, uint32_t regnum,
     return true;
   }
   if (regnum == kGdbRegCpsr) {
-    const uint32_t cpsr = static_cast<uint32_t>((ctx.cpu.pstate & ~a64::kPstateNzcvMask) |
+    const uint32_t cpsr = static_cast<uint32_t>((A64Pstate(ctx.cpu) & ~a64::kPstateNzcvMask) |
                                                 (ctx.cpu.nzcv & a64::kPstateNzcvMask));
     StoreLe32(cpsr, out);
     return true;
@@ -489,7 +489,7 @@ bool Aarch64Cpu::ReadGdbReg(const CpuContext& ctx, uint32_t regnum,
     return true;
   }
   if (regnum >= kGdbRegSysBase && regnum < kGdbRegSysBase + kGdbRegSysCount) {
-    const bool uses_sp_el1 = a64::UsesSpElx(ctx.cpu.pstate);
+    const bool uses_sp_el1 = a64::UsesSpElx(A64Pstate(ctx.cpu));
     uint64_t val = 0ULL;
     switch (regnum - kGdbRegSysBase) {
       case 0U:  // sctlr_el1
@@ -523,22 +523,22 @@ bool Aarch64Cpu::ReadGdbReg(const CpuContext& ctx, uint32_t regnum,
         val = sysregs_.FarEl1();
         break;
       case 10U:  // sp_el0 (active in `gpr[31]` when EL0 or EL1t)
-        val = uses_sp_el1 ? ctx.cpu.sp_el0 : ctx.cpu.gpr[31];
+        val = uses_sp_el1 ? A64SpEl0(ctx.cpu) : ctx.cpu.gpr[31];
         break;
       case 11U:  // sp_el1 (active in `gpr[31]` when EL1h)
         val = uses_sp_el1 ? ctx.cpu.gpr[31] : sysregs_.SpEl1Shadow();
         break;
       case 12U:  // tpidr_el0
-        val = ctx.cpu.tpidr_el0;
+        val = A64TpidrEl0(ctx.cpu);
         break;
       case 13U:  // tpidr_el1
-        val = ctx.cpu.tpidr_el1;
+        val = A64TpidrEl1(ctx.cpu);
         break;
       case 14U:  // mpidr_el1
         val = sysregs_.MpidrEl1();
         break;
       case 15U:  // currentel
-        val = static_cast<uint64_t>(a64::CurrentEl(ctx.cpu.pstate)) << 2;
+        val = static_cast<uint64_t>(a64::CurrentEl(A64Pstate(ctx.cpu))) << 2;
         break;
       case 16U:  // cntvct_el0
         val = sysregs_.CounterNow();
@@ -579,7 +579,8 @@ bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const u
       return false;
     }
     const uint64_t raw = LoadLe32(data);
-    const uint64_t old_pstate = ctx.cpu.pstate;
+    uint64_t& pstate = A64Pstate(ctx.cpu);
+    const uint64_t old_pstate = pstate;
     const uint64_t new_el =
         ((raw & a64::kPstateElMask) == a64::kPstateEl0) ? a64::kPstateEl0 : a64::kPstateEl1;
     const uint64_t new_spsel = (new_el == a64::kPstateEl0) ? 0ULL : (raw & a64::kPstateSpSel);
@@ -588,7 +589,7 @@ bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const u
 
     sysregs_.SwapSpForTransition(ctx.cpu, a64::CurrentEl(old_pstate), a64::UsesSpElx(old_pstate),
                                  a64::CurrentEl(new_pstate), a64::UsesSpElx(new_pstate));
-    ctx.cpu.pstate = new_pstate;
+    pstate = new_pstate;
     ctx.cpu.nzcv = raw & a64::kPstateNzcvMask;
     mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
     if (ctx.engine != nullptr) {
@@ -624,7 +625,7 @@ bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const u
       return false;
     }
     const uint64_t val = LoadLe64(data);
-    const bool uses_sp_el1 = a64::UsesSpElx(ctx.cpu.pstate);
+    const bool uses_sp_el1 = a64::UsesSpElx(A64Pstate(ctx.cpu));
     switch (regnum - kGdbRegSysBase) {
       case 5U:  // vbar_el1
         sysregs_.SetVbarEl1(val);
@@ -637,7 +638,7 @@ bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const u
         return true;
       case 10U:  // sp_el0
         if (uses_sp_el1) {
-          ctx.cpu.sp_el0 = val;
+          A64SpEl0(ctx.cpu) = val;
         } else {
           ctx.cpu.gpr[31] = val;
         }
@@ -650,10 +651,10 @@ bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const u
         }
         return true;
       case 12U:  // tpidr_el0
-        ctx.cpu.tpidr_el0 = val;
+        A64TpidrEl0(ctx.cpu) = val;
         return true;
       case 13U:  // tpidr_el1
-        ctx.cpu.tpidr_el1 = val;
+        A64TpidrEl1(ctx.cpu) = val;
         return true;
       default:
         // Read-only / MMU-structural sysregs are ignored safely rather than
@@ -679,7 +680,7 @@ std::string Aarch64Cpu::FormatThreadExtraInfo(const CpuContext& ctx) const {
   if (IsPoweredOff()) {
     return fmt::format("CPU {} (OFF)", ctx.cpu_id);
   }
-  return fmt::format("CPU {} (EL{})", ctx.cpu_id, a64::CurrentEl(ctx.cpu.pstate));
+  return fmt::format("CPU {} (EL{})", ctx.cpu_id, a64::CurrentEl(A64Pstate(ctx.cpu)));
 }
 
 }  // namespace prism

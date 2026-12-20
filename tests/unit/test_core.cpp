@@ -238,7 +238,7 @@ TEST(CpuStateTest, StandardLayoutForJitOffsets) {
   EXPECT_EQ(offsetof(prism::CpuState, fpr) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, fcsr) % 4, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, vreg_hi) % 8, 0U);
-  EXPECT_EQ(offsetof(prism::CpuState, pstate) % 8, 0U);
+  EXPECT_EQ(offsetof(prism::CpuState, arch_u64) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, fpcr) % 4, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, fpsr) % 4, 0U);
   EXPECT_LT(sizeof(prism::CpuState), 4096U);
@@ -470,12 +470,24 @@ TEST(WaitHelpersTest, WaitUntilAndAtomicLoadU16AcquireHandleNullAndUnaligned) {
 TEST(GuestArchTest, NameAndParseRoundTrip) {
   EXPECT_EQ(prism::GuestArchName(prism::GuestArch::RISCV64), "riscv64");
   EXPECT_EQ(prism::GuestArchName(prism::GuestArch::AARCH64), "aarch64");
+  EXPECT_EQ(prism::GuestArchName(prism::GuestArch::X86_64), "x86_64");
 
   EXPECT_EQ(prism::ParseGuestArch("riscv64"), prism::GuestArch::RISCV64);
   EXPECT_EQ(prism::ParseGuestArch("aarch64"), prism::GuestArch::AARCH64);
+  EXPECT_EQ(prism::ParseGuestArch("x86_64"), prism::GuestArch::X86_64);
   EXPECT_EQ(prism::ParseGuestArch("arm64"), std::nullopt);
-  EXPECT_EQ(prism::ParseGuestArch("x86_64"), std::nullopt);
   EXPECT_EQ(prism::ParseGuestArch(""), std::nullopt);
+}
+
+TEST(CoreTest, X86GuestArchAndArchNeutralHotSlots) {
+  EXPECT_EQ(prism::GuestArchName(prism::GuestArch::X86_64), "x86_64");
+  EXPECT_EQ(prism::ParseGuestArch("x86_64"), prism::GuestArch::X86_64);
+
+  EXPECT_EQ(prism::kNumArchHotU64, 16U);
+  EXPECT_EQ(prism::CpuArchU64Offset(0U), static_cast<int32_t>(offsetof(prism::CpuState, arch_u64)));
+  EXPECT_EQ(prism::CpuArchU64Offset(15U),
+            static_cast<int32_t>(offsetof(prism::CpuState, arch_u64) + 15U * sizeof(uint64_t)));
+  EXPECT_LE(sizeof(prism::CpuState), 4096U);
 }
 
 }  // namespace

@@ -347,7 +347,7 @@ TEST(A64BareMetalTest, Elf64BootStage1MmuEl0NeonSvcAndPsciHaltParityAcrossEngine
   EXPECT_EQ(ir_res.esr_el1, prism::PackA64Esr(A64Ec::SVC_A64, 0x42U));
   EXPECT_EQ(ir_res.cpu.gpr[10], ir_res.esr_el1);
   EXPECT_EQ(ir_res.cpu.gpr[11], ir_res.elr_el1);
-  EXPECT_EQ(a64::CurrentEl(ir_res.cpu.pstate), 1U);
+  EXPECT_EQ(a64::CurrentEl(prism::A64Pstate(ir_res.cpu)), 1U);
 
   // Full bit-for-bit parity between `IrInterpExecutionEngine` and `JitExecutionEngine`!
   for (size_t r = 0; r < 32U; ++r) {
@@ -355,7 +355,7 @@ TEST(A64BareMetalTest, Elf64BootStage1MmuEl0NeonSvcAndPsciHaltParityAcrossEngine
     EXPECT_EQ(jit_res.cpu.fpr[r], ir_res.cpu.fpr[r]) << "V.lo mismatch at V" << r;
     EXPECT_EQ(jit_res.cpu.vreg_hi[r], ir_res.cpu.vreg_hi[r]) << "V.hi mismatch at V" << r;
   }
-  EXPECT_EQ(jit_res.cpu.pstate, ir_res.cpu.pstate);
+  EXPECT_EQ(prism::A64Pstate(jit_res.cpu), prism::A64Pstate(ir_res.cpu));
   EXPECT_EQ(jit_res.cpu.nzcv, ir_res.cpu.nzcv);
   EXPECT_EQ(jit_res.esr_el1, ir_res.esr_el1);
   EXPECT_EQ(jit_res.elr_el1, ir_res.elr_el1);
@@ -388,10 +388,10 @@ TEST(A64BareMetalTest, Aarch64CpuGdbContractCpsrBankingAndDebugMemory) {
 
   // Verify writing 32-bit `CPSR` (reg 33) swaps `SP_EL1` <-> `SP_EL0` cleanly.
   ctx.cpu.gpr[31] = 0xAAAA'BBBB'0000'0000ULL;
-  ctx.cpu.sp_el0 = 0x1111'2222'0000'0000ULL;
+  prism::A64SpEl0(ctx.cpu) = 0x1111'2222'0000'0000ULL;
   std::vector<uint8_t> cpsr_el0 = {0x00, 0x00, 0x00, 0x60};  // EL0t + Z=1, C=1
   ASSERT_TRUE(raw->WriteGdbReg(ctx, 33U, cpsr_el0));
-  EXPECT_EQ(a64::CurrentEl(ctx.cpu.pstate), 0U);
+  EXPECT_EQ(a64::CurrentEl(prism::A64Pstate(ctx.cpu)), 0U);
   EXPECT_EQ(ctx.cpu.nzcv, a64::kPstateZ | a64::kPstateC);
   EXPECT_EQ(ctx.cpu.gpr[31], 0x1111'2222'0000'0000ULL);
   EXPECT_EQ(raw->FormatThreadExtraInfo(ctx), "CPU 2 (EL0)");

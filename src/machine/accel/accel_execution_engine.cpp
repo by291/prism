@@ -181,7 +181,7 @@ class AccelExecutionEngine final : public ExecutionEngine {
     const uint64_t el =
         ((core.cpsr & a64::kPstateElMask) == a64::kPstateEl0) ? a64::kPstateEl0 : a64::kPstateEl1;
     const uint64_t spsel = (el == a64::kPstateEl0) ? 0ULL : (core.cpsr & a64::kPstateSpSel);
-    ctx.cpu.pstate = el | spsel | (core.cpsr & (a64::kPstateDaifMask | a64::kPstatePan));
+    A64Pstate(ctx.cpu) = el | spsel | (core.cpsr & (a64::kPstateDaifMask | a64::kPstatePan));
     ctx.cpu.nzcv = core.cpsr & a64::kPstateNzcvMask;
     ctx.cpu.pc = core.pc;
     ctx.cpu.next_pc = core.pc;
@@ -190,18 +190,18 @@ class AccelExecutionEngine final : public ExecutionEngine {
 
     // Maintain `Aarch64Cpu`'s active-SP invariant: `gpr[31]` holds `SP_EL1`
     // in EL1h mode and `SP_EL0` in EL0/EL1t mode.
-    ctx.cpu.sp_el0 = core.sp_el0;
+    A64SpEl0(ctx.cpu) = core.sp_el0;
     bank.SetSpEl1Shadow(core.sp_el1);
-    ctx.cpu.gpr[31] = a64::UsesSpElx(ctx.cpu.pstate) ? core.sp_el1 : core.sp_el0;
+    ctx.cpu.gpr[31] = a64::UsesSpElx(A64Pstate(ctx.cpu)) ? core.sp_el1 : core.sp_el0;
 
     for (uint32_t i = 0U; i < 32U; ++i) {
       ctx.cpu.fpr[i] = core.q[i][0];
       ctx.cpu.vreg_hi[i] = core.q[i][1];
     }
 
-    ctx.cpu.tpidr_el0 = sys.tpidr_el0;
-    ctx.cpu.tpidrro_el0 = sys.tpidrro_el0;
-    ctx.cpu.tpidr_el1 = sys.tpidr_el1;
+    A64TpidrEl0(ctx.cpu) = sys.tpidr_el0;
+    A64TpidrroEl0(ctx.cpu) = sys.tpidrro_el0;
+    A64TpidrEl1(ctx.cpu) = sys.tpidr_el1;
 
     bank.SetSctlrEl1Raw(sys.sctlr_el1);
     bank.SetTtbr0El1ForTest(sys.ttbr0_el1);
@@ -247,11 +247,12 @@ class AccelExecutionEngine final : public ExecutionEngine {
       core.x[i] = ctx.cpu.gpr[i];
     }
 
-    const bool uses_sp_el1 = a64::UsesSpElx(ctx.cpu.pstate);
-    core.sp_el0 = uses_sp_el1 ? ctx.cpu.sp_el0 : ctx.cpu.gpr[31];
+    const bool uses_sp_el1 = a64::UsesSpElx(A64Pstate(ctx.cpu));
+    core.sp_el0 = uses_sp_el1 ? A64SpEl0(ctx.cpu) : ctx.cpu.gpr[31];
     core.sp_el1 = uses_sp_el1 ? ctx.cpu.gpr[31] : bank.SpEl1Shadow();
     core.pc = ctx.cpu.pc;
-    core.cpsr = (ctx.cpu.pstate & ~a64::kPstateNzcvMask) | (ctx.cpu.nzcv & a64::kPstateNzcvMask);
+    core.cpsr =
+        (A64Pstate(ctx.cpu) & ~a64::kPstateNzcvMask) | (ctx.cpu.nzcv & a64::kPstateNzcvMask);
     core.fpcr = ctx.cpu.fpcr;
     core.fpsr = ctx.cpu.fpsr;
 
@@ -272,9 +273,9 @@ class AccelExecutionEngine final : public ExecutionEngine {
     sys.esr_el1 = bank.EsrEl1();
     sys.far_el1 = bank.FarEl1();
     sys.par_el1 = bank.ParEl1();
-    sys.tpidr_el0 = ctx.cpu.tpidr_el0;
-    sys.tpidrro_el0 = ctx.cpu.tpidrro_el0;
-    sys.tpidr_el1 = ctx.cpu.tpidr_el1;
+    sys.tpidr_el0 = A64TpidrEl0(ctx.cpu);
+    sys.tpidrro_el0 = A64TpidrroEl0(ctx.cpu);
+    sys.tpidr_el1 = A64TpidrEl1(ctx.cpu);
     sys.cpacr_el1 = bank.CpacrEl1();
     sys.cntkctl_el1 = bank.CntkctlEl1();
     sys.contextidr_el1 = bank.ContextidrEl1();

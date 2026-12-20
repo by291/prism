@@ -95,10 +95,11 @@ TlbBank A64Mmu::SelectBank(const CpuState& cpu, const A64SysRegBank& sysregs) co
   if (!sysregs.SctlrEl1MmuEnabled()) {
     return TlbBank::MACHINE;
   }
-  if (a64::CurrentEl(cpu.pstate) == 0U) {
+  if (a64::CurrentEl(A64Pstate(cpu)) == 0U) {
     return TlbBank::USER;
   }
-  return ((cpu.pstate & a64::kPstatePan) != 0ULL) ? TlbBank::SUPERVISOR : TlbBank::SUPERVISOR_SUM;
+  return ((A64Pstate(cpu) & a64::kPstatePan) != 0ULL) ? TlbBank::SUPERVISOR
+                                                      : TlbBank::SUPERVISOR_SUM;
 }
 
 void A64Mmu::SyncActiveTlb(CpuState& cpu, const A64SysRegBank& sysregs) noexcept {
@@ -163,9 +164,9 @@ A64WalkConfig A64Mmu::MakeWalkConfig(const CpuState& cpu, const A64SysRegBank& s
   cfg.tcr_el1 = sysregs.TcrEl1();
   cfg.mair_el1 = sysregs.MairEl1();
   cfg.sctlr_el1 = sysregs.SctlrEl1();
-  cfg.current_el = a64::CurrentEl(cpu.pstate);
+  cfg.current_el = a64::CurrentEl(A64Pstate(cpu));
   cfg.unprivileged = unprivileged;
-  cfg.pan = (cpu.pstate & a64::kPstatePan) != 0ULL;
+  cfg.pan = (A64Pstate(cpu) & a64::kPstatePan) != 0ULL;
   cfg.is_cache_maint = is_cache_maint;
   return cfg;
 }
@@ -207,7 +208,7 @@ void A64Mmu::RaiseDataFault(CpuState& cpu, const A64WalkResult& walk,
 
 void A64Mmu::RaiseAlignmentFault(CpuState& cpu, Addr raw_vaddr, bool is_write,
                                  bool is_cache_maint) const noexcept {
-  const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+  const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
   const A64Ec ec = from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME;
   const uint32_t iss = static_cast<uint32_t>(A64Fsc::ALIGNMENT) |
                        (is_write ? kA64DataAbortWnr : 0U) | (is_cache_maint ? kA64DataAbortCm : 0U);
@@ -405,7 +406,7 @@ bool A64Mmu::FetchInsn(const CpuState& cpu, const A64SysRegBank& sysregs, Addr v
 
   uint64_t raw = 0ULL;
   if (!bus_.ReadPhys(tr.paddr, 4U, raw)) {
-    const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+    const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
     fault_out = MakeA64SyncTrap(from_el0 ? A64Ec::INSN_ABORT_LOWER : A64Ec::INSN_ABORT_SAME,
                                 static_cast<uint32_t>(A64Fsc::SYNC_EXTERNAL), vaddr);
     return false;
@@ -467,7 +468,7 @@ bool A64Mmu::Load(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemWi
 
     uint64_t raw = 0ULL;
     if (!bus_.ReadPhys(walk.paddr, bytes, raw)) {
-      const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+      const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
       cpu.trap_pending = true;
       cpu.pending_trap =
           MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -506,7 +507,7 @@ bool A64Mmu::Load(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemWi
   for (size_t i = 0; i < first_len; ++i) {
     uint64_t b = 0ULL;
     if (!bus_.ReadPhys(w0.paddr + i, 1U, b)) {
-      const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+      const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
       cpu.trap_pending = true;
       cpu.pending_trap =
           MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -518,7 +519,7 @@ bool A64Mmu::Load(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemWi
   for (size_t i = 0; i < second_len; ++i) {
     uint64_t b = 0ULL;
     if (!bus_.ReadPhys(w1.paddr + i, 1U, b)) {
-      const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+      const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
       cpu.trap_pending = true;
       cpu.pending_trap =
           MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -583,7 +584,7 @@ bool A64Mmu::Store(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemW
     }
 
     if (!bus_.WritePhys(walk.paddr, bytes, val)) {
-      const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+      const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
       cpu.trap_pending = true;
       cpu.pending_trap =
           MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -623,7 +624,7 @@ bool A64Mmu::Store(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemW
   StoreLeBytes(buf.data(), bytes, val);
   for (size_t i = 0; i < first_len; ++i) {
     if (!bus_.WritePhys(w0.paddr + i, 1U, buf[i])) {
-      const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+      const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
       cpu.trap_pending = true;
       cpu.pending_trap = MakeA64SyncTrap(
           from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -633,7 +634,7 @@ bool A64Mmu::Store(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, MemW
   }
   for (size_t i = 0; i < second_len; ++i) {
     if (!bus_.WritePhys(w1.paddr + i, 1U, buf[first_len + i])) {
-      const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+      const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
       cpu.trap_pending = true;
       cpu.pending_trap = MakeA64SyncTrap(
           from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -698,7 +699,7 @@ bool A64Mmu::LoadBytes(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, 
     for (size_t i = 0; i < chunk; ++i) {
       uint64_t b = 0ULL;
       if (!bus_.ReadPhys(walk.paddr + i, 1U, b)) {
-        const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+        const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
         cpu.trap_pending = true;
         cpu.pending_trap =
             MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -775,7 +776,7 @@ bool A64Mmu::StoreBytes(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
   for (size_t s = 0; s < span_count; ++s) {
     for (size_t i = 0; i < spans[s].chunk; ++i) {
       if (!bus_.WritePhys(spans[s].paddr + i, 1U, src[spans[s].offset + i])) {
-        const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+        const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
         cpu.trap_pending = true;
         cpu.pending_trap =
             MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -817,7 +818,7 @@ bool A64Mmu::DcZva(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr,
   } else {
     for (size_t i = 0; i < kZvaBytes; ++i) {
       if (!bus_.WritePhys(walk.paddr + i, 1U, 0ULL)) {
-        const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+        const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
         cpu.trap_pending = true;
         cpu.pending_trap =
             MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -950,7 +951,7 @@ bool A64Mmu::LoadExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr vad
     }
     if (size == 16U) {
       if (!bus_.ReadPhys(paddr, 8U, lo_out) || !bus_.ReadPhys(paddr + 8U, 8U, hi_out)) {
-        const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+        const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
         cpu.trap_pending = true;
         cpu.pending_trap =
             MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -958,7 +959,7 @@ bool A64Mmu::LoadExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr vad
         return false;
       }
     } else if (!bus_.ReadPhys(paddr, size, lo_out)) {
-      const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+      const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
       cpu.trap_pending = true;
       cpu.pending_trap =
           MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -1177,7 +1178,7 @@ bool A64Mmu::AtomicLseRmw(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
     }
     uint64_t cur = 0ULL;
     if (!bus_.ReadPhys(walk.paddr, size, cur)) {
-      const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+      const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
       cpu.trap_pending = true;
       cpu.pending_trap =
           MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -1283,7 +1284,7 @@ bool A64Mmu::AtomicLseCas(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
     }
     if (size == 16U) {
       if (!bus_.ReadPhys(paddr, 8U, old_lo_out) || !bus_.ReadPhys(paddr + 8U, 8U, old_hi_out)) {
-        const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+        const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
         cpu.trap_pending = true;
         cpu.pending_trap =
             MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,
@@ -1296,7 +1297,7 @@ bool A64Mmu::AtomicLseCas(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
       }
     } else {
       if (!bus_.ReadPhys(paddr, size, old_lo_out)) {
-        const bool from_el0 = (a64::CurrentEl(cpu.pstate) == 0U);
+        const bool from_el0 = (a64::CurrentEl(A64Pstate(cpu)) == 0U);
         cpu.trap_pending = true;
         cpu.pending_trap =
             MakeA64SyncTrap(from_el0 ? A64Ec::DATA_ABORT_LOWER : A64Ec::DATA_ABORT_SAME,

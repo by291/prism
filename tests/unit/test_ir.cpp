@@ -6,9 +6,14 @@
 #include <string>
 #include <vector>
 
+#include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/types.hpp"
+#include "jit/backend/code_cache.hpp"
+#include "jit/backend/jit_backend.hpp"
+#include "jit/backend/jit_target.hpp"
+#include "jit/backend/jit_trampoline.hpp"
 #include "jit/ir/ir_block.hpp"
 #include "jit/ir/ir_builder.hpp"
 #include "jit/ir/ir_interpreter.hpp"
@@ -1608,6 +1613,120 @@ TEST(IrTest, WritableGpr0VregHiNzcvAndBitReverseSemanticsAndCaching) {
   EXPECT_EQ(cpu.gpr[5], 0x9000'0000ULL);
   // 32-bit `0x7FFF'FFFF - 1 = 0x7FFF'FFFE`: N=0, Z=0, C=1 (!borrow), V=0 -> `0x2000'0000`.
   EXPECT_EQ(cpu.gpr[6], 0x2000'0000ULL);
+}
+
+TEST(IrTest, ArchNeutralCpuU64SlotsVerifyOptimizeAndJitParity) {
+  using prism::IrOp;
+
+  auto count_op = [](const prism::IrBlock& blk, IrOp op) -> size_t {
+    size_t count = 0;
+    for (const prism::IrInst& inst : blk.insts) {
+      if (inst.op == op) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  // 1. Verifier rejects out-of-range `READ_CPU_U64` and `WRITE_CPU_U64` slots.
+  {
+    prism::IrBuilder bad_read(0x8000'7000ULL);
+    const prism::IrTemp t = bad_read.EmitReadCpuU64(static_cast<uint8_t>(prism::kNumArchHotU64));
+    bad_read.EmitWriteGpr(1, t);
+    bad_read.EmitExitDirect(0, 0x8000'7004ULL, 1);
+
+    std::string err;
+    EXPECT_FALSE(prism::VerifyIr(bad_read.Block(), &err));
+    EXPECT_FALSE(err.empty());
+  }
+  {
+    prism::IrBuilder bad_write(0x8000'7000ULL);
+    const prism::IrTemp c = bad_write.EmitConst(42ULL);
+    bad_write.EmitWriteCpuU64(static_cast<uint8_t>(prism::kNumArchHotU64), c);
+    bad_write.EmitExitDirect(0, 0x8000'7004ULL, 1);
+
+    std::string err;
+    EXPECT_FALSE(prism::VerifyIr(bad_write.Block(), &err));
+    EXPECT_FALSE(err.empty());
+  }
+
+  // 2. Build a block exercising all 16 `arch_u64[0..15]` slots, including a
+  //    dead overwritten write to slot 7 followed by a read-back of every slot.
+  prism::IrBuilder b(0x8000'7100ULL);
+  b.SetGpr0IsZero(false);
+  b.SetCurrentGuestPc(0x8000'7100ULL, 0);
+
+  constexpr uint64_t kDeadSlot7Sentinel = 0xDEAD'BEEF'DEAD'BEEFULL;
+  for (uint8_t slot = 0; slot < prism::kNumArchHotU64; ++slot) {
+    const prism::IrTemp prev = b.EmitReadCpuU64(slot);
+    const prism::IrTemp mask = b.EmitConst(0xA5A5'0000'0000'0000ULL + uint64_t{slot} * 0x1111ULL);
+    const prism::IrTemp next = b.EmitAlu(IrOp::XOR, prev, mask);
+    if (slot == 7U) {
+      // Dead store to slot 7 that must be eliminated by `OptimizeIr`.
+      b.EmitWriteCpuU64(slot, b.EmitConst(kDeadSlot7Sentinel));
+    }
+    b.EmitWriteCpuU64(slot, next);
+    const prism::IrTemp forwarded = b.EmitReadCpuU64(slot);
+    b.EmitWriteGpr(slot, forwarded);
+  }
+  b.EmitExitDirect(0, 0x8000'7104ULL, 1);
+
+  prism::IrBlock blk = b.TakeBlock();
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
+
+  const std::string printed = prism::PrintIr(blk);
+  EXPECT_NE(printed.find("arch_u64[0]"), std::string::npos);
+  EXPECT_NE(printed.find("arch_u64[7]"), std::string::npos);
+  EXPECT_NE(printed.find("arch_u64[15]"), std::string::npos);
+
+  prism::OptimizeIr(blk);
+  ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
+
+  // Optimizer must forward every live write (leaving only the 16 initial reads)
+  // and eliminate the dead write to slot 7 (leaving 16 flushed writes total).
+  EXPECT_EQ(count_op(blk, IrOp::READ_CPU_U64), prism::kNumArchHotU64);
+  EXPECT_EQ(count_op(blk, IrOp::WRITE_CPU_U64), prism::kNumArchHotU64);
+  for (const prism::IrInst& inst : blk.insts) {
+    if (inst.op == IrOp::CONST_I64) {
+      EXPECT_NE(inst.imm, kDeadSlot7Sentinel);
+    }
+  }
+
+  prism::CpuState ir_cpu{};
+  for (size_t slot = 0; slot < prism::kNumArchHotU64; ++slot) {
+    ir_cpu.arch_u64[slot] = 0x1000'2000'3000'0000ULL + uint64_t{slot} * 0x101ULL;
+  }
+  prism::CpuState jit_cpu = ir_cpu;
+
+  prism::RunIrBlock(blk, ir_cpu, prism::IrRuntimeHooks{});
+  for (size_t slot = 0; slot < prism::kNumArchHotU64; ++slot) {
+    const uint64_t initial = 0x1000'2000'3000'0000ULL + uint64_t{slot} * 0x101ULL;
+    const uint64_t expected = initial ^ (0xA5A5'0000'0000'0000ULL + uint64_t{slot} * 0x1111ULL);
+    EXPECT_EQ(ir_cpu.arch_u64[slot], expected) << "slot " << slot;
+    EXPECT_EQ(ir_cpu.gpr[slot], expected) << "slot " << slot;
+  }
+
+  if (prism::HostHasJitBackend()) {
+    auto tramp_res = prism::GetSharedHostTrampoline();
+    ASSERT_TRUE(tramp_res.IsOk()) << tramp_res.GetStatus().Message();
+    const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+    auto backend_res = prism::CreateHostJitBackend(*tramp_res.Value(), helpers.SlowPathHelpers());
+    ASSERT_TRUE(backend_res.IsOk()) << backend_res.GetStatus().Message();
+    auto cache_res = prism::CodeCache::Create(64 * 1024);
+    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+
+    auto tb_res = backend_res.Value()->Compile(blk, cache_res.Value());
+    ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+
+    jit_cpu.exec_budget = 10;
+    ASSERT_TRUE(tramp_res.Value()->Enter(jit_cpu, tb_res.Value().entry).IsOk());
+    for (size_t slot = 0; slot < prism::kNumArchHotU64; ++slot) {
+      EXPECT_EQ(jit_cpu.arch_u64[slot], ir_cpu.arch_u64[slot]) << "slot " << slot;
+      EXPECT_EQ(jit_cpu.gpr[slot], ir_cpu.gpr[slot]) << "slot " << slot;
+    }
+    EXPECT_EQ(jit_cpu.instret, ir_cpu.instret);
+  }
 }
 
 }  // namespace

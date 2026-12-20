@@ -91,7 +91,7 @@ TEST(A64MmuTest, Walk4KiBAnd64KiBAndPermissionsPanExecuteOnlyAndWxn) {
   sysregs.SetSctlrEl1ForTest(a64::kSctlrM);
 
   CpuState cpu{};
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;  // EL1h, PAN=0.
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;  // EL1h, PAN=0.
   mmu.SyncActiveTlb(cpu, sysregs);
   EXPECT_EQ(tlb.ActiveBank(), TlbBank::SUPERVISOR_SUM);
 
@@ -104,7 +104,7 @@ TEST(A64MmuTest, Walk4KiBAnd64KiBAndPermissionsPanExecuteOnlyAndWxn) {
 
   // 2. Enabling `PAN = 1` switches to `TlbBank::SUPERVISOR` and blocks EL1
   //    reads of user page 0, while `LDTR` (`unprivileged=true`) still succeeds!
-  cpu.pstate |= a64::kPstatePan;
+  prism::A64Pstate(cpu) |= a64::kPstatePan;
   mmu.SyncActiveTlb(cpu, sysregs);
   EXPECT_EQ(tlb.ActiveBank(), TlbBank::SUPERVISOR);
   EXPECT_FALSE(mmu.Load(cpu, sysregs, 0xAB00'0000'0000'0000ULL, MemWidth::U64, val));
@@ -130,7 +130,7 @@ TEST(A64MmuTest, Walk4KiBAnd64KiBAndPermissionsPanExecuteOnlyAndWxn) {
   EXPECT_FALSE(fetch_el1_user_rw.ok);
   EXPECT_EQ(fetch_el1_user_rw.trap.code & 0x3FULL, static_cast<uint64_t>(A64Fsc::PERMISSION_L3));
 
-  cpu.pstate = a64::kPstateEl0;
+  prism::A64Pstate(cpu) = a64::kPstateEl0;
   mmu.SyncActiveTlb(cpu, sysregs);
   EXPECT_EQ(tlb.ActiveBank(), TlbBank::USER);
   auto fetch_el0_xom = mmu.TranslateFetch(cpu, sysregs, 0x2000ULL);
@@ -141,7 +141,7 @@ TEST(A64MmuTest, Walk4KiBAnd64KiBAndPermissionsPanExecuteOnlyAndWxn) {
 
   // 4. Device memory (page 3) is NEVER installed into `SoftTlb`, and unaligned
   //    loads or `DC ZVA` on Device memory raise Alignment Fault (`DFSC = 0x21`).
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
   mmu.SyncActiveTlb(cpu, sysregs);
   ASSERT_TRUE(mmu.Load(cpu, sysregs, 0x3000ULL, MemWidth::U64, val));
   EXPECT_EQ(val, 0xCAFE'BABE'DEAD'BEEFULL);
@@ -186,7 +186,7 @@ TEST(A64MmuTest, BlockDescriptorTlbiAnd64KiBGranule) {
   sysregs.SetSctlrEl1ForTest(a64::kSctlrM);
 
   CpuState cpu{};
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
   mmu.SyncActiveTlb(cpu, sysregs);
 
   uint64_t val = 0ULL;
@@ -229,7 +229,7 @@ TEST(A64MmuTest, ExclusiveMonitorAndLseAtomics) {
   std::mutex amo_mu;
 
   CpuState cpu{};
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
   mmu.SyncActiveTlb(cpu, sysregs);
 
   const Addr addr = kDramBase + 0x1000ULL;
@@ -310,7 +310,7 @@ TEST(A64MmuTest, AtomicsAndExclusivesUseSoftTlbFastPathOnNonCodePages) {
   A64Mmu mmu(bus, tlb, [&](uint64_t pa) { smc_notified = pa; });
 
   CpuState cpu{};
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
   mmu.SyncActiveTlb(cpu, sysregs);
 
   const Addr data_addr = kDramBase + 0x2000ULL;

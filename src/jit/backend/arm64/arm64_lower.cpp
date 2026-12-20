@@ -563,7 +563,7 @@ void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
     }
 
     case IrOp::READ_CPU_U64: {
-      const int32_t off = CpuFieldOffset(static_cast<CpuFieldId>(inst.subop));
+      const int32_t off = CpuArchU64Offset(inst.subop);
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
       ctx.Check(a.ldr(d, asmjit::a64::ptr(asmjit::a64::x19, off)), "ldr cpu_u64");
       ctx.CommitDst(inst.dst, d);
@@ -571,7 +571,7 @@ void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
     }
 
     case IrOp::WRITE_CPU_U64: {
-      const int32_t off = CpuFieldOffset(static_cast<CpuFieldId>(inst.subop));
+      const int32_t off = CpuArchU64Offset(inst.subop);
       const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
       ctx.Check(a.str(s, asmjit::a64::ptr(asmjit::a64::x19, off)), "str cpu_u64");
       return;

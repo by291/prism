@@ -24,7 +24,8 @@ constexpr bool ExceptionWritesFar(A64Ec ec) noexcept {
 }  // namespace
 
 bool DeliverA64Exception(CpuState& cpu, A64SysRegBank& sysregs, const TrapCause& trap) noexcept {
-  const uint64_t old_pstate = cpu.pstate;
+  uint64_t& pstate = A64Pstate(cpu);
+  const uint64_t old_pstate = pstate;
   const uint8_t old_el = a64::CurrentEl(old_pstate);
   const bool old_spsel = (old_pstate & a64::kPstateSpSel) != 0ULL;
 
@@ -79,7 +80,7 @@ bool DeliverA64Exception(CpuState& cpu, A64SysRegBank& sysregs, const TrapCause&
   //   - `SPAN == 0` forces `PSTATE.PAN = 1` on EL1 entry.
   const uint64_t new_pan =
       sysregs.SctlrEl1Span() ? (old_pstate & a64::kPstatePan) : a64::kPstatePan;
-  cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel | a64::kPstateDaifMask | new_pan;
+  pstate = a64::kPstateEl1 | a64::kPstateSpSel | a64::kPstateDaifMask | new_pan;
 
   // Jump to `VBAR_EL1 + vec_offset`, clear exclusive monitor and pending trap.
   cpu.pc = (sysregs.VbarEl1() & ~0x7FFULL) + vec_offset;
@@ -91,7 +92,8 @@ bool DeliverA64Exception(CpuState& cpu, A64SysRegBank& sysregs, const TrapCause&
 }
 
 bool ExecuteA64Eret(CpuState& cpu, A64SysRegBank& sysregs) noexcept {
-  const uint64_t old_pstate = cpu.pstate;
+  uint64_t& pstate = A64Pstate(cpu);
+  const uint64_t old_pstate = pstate;
   const uint8_t old_el = a64::CurrentEl(old_pstate);
   const bool old_spsel = (old_pstate & a64::kPstateSpSel) != 0ULL;
 
@@ -109,14 +111,14 @@ bool ExecuteA64Eret(CpuState& cpu, A64SysRegBank& sysregs) noexcept {
 
   cpu.nzcv = spsr & a64::kPstateNzcvMask;
   const uint64_t kept_bits = a64::kPstatePan | a64::kPstateDaifMask | a64::kPstateSs;
-  cpu.pstate = (spsr & kept_bits) | (static_cast<uint64_t>(new_el) << 2) |
-               (new_spsel ? a64::kPstateSpSel : 0ULL) | (illegal ? a64::kPstateIl : 0ULL);
+  pstate = (spsr & kept_bits) | (static_cast<uint64_t>(new_el) << 2) |
+           (new_spsel ? a64::kPstateSpSel : 0ULL) | (illegal ? a64::kPstateIl : 0ULL);
 
   // Canonicalize `ELR_EL1` if Top Byte Ignore applies to instruction fetch.
   cpu.pc = a64::CanonicalizeA64Pc(sysregs.ElrEl1(), sysregs.TcrEl1());
   cpu.reservation_valid = false;
 
-  return (old_el != new_el) || ((old_pstate & a64::kPstatePan) != (cpu.pstate & a64::kPstatePan));
+  return (old_el != new_el) || ((old_pstate & a64::kPstatePan) != (pstate & a64::kPstatePan));
 }
 
 }  // namespace prism

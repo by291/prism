@@ -64,7 +64,7 @@ struct A64FrontendHarness {
     env.tlb = &tlb;
     env.bus = &bus;
 
-    cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+    prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
     cpu.machine_ptr = &env;
     cpu.tlb_ptr = tlb.Data();
     mmu.SyncActiveTlb(cpu, sysregs);
@@ -350,13 +350,13 @@ TEST(A64FrontendTest, InlineHotMrsMsrAndDaifSetEmitZeroHelpersAndRespectEl0Traps
   // 1. At EL1h (`SPSel = 1`), inline `MSR`/`MRS` on `TPIDR_EL0`, `TPIDR_EL1`,
   //    `TPIDRRO_EL0`, `SP_EL0`, `NZCV`, `CurrentEL`, `DAIF`, and `MSR DAIFSet`
   //    must execute without emitting ANY `CALL_HELPER` instruction.
-  h.cpu.pstate = a64::kPstateEl1 | a64::kPstateSpSel;
+  prism::A64Pstate(h.cpu) = a64::kPstateEl1 | a64::kPstateSpSel;
   h.cpu.gpr[0] = 0x1111'2222'3333'4444ULL;
   h.cpu.gpr[1] = 0x5555'6666'7777'8888ULL;
   h.cpu.gpr[2] = 0x9999'AAAA'BBBB'CCCCULL;
   h.cpu.gpr[3] = a64::kPstateN | a64::kPstateC | 0xFFULL;  // low bits masked off by NZCV
   h.cpu.gpr[31] = 0xFFFF'0000'1111'0000ULL;                // active SP_EL1
-  h.cpu.sp_el0 = 0x0000'7FFF'DEAD'BEEFULL;                 // shadow SP_EL0
+  prism::A64SpEl0(h.cpu) = 0x0000'7FFF'DEAD'BEEFULL;       // shadow SP_EL0
 
   // `MSR DAIFSet, #0b0010` (`op1=3, CRm=2, op2=6`) = `0xD50342DF`.
   constexpr uint32_t kMsrDaifSet2 = 0xD503'42DFU;
@@ -392,16 +392,16 @@ TEST(A64FrontendTest, InlineHotMrsMsrAndDaifSetEmitZeroHelpersAndRespectEl0Traps
   EXPECT_EQ(h.cpu.gpr[16], 2ULL << 6);
 
   // 2. At EL1t (`SPSel = 0`), `MRS X13, SP_EL0` must read live `gpr[31]`.
-  h.cpu.pstate = a64::kPstateEl1;  // `SPSel = 0`.
+  prism::A64Pstate(h.cpu) = a64::kPstateEl1;  // `SPSel = 0`.
   h.cpu.gpr[31] = 0x0000'1234'5678'9AB0ULL;
-  h.cpu.sp_el0 = 0xDEAD'BEEF'0000'0000ULL;
+  prism::A64SpEl0(h.cpu) = 0xDEAD'BEEF'0000'0000ULL;
   h.WriteProgram(kCode + 0x100ULL, {asm64::Mrs(13, sys::kSpEl0), asm64::B(0)});
   h.RunBlockAt(kCode + 0x100ULL);
   EXPECT_FALSE(h.cpu.trap_pending);
   EXPECT_EQ(h.cpu.gpr[13], 0x0000'1234'5678'9AB0ULL);
 
   // 3. At EL0, `MRS X11, TPIDR_EL1` must still fall back and trap `UNKNOWN`.
-  h.cpu.pstate = a64::kPstateEl0;
+  prism::A64Pstate(h.cpu) = a64::kPstateEl0;
   h.WriteProgram(kCode + 0x200ULL, {asm64::Mrs(11, sys::kTpidrEl1), asm64::B(0)});
   h.RunBlockAt(kCode + 0x200ULL);
   EXPECT_TRUE(h.cpu.trap_pending);

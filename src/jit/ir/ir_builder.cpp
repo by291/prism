@@ -115,18 +115,18 @@ void IrBuilder::EmitWriteNzcv(IrTemp val) {
   block_.insts.push_back(inst);
 }
 
-IrTemp IrBuilder::EmitReadCpuU64(CpuFieldId field) {
+IrTemp IrBuilder::EmitReadCpuU64(uint8_t slot) {
   IrInst inst = MakeBaseInst(IrOp::READ_CPU_U64);
   inst.dst = AllocTemp();
-  inst.subop = static_cast<uint8_t>(field);
+  inst.subop = slot;
   block_.insts.push_back(inst);
   return inst.dst;
 }
 
-void IrBuilder::EmitWriteCpuU64(CpuFieldId field, IrTemp val) {
+void IrBuilder::EmitWriteCpuU64(uint8_t slot, IrTemp val) {
   IrInst inst = MakeBaseInst(IrOp::WRITE_CPU_U64);
   inst.src1 = val;
-  inst.subop = static_cast<uint8_t>(field);
+  inst.subop = slot;
   block_.insts.push_back(inst);
 }
 

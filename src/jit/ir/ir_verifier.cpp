@@ -130,9 +130,9 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
 
       case IrOp::READ_CPU_U64:
       case IrOp::WRITE_CPU_U64:
-        if (inst.subop >= static_cast<uint8_t>(CpuFieldId::COUNT)) {
-          return Fail(err, fmt::format("inst[{}]: invalid {} CpuFieldId {}", i, IrOpName(inst.op),
-                                       inst.subop));
+        if (inst.subop >= kNumArchHotU64) {
+          return Fail(err, fmt::format("inst[{}]: invalid {} arch_u64 slot {}", i,
+                                       IrOpName(inst.op), inst.subop));
         }
         break;
 
