@@ -43,8 +43,9 @@ add_library(prism_machine STATIC
   boards/arm_virt/arm_virt_board.cpp
   boards/arm_virt/arm_virt_fdt.cpp
 
-  # Self-contained x86_64 QEMU `q35` static ACPI tables.
+  # Self-contained x86_64 QEMU `q35` static ACPI tables and direct boot loader.
   boards/x86_q35/x86_acpi.cpp
+  boards/x86_q35/x86_boot_loader.cpp
 
   # Self-contained QEMU `virt` board assembly and Devicetree builder.
   boards/virt/virt_board.cpp

@@ -8,14 +8,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <span>
 #include <string>
 #include <vector>
 
+#include <elfio/elfio.hpp>
+
+#include "core/arch/x86_64/x86_page_table_walker.hpp"
+#include "core/arch/x86_64/x86_sysregs.hpp"
+#include "core/cpu/cpu_state.hpp"
 #include "core/mmu/address_space.hpp"
 #include "machine/boards/x86_q35/x86_acpi.hpp"
+#include "machine/boards/x86_q35/x86_boot_loader.hpp"
 #include "machine/boards/x86_q35/x86_q35_map.hpp"
 #include "machine/boot/acpi_builder.hpp"
 
@@ -39,8 +47,15 @@ using prism::kAcpiGasSystemIo;
 using prism::kAcpiRsdpV1Size;
 using prism::kAcpiRsdpV2Size;
 using prism::kAcpiSdtHeaderSize;
+using prism::LoadX86BootImages;
+using prism::WalkX86PageTable;
+using prism::X86AccessType;
+using prism::X86BootLoadRequest;
+using prism::X86BootLoadResult;
+using prism::X86CpuFeatures;
 using prism::X86Q35AcpiConfig;
 using prism::X86Q35AcpiResult;
+using prism::X86SysRegBank;
 
 namespace q35_map = prism::x86_q35_map;
 
@@ -1044,6 +1059,538 @@ TEST(X86AcpiTest, RejectsInvalidConfigAndUnbackedDram) {
   EXPECT_EQ(q35_map::ComputePcieMmio64Base(0x1'0000'0001ULL), 0x1'4000'0000ULL);
   EXPECT_EQ(q35_map::ComputePcieMmio64Base(std::numeric_limits<uint64_t>::max()),
             q35_map::kPcieMmio64DefaultBase);
+}
+
+// =============================================================================
+// X86BootLoaderTest — Linux 64-bit bzImage & Bare-Metal EM_X86_64 Boot Loader
+// =============================================================================
+
+void WriteLe16(std::vector<uint8_t>& buf, size_t off, uint16_t val) {
+  buf[off] = static_cast<uint8_t>(val & 0xFFU);
+  buf[off + 1U] = static_cast<uint8_t>((val >> 8U) & 0xFFU);
+}
+
+void WriteLe32(std::vector<uint8_t>& buf, size_t off, uint32_t val) {
+  buf[off] = static_cast<uint8_t>(val & 0xFFU);
+  buf[off + 1U] = static_cast<uint8_t>((val >> 8U) & 0xFFU);
+  buf[off + 2U] = static_cast<uint8_t>((val >> 16U) & 0xFFU);
+  buf[off + 3U] = static_cast<uint8_t>((val >> 24U) & 0xFFU);
+}
+
+void WriteLe64(std::vector<uint8_t>& buf, size_t off, uint64_t val) {
+  WriteLe32(buf, off, static_cast<uint32_t>(val & 0xFFFF'FFFFULL));
+  WriteLe32(buf, off + 4U, static_cast<uint32_t>((val >> 32U) & 0xFFFF'FFFFULL));
+}
+
+struct TempDir {
+  std::filesystem::path path;
+
+  explicit TempDir(const std::string& tag) {
+    path = std::filesystem::temp_directory_path() /
+           ("prism_x86_boot_" + tag + "_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+    std::filesystem::remove_all(path);
+    std::filesystem::create_directories(path);
+  }
+
+  ~TempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+
+  std::string WriteFile(const std::string& name, const std::vector<uint8_t>& bytes) const {
+    const auto file_path = path / name;
+    std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    return file_path.string();
+  }
+};
+
+struct SyntheticBzImageOptions {
+  uint8_t setup_sects = 0U;  // 0 -> default 4 sectors (payload at 0xA00)
+  uint16_t boot_flag = 0xAA55U;
+  uint8_t jump_rel = 0x6AU;  // Header ends at `0x202 + 0x6A = 0x26C`
+  uint32_t magic = 0x5372'6448U;
+  uint16_t version = 0x020FU;
+  uint8_t loadflags = 0x01U;  // LOADED_HIGH
+  uint32_t initrd_addr_max = 0x37FF'FFFFU;
+  uint32_t kernel_alignment = 0x0020'0000U;
+  uint8_t relocatable_kernel = 1U;
+  uint16_t xloadflags = 0x0001U;  // XLF_KERNEL_64
+  uint32_t cmdline_size = 2047U;
+  uint64_t pref_address = 0x0100'0000ULL;
+  uint32_t init_size = 0x0040'0000U;
+  std::vector<uint8_t> payload;
+};
+
+std::vector<uint8_t> MakeSyntheticBzImage(const SyntheticBzImageOptions& opt) {
+  const size_t sects = (opt.setup_sects == 0U) ? 4U : opt.setup_sects;
+  const size_t payload_offset = (sects + 1U) * 512U;
+  std::vector<uint8_t> img(payload_offset + opt.payload.size(), 0U);
+  img[0x1F1U] = opt.setup_sects;
+  WriteLe16(img, 0x1FEU, opt.boot_flag);
+  img[0x200U] = 0xEBU;
+  img[0x201U] = opt.jump_rel;
+  WriteLe32(img, 0x202U, opt.magic);
+  WriteLe16(img, 0x206U, opt.version);
+  img[0x211U] = opt.loadflags;
+  WriteLe32(img, 0x22CU, opt.initrd_addr_max);
+  WriteLe32(img, 0x230U, opt.kernel_alignment);
+  img[0x234U] = opt.relocatable_kernel;
+  WriteLe16(img, 0x236U, opt.xloadflags);
+  WriteLe32(img, 0x238U, opt.cmdline_size);
+  WriteLe64(img, 0x258U, opt.pref_address);
+  WriteLe32(img, 0x260U, opt.init_size);
+  if (!opt.payload.empty()) {
+    std::memcpy(img.data() + payload_offset, opt.payload.data(), opt.payload.size());
+  }
+  return img;
+}
+
+std::string WriteSyntheticElf64(const TempDir& dir, const std::string& name, uint16_t machine,
+                                uint64_t load_addr, uint64_t entry_addr,
+                                const std::vector<uint8_t>& code) {
+  ELFIO::elfio writer;
+  writer.create(ELFIO::ELFCLASS64, ELFIO::ELFDATA2LSB);
+  writer.set_os_abi(ELFIO::ELFOSABI_LINUX);
+  writer.set_type(ELFIO::ET_EXEC);
+  writer.set_machine(machine);
+  writer.set_entry(entry_addr);
+
+  ELFIO::section* text = writer.sections.add(".text");
+  text->set_type(ELFIO::SHT_PROGBITS);
+  text->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_EXECINSTR);
+  text->set_addr_align(16);
+  text->set_data(reinterpret_cast<const char*>(code.data()),
+                 static_cast<ELFIO::Elf_Word>(code.size()));
+
+  ELFIO::segment* seg = writer.segments.add();
+  seg->set_type(ELFIO::PT_LOAD);
+  seg->set_flags(ELFIO::PF_R | ELFIO::PF_X);
+  seg->set_virtual_address(load_addr);
+  seg->set_physical_address(load_addr);
+  seg->set_align(0x1000);
+  seg->add_section(text, text->get_addr_align());
+
+  const auto file_path = dir.path / name;
+  writer.save(file_path.string());
+  return file_path.string();
+}
+
+struct E820EntryView {
+  uint64_t addr = 0ULL;
+  uint64_t size = 0ULL;
+  uint32_t type = 0U;
+};
+
+E820EntryView ReadE820Entry(const uint8_t* bp, size_t idx) {
+  const uint8_t* p = bp + 0x2D0U + (idx * 20U);
+  return E820EntryView{
+      .addr = ReadLe64(p),
+      .size = ReadLe64(p + 8U),
+      .type = ReadLe32(p + 16U),
+  };
+}
+
+TEST(X86BootLoaderTest, LoadsSyntheticBzImageWithInitrdCmdlineAcpiGdtAndPageTables) {
+  TempDir dir("bzimage_full");
+  constexpr size_t kLowRamSize = 32ULL * 1024ULL * 1024ULL;  // 32 MiB
+
+  SyntheticBzImageOptions opt;
+  opt.payload.resize(0x600U);
+  for (size_t i = 0U; i < opt.payload.size(); ++i) {
+    opt.payload[i] = static_cast<uint8_t>((i * 37U + 11U) & 0xFFU);
+  }
+  const std::string kernel_path = dir.WriteFile("bzImage", MakeSyntheticBzImage(opt));
+
+  std::vector<uint8_t> initrd(5000U);  // Deliberately non-4K-multiple size.
+  for (size_t i = 0U; i < initrd.size(); ++i) {
+    initrd[i] = static_cast<uint8_t>((i ^ 0xA5U) & 0xFFU);
+  }
+  const std::string initrd_path = dir.WriteFile("initrd.img", initrd);
+
+  AddressSpace bus(q35_map::kLowDramBase, kLowRamSize);
+  // Poison kernel tail & cmdline slot so zero-filling is proven explicitly.
+  std::memset(bus.DramHostPtr(q35_map::kKernelLoadBase, 0x0040'0000U), 0xCC, 0x0040'0000U);
+  std::memset(bus.DramHostPtr(q35_map::kCmdlineAddr, q35_map::kCmdlineMaxSize), 0xEE,
+              q35_map::kCmdlineMaxSize);
+
+  const std::string cmdline = "console=ttyS0 earlyprintk=serial";
+  X86BootLoadRequest req{
+      .kernel_path = kernel_path,
+      .initrd_path = initrd_path,
+      .cmdline = cmdline,
+      .num_cpus = 2U,
+  };
+
+  const auto loaded = LoadX86BootImages(req, bus);
+  ASSERT_TRUE(loaded.IsOk()) << loaded.GetStatus().Message();
+  const X86BootLoadResult& res = loaded.Value();
+
+  EXPECT_TRUE(res.is_bzimage);
+  EXPECT_EQ(res.kernel_load_addr, q35_map::kKernelLoadBase);
+  EXPECT_EQ(res.entry_pc, q35_map::kKernelLoadBase + 0x200ULL);
+  EXPECT_EQ(res.boot_params_addr, q35_map::kBootParamsAddr);
+  EXPECT_EQ(res.boot_cr3, q35_map::kBootPtBase);
+  EXPECT_EQ(res.boot_gdt_base, q35_map::kBootGdtAddr);
+  EXPECT_EQ(res.acpi_rsdp_addr, q35_map::kAcpiBaseAddr);
+
+  ASSERT_TRUE(res.initrd_range.has_value());
+  const uint64_t expected_initrd_start = (kLowRamSize - initrd.size()) & ~0xFFFULL;
+  EXPECT_EQ(res.initrd_range->first, expected_initrd_start);
+  EXPECT_EQ(res.initrd_range->second, expected_initrd_start + initrd.size());
+
+  // 1. Verify boot_params offsets, header copy, and E820 table.
+  const uint8_t* bp = bus.DramHostPtr(q35_map::kBootParamsAddr, 0x1000U);
+  ASSERT_NE(bp, nullptr);
+  EXPECT_EQ(ReadLe64(bp + 0x070U), q35_map::kAcpiBaseAddr);
+  EXPECT_EQ(ReadLe32(bp + 0x0C0U), 0U);  // ext_ramdisk_image
+  EXPECT_EQ(ReadLe32(bp + 0x0C4U), 0U);  // ext_ramdisk_size
+  EXPECT_EQ(ReadLe32(bp + 0x0C8U), 0U);  // ext_cmd_line_ptr
+  EXPECT_EQ(bp[0x1E8U], 5U);             // e820_entries
+  EXPECT_EQ(ReadLe16(bp + 0x206U), opt.version);
+  EXPECT_EQ(bp[0x210U], 0xFFU);          // type_of_loader
+  EXPECT_EQ(bp[0x211U], 0x41U);          // LOADED_HIGH | KEEP_SEGMENTS
+  EXPECT_EQ(ReadLe32(bp + 0x218U), expected_initrd_start);
+  EXPECT_EQ(ReadLe32(bp + 0x21CU), initrd.size());
+  EXPECT_EQ(ReadLe32(bp + 0x228U), q35_map::kCmdlineAddr);
+  EXPECT_EQ(ReadLe64(bp + 0x258U), opt.pref_address);
+  EXPECT_EQ(ReadLe32(bp + 0x260U), opt.init_size);
+
+  const E820EntryView e0 = ReadE820Entry(bp, 0U);
+  const E820EntryView e1 = ReadE820Entry(bp, 1U);
+  const E820EntryView e2 = ReadE820Entry(bp, 2U);
+  const E820EntryView e3 = ReadE820Entry(bp, 3U);
+  const E820EntryView e4 = ReadE820Entry(bp, 4U);
+  EXPECT_EQ(e0.addr, 0x0000'0000ULL);
+  EXPECT_EQ(e0.size, 0x0009'FC00ULL);
+  EXPECT_EQ(e0.type, 1U);
+  EXPECT_EQ(e1.addr, 0x0009'FC00ULL);
+  EXPECT_EQ(e1.size, 0x0000'0400ULL);
+  EXPECT_EQ(e1.type, 2U);
+  EXPECT_EQ(e2.addr, 0x000A'0000ULL);
+  EXPECT_EQ(e2.size, 0x0004'0000ULL);
+  EXPECT_EQ(e2.type, 2U);
+  EXPECT_EQ(e3.addr, q35_map::kAcpiBaseAddr);
+  EXPECT_EQ(e3.size, q35_map::kAcpiSize);
+  EXPECT_EQ(e3.type, 3U);
+  EXPECT_EQ(e4.addr, 0x0010'0000ULL);
+  EXPECT_EQ(e4.size, kLowRamSize - 0x0010'0000ULL);
+  EXPECT_EQ(e4.type, 1U);
+
+  // 2. Verify payload bytes, zero-filled init_size tail, initrd, and cmdline.
+  const uint8_t* kptr = bus.DramHostPtr(q35_map::kKernelLoadBase, opt.init_size);
+  ASSERT_NE(kptr, nullptr);
+  EXPECT_EQ(std::memcmp(kptr, opt.payload.data(), opt.payload.size()), 0);
+  EXPECT_EQ(kptr[opt.payload.size()], 0U);
+  EXPECT_EQ(kptr[opt.init_size - 1U], 0U);
+
+  const uint8_t* rptr = bus.DramHostPtr(expected_initrd_start, initrd.size());
+  ASSERT_NE(rptr, nullptr);
+  EXPECT_EQ(std::memcmp(rptr, initrd.data(), initrd.size()), 0);
+
+  const uint8_t* cptr = bus.DramHostPtr(q35_map::kCmdlineAddr, q35_map::kCmdlineMaxSize);
+  ASSERT_NE(cptr, nullptr);
+  EXPECT_EQ(ReadAscii(cptr, cmdline.size()), cmdline);
+  EXPECT_EQ(cptr[cmdline.size()], 0U);
+  EXPECT_EQ(cptr[q35_map::kCmdlineMaxSize - 1U], 0U);
+
+  // 3. Verify ACPI RSDP v2 signature and checksums at `acpi_rsdp_addr`.
+  const uint8_t* rsdp = bus.DramHostPtr(res.acpi_rsdp_addr, kAcpiRsdpV2Size);
+  ASSERT_NE(rsdp, nullptr);
+  EXPECT_EQ(ReadAscii(rsdp, 8U), "RSD PTR ");
+  EXPECT_EQ(SumMod256(std::span<const uint8_t>(rsdp, kAcpiRsdpV1Size)), 0U);
+  EXPECT_EQ(SumMod256(std::span<const uint8_t>(rsdp, kAcpiRsdpV2Size)), 0U);
+
+  // 4. Verify 4-entry 64-bit boot GDT descriptors (`0x00`, `0x08`, `0x10`, `0x18`).
+  const uint8_t* gdt = bus.DramHostPtr(q35_map::kBootGdtAddr, 32U);
+  ASSERT_NE(gdt, nullptr);
+  EXPECT_EQ(ReadLe64(gdt + 0x00U), 0x0000'0000'0000'0000ULL);
+  EXPECT_EQ(ReadLe64(gdt + 0x08U), 0x0000'0000'0000'0000ULL);
+  EXPECT_EQ(ReadLe64(gdt + 0x10U), 0x00AF'9A00'0000'FFFFULL);
+  EXPECT_EQ(ReadLe64(gdt + 0x18U), 0x00CF'9200'0000'FFFFULL);
+
+  // 5. Walk 4-level identity page tables via `WalkX86PageTable`.
+  X86SysRegBank sysregs(0U, X86CpuFeatures::X86_64V2(), 2U);
+  prism::CpuState cpu{};
+  sysregs.ResetToLongMode(cpu, res.entry_pc, res.boot_cr3, res.boot_gdt_base);
+
+  for (uint64_t va : {0x0001'0000ULL, 0x0100'0000ULL, 0xFEE0'0000ULL, 0xFFFF'F000ULL}) {
+    const auto walk =
+        WalkX86PageTable(bus, sysregs, prism::kX86DefaultRflags, va, X86AccessType::READ, false);
+    EXPECT_TRUE(walk.ok) << "va=0x" << std::hex << va;
+    EXPECT_EQ(walk.paddr, va);
+    EXPECT_EQ(walk.page_shift, 21U);
+    EXPECT_TRUE(walk.writable);
+    EXPECT_TRUE(walk.executable);
+  }
+  const auto unmapped_high = WalkX86PageTable(bus, sysregs, prism::kX86DefaultRflags,
+                                              0x1'0000'0000ULL, X86AccessType::READ, false);
+  EXPECT_FALSE(unmapped_high.ok);
+  EXPECT_EQ(unmapped_high.pf_error_code, 0U);
+}
+
+TEST(X86BootLoaderTest, SplitHighDramPopulatesE820AndOneGiBPdptLeaves) {
+  TempDir dir("bzimage_split_ram");
+  SyntheticBzImageOptions opt;
+  opt.payload.assign(0x300U, 0x90U);
+  const std::string kernel_path = dir.WriteFile("bzImage", MakeSyntheticBzImage(opt));
+
+  constexpr size_t kLowRamSize = 32ULL * 1024ULL * 1024ULL;
+  constexpr size_t kHighSeg1Size = 16ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kHighSeg2Base = 0x1'8000'0000ULL;  // 6 GiB (leaves 5 GiB gap unmapped)
+  constexpr size_t kHighSeg2Size = 4ULL * 1024ULL * 1024ULL;
+
+  AddressSpace bus(q35_map::kLowDramBase, kLowRamSize);
+  ASSERT_TRUE(bus.AddDramSegment(q35_map::kHighDramBase, kHighSeg1Size).IsOk());
+  ASSERT_TRUE(bus.AddDramSegment(kHighSeg2Base, kHighSeg2Size).IsOk());
+
+  X86BootLoadRequest req{
+      .kernel_path = kernel_path,
+      .pcie_mmio64_base = q35_map::ComputePcieMmio64Base(kHighSeg2Base + kHighSeg2Size),
+  };
+  const auto loaded = LoadX86BootImages(req, bus);
+  ASSERT_TRUE(loaded.IsOk()) << loaded.GetStatus().Message();
+
+  const uint8_t* bp = bus.DramHostPtr(q35_map::kBootParamsAddr, 0x1000U);
+  ASSERT_NE(bp, nullptr);
+  ASSERT_EQ(bp[0x1E8U], 7U);
+
+  const E820EntryView high1 = ReadE820Entry(bp, 5U);
+  EXPECT_EQ(high1.addr, q35_map::kHighDramBase);
+  EXPECT_EQ(high1.size, kHighSeg1Size);
+  EXPECT_EQ(high1.type, 1U);
+
+  const E820EntryView high2 = ReadE820Entry(bp, 6U);
+  EXPECT_EQ(high2.addr, kHighSeg2Base);
+  EXPECT_EQ(high2.size, kHighSeg2Size);
+  EXPECT_EQ(high2.type, 1U);
+
+  X86SysRegBank sysregs(0U, X86CpuFeatures::X86_64V2());
+  prism::CpuState cpu{};
+  sysregs.ResetToLongMode(cpu, loaded.Value().entry_pc, loaded.Value().boot_cr3,
+                          loaded.Value().boot_gdt_base);
+
+  for (uint64_t va : {0x0001'0000ULL, 0x0100'0000ULL, 0xFEE0'0000ULL}) {
+    const auto walk =
+        WalkX86PageTable(bus, sysregs, prism::kX86DefaultRflags, va, X86AccessType::READ, false);
+    EXPECT_TRUE(walk.ok);
+    EXPECT_EQ(walk.paddr, va);
+    EXPECT_EQ(walk.page_shift, 21U);
+  }
+  for (uint64_t va : {0x1'0000'0000ULL, 0x1'00FF'F000ULL, 0x1'8000'0000ULL}) {
+    const auto walk =
+        WalkX86PageTable(bus, sysregs, prism::kX86DefaultRflags, va, X86AccessType::READ, false);
+    EXPECT_TRUE(walk.ok) << "va=0x" << std::hex << va;
+    EXPECT_EQ(walk.paddr, va);
+    EXPECT_EQ(walk.page_shift, 30U);
+    EXPECT_TRUE(walk.writable);
+  }
+  const auto gap = WalkX86PageTable(bus, sysregs, prism::kX86DefaultRflags, 0x1'4000'0000ULL,
+                                    X86AccessType::READ, false);
+  EXPECT_FALSE(gap.ok);
+  EXPECT_EQ(gap.pf_error_code, 0U);
+}
+
+TEST(X86BootLoaderTest, HonorsProtocol208NonRelocatableKernelAndInitrdAddrMax) {
+  TempDir dir("bzimage_208");
+  SyntheticBzImageOptions opt;
+  opt.setup_sects = 2U;  // Payload offset = 3 * 512 = 0x600
+  opt.jump_rel = 0x4EU;  // Header ends at 0x250 (protocol 2.08)
+  opt.version = 0x0208U;
+  opt.xloadflags = 0U;   // Absent prior to protocol 2.12
+  opt.relocatable_kernel = 0U;
+  opt.pref_address = 0x0020'0000ULL;
+  opt.initrd_addr_max = 0x01BF'FFFFU;
+  opt.init_size = 0U;
+  opt.payload.assign(0x400U, 0x5AU);
+
+  const std::string kernel_path = dir.WriteFile("bzImage208", MakeSyntheticBzImage(opt));
+  const std::string initrd_path = dir.WriteFile("initrd", std::vector<uint8_t>(0x2000U, 0x77U));
+
+  AddressSpace bus(q35_map::kLowDramBase, 32ULL * 1024ULL * 1024ULL);
+  const auto loaded = LoadX86BootImages(
+      X86BootLoadRequest{.kernel_path = kernel_path, .initrd_path = initrd_path}, bus);
+  ASSERT_TRUE(loaded.IsOk()) << loaded.GetStatus().Message();
+  EXPECT_EQ(loaded.Value().kernel_load_addr, q35_map::kKernelLoadBase);
+  EXPECT_EQ(loaded.Value().entry_pc, q35_map::kKernelLoadBase + 0x200ULL);
+  ASSERT_TRUE(loaded.Value().initrd_range.has_value());
+  EXPECT_EQ(loaded.Value().initrd_range->first, 0x01BF'E000ULL);
+  EXPECT_EQ(loaded.Value().initrd_range->second, 0x01C0'0000ULL);
+}
+
+TEST(X86BootLoaderTest, RejectsInvalidBzImageAndInitrdOverlap) {
+  TempDir dir("bzimage_errors");
+  AddressSpace bus(q35_map::kLowDramBase, 32ULL * 1024ULL * 1024ULL);
+
+  // Empty kernel_path.
+  EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{}, bus).IsOk());
+
+  // Truncated bzImage.
+  const std::string trunc_path = dir.WriteFile("trunc", std::vector<uint8_t>(0x200U, 0U));
+  EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = trunc_path}, bus).IsOk());
+
+  // Invalid boot_flag.
+  {
+    SyntheticBzImageOptions opt;
+    opt.boot_flag = 0x1234U;
+    opt.payload.assign(0x300U, 0U);
+    const std::string p = dir.WriteFile("bad_flag", MakeSyntheticBzImage(opt));
+    EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+  }
+
+  // Invalid "HdrS" magic.
+  {
+    SyntheticBzImageOptions opt;
+    opt.magic = 0xDEADBEEFU;
+    opt.payload.assign(0x300U, 0U);
+    const std::string p = dir.WriteFile("bad_magic", MakeSyntheticBzImage(opt));
+    EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+  }
+
+  // Protocol < 2.08.
+  {
+    SyntheticBzImageOptions opt;
+    opt.version = 0x0207U;
+    opt.payload.assign(0x300U, 0U);
+    const std::string p = dir.WriteFile("old_proto", MakeSyntheticBzImage(opt));
+    EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+  }
+
+  // Missing LOADED_HIGH.
+  {
+    SyntheticBzImageOptions opt;
+    opt.loadflags = 0U;
+    opt.payload.assign(0x300U, 0U);
+    const std::string p = dir.WriteFile("not_high", MakeSyntheticBzImage(opt));
+    EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+  }
+
+  // Missing XLF_KERNEL_64 when protocol >= 2.12.
+  {
+    SyntheticBzImageOptions opt;
+    opt.version = 0x020CU;
+    opt.xloadflags = 0U;
+    opt.payload.assign(0x300U, 0U);
+    const std::string p = dir.WriteFile("not_64bit", MakeSyntheticBzImage(opt));
+    EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+  }
+
+  // setup_header truncated before xloadflags when protocol >= 2.12.
+  {
+    SyntheticBzImageOptions opt;
+    opt.version = 0x020CU;
+    opt.jump_rel = 0x34U;  // Ends at 0x236 (< 0x238)
+    opt.payload.assign(0x300U, 0U);
+    const std::string p = dir.WriteFile("trunc_xload", MakeSyntheticBzImage(opt));
+    EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+  }
+
+  // Payload offset >= file size.
+  {
+    SyntheticBzImageOptions opt;
+    opt.setup_sects = 4U;
+    opt.payload.clear();
+    const std::string p = dir.WriteFile("no_payload", MakeSyntheticBzImage(opt));
+    EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+  }
+
+  // Valid kernel used to verify initrd/cmdline/ACPI rejection paths.
+  SyntheticBzImageOptions valid;
+  valid.init_size = 0x0080'0000U;  // Reserves [16 MiB, 24 MiB)
+  valid.cmdline_size = 16U;
+  valid.payload.assign(0x400U, 0x90U);
+  const std::string valid_path = dir.WriteFile("valid", MakeSyntheticBzImage(valid));
+
+  // Cmdline exceeding kernel cmdline_size and exceeding Q35 4 KiB slot.
+  EXPECT_FALSE(
+      LoadX86BootImages(
+          X86BootLoadRequest{.kernel_path = valid_path, .cmdline = std::string(17U, 'a')}, bus)
+          .IsOk());
+  EXPECT_FALSE(
+      LoadX86BootImages(X86BootLoadRequest{.kernel_path = valid_path,
+                                           .cmdline = std::string(q35_map::kCmdlineMaxSize, 'a')},
+                        bus)
+          .IsOk());
+
+  // Empty initrd file.
+  const std::string empty_initrd = dir.WriteFile("empty_initrd", {});
+  EXPECT_FALSE(LoadX86BootImages(
+                   X86BootLoadRequest{.kernel_path = valid_path, .initrd_path = empty_initrd}, bus)
+                   .IsOk());
+
+  // Initrd overlapping kernel_load_addr + init_size (8 MiB + 4 KiB > 8 MiB free tail).
+  const std::string big_initrd =
+      dir.WriteFile("big_initrd", std::vector<uint8_t>(0x0080'1000U, 0x11U));
+  EXPECT_FALSE(LoadX86BootImages(
+                   X86BootLoadRequest{.kernel_path = valid_path, .initrd_path = big_initrd}, bus)
+                   .IsOk());
+
+  // Invalid ACPI configuration (num_cpus = 0).
+  EXPECT_FALSE(
+      LoadX86BootImages(X86BootLoadRequest{.kernel_path = valid_path, .num_cpus = 0U}, bus).IsOk());
+
+  // Non-relocatable kernel overlapping reserved low RAM (< 1 MiB).
+  {
+    SyntheticBzImageOptions low_k;
+    low_k.relocatable_kernel = 0U;
+    low_k.pref_address = 0x000E'0000ULL;
+    low_k.payload.assign(0x300U, 0U);
+    const std::string p = dir.WriteFile("low_pref", MakeSyntheticBzImage(low_k));
+    EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+  }
+
+  // Kernel exceeding low DRAM size.
+  {
+    SyntheticBzImageOptions huge_k;
+    huge_k.init_size = 0x0200'0000U;  // 16 MiB + 32 MiB > 32 MiB
+    huge_k.payload.assign(0x300U, 0U);
+    const std::string p = dir.WriteFile("huge_init", MakeSyntheticBzImage(huge_k));
+    EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+  }
+
+  // Secondary DRAM segment below 4 GiB must be rejected.
+  AddressSpace bad_split(q35_map::kLowDramBase, 2ULL * 1024ULL * 1024ULL);
+  ASSERT_TRUE(bad_split.AddDramSegment(0x8000'0000ULL, 1ULL * 1024ULL * 1024ULL).IsOk());
+  EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = valid_path}, bad_split).IsOk());
+}
+
+TEST(X86BootLoaderTest, AutoDetectsValidX86Elf64AndRejectsWrongMachineOrInitrd) {
+  TempDir dir("elf64");
+  const std::vector<uint8_t> code = {0xF4U, 0x90U, 0x90U, 0x90U};  // HLT; NOP; NOP; NOP
+  constexpr uint64_t kLoadAddr = 0x0020'0000ULL;
+  const std::string x86_elf =
+      WriteSyntheticElf64(dir, "x86.elf", ELFIO::EM_X86_64, kLoadAddr, kLoadAddr, code);
+  const std::string rv_elf =
+      WriteSyntheticElf64(dir, "rv.elf", ELFIO::EM_RISCV, kLoadAddr, kLoadAddr, code);
+  const std::string initrd_path = dir.WriteFile("initrd", std::vector<uint8_t>(64U, 0x42U));
+
+  AddressSpace bus(q35_map::kLowDramBase, 4ULL * 1024ULL * 1024ULL);
+  const auto loaded = LoadX86BootImages(X86BootLoadRequest{.kernel_path = x86_elf}, bus);
+  ASSERT_TRUE(loaded.IsOk()) << loaded.GetStatus().Message();
+  EXPECT_FALSE(loaded.Value().is_bzimage);
+  EXPECT_EQ(loaded.Value().entry_pc, kLoadAddr);
+  EXPECT_EQ(loaded.Value().kernel_load_addr, kLoadAddr);
+  EXPECT_EQ(loaded.Value().boot_params_addr, 0ULL);
+  EXPECT_EQ(loaded.Value().boot_cr3, 0ULL);
+  EXPECT_EQ(loaded.Value().boot_gdt_base, 0ULL);
+  EXPECT_EQ(loaded.Value().acpi_rsdp_addr, 0ULL);
+  EXPECT_FALSE(loaded.Value().initrd_range.has_value());
+
+  const uint8_t* loaded_code = bus.DramHostPtr(kLoadAddr, code.size());
+  ASSERT_NE(loaded_code, nullptr);
+  EXPECT_EQ(std::memcmp(loaded_code, code.data(), code.size()), 0);
+  // Low RAM boot_params slot must remain untouched for bare-metal ELF64.
+  EXPECT_EQ(*bus.DramHostPtr(q35_map::kBootParamsAddr + 0x210U, 1U), 0U);
+
+  // Initrd is rejected for bare-metal ELF64.
+  EXPECT_FALSE(
+      LoadX86BootImages(X86BootLoadRequest{.kernel_path = x86_elf, .initrd_path = initrd_path}, bus)
+          .IsOk());
+
+  // Non-EM_X86_64 ELF64 is rejected.
+  EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = rv_elf}, bus).IsOk());
 }
 
 }  // namespace
