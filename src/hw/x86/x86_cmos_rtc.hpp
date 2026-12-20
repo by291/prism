@@ -121,6 +121,10 @@ class X86CmosRtc final : public IoPortDevice {
     uint64_t generation = 0ULL;
     ScheduleTimerFn schedule_cb;
     CancelTimerFn schedule_cancel_cb;
+
+    bool HasWork() const noexcept {
+      return (cancel_id != 0ULL && cancel_cb) || (schedule && schedule_cb);
+    }
   };
 
   uint32_t ReadImpl(uint16_t offset, uint8_t size, bool side_effects);
@@ -136,8 +140,8 @@ class X86CmosRtc final : public IoPortDevice {
   bool IrqAssertedLocked() const noexcept;
   void UpdateIrqLocked();
 
-  PendingTimerAction BuildCancelActionLocked();
-  PendingTimerAction BuildArmActionLocked(uint64_t min_sec);
+  PendingTimerAction BuildCancelActionLocked(bool track_op = true);
+  PendingTimerAction BuildArmActionLocked(uint64_t min_sec, bool track_op = true);
   void ExecuteTimerAction(PendingTimerAction action);
   void OnAlarmTimerFired(uint64_t generation);
 

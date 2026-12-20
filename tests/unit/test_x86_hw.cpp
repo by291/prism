@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "core/mmu/address_space.hpp"
 #include "core/mmu/io_port_space.hpp"
 #include "hw/intc/x86_apic.hpp"
+#include "hw/pci/pci_device.hpp"
 #include "hw/pci/pci_host.hpp"
 #include "hw/x86/x86_acpi_pm.hpp"
 #include "hw/x86/x86_cmos_rtc.hpp"
@@ -23,6 +25,8 @@ namespace {
 
 using prism::AddressSpace;
 using prism::IoPortSpace;
+using prism::PciDevice;
+using prism::PciDeviceId;
 using prism::PciHostBridge;
 using prism::X86AcpiPm;
 using prism::X86ApicController;
@@ -629,7 +633,7 @@ TEST(X86HwTest, UartPortCom1TxRxAndGsi4ThroughIoapic) {
   IoPortSpace io;
   ASSERT_TRUE(io.RegisterPortRange(X86UartPort::kCom1Base, X86UartPort::kCom1Size, &com1).IsOk());
 
-  // 1-byte and 4-byte little-endian TX writes.
+  // 1-byte TX writes.
   io.Write(X86UartPort::kCom1Base, 1U, 'O');
   io.Write(X86UartPort::kCom1Base, 1U, 'K');
   EXPECT_EQ(tx_out, "OK");
@@ -650,7 +654,7 @@ TEST(X86HwTest, UartPortCom1TxRxAndGsi4ThroughIoapic) {
   EXPECT_EQ(io.Read(X86UartPort::kCom1Base, 1U), 'Q');
   EXPECT_EQ(io.Read(static_cast<uint16_t>(X86UartPort::kCom1Base + 5U), 1U) & 0x01U, 0U);
 
-  // Verify 2-byte lane read merges `RBR`/`LSR` adjacent registers cleanly (`LSR` at +5, `MSR` +6).
+  // Verify 2-byte lane read merges `LSR` (+5) and `MSR` (+6) cleanly.
   io.Write(static_cast<uint16_t>(X86UartPort::kCom1Base + 7U), 1U, 0xA5U);
   const uint32_t pair = io.Read(static_cast<uint16_t>(X86UartPort::kCom1Base + 5U), 2U);
   EXPECT_EQ(pair & 0xFFU, 0x60U);
@@ -748,6 +752,29 @@ TEST(X86HwTest, CmosRtcUtcBcdBinaryCenturyAndAlarmSchedulingWithGsi8) {
   // Detaching scheduler drains and cancels the active timer.
   rtc.SetAlarmScheduler({}, {});
   EXPECT_GE(canceled_count, 1ULL);
+
+  // Verify leap-year rollover (`2024-02-29 23:59:59` Thu -> `2024-03-01 00:00:00` Fri)
+  // and 12-hour midnight (`0x12`) / noon (`0x92`) BCD encoding.
+  WriteCmos(io, X86CmosRtc::kRegB, X86CmosRtc::kRegBSet | X86CmosRtc::kRegB24h);
+  WriteCmos(io, X86CmosRtc::kRegCentury, 0x20U);
+  WriteCmos(io, X86CmosRtc::kRegYear, 0x24U);
+  WriteCmos(io, X86CmosRtc::kRegMonth, 0x02U);
+  WriteCmos(io, X86CmosRtc::kRegDayOfMonth, 0x29U);
+  WriteCmos(io, X86CmosRtc::kRegHours, 0x23U);
+  WriteCmos(io, X86CmosRtc::kRegMinutes, 0x59U);
+  WriteCmos(io, X86CmosRtc::kRegSeconds, 0x59U);
+  WriteCmos(io, X86CmosRtc::kRegB, X86CmosRtc::kRegB24h);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegDayOfWeek), 0x05U);  // Thursday
+  now_sec += 1ULL;
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegMonth), 0x03U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegDayOfMonth), 0x01U);
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegDayOfWeek), 0x06U);  // Friday
+  WriteCmos(io, X86CmosRtc::kRegB, 0x00U);                    // 12-hour BCD
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegHours), 0x12U);      // 12:00 AM (midnight)
+  WriteCmos(io, X86CmosRtc::kRegB, X86CmosRtc::kRegB24h);
+  WriteCmos(io, X86CmosRtc::kRegHours, 0x12U);
+  WriteCmos(io, X86CmosRtc::kRegB, 0x00U);                // 12-hour BCD
+  EXPECT_EQ(ReadCmos(io, X86CmosRtc::kRegHours), 0x92U);  // 12:00 PM (noon)
 }
 
 TEST(X86HwTest, AcpiPmTimerScalingPoweroffOutsideLockAndPitCh2Calibration) {
@@ -823,12 +850,44 @@ TEST(X86HwTest, AcpiPmTimerScalingPoweroffOutsideLockAndPitCh2Calibration) {
   EXPECT_NE(io.Read(X86AcpiPm::kPortBBase, 1U) & X86AcpiPm::kPortBOut2, 0U);
 }
 
+namespace {
+
+class DummyPciEndpoint final : public PciDevice {
+ public:
+  explicit DummyPciEndpoint(const PciDeviceId& id) : PciDevice(id) {
+    EXPECT_TRUE(RegisterBar(/*bar_idx=*/0U, /*size=*/4096ULL, /*is_64bit=*/false,
+                            /*prefetchable=*/false));
+  }
+  uint64_t BarRead(uint8_t /*bar_idx*/, uint64_t /*offset*/, uint8_t /*size*/) override {
+    return 0ULL;
+  }
+  uint64_t BarPeek(uint8_t /*bar_idx*/, uint64_t /*offset*/, uint8_t /*size*/) override {
+    return 0ULL;
+  }
+  void BarWrite(uint8_t /*bar_idx*/, uint64_t /*offset*/, uint8_t /*size*/,
+                uint64_t /*value*/) override {}
+};
+
+}  // namespace
+
 TEST(X86HwTest, PciIoType1ConfigReadsHostBridgeAndTriggers0x0Cf9ResetOutsideLock) {
   X86ApicController apic(/*num_cpus=*/1U);
   PciHostBridge pci_host(
       0xC000'0000ULL, 0x2FEF'0000ULL, 0x1'0000'0000ULL, 0x4'0000'0000ULL,
       [&](uint32_t irq, bool level) { apic.SetIrq(irq, level); },
       /*irq_base=*/16U);
+
+  PciDeviceId ep_id{};
+  ep_id.vendor_id = 0x1234U;
+  ep_id.device_id = 0x5678U;
+  ep_id.class_code = 0x020000U;
+  ep_id.interrupt_pin = 1U;
+  auto ep = std::make_unique<DummyPciEndpoint>(ep_id);
+  DummyPciEndpoint* ep_ptr = ep.get();
+  const auto slot_res = pci_host.AttachDevice(std::move(ep));
+  ASSERT_TRUE(slot_res.IsOk());
+  ASSERT_EQ(slot_res.Value(), 1U);
+
   int reset_count = 0;
   X86PciIo pci_io(pci_host, [&]() {
     ++reset_count;
@@ -846,14 +905,39 @@ TEST(X86HwTest, PciIoType1ConfigReadsHostBridgeAndTriggers0x0Cf9ResetOutsideLock
 
   // Enable `00:00.0`, reg `0x00`: verify 4/2/1-byte lane reads of Red Hat `0x1B36:0x0008`.
   io.Write(0x0CF8U, 4U, 0x8000'0003U);  // Low 2 bits must be masked off.
+  EXPECT_EQ(io.Peek(0x0CF8U, 4U), 0x8000'0000U);
   EXPECT_EQ(io.Read(0x0CF8U, 4U), 0x8000'0000U);
   EXPECT_EQ(io.Read(0x0CFCU, 4U), 0x0008'1B36U);
   EXPECT_EQ(io.Read(0x0CFCU, 2U), 0x1B36U);
   EXPECT_EQ(io.Read(0x0CFEU, 2U), 0x0008U);
   EXPECT_EQ(io.Read(0x0CFDU, 1U), 0x1BU);
 
-  // Non-existent function `00:01.0` returns all-1s via ECAM.
+  // Non-zero register offset read on `00:00.0`: reg `0x08` Class Code (`0x060000 << 8`).
+  io.Write(0x0CF8U, 4U, 0x8000'0008U);
+  EXPECT_EQ(io.Peek(0x0CFCU, 4U), 0x0600'0000U);
+  EXPECT_EQ(io.Read(0x0CFCU, 4U), 0x0600'0000U);
+
+  // Config reads & writes on endpoint slot `00:01.0` verify Type-1 dev/reg shift & propagation.
   io.Write(0x0CF8U, 4U, 0x8000'0800U);
+  EXPECT_EQ(io.Read(0x0CFCU, 4U), 0x5678'1234U);
+  io.Write(0x0CF8U, 4U, 0x8000'0808U);
+  EXPECT_EQ(io.Read(0x0CFCU, 4U), 0x0200'0000U);
+
+  io.Write(0x0CF8U, 4U, 0x8000'0804U);
+  const uint16_t cmd = PciDevice::kCmdMemorySpace | PciDevice::kCmdBusMaster;
+  io.Write(0x0CFCU, 2U, cmd);
+  EXPECT_EQ(io.Peek(0x0CFCU, 2U), cmd);
+  EXPECT_EQ(io.Read(0x0CFCU, 2U), cmd);
+  EXPECT_EQ(ep_ptr->Command(), cmd);
+
+  io.Write(0x0CF8U, 4U, 0x8000'083CU);
+  EXPECT_EQ(io.Peek(0x0CF8U, 4U), 0x8000'083CU);
+  io.Write(0x0CFCU, 1U, 0x0BU);
+  EXPECT_EQ(io.Peek(0x0CFCU, 1U), 0x0BU);
+  EXPECT_EQ(io.Read(0x0CFCU, 1U), 0x0BU);
+
+  // Non-existent function `00:02.0` returns all-1s via ECAM.
+  io.Write(0x0CF8U, 4U, 0x8000'1000U);
   EXPECT_EQ(io.Read(0x0CFCU, 4U), 0xFFFF'FFFFU);
 
   // Verify `0x0CF9` `SYS_RST` alone (0x02) does not reset; `RST_CPU` (0x06) triggers callback.
