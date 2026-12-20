@@ -37,6 +37,10 @@ add_library(prism_core STATIC
   arch/aarch64/a64_simd_helpers.cpp
   arch/aarch64/a64_sysregs.cpp
   arch/aarch64/a64_trap.cpp
+
+  # x86_64 architectural lazy RFLAGS engine and system register bank.
+  arch/x86_64/x86_flags.cpp
+  arch/x86_64/x86_sysregs.cpp
 )
 
 target_include_directories(prism_core PUBLIC

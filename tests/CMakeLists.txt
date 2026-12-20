@@ -48,6 +48,7 @@ prism_add_unit_test_target(prism_core_tests
     unit/test_core.cpp
     unit/test_csr_trap.cpp
     unit/test_fp_helpers.cpp
+    unit/test_x86_core.cpp
   LIBS
     prism_core
     prism_debug

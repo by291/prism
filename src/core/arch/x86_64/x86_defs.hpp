@@ -18,6 +18,8 @@
 //     `kX86DefaultRflags`, `kX86DefaultMxcsr`: Intel SDM / AMD APM bitmasks,
 //     MSR indices, and reset values.
 //   - `IsCanonicalX86Addr`: 48-bit canonical virtual address sign-extension check.
+//   - `PackX86TrapCode` / `UnpackX86Trap*` / `MakeX86Exception`: shared
+//     `TrapCause` encoding for `X86Mmu` and `X86Trap`.
 //   - `X86TbSpecFlags`: packed 32-bit `TbKey::flags` specialization word
 //     with universal `straddle` at bit 31 (`kTbSpecFlagStraddle`).
 // =============================================================================
@@ -313,6 +315,43 @@ inline constexpr uint32_t kX86MsrTscAux = 0xC000'0103U;        // IA32_TSC_AUX.
 // the sign extension of bit 47).
 constexpr bool IsCanonicalX86Addr(uint64_t addr) noexcept {
   return (static_cast<int64_t>(addr << 16) >> 16) == static_cast<int64_t>(addr);
+}
+
+// -----------------------------------------------------------------------------
+// Trap Packing Helpers (`TrapCause::code` / `TrapCause::tval`)
+// -----------------------------------------------------------------------------
+//
+// Packed 64-bit `TrapCause::code` layout shared by `X86Mmu` and `X86Trap` so
+// both components agree on vector/error-code encoding without circular headers:
+//   - Bits [7:0]   (`vector`):         x86 exception or interrupt vector (`0..255`).
+//   - Bit  8       (`has_error_code`): 1 when hardware pushes an error code.
+//   - Bits [63:32] (`error_code`):     32-bit architectural error code (e.g., `#PF`).
+
+inline constexpr uint64_t kX86TrapVectorMask = 0xFFULL;
+inline constexpr uint64_t kX86TrapHasErrorBit = uint64_t{1} << 8;
+inline constexpr uint32_t kX86TrapErrorShift = 32U;
+
+constexpr uint64_t PackX86TrapCode(uint8_t vector, bool has_error_code,
+                                   uint32_t error_code = 0U) noexcept {
+  return static_cast<uint64_t>(vector) | (has_error_code ? kX86TrapHasErrorBit : 0ULL) |
+         (static_cast<uint64_t>(error_code) << kX86TrapErrorShift);
+}
+
+constexpr uint8_t UnpackX86TrapVector(uint64_t code) noexcept {
+  return static_cast<uint8_t>(code & kX86TrapVectorMask);
+}
+
+constexpr bool UnpackX86TrapHasErrorCode(uint64_t code) noexcept {
+  return (code & kX86TrapHasErrorBit) != 0ULL;
+}
+
+constexpr uint32_t UnpackX86TrapErrorCode(uint64_t code) noexcept {
+  return static_cast<uint32_t>((code >> kX86TrapErrorShift) & 0xFFFF'FFFFULL);
+}
+
+constexpr TrapCause MakeX86Exception(X86Exception vec, bool has_err = false, uint32_t err = 0U,
+                                     Addr cr2 = 0ULL) noexcept {
+  return TrapCause::RawException(PackX86TrapCode(static_cast<uint8_t>(vec), has_err, err), cr2);
 }
 
 // -----------------------------------------------------------------------------
