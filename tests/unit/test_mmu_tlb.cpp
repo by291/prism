@@ -2400,4 +2400,172 @@ TEST(MmuTlbTest, CboZeroOptInDeviceZeroBlockVsRegisterMmioFault) {
   EXPECT_EQ(cpu.pending_trap.tval, kRegPa + 0x10ULL);
 }
 
+// Review Focus #2: Multi-segment DRAM routing, MMIO hole isolation, straddle/wrap
+// rejection, capacity/overlap validation, and per-segment code-page tracking.
+TEST(AddressSpaceTest, MultiSegmentDramRoutingMmioHoleAndCodePages) {
+  constexpr uint64_t kSeg0Base = 0x0000'0000ULL;
+  constexpr size_t kSeg0Size = 64ULL * 1024ULL;
+  constexpr uint64_t kMmioHoleBase = 0x0002'0000ULL;
+  constexpr uint64_t kMmioHoleSize = 4ULL * 1024ULL;
+  constexpr uint64_t kSeg1Base = 0x1'0000'0000ULL;
+  constexpr size_t kSeg1Size = 64ULL * 1024ULL;
+  constexpr uint64_t kSeg2Base = 0x2'0000'0000ULL;
+  constexpr size_t kSeg2Size = 16ULL * 1024ULL;
+  constexpr uint64_t kSeg3Base = 0x3'0000'0000ULL;
+  constexpr size_t kSeg3Size = 4ULL * 1024ULL;
+  constexpr uint64_t kSeg4Base = 0x4'0000'0000ULL;
+  constexpr size_t kSeg4Size = 4ULL * 1024ULL;
+
+  AddressSpace bus(kSeg0Base, kSeg0Size);
+  MockMmioDevice hole_mmio;
+  ASSERT_TRUE(bus.RegisterMmio(kMmioHoleBase, kMmioHoleSize, &hole_mmio).IsOk());
+  ASSERT_TRUE(bus.AddDramSegment(kSeg1Base, kSeg1Size).IsOk());
+  ASSERT_TRUE(bus.AddDramSegment(kSeg2Base, kSeg2Size).IsOk());
+
+  EXPECT_EQ(bus.DramSegmentCount(), 3U);
+  EXPECT_EQ(bus.DramBase(), kSeg0Base);
+  EXPECT_EQ(bus.DramSize(), kSeg0Size);
+  EXPECT_EQ(bus.TotalDramSize(), kSeg0Size + kSeg1Size + kSeg2Size);
+
+  const AddressSpace::DramSegmentView seg0 = bus.DramSegmentAt(0U);
+  const AddressSpace::DramSegmentView seg1 = bus.DramSegmentAt(1U);
+  const AddressSpace::DramSegmentView seg2 = bus.DramSegmentAt(2U);
+  const AddressSpace::DramSegmentView seg_oob = bus.DramSegmentAt(3U);
+  EXPECT_EQ(seg0.base, kSeg0Base);
+  EXPECT_NE(seg0.host_ptr, nullptr);
+  EXPECT_EQ(seg0.size, kSeg0Size);
+  EXPECT_EQ(seg1.base, kSeg1Base);
+  EXPECT_NE(seg1.host_ptr, nullptr);
+  EXPECT_EQ(seg1.size, kSeg1Size);
+  EXPECT_EQ(seg2.base, kSeg2Base);
+  EXPECT_NE(seg2.host_ptr, nullptr);
+  EXPECT_EQ(seg2.size, kSeg2Size);
+  EXPECT_EQ(seg_oob.base, 0ULL);
+  EXPECT_EQ(seg_oob.host_ptr, nullptr);
+  EXPECT_EQ(seg_oob.size, 0U);
+
+  // Independent read/write/peek/host-pointer routing across all 3 DRAM segments
+  // and the MMIO hole.
+  constexpr uint64_t kVal0 = 0x1111'2222'3333'4444ULL;
+  constexpr uint64_t kVal1 = 0x5555'6666'7777'8888ULL;
+  constexpr uint64_t kVal2 = 0x9999'AAAA'BBBB'CCCCULL;
+  constexpr uint64_t kMmioReadVal = 0xDEAD'BEEF'CAFE'BABEULL;
+  constexpr uint64_t kMmioWriteVal = 0x0123'4567'89AB'CDEFULL;
+
+  ASSERT_TRUE(bus.WritePhys(kSeg0Base + 0x100ULL, 8, kVal0));
+  ASSERT_TRUE(bus.WritePhys(kSeg1Base + 0x100ULL, 8, kVal1));
+  ASSERT_TRUE(bus.WritePhys(kSeg2Base + 0x100ULL, 8, kVal2));
+
+  uint64_t read_val = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(kSeg0Base + 0x100ULL, 8, read_val));
+  EXPECT_EQ(read_val, kVal0);
+  ASSERT_TRUE(bus.PeekPhys(kSeg1Base + 0x100ULL, 8, read_val));
+  EXPECT_EQ(read_val, kVal1);
+  ASSERT_TRUE(bus.ReadPhys(kSeg2Base + 0x100ULL, 8, read_val));
+  EXPECT_EQ(read_val, kVal2);
+
+  EXPECT_EQ(bus.DramHostPtr(kSeg0Base + 0x100ULL, 8), seg0.host_ptr + 0x100U);
+  EXPECT_EQ(bus.DramHostPtr(kSeg1Base + 0x100ULL, 8), seg1.host_ptr + 0x100U);
+  EXPECT_EQ(bus.DramHostPtr(kSeg2Base + 0x100ULL, 8), seg2.host_ptr + 0x100U);
+  EXPECT_EQ(bus.DramHostPtr(kMmioHoleBase, 4), nullptr);
+  EXPECT_TRUE(bus.IsPhysMapped(kMmioHoleBase, 4));
+  EXPECT_TRUE(bus.IsPhysMapped(kSeg1Base + 0x100ULL, 8));
+  EXPECT_TRUE(bus.IsPhysMapped(kSeg2Base + 0x100ULL, 8));
+
+  hole_mmio.next_read_value = kMmioReadVal;
+  ASSERT_TRUE(bus.WritePhys(kMmioHoleBase + 0x10ULL, 8, kMmioWriteVal));
+  ASSERT_TRUE(bus.ReadPhys(kMmioHoleBase + 0x18ULL, 8, read_val));
+  EXPECT_EQ(read_val, kMmioReadVal);
+  ASSERT_TRUE(bus.PeekPhys(kMmioHoleBase + 0x20ULL, 4, read_val));
+  EXPECT_EQ(read_val, kMmioReadVal & 0xFFFF'FFFFULL);
+  ASSERT_EQ(hole_mmio.history.size(), 3U);
+  EXPECT_TRUE(hole_mmio.history[0].is_write);
+  EXPECT_EQ(hole_mmio.history[0].offset, 0x10ULL);
+  EXPECT_EQ(hole_mmio.history[0].value, kMmioWriteVal);
+  EXPECT_FALSE(hole_mmio.history[1].is_write);
+  EXPECT_EQ(hole_mmio.history[1].offset, 0x18ULL);
+  EXPECT_FALSE(hole_mmio.history[2].is_write);
+  EXPECT_EQ(hole_mmio.history[2].offset, 0x20ULL);
+
+  // Review Focus #2: straddling past segment boundaries or 64-bit wraparound
+  // must never return a host pointer or succeed in ReadPhys/WritePhys.
+  for (const uint64_t bad_pa : {0xFFFCULL, 0xFFFF'FFFCULL, UINT64_MAX - 2ULL,
+                                kSeg1Base + kSeg1Size - 4ULL, kSeg2Base + kSeg2Size - 4ULL}) {
+    EXPECT_EQ(bus.DramHostPtr(bad_pa, 8), nullptr);
+    EXPECT_FALSE(bus.ReadPhys(bad_pa, 8, read_val));
+    EXPECT_FALSE(bus.WritePhys(bad_pa, 8, 0xAA55ULL));
+  }
+
+  // Validation: reject zero size, 64-bit wrap, segment overlap, MMIO overlap,
+  // and RegisterMmio overlapping a non-zero DRAM segment.
+  EXPECT_EQ(bus.AddDramSegment(kSeg3Base, 0U).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(bus.AddDramSegment(UINT64_MAX - 0xFFULL, 0x200ULL).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(bus.AddDramSegment(kSeg0Base + 0x1000ULL, 0x1000ULL).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(bus.AddDramSegment(kSeg1Base + kSeg1Size - 0x100ULL, 0x1000ULL).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(bus.AddDramSegment(kMmioHoleBase, 0x1000ULL).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(bus.RegisterMmio(kSeg1Base + 0x2000ULL, 0x1000ULL, &hole_mmio).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+
+  // Code-page tracking isolation across segments and shared bit 31 preservation.
+  constexpr uint32_t kSharedBit = uint32_t{1} << AddressSpace::kSharedCodePageBit;
+  constexpr uint32_t kHart2Bit = uint32_t{1} << 2U;
+
+  EXPECT_TRUE(bus.MarkCodePage(kSeg1Base + 0x1000ULL, 2U));
+  EXPECT_EQ(bus.CodePageHartMask(kSeg1Base + 0x1000ULL), kHart2Bit);
+  EXPECT_EQ(bus.CodePageHartMask(kSeg0Base + 0x1000ULL), 0U);
+  EXPECT_FALSE(bus.IsCodePage(kSeg0Base + 0x1000ULL));
+
+  EXPECT_TRUE(bus.MarkCodePage(kSeg0Base + 0x1000ULL, 2U));
+  EXPECT_TRUE(bus.MarkCodePage(kSeg2Base + 0x1000ULL, 2U));
+  EXPECT_TRUE(bus.MarkSharedCodePage(kSeg1Base + 0x2000ULL));
+  EXPECT_FALSE(bus.MarkSharedCodePage(kSeg1Base + 0x1000ULL));
+  EXPECT_EQ(bus.CodePageHartMask(kSeg1Base + 0x2000ULL), kSharedBit);
+  EXPECT_EQ(bus.CodePageHartMask(kSeg1Base + 0x1000ULL), kHart2Bit | kSharedBit);
+
+  bus.ClearAllCodePages(2U);
+  EXPECT_FALSE(bus.IsCodePage(kSeg0Base + 0x1000ULL));
+  EXPECT_FALSE(bus.IsCodePage(kSeg2Base + 0x1000ULL));
+  EXPECT_EQ(bus.CodePageHartMask(kSeg1Base + 0x1000ULL), kSharedBit);
+  EXPECT_EQ(bus.CodePageHartMask(kSeg1Base + 0x2000ULL), kSharedBit);
+
+  bus.ClearAllSharedCodePages();
+  EXPECT_FALSE(bus.IsCodePage(kSeg1Base + 0x1000ULL));
+  EXPECT_FALSE(bus.IsCodePage(kSeg1Base + 0x2000ULL));
+
+  // ClearDram zeroes every active segment and clears all code-page bits.
+  EXPECT_TRUE(bus.MarkCodePage(kSeg0Base + 0x1000ULL, 1U));
+  EXPECT_TRUE(bus.MarkSharedCodePage(kSeg2Base + 0x1000ULL));
+  bus.ClearDram();
+  ASSERT_TRUE(bus.ReadPhys(kSeg0Base + 0x100ULL, 8, read_val));
+  EXPECT_EQ(read_val, 0ULL);
+  ASSERT_TRUE(bus.ReadPhys(kSeg1Base + 0x100ULL, 8, read_val));
+  EXPECT_EQ(read_val, 0ULL);
+  ASSERT_TRUE(bus.ReadPhys(kSeg2Base + 0x100ULL, 8, read_val));
+  EXPECT_EQ(read_val, 0ULL);
+  EXPECT_FALSE(bus.IsCodePage(kSeg0Base + 0x1000ULL));
+  EXPECT_FALSE(bus.IsCodePage(kSeg2Base + 0x1000ULL));
+
+  // Adding a 4th segment fills `kMaxDramSegments`; a 5th must be rejected.
+  ASSERT_TRUE(bus.AddDramSegment(kSeg3Base, kSeg3Size).IsOk());
+  EXPECT_EQ(bus.DramSegmentCount(), AddressSpace::kMaxDramSegments);
+  EXPECT_EQ(bus.AddDramSegment(kSeg4Base, kSeg4Size).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+
+  // Move transfers all segments cleanly and leaves moved-from bus empty.
+  ASSERT_TRUE(bus.WritePhys(kSeg3Base + 0x40ULL, 8, 0xABCD'1234'5678'9EF0ULL));
+  AddressSpace moved_bus(std::move(bus));
+  EXPECT_EQ(bus.DramSegmentCount(), 0U);
+  EXPECT_EQ(bus.DramBase(), 0ULL);
+  EXPECT_EQ(bus.DramSize(), 0U);
+  EXPECT_EQ(bus.TotalDramSize(), 0U);
+  EXPECT_EQ(bus.DramHostPtr(kSeg3Base + 0x40ULL, 8), nullptr);
+  EXPECT_EQ(moved_bus.DramSegmentCount(), AddressSpace::kMaxDramSegments);
+  EXPECT_EQ(moved_bus.TotalDramSize(), kSeg0Size + kSeg1Size + kSeg2Size + kSeg3Size);
+  ASSERT_TRUE(moved_bus.ReadPhys(kSeg3Base + 0x40ULL, 8, read_val));
+  EXPECT_EQ(read_val, 0xABCD'1234'5678'9EF0ULL);
+}
+
 }  // namespace

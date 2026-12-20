@@ -7,17 +7,18 @@
 // Models the guest physical address space (`AddressSpace`) shared by the
 // Sv39/Sv48/Sv57 MMU, ELF/firmware loaders, VirtIO DMA, and JIT
 // self-modifying-code tracking:
-//   - Contiguous 4 KiB host-page-aligned DRAM region (`AlignedDramBuffer`)
-//     covering `[dram_base, dram_base + dram_size)`, zero-initialized at
-//     construction and exposed via overflow-safe `DramHostPtr(paddr, len)`
-//     for SoftTLB fast-path host translation.
+//   - Up to `kMaxDramSegments` disjoint 4 KiB host-page-aligned DRAM segments
+//     (`AlignedDramBuffer`), each covering `[base, base + size)`, zero-initialized
+//     at creation and exposed via overflow-safe `DramHostPtr(paddr, len)` (with
+//     a segment-0 fast path for single-segment RV64/AArch64 boards) for SoftTLB
+//     fast-path host translation.
 //   - Disjoint MMIO regions registered via `RegisterMmio(base, size, dev)` and
 //     dispatched cleanly by `ReadPhys` / `WritePhys` without caching in SoftTLB.
-//   - Per-4-KiB-page atomic hart bitmask (`MarkCodePage`, `UnmarkCodePage`,
-//     `CodePageHartMask`, `IsCodePage`, `ClearAllCodePages`) providing O(1)
-//     lock-free detection of DRAM pages currently backed by translated blocks
-//     (`TB`s) across up to 31 harts (`0..30`), plus dedicated `SharedTbStore`
-//     methods (`MarkSharedCodePage`, `UnmarkSharedCodePage`,
+//   - Per-segment, per-4-KiB-page atomic hart bitmask (`MarkCodePage`,
+//     `UnmarkCodePage`, `CodePageHartMask`, `IsCodePage`, `ClearAllCodePages`)
+//     providing O(1) lock-free detection of DRAM pages currently backed by
+//     translated blocks (`TB`s) across up to 31 harts (`0..30`), plus dedicated
+//     `SharedTbStore` methods (`MarkSharedCodePage`, `UnmarkSharedCodePage`,
 //     `ClearAllSharedCodePages`) using reserved bit 31 (`kSharedCodePageBit`).
 //
 // ARCHITECTURAL INVARIANTS:
@@ -36,6 +37,7 @@
 //    (`acq_rel`/`acquire`).
 // =============================================================================
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -115,22 +117,47 @@ struct MmioRegion {
   Device* dev = nullptr;
 };
 
-// Guest physical bus owning main DRAM, MMIO device windows, and the compiled
-// code-page bitmap.
+// Guest physical bus owning up to `kMaxDramSegments` disjoint DRAM segments,
+// MMIO device windows, and per-segment compiled code-page bitmaps.
 class AddressSpace {
  public:
+  static constexpr size_t kMaxDramSegments = 4;
+
+  // Non-owning view of a single registered guest DRAM segment (used when
+  // mapping every disjoint RAM slot into a hardware hypervisor VM).
+  struct DramSegmentView {
+    uint64_t base = 0;
+    uint8_t* host_ptr = nullptr;
+    size_t size = 0;
+  };
+
   static Result<AddressSpace> Create(uint64_t dram_base, size_t dram_size);
 
   explicit AddressSpace(uint64_t dram_base, size_t dram_size);
 
+  AddressSpace(const AddressSpace&) = delete;
+  AddressSpace& operator=(const AddressSpace&) = delete;
+
+  // Explicit move operations reset moved-from `segment_count_` and segment
+  // metadata so moved-from buses report empty DRAM and never alias moved state.
+  AddressSpace(AddressSpace&& other) noexcept;
+  AddressSpace& operator=(AddressSpace&& other) noexcept;
+
+  // Appends a disjoint guest DRAM segment covering `[base, base + size)`.
+  // Rejects `size == 0`, 64-bit wraparound, exceeding `kMaxDramSegments`, or
+  // overlap with any existing DRAM segment or registered MMIO window
+  // (`ErrorCode::INVALID_ARGUMENT`).
+  Status AddDramSegment(uint64_t base, size_t size);
+
   // Attaches a non-null MMIO `Device` covering `[base, base + size)`.
-  // Rejects zero-size/wrapping ranges as well as regions overlapping DRAM or
-  // any previously registered MMIO window (`ErrorCode::INVALID_ARGUMENT`).
+  // Rejects zero-size/wrapping ranges as well as regions overlapping any
+  // registered DRAM segment or previously registered MMIO window
+  // (`ErrorCode::INVALID_ARGUMENT`).
   Status RegisterMmio(uint64_t base, uint64_t size, Device* dev);
 
   // Returns a host pointer into guest DRAM if `[paddr, paddr + len)` lies
-  // completely within DRAM, or `nullptr` otherwise (never returns a pointer
-  // for MMIO or unmapped physical addresses).
+  // completely within a single DRAM segment, or `nullptr` otherwise (never
+  // returns a pointer for MMIO, unmapped, or straddling physical addresses).
   uint8_t* DramHostPtr(uint64_t paddr, size_t len) const;
 
   // Returns `true` if `[paddr, paddr + len)` is backed completely by DRAM or by
@@ -201,28 +228,41 @@ class AddressSpace {
   // bit across DRAM (used during warm reboot before reloading boot images).
   void ClearDram();
 
-  uint64_t DramBase() const noexcept { return dram_base_; }
-  size_t DramSize() const noexcept { return dram_.size(); }
+  size_t DramSegmentCount() const noexcept { return segment_count_; }
+  DramSegmentView DramSegmentAt(size_t index) const noexcept;
+  size_t TotalDramSize() const noexcept;
+
+  // Backward-compatible accessors returning segment 0's base and size (0 if empty).
+  uint64_t DramBase() const noexcept { return (segment_count_ > 0U) ? segments_[0].base : 0ULL; }
+  size_t DramSize() const noexcept {
+    return (segment_count_ > 0U) ? segments_[0].buffer.size() : 0U;
+  }
 
  private:
+  struct DramSegment {
+    uint64_t base = 0;
+    AlignedDramBuffer buffer;
+    uint64_t base_page = 0;
+    size_t num_pages = 0;
+    std::unique_ptr<std::atomic<uint32_t>[]> code_page_harts;
+  };
+
+  static DramSegment MakeDramSegment(uint64_t base, size_t size);
+  static uint8_t* SegmentHostPtr(DramSegment& seg, uint64_t paddr, size_t len) noexcept;
+
   bool ReadPhysCore(uint64_t paddr, uint8_t size, uint64_t& out, bool peek);
   const MmioRegion* FindMmioRegion(uint64_t paddr, size_t len) const noexcept;
-  bool CodePageIndex(uint64_t paddr, size_t& page_idx) const noexcept;
+  bool FindCodePageSlot(uint64_t paddr, size_t& seg_idx, size_t& page_idx) const noexcept;
   bool SetCodePageBit(uint64_t paddr, uint32_t bit_index) noexcept;
   void ClearCodePageBit(uint64_t paddr, uint32_t bit_index) noexcept;
   void ClearAllCodePageBits(uint32_t bit_index) noexcept;
 
-  uint64_t dram_base_ = 0;
   // `mutable` allows `DramHostPtr(...) const` to hand out writable guest RAM
   // pointers for SoftTLB fast paths and DMA without mutating bus topology.
-  mutable AlignedDramBuffer dram_;
+  mutable std::array<DramSegment, kMaxDramSegments> segments_;
+  size_t segment_count_ = 0;
 
   std::vector<MmioRegion> mmio_regions_;
-
-  // Per-4-KiB-page atomic hart bitmask over `[base_page_, base_page_ + num_pages_)`.
-  uint64_t base_page_ = 0;
-  size_t num_pages_ = 0;
-  std::unique_ptr<std::atomic<uint32_t>[]> code_page_harts_;
 };
 
 }  // namespace prism

@@ -364,15 +364,18 @@ Status Machine::InitPlatform() {
   board_ = std::move(board_res).Value();
   board_->BindHostBackends(user_net_.get(), vnc_server_.get());
 
-  // 3. Map guest DRAM zero-copy into the hardware VM (`AlignedDramBuffer`
-  //    guarantees host-page / 2 MiB THP alignment).
+  // 3. Map every guest DRAM segment zero-copy into the hardware VM
+  //    (`AlignedDramBuffer` guarantees host-page / 2 MiB THP alignment).
   if (hv_vm_ != nullptr) {
-    AddressSpace& bus = board_->Bus();
-    if (const Status map_st = hv_vm_->MapMemory(bus.DramHostPtr(bus.DramBase(), bus.DramSize()),
-                                                bus.DramBase(), bus.DramSize(), /*writable=*/true,
-                                                /*executable=*/true);
-        !map_st.IsOk()) {
-      return map_st;
+    const AddressSpace& bus = board_->Bus();
+    for (size_t i = 0U; i < bus.DramSegmentCount(); ++i) {
+      const AddressSpace::DramSegmentView seg = bus.DramSegmentAt(i);
+      if (const Status map_st =
+              hv_vm_->MapMemory(seg.host_ptr, seg.base, seg.size, /*writable=*/true,
+                                /*executable=*/true);
+          !map_st.IsOk()) {
+        return map_st;
+      }
     }
   }
 

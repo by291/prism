@@ -134,6 +134,40 @@ void AlignedDramBuffer::ZeroFill() noexcept {
   std::memset(ptr_, 0, size_);
 }
 
+AddressSpace::DramSegment AddressSpace::MakeDramSegment(uint64_t base, size_t size) {
+  DramSegment seg{};
+  seg.base = base;
+  seg.buffer = AlignedDramBuffer(size);
+
+  const uint64_t span_minus_one = static_cast<uint64_t>(size) - 1ULL;
+  seg.base_page = base >> kPageShift;
+  const uint64_t last_page = (base + span_minus_one) >> kPageShift;
+  seg.num_pages = static_cast<size_t>(last_page - seg.base_page + 1ULL);
+  seg.code_page_harts = std::make_unique<std::atomic<uint32_t>[]>(seg.num_pages);
+  for (size_t i = 0U; i < seg.num_pages; ++i) {
+    seg.code_page_harts[i].store(0U, std::memory_order_relaxed);
+  }
+
+  return seg;
+}
+
+uint8_t* AddressSpace::SegmentHostPtr(DramSegment& seg, uint64_t paddr, size_t len) noexcept {
+  if (seg.buffer.empty() || paddr < seg.base) {
+    return nullptr;
+  }
+
+  const uint64_t offset = paddr - seg.base;
+  if (len == 0U) {
+    return (offset < seg.buffer.size()) ? (seg.buffer.data() + offset) : nullptr;
+  }
+
+  if (len > seg.buffer.size() || offset > seg.buffer.size() - len) {
+    return nullptr;
+  }
+
+  return seg.buffer.data() + offset;
+}
+
 Result<AddressSpace> AddressSpace::Create(uint64_t dram_base, size_t dram_size) {
   if (!IsValidDramRange(dram_base, dram_size)) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
@@ -142,22 +176,108 @@ Result<AddressSpace> AddressSpace::Create(uint64_t dram_base, size_t dram_size) 
   return AddressSpace(dram_base, dram_size);
 }
 
-AddressSpace::AddressSpace(uint64_t dram_base, size_t dram_size) : dram_base_(dram_base) {
+AddressSpace::AddressSpace(uint64_t dram_base, size_t dram_size) {
   if (!IsValidDramRange(dram_base, dram_size)) {
     assert(false && "AddressSpace DRAM range wraps past 64-bit physical space");
     std::abort();
   }
-  if (dram_size > 0) {
-    dram_ = AlignedDramBuffer(dram_size);
-    const uint64_t span_minus_one = static_cast<uint64_t>(dram_size) - 1ULL;
-    base_page_ = dram_base_ >> kPageShift;
-    const uint64_t last_page = (dram_base_ + span_minus_one) >> kPageShift;
-    num_pages_ = static_cast<size_t>(last_page - base_page_ + 1ULL);
-    code_page_harts_ = std::make_unique<std::atomic<uint32_t>[]>(num_pages_);
-    for (size_t i = 0; i < num_pages_; ++i) {
-      code_page_harts_[i].store(0U, std::memory_order_relaxed);
+  if (dram_size > 0U) {
+    segments_[0] = MakeDramSegment(dram_base, dram_size);
+    segment_count_ = 1U;
+  }
+}
+
+AddressSpace::AddressSpace(AddressSpace&& other) noexcept
+    : segment_count_(std::exchange(other.segment_count_, 0U)),
+      mmio_regions_(std::move(other.mmio_regions_)) {
+  // Move each active segment field-by-field so `other` retains zero stale base
+  // or page-count metadata and avoids touching moved-from objects.
+  for (size_t i = 0U; i < segment_count_; ++i) {
+    segments_[i].base = std::exchange(other.segments_[i].base, 0ULL);
+    segments_[i].buffer = std::move(other.segments_[i].buffer);
+    segments_[i].base_page = std::exchange(other.segments_[i].base_page, 0ULL);
+    segments_[i].num_pages = std::exchange(other.segments_[i].num_pages, 0U);
+    segments_[i].code_page_harts = std::move(other.segments_[i].code_page_harts);
+  }
+}
+
+AddressSpace& AddressSpace::operator=(AddressSpace&& other) noexcept {
+  if (this != &other) {
+    for (size_t i = 0U; i < segment_count_; ++i) {
+      segments_[i].base = 0ULL;
+      segments_[i].buffer.Reset();
+      segments_[i].base_page = 0ULL;
+      segments_[i].num_pages = 0U;
+      segments_[i].code_page_harts.reset();
+    }
+
+    segment_count_ = std::exchange(other.segment_count_, 0U);
+    for (size_t i = 0U; i < segment_count_; ++i) {
+      segments_[i].base = std::exchange(other.segments_[i].base, 0ULL);
+      segments_[i].buffer = std::move(other.segments_[i].buffer);
+      segments_[i].base_page = std::exchange(other.segments_[i].base_page, 0ULL);
+      segments_[i].num_pages = std::exchange(other.segments_[i].num_pages, 0U);
+      segments_[i].code_page_harts = std::move(other.segments_[i].code_page_harts);
+    }
+
+    mmio_regions_ = std::move(other.mmio_regions_);
+  }
+
+  return *this;
+}
+
+Status AddressSpace::AddDramSegment(uint64_t base, size_t size) {
+  if (size == 0U) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT, "DRAM segment size must be non-zero");
+  }
+  if (!IsValidDramRange(base, size)) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "AddressSpace DRAM segment wraps past 64-bit physical space");
+  }
+  if (segment_count_ >= kMaxDramSegments) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "AddressSpace exceeds maximum DRAM segment count");
+  }
+
+  for (size_t i = 0U; i < segment_count_; ++i) {
+    const DramSegment& existing = segments_[i];
+    if (RangesOverlap(base, size, existing.base, existing.buffer.size())) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "DRAM segment overlaps existing DRAM segment");
     }
   }
+
+  for (const MmioRegion& region : mmio_regions_) {
+    if (RangesOverlap(base, size, region.base, region.size)) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "DRAM segment overlaps registered MMIO region");
+    }
+  }
+
+  // Allocate before publishing `segment_count_` so failure leaves bus unchanged.
+  segments_[segment_count_] = MakeDramSegment(base, size);
+  ++segment_count_;
+  return Status::Ok();
+}
+
+AddressSpace::DramSegmentView AddressSpace::DramSegmentAt(size_t index) const noexcept {
+  if (index >= segment_count_) {
+    return DramSegmentView{};
+  }
+  DramSegment& seg = segments_[index];
+  return DramSegmentView{
+      .base = seg.base,
+      .host_ptr = seg.buffer.data(),
+      .size = seg.buffer.size(),
+  };
+}
+
+size_t AddressSpace::TotalDramSize() const noexcept {
+  size_t total = 0U;
+  for (size_t i = 0U; i < segment_count_; ++i) {
+    total += segments_[i].buffer.size();
+  }
+  return total;
 }
 
 Status AddressSpace::RegisterMmio(uint64_t base, uint64_t size, Device* dev) {
@@ -170,10 +290,13 @@ Status AddressSpace::RegisterMmio(uint64_t base, uint64_t size, Device* dev) {
                          "MMIO region wraps past 64-bit physical space");
   }
 
-  // Reject any MMIO window overlapping guest DRAM so physical dispatch stays
-  // unambiguous and SoftTLB fast paths never alias MMIO registers.
-  if (!dram_.empty() && RangesOverlap(base, size, dram_base_, dram_.size())) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT, "MMIO region overlaps guest DRAM");
+  // Reject any MMIO window overlapping any guest DRAM segment so physical
+  // dispatch stays unambiguous and SoftTLB fast paths never alias MMIO registers.
+  for (size_t i = 0U; i < segment_count_; ++i) {
+    const DramSegment& seg = segments_[i];
+    if (!seg.buffer.empty() && RangesOverlap(base, size, seg.base, seg.buffer.size())) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT, "MMIO region overlaps guest DRAM");
+    }
   }
 
   // Maintain `mmio_regions_` sorted by ascending `base` and pairwise disjoint
@@ -202,20 +325,26 @@ Status AddressSpace::RegisterMmio(uint64_t base, uint64_t size, Device* dev) {
 }
 
 uint8_t* AddressSpace::DramHostPtr(uint64_t paddr, size_t len) const {
-  if (dram_.empty() || paddr < dram_base_) {
+  if (segment_count_ == 0U) {
     return nullptr;
   }
 
-  const uint64_t offset = paddr - dram_base_;
-  if (len == 0) {
-    return (offset < dram_.size()) ? (dram_.data() + offset) : nullptr;
+  // Fast path: check segment 0 first so single-segment RV64/AArch64 boards pay
+  // zero loop overhead on SoftTLB misses and DMA translations.
+  if (uint8_t* ptr = SegmentHostPtr(segments_[0], paddr, len)) {
+    return ptr;
   }
-
-  if (len > dram_.size() || offset > dram_.size() - len) {
+  if (segment_count_ <= 1U) {
     return nullptr;
   }
 
-  return dram_.data() + offset;
+  for (size_t i = 1U; i < segment_count_; ++i) {
+    if (uint8_t* ptr = SegmentHostPtr(segments_[i], paddr, len)) {
+      return ptr;
+    }
+  }
+
+  return nullptr;
 }
 
 const MmioRegion* AddressSpace::FindMmioRegion(uint64_t paddr, size_t len) const noexcept {
@@ -310,56 +439,83 @@ bool AddressSpace::ZeroMmioBlock(uint64_t paddr, size_t len) {
   return false;
 }
 
-bool AddressSpace::CodePageIndex(uint64_t paddr, size_t& page_idx) const noexcept {
-  if (num_pages_ == 0 || !code_page_harts_) {
+bool AddressSpace::FindCodePageSlot(uint64_t paddr, size_t& seg_idx,
+                                    size_t& page_idx) const noexcept {
+  if (segment_count_ == 0U) {
     return false;
   }
 
   const uint64_t page = paddr >> kPageShift;
-  if (page < base_page_) {
+  auto match_segment = [page](const DramSegment& seg, size_t& out_page_idx) noexcept -> bool {
+    if (seg.num_pages == 0U || !seg.code_page_harts || page < seg.base_page) {
+      return false;
+    }
+
+    const uint64_t rel_page = page - seg.base_page;
+    if (rel_page >= seg.num_pages) {
+      return false;
+    }
+
+    out_page_idx = static_cast<size_t>(rel_page);
+    return true;
+  };
+
+  // Fast path: check segment 0 first for single-segment RV64/AArch64 boards.
+  if (match_segment(segments_[0], page_idx)) {
+    seg_idx = 0U;
+    return true;
+  }
+  if (segment_count_ <= 1U) {
     return false;
   }
 
-  const uint64_t rel_page = page - base_page_;
-  if (rel_page >= num_pages_) {
-    return false;
+  for (size_t i = 1U; i < segment_count_; ++i) {
+    if (match_segment(segments_[i], page_idx)) {
+      seg_idx = i;
+      return true;
+    }
   }
 
-  page_idx = static_cast<size_t>(rel_page);
-  return true;
+  return false;
 }
 
 bool AddressSpace::SetCodePageBit(uint64_t paddr, uint32_t bit_index) noexcept {
-  size_t page_idx = 0;
-  if (!CodePageIndex(paddr, page_idx)) {
+  size_t seg_idx = 0U;
+  size_t page_idx = 0U;
+  if (!FindCodePageSlot(paddr, seg_idx, page_idx)) {
     return false;
   }
 
   const uint32_t bit = uint32_t{1} << bit_index;
-  const uint32_t prev = code_page_harts_[page_idx].fetch_or(bit, std::memory_order_acq_rel);
+  const uint32_t prev =
+      segments_[seg_idx].code_page_harts[page_idx].fetch_or(bit, std::memory_order_acq_rel);
   return prev == 0U;
 }
 
 void AddressSpace::ClearCodePageBit(uint64_t paddr, uint32_t bit_index) noexcept {
-  size_t page_idx = 0;
-  if (!CodePageIndex(paddr, page_idx)) {
+  size_t seg_idx = 0U;
+  size_t page_idx = 0U;
+  if (!FindCodePageSlot(paddr, seg_idx, page_idx)) {
     return;
   }
 
   const uint32_t bit = uint32_t{1} << bit_index;
-  code_page_harts_[page_idx].fetch_and(~bit, std::memory_order_acq_rel);
+  segments_[seg_idx].code_page_harts[page_idx].fetch_and(~bit, std::memory_order_acq_rel);
 }
 
 void AddressSpace::ClearAllCodePageBits(uint32_t bit_index) noexcept {
-  if (!code_page_harts_) {
-    return;
-  }
-
   const uint32_t bit = uint32_t{1} << bit_index;
-  for (size_t i = 0; i < num_pages_; ++i) {
-    // Avoid dirtying clean cache lines on unmarked DRAM pages.
-    if ((code_page_harts_[i].load(std::memory_order_relaxed) & bit) != 0U) {
-      code_page_harts_[i].fetch_and(~bit, std::memory_order_acq_rel);
+  for (size_t s = 0U; s < segment_count_; ++s) {
+    DramSegment& seg = segments_[s];
+    if (!seg.code_page_harts) {
+      continue;
+    }
+
+    for (size_t i = 0U; i < seg.num_pages; ++i) {
+      // Avoid dirtying clean cache lines on unmarked DRAM pages.
+      if ((seg.code_page_harts[i].load(std::memory_order_relaxed) & bit) != 0U) {
+        seg.code_page_harts[i].fetch_and(~bit, std::memory_order_acq_rel);
+      }
     }
   }
 }
@@ -393,12 +549,13 @@ void AddressSpace::ClearAllSharedCodePages() {
 }
 
 uint32_t AddressSpace::CodePageHartMask(uint64_t paddr) const noexcept {
-  size_t page_idx = 0;
-  if (!CodePageIndex(paddr, page_idx)) {
+  size_t seg_idx = 0U;
+  size_t page_idx = 0U;
+  if (!FindCodePageSlot(paddr, seg_idx, page_idx)) {
     return 0U;
   }
 
-  return code_page_harts_[page_idx].load(std::memory_order_acquire);
+  return segments_[seg_idx].code_page_harts[page_idx].load(std::memory_order_acquire);
 }
 
 bool AddressSpace::IsCodePage(uint64_t paddr) const {
@@ -414,12 +571,15 @@ void AddressSpace::ClearAllCodePages(uint32_t hart_id) {
 }
 
 void AddressSpace::ClearDram() {
-  dram_.ZeroFill();
+  for (size_t s = 0U; s < segment_count_; ++s) {
+    DramSegment& seg = segments_[s];
+    seg.buffer.ZeroFill();
 
-  if (code_page_harts_) {
-    for (size_t i = 0; i < num_pages_; ++i) {
-      if (code_page_harts_[i].load(std::memory_order_relaxed) != 0U) {
-        code_page_harts_[i].store(0U, std::memory_order_release);
+    if (seg.code_page_harts) {
+      for (size_t i = 0U; i < seg.num_pages; ++i) {
+        if (seg.code_page_harts[i].load(std::memory_order_relaxed) != 0U) {
+          seg.code_page_harts[i].store(0U, std::memory_order_release);
+        }
       }
     }
   }
