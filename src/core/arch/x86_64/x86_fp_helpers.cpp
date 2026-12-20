@@ -118,7 +118,8 @@ constexpr softfp::Policy MakeX86SsePolicy(const X86SseFpState& st, softfp::Round
       .tininess = softfp::TininessMode::AFTER_ROUNDING,
       .nan_to_int = softfp::NanToIntPolicy::RETURN_INDEFINITE_MIN,
       .default_nan = false,
-      .flush_to_zero = st.Ftz(),
+      // Intel SDM Vol. 1 §10.2.3.3: `FTZ` only takes effect when `MXCSR.UM == 1`.
+      .flush_to_zero = st.Ftz() && ((st.mxcsr & kX86MxcsrUm) != 0U),
       .flush_inputs_to_zero = st.Daz(),
       .flag_flushed_input_denormal = false,
       .flag_unflushed_input_denormal = !st.Daz(),

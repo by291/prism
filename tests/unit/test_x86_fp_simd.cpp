@@ -226,7 +226,7 @@ TEST(X86FpHelpersTest, SseArithmeticRoundingDazFtzDeAndXm) {
     EXPECT_EQ(daz.new_exc & prism::kX86MxcsrDe, 0U);
   }
 
-  // `FTZ = 1` flushes tiny output to signed zero and raises `UE | PE`.
+  // `FTZ = 1` flushes tiny output to signed zero and raises `UE | PE` only when `UM == 1`.
   {
     const uint32_t min_norm = 0x0080'0000U;
     X86SseFpState st{};
@@ -234,6 +234,13 @@ TEST(X86FpHelpersTest, SseArithmeticRoundingDazFtzDeAndXm) {
     EXPECT_EQ(prism::X86F32Mul(min_norm, F32Bits(0.5f), st), kF32PosZero);
     EXPECT_EQ(st.new_exc & (prism::kX86MxcsrUe | prism::kX86MxcsrPe),
               prism::kX86MxcsrUe | prism::kX86MxcsrPe);
+
+    // `FTZ = 1, UM = 0`: FTZ is disabled, so an exact subnormal is preserved with `PE == 0`.
+    X86SseFpState unmasked_um{};
+    unmasked_um.mxcsr = (static_cast<uint32_t>(prism::kX86DefaultMxcsr) | prism::kX86MxcsrFtz) &
+                        ~prism::kX86MxcsrUm;
+    EXPECT_EQ(prism::X86F32Mul(kF32Subnorm, F32Bits(1.0f), unmasked_um), kF32Subnorm);
+    EXPECT_EQ(unmasked_um.new_exc & prism::kX86MxcsrPe, 0U);
   }
 
   // Unmasked `#XM` reporting and sticky commit.
@@ -1587,6 +1594,39 @@ TEST(X86SimdHelpersTest, X87ExecFwaitMfFnsaveFrstorFxsave64AndClts) {
   EXPECT_EQ(fx.sysregs.Fpu().Top(), static_cast<uint8_t>((top_before_fistp + 1U) & 7U));
   EXPECT_EQ(fx.sysregs.Fpu().fsw & (prism::kX86FswPe | prism::kX86FswEs | prism::kX86FswBusy),
             prism::kX86FswPe | prism::kX86FswEs | prism::kX86FswBusy);
+
+  // Empty-stack masked FISTP/FBSTP: faulting `#PF` leaves `fsw` untouched, and
+  // succeeding FBSTP writes exact BCD indefinite `0xFF_FF_C0_00_00_00_00_00_00_00`.
+  fx.sysregs.Fpu().Reset();
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FISTP_MEM, 0U, 4U, false, false),
+                      0x1'1000ULL, 0x52FULL, 1ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::PF));
+  EXPECT_EQ(fx.sysregs.Fpu().fsw, 0U);
+  fx.ClearTrap();
+
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FBSTP_MEM, 0U, 10U, false, false),
+                      0x1'1000ULL, 0x530ULL, 1ULL);
+  ASSERT_TRUE(fx.cpu.trap_pending);
+  EXPECT_EQ(TrapVec(fx.cpu), static_cast<uint8_t>(prism::X86Exception::PF));
+  EXPECT_EQ(fx.sysregs.Fpu().fsw, 0U);
+  fx.ClearTrap();
+
+  uint8_t bcd_indef[10]{};
+  std::memset(bcd_indef, 0x55, sizeof(bcd_indef));
+  fx.WriteBytes(kMem + 0x350ULL, bcd_indef, sizeof(bcd_indef));
+  fx.helpers.x87_exec(&fx.cpu, prism::PackX86X87Arg(X86X87Op::FBSTP_MEM, 0U, 10U, false, false),
+                      kMem + 0x350ULL, 0x531ULL, 1ULL);
+  ASSERT_FALSE(fx.cpu.trap_pending);
+  fx.ReadBytes(kMem + 0x350ULL, bcd_indef, sizeof(bcd_indef));
+  for (size_t i = 0U; i < 7U; ++i) {
+    EXPECT_EQ(bcd_indef[i], 0x00U);
+  }
+  EXPECT_EQ(bcd_indef[7], 0xC0U);
+  EXPECT_EQ(bcd_indef[8], 0xFFU);
+  EXPECT_EQ(bcd_indef[9], 0xFFU);
+  EXPECT_EQ(fx.sysregs.Fpu().fsw & (prism::kX86FswIe | prism::kX86FswSf | prism::kX86FswC1),
+            prism::kX86FswIe | prism::kX86FswSf);
 
   // Succeeding FNSAVE / FRSTOR round-trip.
   fx.sysregs.Fpu().Reset();

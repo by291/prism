@@ -2563,7 +2563,6 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
       uint8_t buf[8]{};
       uint32_t flags = 0U;
       if (fpu.IsEmpty(top)) {
-        RaiseX87Underflow(fpu);
         if ((fpu.fcw & kX86FcwIm) != 0U) {
           if (mem_size == 2U) {
             WriteLe16(buf, 0x8000U);
@@ -2577,9 +2576,12 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
             RecordTrapOrWatchExit(cpu, pc, insns);
             return 0ULL;
           }
+          RaiseX87Underflow(fpu);
           if (pop) {
             fpu.Pop();
           }
+        } else {
+          RaiseX87Underflow(fpu);
         }
         track_fdp = true;
         break;
@@ -2618,16 +2620,20 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
       uint8_t buf[10]{};
       uint32_t flags = 0U;
       if (fpu.IsEmpty(top)) {
-        RaiseX87Underflow(fpu);
         if ((fpu.fcw & kX86FcwIm) != 0U) {
-          buf[8] = 0xC0U;
+          // Intel SDM packed BCD indefinite: `0xFF_FF_C0_00_00_00_00_00_00_00`.
+          buf[7] = 0xC0U;
+          buf[8] = 0xFFU;
           buf[9] = 0xFFU;
           if (!env->mmu->StoreBytes(*cpu, *env->sysregs, ea, buf, 10U, is_ss_seg,
                                     &env->gdb_watch_info)) {
             RecordTrapOrWatchExit(cpu, pc, insns);
             return 0ULL;
           }
+          RaiseX87Underflow(fpu);
           fpu.Pop();
+        } else {
+          RaiseX87Underflow(fpu);
         }
         track_fdp = true;
         break;
