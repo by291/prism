@@ -164,6 +164,8 @@ add_library(prism_jit STATIC
 
   # x86_64 frontend: table-driven variable-length decoder and translators.
   frontend/x86_64/trans_x86_alu.cpp
+  frontend/x86_64/trans_x86_ctrl.cpp
+  frontend/x86_64/trans_x86_sys.cpp
   frontend/x86_64/x86_decoder.cpp
   frontend/x86_64/x86_translator.cpp
 

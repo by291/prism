@@ -50,6 +50,14 @@ enum class X86RepPrefix : uint8_t {
   REPNE = 2,
 };
 
+// Descriptor query operation kind for `HelperX86SegQuery`.
+enum class X86SegQueryKind : uint8_t {
+  LAR = 0,
+  LSL = 1,
+  VERR = 2,
+  VERW = 3,
+};
+
 // -----------------------------------------------------------------------------
 // Argument Packing Codecs for `X86RuntimeHelpers`
 // -----------------------------------------------------------------------------
@@ -104,6 +112,14 @@ constexpr uint64_t PackX86SysSelArg(bool is_ltr, uint16_t insns) noexcept {
 // `HelperX86LoadSeg` `a1`: [3:0] X86Seg, [31:16] insns.
 constexpr uint64_t PackX86LoadSegArg(X86Seg seg, uint16_t insns) noexcept {
   return (static_cast<uint64_t>(seg) & 0xFULL) | (static_cast<uint64_t>(insns) << 16);
+}
+
+// `HelperX86SegQuery` `a1`:
+//   [1:0] X86SegQueryKind, [5:2] dst_reg, [9:6] op_size (2/4/8), [31:16] insns.
+constexpr uint64_t PackX86SegQueryArg(X86SegQueryKind kind, uint8_t dst_reg, uint8_t op_size,
+                                      uint16_t insns) noexcept {
+  return (static_cast<uint64_t>(kind) & 0x3ULL) | ((static_cast<uint64_t>(dst_reg) & 0xFULL) << 2) |
+         ((static_cast<uint64_t>(op_size) & 0xFULL) << 6) | (static_cast<uint64_t>(insns) << 16);
 }
 
 // Per-CPU x86_64 runtime environment pointed to by `CpuState::machine_ptr`.
@@ -167,8 +183,17 @@ struct X86HelperTable {
   HelperFn iretq = nullptr;
   HelperFn hlt = nullptr;
   HelperFn lgdt_lidt = nullptr;
+  HelperFn sgdt_sidt = nullptr;
   HelperFn ltr_lldt = nullptr;
+  HelperFn str_sldt = nullptr;
   HelperFn load_seg = nullptr;
+  HelperFn read_seg = nullptr;
+  HelperFn seg_query = nullptr;
+  HelperFn read_dr = nullptr;
+  HelperFn write_dr = nullptr;
+  HelperFn cli_sti = nullptr;
+  HelperFn stac_clac = nullptr;
+  HelperFn popf = nullptr;
   HelperFn swapgs = nullptr;
   HelperFn trap = nullptr;
 
@@ -275,12 +300,39 @@ uint64_t HelperX86Hlt(CpuState* cpu, uint64_t next_rip, uint64_t pc, uint64_t in
 // `a0 = vaddr, a1 = PackX86DescTableArg(...), a2 = pc, a3 = unused -> 0` (CPL 0)
 uint64_t HelperX86LgdtLidt(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64_t pc,
                            uint64_t unused) noexcept;
+// `a0 = vaddr, a1 = PackX86DescTableArg(...), a2 = pc, a3 = unused -> 0` (unprivileged)
+uint64_t HelperX86SgdtSidt(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64_t pc,
+                           uint64_t unused) noexcept;
 // `a0 = selector, a1 = PackX86SysSelArg(...), a2 = pc, a3 = unused -> 0` (CPL 0)
 uint64_t HelperX86LtrLldt(CpuState* cpu, uint64_t selector, uint64_t packed, uint64_t pc,
                           uint64_t unused) noexcept;
+// `a0 = is_str (0/1), a1..a3 = unused -> selector`
+uint64_t HelperX86StrSldt(CpuState* cpu, uint64_t is_str, uint64_t unused1, uint64_t unused2,
+                          uint64_t unused3) noexcept;
 // `a0 = selector, a1 = PackX86LoadSegArg(...), a2 = pc, a3 = unused -> 0`
 uint64_t HelperX86LoadSeg(CpuState* cpu, uint64_t selector, uint64_t packed, uint64_t pc,
                           uint64_t unused) noexcept;
+// `a0 = X86Seg, a1..a3 = unused -> selector`
+uint64_t HelperX86ReadSeg(CpuState* cpu, uint64_t seg_idx, uint64_t unused1, uint64_t unused2,
+                          uint64_t unused3) noexcept;
+// `a0 = selector, a1 = PackX86SegQueryArg(...), a2 = pc, a3 = unused -> 0` (updates `ZF`)
+uint64_t HelperX86SegQuery(CpuState* cpu, uint64_t selector, uint64_t packed, uint64_t pc,
+                           uint64_t unused) noexcept;
+// `a0 = dr_idx (0..7), a1 = pc, a2 = insns, a3 = unused -> val` (CPL 0)
+uint64_t HelperX86ReadDr(CpuState* cpu, uint64_t dr_idx, uint64_t pc, uint64_t insns,
+                         uint64_t unused) noexcept;
+// `a0 = dr_idx (0..7), a1 = val, a2 = pc, a3 = insns -> 0` (CPL 0)
+uint64_t HelperX86WriteDr(CpuState* cpu, uint64_t dr_idx, uint64_t val, uint64_t pc,
+                          uint64_t insns) noexcept;
+// `a0 = is_sti (0/1), a1 = pc, a2 = insns, a3 = unused -> 0` (enforces `CPL <= IOPL`)
+uint64_t HelperX86CliSti(CpuState* cpu, uint64_t is_sti, uint64_t pc, uint64_t insns,
+                         uint64_t unused) noexcept;
+// `a0 = is_stac (0/1), a1 = pc, a2 = insns, a3 = unused -> 0` (CPL 0 + `CR4.SMAP`; O(1) TLB sync)
+uint64_t HelperX86StacClac(CpuState* cpu, uint64_t is_stac, uint64_t pc, uint64_t insns,
+                           uint64_t unused) noexcept;
+// `a0 = popped_rflags, a1 = op_size (2/8), a2..a3 = unused -> 0` (enforces `CPL`/`IOPL` rules)
+uint64_t HelperX86Popf(CpuState* cpu, uint64_t popped, uint64_t op_size, uint64_t unused1,
+                       uint64_t unused2) noexcept;
 // `a0 = pc, a1 = insns, a2..a3 = unused -> 0` (CPL 0, long mode)
 uint64_t HelperX86Swapgs(CpuState* cpu, uint64_t pc, uint64_t insns, uint64_t unused1,
                          uint64_t unused2) noexcept;

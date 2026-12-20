@@ -371,8 +371,17 @@ X86HelperTable MakeDefaultX86Helpers() noexcept {
   t.iretq = &HelperX86Iretq;
   t.hlt = &HelperX86Hlt;
   t.lgdt_lidt = &HelperX86LgdtLidt;
+  t.sgdt_sidt = &HelperX86SgdtSidt;
   t.ltr_lldt = &HelperX86LtrLldt;
+  t.str_sldt = &HelperX86StrSldt;
   t.load_seg = &HelperX86LoadSeg;
+  t.read_seg = &HelperX86ReadSeg;
+  t.seg_query = &HelperX86SegQuery;
+  t.read_dr = &HelperX86ReadDr;
+  t.write_dr = &HelperX86WriteDr;
+  t.cli_sti = &HelperX86CliSti;
+  t.stac_clac = &HelperX86StacClac;
+  t.popf = &HelperX86Popf;
   t.swapgs = &HelperX86Swapgs;
   t.trap = &HelperX86Trap;
   return t;
@@ -1436,6 +1445,257 @@ uint64_t HelperX86LoadSeg(CpuState* cpu, uint64_t selector, uint64_t packed, uin
   } else if (seg == X86Seg::GS) {
     X86GsBase(*cpu) = desc.base;
   }
+  return 0ULL;
+}
+
+uint64_t HelperX86SgdtSidt(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64_t pc,
+                           uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  const bool is_sidt = (packed & 1ULL) != 0ULL;
+  const bool is_64 = (packed & 2ULL) != 0ULL;
+  const uint16_t insns = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
+
+  const X86DescTable& dt = is_sidt ? env->sysregs->Idtr() : env->sysregs->Gdtr();
+  std::array<uint8_t, 10> buf{};
+  std::memcpy(buf.data(), &dt.limit, 2U);
+  const size_t len = is_64 ? 10U : 6U;
+  if (is_64) {
+    std::memcpy(buf.data() + 2U, &dt.base, 8U);
+  } else {
+    const uint32_t base32 = static_cast<uint32_t>(dt.base);
+    std::memcpy(buf.data() + 2U, &base32, 4U);
+  }
+
+  if (!env->mmu->StoreBytes(*cpu, *env->sysregs, vaddr, buf.data(), len, /*is_ss_seg=*/false,
+                            &env->gdb_watch_info)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+  }
+  return 0ULL;
+}
+
+uint64_t HelperX86StrSldt(CpuState* cpu, uint64_t is_str, uint64_t /*unused1*/,
+                          uint64_t /*unused2*/, uint64_t /*unused3*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  return (is_str != 0ULL) ? static_cast<uint64_t>(env->sysregs->Tr().selector)
+                          : static_cast<uint64_t>(env->sysregs->Ldtr().selector);
+}
+
+uint64_t HelperX86ReadSeg(CpuState* cpu, uint64_t seg_idx, uint64_t /*unused1*/,
+                          uint64_t /*unused2*/, uint64_t /*unused3*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr || seg_idx > static_cast<uint64_t>(X86Seg::GS)) {
+    return 0ULL;
+  }
+  return static_cast<uint64_t>(env->sysregs->Seg(static_cast<X86Seg>(seg_idx)).selector);
+}
+
+uint64_t HelperX86SegQuery(CpuState* cpu, uint64_t selector, uint64_t packed, uint64_t pc,
+                           uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+
+  const auto kind = static_cast<X86SegQueryKind>(packed & 0x3ULL);
+  const auto dst_reg = static_cast<size_t>((packed >> 2) & 0xFULL);
+  const uint8_t op_size = static_cast<uint8_t>((packed >> 6) & 0xFULL);
+  const uint16_t insns = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
+  const uint16_t sel = static_cast<uint16_t>(selector & 0xFFFFULL);
+
+  auto set_zf = [&](bool valid) noexcept {
+    uint64_t rflags = MaterializeRflags(*cpu) & ~kX86RflagsZf;
+    if (valid) {
+      rflags |= kX86RflagsZf;
+    }
+    X86Rflags(*cpu) = rflags;
+  };
+
+  if ((sel & 0xFFFCU) == 0U) {
+    set_zf(false);
+    return 0ULL;
+  }
+
+  const bool in_ldt = (sel & 4U) != 0U;
+  const uint32_t offset = static_cast<uint32_t>(sel & 0xFFF8U);
+  uint64_t table_base = 0ULL;
+  uint32_t table_limit = 0U;
+  if (in_ldt) {
+    if ((env->sysregs->Ldtr().flags & x86_seg_flag::kP) == 0U) {
+      set_zf(false);
+      return 0ULL;
+    }
+    table_base = env->sysregs->Ldtr().base;
+    table_limit = env->sysregs->Ldtr().limit;
+  } else {
+    table_base = env->sysregs->Gdtr().base;
+    table_limit = env->sysregs->Gdtr().limit;
+  }
+  if (offset + 7U > table_limit) {
+    set_zf(false);
+    return 0ULL;
+  }
+
+  std::array<uint8_t, 8> raw{};
+  if (!ReadX86DescTableBytes(*cpu, *env->sysregs, *env->mmu, table_base + offset, raw.data(),
+                             raw.size())) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+
+  uint64_t raw_u64 = 0ULL;
+  std::memcpy(&raw_u64, raw.data(), 8U);
+  const X86SegDesc desc = ParseX86LegacySegDesc(raw_u64, sel);
+  const uint8_t cpl = env->sysregs->Cpl();
+  const uint8_t rpl = static_cast<uint8_t>(sel & 3U);
+  const uint8_t dpl =
+      static_cast<uint8_t>((desc.flags & x86_seg_flag::kDplMask) >> x86_seg_flag::kDplShift);
+  const bool is_code_data = (desc.flags & x86_seg_flag::kS) != 0U;
+  const bool is_exec = (desc.flags & kSegTypeExecutable) != 0U;
+  const bool is_rw = (desc.flags & kSegTypeWritable) != 0U;
+  const bool is_conforming = (desc.flags & kSegTypeConforming) != 0U;
+  const bool priv_ok = (is_code_data && is_exec && is_conforming) || (dpl >= cpl && dpl >= rpl);
+
+  if (!priv_ok) {
+    set_zf(false);
+    return 0ULL;
+  }
+
+  if (kind == X86SegQueryKind::VERR) {
+    set_zf(is_code_data && (!is_exec || is_rw));
+    return 0ULL;
+  }
+  if (kind == X86SegQueryKind::VERW) {
+    set_zf(is_code_data && !is_exec && is_rw);
+    return 0ULL;
+  }
+
+  if (!is_code_data) {
+    const uint32_t sys_type = desc.flags & x86_seg_flag::kTypeMask;
+    const bool valid_sys = (sys_type == kSegTypeLdt) || (sys_type == kSegTypeTss64Avail) ||
+                           (sys_type == x86_seg_flag::kTypeTss64Busy);
+    if (!valid_sys) {
+      set_zf(false);
+      return 0ULL;
+    }
+  }
+
+  set_zf(true);
+  const uint64_t val = (kind == X86SegQueryKind::LAR) ? (desc.flags & 0x00F0'FF00ULL) : desc.limit;
+  if (dst_reg < 16U) {
+    WriteSizedGpr(cpu->gpr[dst_reg], op_size, val);
+  }
+  return val;
+}
+
+uint64_t HelperX86ReadDr(CpuState* cpu, uint64_t dr_idx, uint64_t pc, uint64_t insns,
+                         uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  if (env->sysregs->Cpl() != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+  if (dr_idx >= 8ULL) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::UD), pc, insns);
+    return 0ULL;
+  }
+  return env->sysregs->Dr(static_cast<size_t>(dr_idx));
+}
+
+uint64_t HelperX86WriteDr(CpuState* cpu, uint64_t dr_idx, uint64_t val, uint64_t pc,
+                          uint64_t insns) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  if (env->sysregs->Cpl() != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+  if (dr_idx >= 8ULL) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::UD), pc, insns);
+    return 0ULL;
+  }
+  if (!env->sysregs->WriteDr(static_cast<size_t>(dr_idx), val)) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+  }
+  return 0ULL;
+}
+
+uint64_t HelperX86CliSti(CpuState* cpu, uint64_t is_sti, uint64_t pc, uint64_t insns,
+                         uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  const uint64_t iopl = (X86Rflags(*cpu) & kX86RflagsIoplMask) >> kX86RflagsIoplShift;
+  if (env->sysregs->Cpl() > iopl) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+  if (is_sti != 0ULL) {
+    X86Rflags(*cpu) |= kX86RflagsIf;
+    cpu->exec_budget = 0;
+  } else {
+    X86Rflags(*cpu) &= ~kX86RflagsIf;
+  }
+  return 0ULL;
+}
+
+uint64_t HelperX86StacClac(CpuState* cpu, uint64_t is_stac, uint64_t pc, uint64_t insns,
+                           uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr || env->mmu == nullptr) {
+    return 0ULL;
+  }
+  if (env->sysregs->Cpl() != 0U || (env->sysregs->Cr4() & kX86Cr4Smap) == 0ULL) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::UD), pc, insns);
+    return 0ULL;
+  }
+  if (is_stac != 0ULL) {
+    X86Rflags(*cpu) |= kX86RflagsAc;
+  } else {
+    X86Rflags(*cpu) &= ~kX86RflagsAc;
+  }
+  // Switch between `SUPERVISOR` and `SUPERVISOR_SUM` in O(1) without flushing TBs.
+  env->mmu->SyncActiveTlb(*cpu, *env->sysregs);
+  return 0ULL;
+}
+
+uint64_t HelperX86Popf(CpuState* cpu, uint64_t popped, uint64_t op_size, uint64_t /*unused1*/,
+                       uint64_t /*unused2*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  constexpr uint64_t kPopfValidMask = kX86RflagsArithMask | kX86RflagsReserved1 | kX86RflagsTf |
+                                      kX86RflagsIf | kX86RflagsDf | kX86RflagsIoplMask |
+                                      kX86RflagsNt | kX86RflagsAc | kX86RflagsId;
+  const uint64_t cur = MaterializeRflags(*cpu);
+  const uint8_t cpl = env->sysregs->Cpl();
+  const uint64_t iopl = (cur & kX86RflagsIoplMask) >> kX86RflagsIoplShift;
+
+  uint64_t writable = (op_size == 2ULL) ? (kPopfValidMask & 0xFFFFULL) : kPopfValidMask;
+  if (cpl > 0U) {
+    writable &= ~kX86RflagsIoplMask;
+  }
+  if (cpl > iopl) {
+    writable &= ~kX86RflagsIf;
+  }
+  uint64_t next = (cur & ~writable) | (popped & writable);
+  if (op_size != 2ULL) {
+    next &= ~(kX86RflagsRf | kX86RflagsVm);
+  }
+  X86Rflags(*cpu) = next | kX86RflagsReserved1;
+  X86CcOpSlot(*cpu) = static_cast<uint64_t>(X86CcOp::EFLAGS);
   return 0ULL;
 }
 

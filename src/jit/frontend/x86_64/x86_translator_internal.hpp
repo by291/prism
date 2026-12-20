@@ -535,6 +535,22 @@ struct X86TransCtx {
     }
   }
 
+  // Guards a linear address with an inline 48-bit canonical check in `LONG_64`,
+  // raising `#GP(0)` (or `#SS(0)`) on non-canonical values.
+  void EmitCanonicalCheck(IrTemp vaddr, X86Exception fault_vec = X86Exception::GP) {
+    if (spec.mode != X86ExecMode::LONG_64) {
+      return;
+    }
+    FlushLazyCc();
+    const IrTemp sh16 = builder.EmitConst(16ULL);
+    const IrTemp sext = builder.EmitAlu(IrOp::SHR_S, builder.EmitAlu(IrOp::SHL, vaddr, sh16), sh16);
+    const size_t ok_br = builder.EmitBranchCond(CondCode::EQ, sext, vaddr, 0ULL);
+    EmitTrap(PackX86TrapCode(static_cast<uint8_t>(fault_vec), true, 0U), 0ULL);
+    builder.PatchBranchTarget(ok_br, builder.NextInstIndex());
+    // Trap path terminates (`EXIT_TRAP`); restore straight-line state for fallthrough.
+    block_ended = false;
+  }
+
   // Guards `SS`-segment accesses with an inline canonical + non-wrapping range
   // check raising `#SS(0)` on violation so canonical stack operations still hit
   // the fast SoftTLB `GUEST_LOAD`/`GUEST_STORE` path.
@@ -584,5 +600,7 @@ struct X86TransCtx {
 // Returns `true` if `insn` was handled (setting `ctx.block_ended` when it
 // terminated the TB), or `false` if it belongs to another translator group.
 bool TranslateX86Alu(X86TransCtx& ctx, const X86DecodedInsn& insn);
+bool TranslateX86Ctrl(X86TransCtx& ctx, const X86DecodedInsn& insn);
+bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn);
 
 }  // namespace prism
