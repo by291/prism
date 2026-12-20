@@ -2391,6 +2391,97 @@ TEST(X86BareMetalTest, Trampoline16To32To64AndRealModeCallFarRetf) {
     // `RETF`.
     EXPECT_EQ(h2.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)], 0xDEAD'BEEF'0000'0E00ULL);
     EXPECT_EQ(h2.ctx.cpu.pc, kRmBase + caller.size());
+
+    // Part C: Protected Mode (`CR0.PE == 1`) indirect `CALL FAR` (`0xFF /3`) + `RETF` (`0xCB`)
+    // across non-zero `CS.base`, and `REX.W FF /5` (`m16:64` far jump) in `LONG_64`.
+    // GDT entries:
+    //   0x08: 32-bit flat code (base=0)
+    //   0x10: 64-bit code (base=0, L=1)
+    //   0x18: 32-bit flat data (base=0)
+    //   0x20: 32-bit code with non-zero base `0x0001'1000` (`0x00CF'9A01'0000'FFFF` -> base
+    //   0x00010000;
+    //         encode base = `0x0001'1000`: bytes 2..4 = 00 10 01, byte 7 = 00 ->
+    //         0x00CF'9A01'1000'FFFF)
+    WriteU64Phys(bus, kGdtBase + 0x20ULL, 0x00CF'9A01'1000'FFFFULL);
+    constexpr Addr kPmCallerPa = 0x0001'1000ULL;
+    constexpr Addr kPmCalleePa = 0x0001'1040ULL;
+    constexpr Addr kPmCallPtrPa = 0x0001'2000ULL;
+    constexpr Addr kLmFarPtrPa = 0x0001'2010ULL;
+    constexpr Addr kLmTargetPa = 0x0001'3000ULL;
+
+    // `m16:32` pointer targeting `CS=0x20, EIP=0x40` (linear `0x11040`).
+    std::vector<uint8_t> pm_call_ptr;
+    emit_u32(pm_call_ptr, 0x0000'0040U);
+    emit_u16(pm_call_ptr, 0x0020U);
+    WriteBytesPhys(bus, kPmCallPtrPa, pm_call_ptr);
+
+    // `m16:64` pointer targeting `CS=0x10, RIP=kLmTargetPa`.
+    std::vector<uint8_t> lm_far_ptr;
+    emit_u64(lm_far_ptr, kLmTargetPa);
+    emit_u16(lm_far_ptr, 0x0010U);
+    WriteBytesPhys(bus, kLmFarPtrPa, lm_far_ptr);
+
+    // Protected-mode caller at `0x20:0x0000` (linear `0x11000`):
+    //   `lcall *0x12000` (with DS=0x18 flat base 0) -> `0x20:0x0040` -> returns via `retf` ->
+    //   `hlt`.
+    std::vector<uint8_t> pm_caller = {0xFF, 0x1D};  // lcall *disp32
+    emit_u32(pm_caller, static_cast<uint32_t>(kPmCallPtrPa));
+    pm_caller.push_back(0xF4);                      // hlt
+    WriteBytesPhys(bus, kPmCallerPa, pm_caller);
+    WriteBytesPhys(
+        bus, kPmCalleePa,
+        std::vector<uint8_t>{0xB8, 0x78, 0x56, 0x34, 0x12, 0xCB});  // mov $0x12345678, %eax; retf
+
+    X86TestHarness h3(bus, /*io=*/nullptr, use_jit, /*cpu_id=*/3U);
+    h3.Boot(boot);
+    ASSERT_TRUE(h3.x86->RequestSipi(0x08U));
+    ASSERT_TRUE(h3.x86->ConsumePendingPowerOn(h3.ctx));
+    h3.x86->SysRegs().SetGdtr(prism::X86DescTable{kGdtBase, 0x002FU});
+    h3.x86->SysRegs().WriteCr0(h3.x86->SysRegs().Cr0() | prism::kX86Cr0Pe);
+    h3.x86->SysRegs().SetSeg(
+        prism::X86Seg::CS,
+        prism::X86SegDesc{0x20U, 0x0001'1000ULL, 0xFFFF'FFFFU,
+                          prism::x86_seg_flag::kP | prism::x86_seg_flag::kS |
+                              prism::x86_seg_flag::kG | prism::x86_seg_flag::kDb |
+                              prism::x86_seg_flag::kTypeCodeReadExec});
+    const prism::X86SegDesc flat_ds32{0x18U, 0ULL, 0xFFFF'FFFFU,
+                                      prism::x86_seg_flag::kP | prism::x86_seg_flag::kS |
+                                          prism::x86_seg_flag::kG | prism::x86_seg_flag::kDb |
+                                          prism::x86_seg_flag::kTypeDataReadWrite};
+    h3.x86->SysRegs().SetSeg(prism::X86Seg::DS, flat_ds32);
+    h3.x86->SysRegs().SetSeg(prism::X86Seg::SS, flat_ds32);
+    h3.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)] = 0x0000'E000ULL;
+    h3.ctx.cpu.pc = kPmCallerPa;
+    h3.ctx.cpu.next_pc = kPmCallerPa;
+    h3.x86->MmuDev().SyncActiveTlb(h3.ctx.cpu, h3.x86->SysRegs());
+    h3.RunUntilHlt(/*max_slices=*/32, /*slice_budget=*/1000U);
+
+    EXPECT_TRUE(h3.x86->IsWfiRequested()) << "use_jit=" << use_jit;
+    EXPECT_EQ(h3.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RAX)], 0x1234'5678ULL);
+    EXPECT_EQ(h3.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)], 0x0000'E000ULL);
+    EXPECT_EQ(h3.ctx.cpu.pc, kPmCallerPa + pm_caller.size());
+
+    // `REX.W FF /5` (`ljmpq *m16:64`) in `LONG_64`.
+    std::vector<uint8_t> lm_jmp = {0x48, 0xBF};       // movabs $kLmFarPtrPa, %rdi
+    emit_u64(lm_jmp, kLmFarPtrPa);
+    lm_jmp.insert(lm_jmp.end(), {0x48, 0xFF, 0x2F});  // ljmpq *(%rdi)
+    WriteBytesPhys(bus, 0x0001'3100ULL, lm_jmp);
+    WriteBytesPhys(bus, kLmTargetPa,
+                   std::vector<uint8_t>{0x48, 0xC7, 0xC0, 0xEF, 0xBE, 0xAD, 0xDE,
+                                        0xF4});  // mov $-0x21524111, %rax; hlt
+
+    X86TestHarness h4(bus, /*io=*/nullptr, use_jit, /*cpu_id=*/4U);
+    CpuBootParams lm_boot{};
+    lm_boot.entry_pc = 0x0001'3100ULL;
+    lm_boot.arch_boot_args[2] = kGdtBase;
+    h4.Boot(lm_boot);
+    h4.x86->SysRegs().SetGdtr(prism::X86DescTable{kGdtBase, 0x002FU});
+    h4.RunUntilHlt(/*max_slices=*/32, /*slice_budget=*/1000U);
+
+    EXPECT_TRUE(h4.x86->IsWfiRequested()) << "use_jit=" << use_jit;
+    EXPECT_EQ(h4.x86->SysRegs().Seg(prism::X86Seg::CS).selector, 0x0010U);
+    EXPECT_EQ(h4.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RAX)], 0xFFFF'FFFF'DEAD'BEEFULL);
+    EXPECT_EQ(h4.ctx.cpu.pc, kLmTargetPa + 8ULL);
   }
 }
 

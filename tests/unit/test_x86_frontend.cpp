@@ -3510,43 +3510,60 @@ TEST(X86DecoderTest, Phase4FarBranchesLmswSmswCacheAndGrp7Sizes) {
 }
 
 TEST(X86TranslatorTest, Non64SegBasesDescTableWidthsRep16AndLong64ZeroOverhead) {
-  // 1. Verify `LONG_64` IR for common ops emits ZERO `HelperX86ReadSegBase` calls.
+  // 1. Verify `LONG_64` IR emits ZERO `HelperX86ReadSegBase` calls across all
+  //    translated stack, memory, control, flag, and string I/O categories.
   {
     X86FrontendHarness h;
-    X86Asm a;
-    a.EmitByte(0x50U)     // PUSH RAX
-        .EmitByte(0x5BU)  // POP RBX
-        .EmitByte(0x48U)
-        .EmitByte(0x8BU)
-        .EmitByte(0x07U)         // MOV RAX, [RDI]
-        .EmitByte(0xE8U)
-        .EmitU32(0x0000'0001U);  // CALL +1
-    h.WriteBytes(kX86CodeBase, a.Bytes());
-    const prism::IrBlock blk =
-        h.translator.TranslateBlock(h.cpu, h.sysregs, h.mmu, kX86CodeBase, nullptr, 4U, false);
-    for (const auto& inst : blk.insts) {
-      if (inst.op == prism::IrOp::CALL_HELPER) {
-        EXPECT_NE(inst.imm, reinterpret_cast<uint64_t>(h.helpers.read_seg_base));
+    auto assert_no_seg_base_helper = [&](const std::vector<uint8_t>& code, uint32_t max_insns) {
+      h.WriteBytes(kX86CodeBase, code);
+      const prism::IrBlock blk = h.translator.TranslateBlock(h.cpu, h.sysregs, h.mmu, kX86CodeBase,
+                                                             nullptr, max_insns, false);
+      for (const auto& inst : blk.insts) {
+        if (inst.op == prism::IrOp::CALL_HELPER) {
+          EXPECT_NE(inst.imm, reinterpret_cast<uint64_t>(h.helpers.read_seg_base));
+        }
       }
-    }
+    };
+
+    // Straight-line + terminating `CALL` (PUSH, POP, MOV, LEAVE, PUSHF, INS, OUTS, CALL).
+    assert_no_seg_base_helper(
+        {0x50, 0x5B, 0x48, 0x8B, 0x07, 0xC9, 0x9C, 0x6C, 0x6E, 0xE8, 0x01, 0x00, 0x00, 0x00}, 8U);
+    // `RET`, `JMP rel32`, `JMP [RDI]`, `Jcc rel8`, and `POPF` (each terminates a TB).
+    assert_no_seg_base_helper({0xC3}, 1U);
+    assert_no_seg_base_helper({0xE9, 0x04, 0x00, 0x00, 0x00}, 1U);
+    assert_no_seg_base_helper({0xFF, 0x27}, 1U);
+    assert_no_seg_base_helper({0x74, 0x04}, 1U);
+    assert_no_seg_base_helper({0x9D}, 1U);
   }
 
-  // 2. Verify `LGDT`/`SGDT` 24-bit (`lgdtw`), 32-bit (`0x66 lgdtl`), and 64-bit (`LONG_64` no
-  // REX.W).
+  // 2. Verify `LGDT`/`LIDT`/`SGDT`/`SIDT` 24-bit (`op_size=2`), 32-bit (`4`), and 64-bit (`8`).
   {
     X86FrontendHarness h;
     constexpr prism::Addr kDescPtr = kX86DataBase;
-    constexpr prism::Addr kSgdtOut = kX86DataBase + 0x40ULL;
 
-    // 64-bit `lgdt (%rdi)` without REX.W reads full 10-byte descriptor.
+    // 64-bit `lgdt (%rdi)` and `lidt (%rdi)` without REX.W read full 10-byte descriptors.
     const uint64_t base64 = 0xFFFF'8000'1234'5678ULL;
+    const uint64_t idt_base64 = 0xFFFF'8000'8765'4321ULL;
     h.WriteBytes(kDescPtr, {0x3F, 0x00});
     h.WriteU64(kDescPtr + 2ULL, base64);
+    h.WriteBytes(kDescPtr + 0x10ULL, {0xFF, 0x0F});
+    h.WriteU64(kDescPtr + 0x12ULL, idt_base64);
     h.SetGpr(X86Gpr::RDI, kDescPtr);
     h.WriteBytes(kX86CodeBase, {0x0F, 0x01, 0x17});  // LGDT [RDI]
     h.RunAt(kX86CodeBase, 1U);
     EXPECT_EQ(h.sysregs.Gdtr().limit, 0x003FU);
     EXPECT_EQ(h.sysregs.Gdtr().base, base64);
+
+    h.SetGpr(X86Gpr::RDI, kDescPtr + 0x10ULL);
+    h.WriteBytes(kX86CodeBase, {0x0F, 0x01, 0x1F});  // LIDT [RDI]
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.sysregs.Idtr().limit, 0x0FFFU);
+    EXPECT_EQ(h.sysregs.Idtr().base, idt_base64);
+
+    h.SetGpr(X86Gpr::RDI, kDescPtr + 0x20ULL);
+    h.WriteBytes(kX86CodeBase, {0x0F, 0x01, 0x0F});  // SIDT [RDI]
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_EQ(h.ReadU64(kDescPtr + 0x22ULL), idt_base64);
 
     // Switch to `REAL_16` with `DS.base = 0x8000`, `SS.base = 0x9000`, `ES.base = 0xA000`.
     h.sysregs.ResetToRealMode(h.cpu, 0x0800U);
@@ -3561,25 +3578,42 @@ TEST(X86TranslatorTest, Non64SegBasesDescTableWidthsRep16AndLong64ZeroOverhead) 
     // Write pseudo-descriptor at `DS:0x0100` (`0x8100`): limit=0x001F, base=0x1234'5678.
     h.WriteBytes(0x8100ULL, {0x1F, 0x00, 0x78, 0x56, 0x34, 0x12});
     h.SetGpr(X86Gpr::RBX, 0xDEAD'0000'0000'0100ULL);
-    // `lgdtw [bx]` masks base to 24 bits (`0x0034'5678`).
+    // `lgdtw [bx]` / `lidtw [bx]` mask base to 24 bits (`0x0034'5678`).
     h.WriteBytes(0x8000ULL, {0x0F, 0x01, 0x17});
     h.RunAt(0x8000ULL, 1U);
     EXPECT_EQ(h.sysregs.Gdtr().limit, 0x001FU);
     EXPECT_EQ(h.sysregs.Gdtr().base, 0x0034'5678ULL);
 
-    // `0x66 lgdtl [bx]` preserves full 32-bit base (`0x1234'5678`).
+    h.WriteBytes(0x8000ULL, {0x0F, 0x01, 0x1F});  // lidtw [bx]
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_EQ(h.sysregs.Idtr().limit, 0x001FU);
+    EXPECT_EQ(h.sysregs.Idtr().base, 0x0034'5678ULL);
+
+    // `0x66 lgdtl [bx]` / `0x66 lidtl [bx]` preserve full 32-bit base (`0x1234'5678`).
     h.WriteBytes(0x8000ULL, {0x66, 0x0F, 0x01, 0x17});
     h.RunAt(0x8000ULL, 1U);
     EXPECT_EQ(h.sysregs.Gdtr().base, 0x1234'5678ULL);
 
-    // `sgdtw [bx]` writes 24-bit masked base (`0x0034'5678`).
+    h.WriteBytes(0x8000ULL, {0x66, 0x0F, 0x01, 0x1F});  // 66 lidtl [bx]
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_EQ(h.sysregs.Idtr().base, 0x1234'5678ULL);
+
+    // `sgdtw [bx]` / `sidtw [bx]` write 24-bit masked base (`0x0034'5678`).
     h.SetGpr(X86Gpr::RBX, 0x0200ULL);
     h.WriteBytes(0x8000ULL, {0x0F, 0x01, 0x07});
     h.RunAt(0x8000ULL, 1U);
     EXPECT_EQ(h.ReadU32(0x8202ULL), 0x0034'5678U);
 
-    // `0x66 sgdtl [bx]` writes full 32-bit base (`0x1234'5678`).
+    h.WriteBytes(0x8000ULL, {0x0F, 0x01, 0x0F});  // sidtw [bx]
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_EQ(h.ReadU32(0x8202ULL), 0x0034'5678U);
+
+    // `0x66 sgdtl [bx]` / `0x66 sidtl [bx]` write full 32-bit base (`0x1234'5678`).
     h.WriteBytes(0x8000ULL, {0x66, 0x0F, 0x01, 0x07});
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_EQ(h.ReadU32(0x8202ULL), 0x1234'5678U);
+
+    h.WriteBytes(0x8000ULL, {0x66, 0x0F, 0x01, 0x0F});  // 66 sidtl [bx]
     h.RunAt(0x8000ULL, 1U);
     EXPECT_EQ(h.ReadU32(0x8202ULL), 0x1234'5678U);
 
@@ -3638,7 +3672,46 @@ TEST(X86TranslatorTest, Non64SegBasesDescTableWidthsRep16AndLong64ZeroOverhead) 
     EXPECT_FALSE(h.cpu.trap_pending);
     EXPECT_EQ(h.Gpr(X86Gpr::RBX) & 0xFFFFULL, h.sysregs.Cr0() & 0xFFFFULL);
 
+    // Memory-form `SMSW [bx]` (unprivileged at CPL 3) and `LMSW [bx]` (CPL 0).
+    h.SetGpr(X86Gpr::RBX, 0x0280ULL);
+    h.WriteU64(0x8280ULL, 0xFFFF'FFFF'FFFF'FFFFULL);
+    h.WriteBytes(0x8000ULL, {0x0F, 0x01, 0x27});  // smsw [bx]
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_FALSE(h.cpu.trap_pending);
+    EXPECT_EQ(h.ReadU32(0x8280ULL),
+              0xFFFF'0000U | static_cast<uint32_t>(h.sysregs.Cr0() & 0xFFFFULL));
+
+    h.sysregs.SetCpl(0U);
+    h.WriteBytes(0x8282ULL, {0x09, 0x00});        // PE=1, TS=1
+    h.SetGpr(X86Gpr::RBX, 0x0282ULL);
+    h.WriteBytes(0x8000ULL, {0x0F, 0x01, 0x37});  // lmsw [bx]
+    h.RunAt(0x8000ULL, 1U);
+    EXPECT_FALSE(h.cpu.trap_pending);
+    EXPECT_NE(h.sysregs.Cr0() & prism::kX86Cr0Pe, 0ULL);
+    EXPECT_NE(h.sysregs.Cr0() & prism::kX86Cr0Ts, 0ULL);
+
+    // Non-64 16-bit IP wraparound relative to `CS.base = 0x8000`:
+    //   `CS:0xFFFD`: `E9 05 00` (`jmp +5` -> `(0x10000 + 5) & 0xFFFF = 0x0005` -> linear `0x8005`).
+    h.WriteBytes(0x17FFDULL, {0xE9, 0x05, 0x00});
+    h.RunAt(0x17FFDULL, 1U);
+    EXPECT_EQ(h.cpu.pc, 0x8005ULL);
+
+    //   `CS:0xFFFD`: `E8 09 00` (`call +9` -> pushes `IP=0x0000`, jumps to `0x8009`).
+    h.SetGpr(X86Gpr::RSP, 0x0400ULL);
+    h.WriteBytes(0x17FFDULL, {0xE8, 0x09, 0x00});
+    h.RunAt(0x17FFDULL, 1U);
+    EXPECT_EQ(h.cpu.pc, 0x8009ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RSP), 0x03FEULL);
+    EXPECT_EQ(h.ReadU32(0x93FEULL) & 0xFFFFU, 0x0000U);
+
+    //   `CS:0x8009`: `C3` (`ret` -> pops `IP=0x0000` -> linear `0x8000`).
+    h.WriteBytes(0x8009ULL, {0xC3});
+    h.RunAt(0x8009ULL, 1U);
+    EXPECT_EQ(h.cpu.pc, 0x8000ULL);
+    EXPECT_EQ(h.Gpr(X86Gpr::RSP), 0x0400ULL);
+
     // `WBINVD` and `INVD` trap `#GP(0)` at CPL 3 and succeed as no-ops at CPL 0.
+    h.sysregs.SetCpl(3U);
     h.WriteBytes(0x8000ULL, {0x0F, 0x09});  // wbinvd
     h.RunAt(0x8000ULL, 1U);
     EXPECT_TRUE(h.cpu.trap_pending);
@@ -3649,7 +3722,6 @@ TEST(X86TranslatorTest, Non64SegBasesDescTableWidthsRep16AndLong64ZeroOverhead) 
     h.WriteBytes(0x8000ULL, {0x0F, 0x09, 0x0F, 0x08});  // wbinvd; invd
     h.RunAt(0x8000ULL, 2U);
     EXPECT_FALSE(h.cpu.trap_pending);
-    (void)kSgdtOut;
   }
 }
 

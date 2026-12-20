@@ -468,6 +468,10 @@ struct X86TransCtx {
   // Non-64 Mode Stack Width & Segment Base Helpers (zero cost in `LONG_64`)
   // ---------------------------------------------------------------------------
 
+  // INVARIANT: Relies on `CS.D == SS.B` for translated stack-address width
+  // (since `X86TbSpecFlags` carries `mode` without a separate `SS.B` bit).
+  // `ExecuteX86FarJumpCall`/`ExecuteX86Retf` inspect `SS.flags & kDb` directly,
+  // matching Linux `trampoline_64.S` reloading `%ss` before any stack access.
   uint8_t StackWidth() const noexcept {
     if (spec.mode == X86ExecMode::LONG_64) {
       return 8U;

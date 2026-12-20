@@ -133,11 +133,12 @@ void TranslateJmp(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   IrTemp target = ReadRm(ctx, insn, insn.op_size, ea, is_ss);
   if (ctx.spec.mode == X86ExecMode::LONG_64) {
     ctx.EmitCanonicalCheck(target, X86Exception::GP);
+    ctx.FlushLazyCc();
   } else {
+    ctx.FlushLazyCc();
     target = b.EmitAlu(IrOp::ADD, ctx.EmitReadSegBase(X86Seg::CS),
                        ctx.MaskToWidth(target, insn.op_size));
   }
-  ctx.FlushLazyCc();
   b.EmitExitIndirect(target, next_insns);
   ctx.block_ended = true;
 }
@@ -252,6 +253,7 @@ void TranslateCall(X86TransCtx& ctx, const X86DecodedInsn& insn) {
         return;
       }
     } else {
+      ctx.FlushLazyCc();
       cs_base = ctx.EmitReadSegBase(X86Seg::CS);
       indirect_target = EmitNon64RelTarget(ctx, cs_base, insn.disp, ret_sz);
     }
@@ -262,6 +264,7 @@ void TranslateCall(X86TransCtx& ctx, const X86DecodedInsn& insn) {
     if (is_long64) {
       ctx.EmitCanonicalCheck(indirect_target, X86Exception::GP);
     } else {
+      ctx.FlushLazyCc();
       cs_base = ctx.EmitReadSegBase(X86Seg::CS);
       indirect_target = b.EmitAlu(IrOp::ADD, cs_base, ctx.MaskToWidth(indirect_target, ret_sz));
     }
