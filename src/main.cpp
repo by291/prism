@@ -42,18 +42,20 @@ int main(int argc, char** argv) {
                      "or q35 (x86_64 default)");
   machine_opt->check(CLI::IsMember({"virt", "sifive_u", "q35"}));
   app.add_option("--bios", cfg.boot.bios_path,
-                 "Path to firmware (e.g. OpenSBI fw_dynamic.bin / fw_jump.bin)")
+                 "Path to firmware (riscv64 only; e.g. OpenSBI fw_dynamic.bin / fw_jump.bin)")
       ->check(CLI::ExistingFile);
-  app.add_option("--kernel", cfg.boot.kernel_path, "Path to guest ELF64 binary or raw Linux Image")
+  app.add_option("--kernel", cfg.boot.kernel_path,
+                 "Path to guest ELF64 binary, Linux Image (rv64/arm64), or bzImage (x86_64)")
       ->required()
       ->check(CLI::ExistingFile);
   app.add_option("--initrd", cfg.boot.initrd_path,
                  "Path to Linux initramfs archive (cpio / cpio.gz)")
       ->check(CLI::ExistingFile);
-  app.add_option("--cmdline", cfg.boot.cmdline,
-                 "Kernel command line for DTB /chosen/bootargs (default: board serial console)");
+  app.add_option(
+      "--cmdline", cfg.boot.cmdline,
+      "Kernel command line for DTB /chosen/bootargs (rv64/arm64) or Linux boot_params (x86_64)");
   app.add_option("--dtb-dump", cfg.boot.dtb_dump_path,
-                 "Optional output path to dump generated DTB binary for inspection");
+                 "Optional output path to dump generated DTB binary (riscv64/aarch64)");
   app.add_option("--drive", cfg.boot.disk_path, "Path to VirtIO-blk / SD raw disk image")
       ->check(CLI::ExistingFile);
   app.add_option("--ram-mb", cfg.platform.ram_mb, "Guest DRAM size in MiB (default: 128)")
@@ -65,12 +67,13 @@ int main(int argc, char** argv) {
   smp_opt->default_val(1U)->check(CLI::Range(1U, prism::Machine::kMaxCpus));
   auto* isa_opt = app.add_option("--isa", cfg.platform.isa_str,
                                  "Guest ISA / CPU profile string (default: arch-specific)");
-  app.add_option("--exec", exec_mode, "Execution mode: jit, ir-interp, hvf, or kvm")
+  app.add_option("--exec", exec_mode,
+                 "Execution mode: jit (default), ir-interp (all arches), hvf or kvm (aarch64 virt)")
       ->default_val("jit")
       ->check(CLI::IsMember({"jit", "ir-interp", "hvf", "kvm"}));
   auto* virtio_transport_opt =
       app.add_option("--virtio-transport", virtio_transport,
-                     "VirtIO transport bus: pci (default, QEMU virt) or mmio");
+                     "VirtIO transport bus: pci (default; required on q35) or mmio (virt)");
   virtio_transport_opt->default_val("pci")->check(CLI::IsMember({"pci", "mmio"}));
   app.add_option("--aia", aia_mode,
                  "RISC-V AIA interrupt mode: none (PLIC, default), aplic, or aplic-imsic")
@@ -108,9 +111,10 @@ int main(int argc, char** argv) {
                  "wav:<path>")
       ->default_val("none");
   app.add_flag("--no-reboot", cfg.platform.no_reboot,
-               "Exit cleanly on guest reboot (SiFive Test reset) instead of warm rebooting");
+               "Exit cleanly on guest reboot (SiFive Test / PSCI / Q35 0x0CF9) instead of warm "
+               "rebooting");
   app.add_flag("--htif", cfg.runtime.enable_htif,
-               "Enable HTIF tohost exit handling for riscv-tests");
+               "Enable HTIF tohost exit handling for riscv-tests (riscv64 only)");
   app.add_flag("--dump-ir", cfg.debug.dump_ir, "Dump translated flat IR blocks to stderr");
   app.add_flag("--dump-asm", cfg.debug.dump_asm,
                "Dump compiled host machine code (ARM64/x86_64) to stderr");
@@ -160,8 +164,8 @@ int main(int argc, char** argv) {
     cfg.platform.isa_str = std::string(prism::DefaultIsaForArch(cfg.platform.arch));
   }
 
-  // Apply the selected board's default SMP CPU count (`1` on `virt`, `2` on
-  // heterogeneous `sifive_u`) whenever `--smp` was not passed explicitly.
+  // Apply the selected board's default SMP CPU count (`1` on `virt`/`q35`, `2`
+  // on heterogeneous `sifive_u`) whenever `--smp` was not passed explicitly.
   if (smp_opt->count() == 0U) {
     cfg.platform.num_cpus =
         prism::DefaultCpuCountForBoard(cfg.platform.arch, cfg.platform.board_kind);

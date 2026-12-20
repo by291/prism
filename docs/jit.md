@@ -1,6 +1,6 @@
 # Flat SSA IR, Shared JIT Scaffolding, Native Backends & Optimizations
 
-This document specifies `prism`'s arch-neutral dynamic binary translation compiler (`src/jit/`): the table-driven 86-opcode flat SSA IR, 4-pass optimizer and verifier, shared immediate folding and linear-scan register allocator, trampoline and lazy `instret` ABI, native **ARM64 (AAPCS64)** and **SysV `x86_64`** lowering backends, W^X `CodeCache`, and the multi-arch frontend and micro-architectural optimizations that allow `prism` JIT to outperform QEMU TCG across both `aarch64` and `riscv64`.
+This document specifies `prism`'s arch-neutral dynamic binary translation compiler (`src/jit/`): the table-driven 86-opcode flat SSA IR, 4-pass optimizer and verifier, shared immediate folding and linear-scan register allocator, trampoline and lazy `instret` ABI, native **ARM64 (AAPCS64)** and **SysV `x86_64`** lowering backends, W^X `CodeCache`, and the multi-arch frontend and micro-architectural optimizations across `riscv64`, `aarch64`, and `x86_64`.
 
 ---
 
@@ -24,9 +24,9 @@ All **86** IR opcodes (`IrOp::COUNT == 86`, validated at compile time by `conste
 | **Control Flow & TB Exits** | 4 | `BRANCH_COND`, `EXIT_DIRECT`, `EXIT_INDIRECT`, `EXIT_TRAP` |
 | **Runtime Helper & Barrier** | 2 | `CALL_HELPER` (`CLOBBER_ALL` / `PRESERVES_GPR`), `FENCE` |
 
-- **Data model (`src/jit/ir/ir_block.hpp`):** Every `IrTemp` (`uint16_t`, sentinel `0xFFFF`) is an untyped 64-bit value. `IrBlock::gpr0_is_zero` (`true` for RV64 `x0`, `false` for AArch64 `X0`) is honored uniformly by `IrOptimizer`, `IrInterpreter`, `arm64_lower.cpp`, and `x86_64_lower.cpp`. Each `IrBlock` is a single-entry, multi-exit flat sequence (`start_pc`, `guest_insn_count`, `temp_count`, `pcrel`, `gpr0_is_zero`, `insts`) with per-instruction `(guest_pc, insns_so_far)` stamped by `IrBuilder` for exact mid-TB trap recovery.
+- **Data model (`src/jit/ir/ir_block.hpp`):** Every `IrTemp` (`uint16_t`, sentinel `0xFFFF`) is an untyped 64-bit value. `IrBlock::gpr0_is_zero` (`true` for RV64 `x0`, `false` for AArch64 `X0` and `x86_64` `RAX`) is honored uniformly by `IrOptimizer`, `IrInterpreter`, `arm64_lower.cpp`, and `x86_64_lower.cpp`. Each `IrBlock` is a single-entry, multi-exit flat sequence (`start_pc`, `guest_insn_count`, `temp_count`, `pcrel`, `gpr0_is_zero`, `insts`) with per-instruction `(guest_pc, insns_so_far)` stamped by `IrBuilder` for exact mid-TB trap recovery. `GUEST_LOAD`/`GUEST_STORE` optionally carry an 8-bit arch-neutral `mem_flags` tag in `IrInst::imm` (default `0`), packed into `PackMemArg` bits `[31:24]` by both native backends and forwarded via `IrRuntimeHooks::guest_{load,store}_flags`.
 - **Semantic property flags (`namespace prism::ir_op_flag`):** `kBinaryAlu`, `kUnaryAlu`, `kSext32`, `kZext32`, `kShift`, `kMemSlow` (`kCanTrap | kGprBarrier | kSideEffect`), `kCanTrap`, `kTerminator`, `kGprBarrier`, `kSideEffect`. All pure integer ALU ops share one `constexpr EvalIrAlu` / `EvalIrCond` implementation (portable 128-bit `Mulhu64` without `__int128`, exact RV64 div-by-0 and `INT_MIN / -1`, exact ARMv8 `NZCV_ADD/SUB`) used by both `IrOptimizer` and `IrInterpreter`.
-- **`CallHelperEffect`:** Uniform C-ABI signature `uint64_t fn(CpuState*, uint64_t a0, a1, a2, a3)`, annotated as `CLOBBER_ALL` or `PRESERVES_GPR` (pure FP/SoftFloat, ASIMD, and `Zicbom` helpers).
+- **`CallHelperEffect`:** Uniform C-ABI signature `uint64_t fn(CpuState*, uint64_t a0, a1, a2, a3)`, annotated as `CLOBBER_ALL` or `PRESERVES_GPR` (pure FP/SoftFloat, ASIMD, `Zicbom`, and `x86_64` `compute_rflags`/`eval_cond` helpers).
 
 ### 4-Pass `IrOptimizer` (`src/jit/ir/ir_optimizer.{hpp,cpp}`)
 
@@ -42,7 +42,7 @@ Operates in place over reusable `IrOptScratch` (zero steady-state heap allocatio
 ### `IrVerifier` & `IrInterpreter`
 
 - **`IrVerifier` (`ir_verifier.{hpp,cpp}`):** Verifies non-empty blocks, valid terminators, zero unreachable ops, strict single-definition SSA, path-sensitive def-before-use across strictly forward `BRANCH_COND` edges (`i < target < n`), unique `EXIT_DIRECT` slots (`0..1`), and same-4-KiB-page faulting `guest_pc`s for `pcrel` blocks. Gated under `#ifndef NDEBUG` on hot translation paths.
-- **`IrInterpreter` (`ir_interpreter.{hpp,cpp}`):** Reference oracle (`--exec ir-interp` and `prism_diff_tests` covering both RV64 and AArch64) dispatching pure ALU ops via `EvalIrAlu`, lowering `FENCE` to `atomic_thread_fence(seq_cst)`, and stopping immediately on `cpu.HasPendingExit()` (`trap_pending || debug_exit_pending`).
+- **`IrInterpreter` (`ir_interpreter.{hpp,cpp}`):** Reference oracle (`--exec ir-interp` and `prism_diff_tests` covering RV64, AArch64, and `x86_64`) dispatching pure ALU ops via `EvalIrAlu`, lowering `FENCE` to `atomic_thread_fence(seq_cst)`, forwarding optional `mem_flags` via `IrRuntimeHooks::guest_{load,store}_flags`, and stopping immediately on `cpu.HasPendingExit()` (`trap_pending || debug_exit_pending`).
 
 ---
 
@@ -50,7 +50,7 @@ Operates in place over reusable `IrOptScratch` (zero steady-state heap allocatio
 
 ### `CpuState` ABI Offsets (`jit_abi_offsets.hpp`)
 
-Provides a single `static_assert`-checked byte-offset table (`namespace prism::jit_abi`) shared by ARM64 and `x86_64`, verifying `offsetof(gpr) == 0`, `sizeof(CpuState) <= 4096`, natural alignment for all fields (`fpr`, `vreg_hi`, `nzcv`, `pstate`, `tpidr_*`, `sp_el0`, `tlb_ptr`, `jump_cache_ptr`, `exit_*`), `SoftTlbEntry` (`sizeof == 32`, `alignof == 32`, `kSize == 1024`), and `JumpCacheEntry` (`sizeof == 16`, `alignof == 16`, `kJumpCacheSize == 2048`).
+Provides a single `static_assert`-checked byte-offset table (`namespace prism::jit_abi`) shared by ARM64 and `x86_64`, verifying `offsetof(gpr) == 0`, `sizeof(CpuState) <= 4096`, natural alignment for all fields (`fpr`, `vreg_hi`, `nzcv`, `arch_u64`, `tlb_ptr`, `jump_cache_ptr`, `exit_*`), `SoftTlbEntry` (`sizeof == 32`, `alignof == 32`, `kSize == 1024`), and `JumpCacheEntry` (`sizeof == 16`, `alignof == 16`, `kJumpCacheSize == 2048`).
 
 ### Shared Immediate Folding & `SHL + ADD` Fusion (`folding.{hpp,cpp}`)
 
@@ -124,5 +124,35 @@ Beyond the base IR/RegAlloc pipeline, `prism` implements a set of targeted multi
    - Both RV64 U-mode and AArch64 EL0 (when paged and no breakpoints are active) emit VA-page-independent `pcrel` TBs anchored on `cpu.pc_page_base`, allowing PIE binaries and shared libraries (`musl`/`BusyBox`) to hit cached TBs in `PhysTbIndex` immediately across `fork`/`exec` ASLR mappings.
 4. **Surgical `LocalVaddrCache` & Sparse `JumpCache` Invalidation (`local_vaddr_cache.hpp`, `phys_tb_index.*`):**
    - Per-privilege `cross_page_addrs_[3]` in `PhysTbIndex`, 4096-bit 2-hash `exec_page_bloom` gated by VA half (`has_low_half_exec`/`has_high_half_exec`), per-bank `BlockRangeFilter superpage_filter`, `has_fp_tb` gating (`fp_only = true` on RV64 `FS`/`frm` flushes; `user_only = true` on AArch64 `CPACR_EL1.FPEN` lazy FP switches), and sparse `JumpCache` dirty-index clearing (`kMaxSparseJumpClears = 128`, avoiding full 32 KiB `JumpCache` wipes on short-lived processes like `/bin/true`).
-5. **Single-Walk Multi-Tag `SoftTlb` & Relaxed Batch Flushes (`soft_tlb.*`, `mmu.*`, `a64_mmu.*`):**
+5. **Single-Walk Multi-Tag `SoftTlb`, Relaxed Batch Flushes & `tlb_misses` Telemetry (`soft_tlb.*`, `mmu.*`, `a64_mmu.*`, `x86_mmu.*`, `*_runtime_helpers.cpp`):**
    - Single trailing `release` fence per `SoftTlb` bank flush, `PTE.G` / low-half `TTBR0` preservation across context switches and KPTI, and O(1) `SoftTlb` fast paths for `TranslateFetch`, `LDTR`/`STTR`, `LDAR`/`STLR`, 128-bit `LoadBytes`/`StoreBytes`, and DRAM atomics/exclusives.
+   - Uniform `env->stats->tlb_misses` telemetry across `riscv64`, `aarch64` (`HelperA64LoadSlow`/`StoreSlow`/`LoadSpecial`/`StoreSpecial`), and `x86_64` (`HelperX86LoadSlow`/`StoreSlow`) whenever a SoftTLB slow-path miss runs.
+
+---
+
+## 5. `x86_64` Frontend & JIT Performance Architecture (`src/jit/frontend/x86_64/`)
+
+`prism`'s `x86_64` frontend compiles variable-length IA-32e (`LONG_64`) and AP bring-up (`PROT_32`/`REAL_16`) instructions onto the exact same 86-op arch-neutral flat SSA IR and native ARM64/`x86_64` backends with zero x86-specific logic in `src/jit/ir/` or `src/jit/backend/`:
+
+1. **Variable-Length Decoder (`x86_decoder.{hpp,cpp}`):** Decodes 1..15-byte instructions across `LONG_64`, `PROT_32`, and `REAL_16`, handling legacy prefixes (`LOCK`/`REP`/`REPNE`/`66`/`67`/segment overrides), `REX`, primary/0F/0F38/0F3A opcode maps, ModR/M + SIB + RIP-relative displacements, and exact `NEED_MORE_BYTES` / `TOO_LONG_GP` / `INVALID_UD` classification for precise cross-page straddle handling and `#GP`/`#UD` exceptions.
+2. **Lazy `RFLAGS` & Minimal Operand-Count-Aware `FlushLazyCc` (`x86_translator_internal.hpp`, `x86_flags.*`):**
+   - Arithmetic ops defer materializing `RFLAGS` into `CpuState::arch_u64` slots `x86_slot::{kCcOp, kCcDst, kCcSrc, kCcSrc2, kRflags}` (tracked in SSA temps within a TB and flushed only at barriers/exits).
+   - `FlushLazyCc()` emits only the slots actually read by `x86_flags.cpp`: **2** stores (`kCcOp`, `kCcDst`) for `LOGIC*`; **3** stores (`kCcOp`, `kCcDst`, `kCcSrc`) for `ADD*`/`SUB*`; **3** stores (`kCcOp`, `kCcDst`, `kCcSrc2`) for `INC*`/`DEC*`; and **4** stores (`kCcOp`, `kCcDst`, `kCcSrc`, `kCcSrc2`) for `SHL*`/`SHR*`/`SAR*`/`ADC*`/`SBB*`.
+   - `helpers.compute_rflags` and `helpers.eval_cond` are marked `CallHelperEffect::PRESERVES_GPR` so `IrOptimizer` keeps `gpr_bank` and `cpu_field_bank` warm across flag queries.
+3. **Intra-TB 6-Bit Backward Flag-Liveness (`x86_flag_liveness.{hpp,cpp}`, `x86_translator.cpp`):**
+   - `X86Translator` pre-decodes each TB into a reusable `std::vector<X86DecodedInsn>` scratch buffer (mirroring exact stop rules for `sti_shadow_pending`, breakpoints, page straddles, and decode errors) and runs a single backward 6-bit liveness pass (`CF`, `PF`, `AF`, `ZF`, `SF`, `OF`, initialized to `0x3F` at TB exit).
+   - **Strict trap-precision barrier invariant:** Every potentially faulting instruction (`insn.is_mem`, stack/string/FP-mem opcodes, `DIV`/`IDIV`, `LOCK`-prefixed ops, control-flow/system/unknown ops) sets `is_barrier = true` (`live = 0x3F` before it), and `TempCount()` early TB splits only trigger at a `0x3F` barrier — guaranteeing every `#PF`/`#GP`/`#SS`/`#DE`/`#UD`/`#NM` handler and TB exit observes bit-exact `RFLAGS`. Variable `CL`-count shifts/rotates set `def_mask = 0` (since count `0` preserves flags).
+   - **Elisions:** Skips `SetLazyCc(...)` on dead-flag straight-line ALU ops, skips `EmitMaterializeRflags()` on dead-flag `MUL`/`IMUL`/`ROL`/`ROR`/`BT*`/`BSF`/`BSR`/`POPCNT`/`TZCNT`/`LZCNT`, and skips `EmitReadCf()` (`eval_cond`) on intra-TB `INC`/`DEC` when `(live_flags_after & kCf) == 0`.
+4. **Extended Inline `TryFuseCond` (`x86_translator_internal.hpp`):** Evaluates `Jcc`, `CMOVcc`, and `SETcc` directly from live SSA lazy-CC temps with zero C-ABI helper calls across:
+   - `SUB8..64` / `CMP`: all standard comparisons plus `O`/`NO`.
+   - `ADD8..64`: `E/NE/S/NS`, unsigned `B/AE/BE/A`, and signed `O/NO/L/GE/LE/G`.
+   - `LOGIC8..64` (`AND`/`OR`/`XOR`/`TEST`): `E/NE/S/NS/B/AE/BE/A` plus constant-folded `O` (`0`) / `NO` (`1`).
+   - `INC8..64` / `DEC8..64`: `E/NE/S/NS/O/NO` and single-comparison signed `L/GE/LE/G`.
+   - Immediate non-zero `SHL8..64` / `SHR8..64` / `SAR8..64`: `E/NE/S/NS`.
+5. **Arch-Neutral Slow-Path `mem_flags` (Zero Inline `SS` Canonical Checks):**
+   - `EmitLoadMem`/`EmitStoreMem` pass `is_ss_seg ? kX86MemFlagSsSeg : 0U` via `IrBuilder::EmitGuestLoad`/`EmitGuestStore` (`IrInst::imm` → `PackMemArg` bits `[31:24]`), eliminating per-access inline canonical/range branches on `PUSH`, `POP`, `CALL`, `RET`, `LEAVE`, `[RSP+disp]`, and `[RBP+disp]`.
+   - Because every cached `SoftTlb` tag is canonical 48-bit and 4 KiB-aligned and `EmitSoftTlbFastPath` diverts page-crossing accesses to `slow_label` before probing `SoftTlb`, every non-canonical or hole-crossing `SS` access is guaranteed to enter `HelperX86LoadSlow`/`HelperX86StoreSlow` and raise exact `#SS(0)`.
+6. **Page-Chunked Bulk DRAM `REP MOVS` / `REP STOS` (`x86_mmu.cpp`, `x86_runtime_helpers.cpp`):**
+   - `X86Mmu::ResolveBulkDramPage` resolves contiguous DRAM slices (both `CR0.PG == 1` with `update_ad = true` and `CR0.PG == 0`) while rejecting active watchpoints, MMIO, and LAPIC pages without side-effecting traps.
+   - `HelperX86RepString` accelerates `REP MOVS` (`std::memmove` for disjoint or backward-overlapping pages, no-op on `dst_pa == src_pa`, exact scalar fallback on forward overlap `src_pa < dst_pa < src_pa + byte_len`) and `REP STOS` (`std::memset` for byte stores, typed loops for 2/4/8-byte stores), bounded by 4 KiB page boundaries, `addr_size` wraparound (`2`/`4`/`8`-byte index spaces), and `kMaxBulkChunkBytes = 4096U` yield checks, issuing `NotifyBulkWritePage(dst_pa)` once per touched destination page.
+7. **`floatx80` x87 & SSE4.2 (`trans_x86_fp_simd.cpp`, `x86_fp_helpers.*`, `x86_simd_helpers.*`):** Full 80-bit x87 stack arithmetic and transcendentals backed by pure-C++20 `softfp::Float80` (with MMX register aliasing and `FXSAVE`/`FXRSTOR`), plus 128-bit SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2 operating on `CpuState::fpr[0..15]` + `vreg_hi[0..15]` and `x86_slot::kMxcsr` with exact `CR0.EM`/`TS` (`#NM`) and `CR4.OSFXSR` gating.

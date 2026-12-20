@@ -1,12 +1,13 @@
 # `prism` System Tests & QEMU Benchmarks
 
-Automated Python `pytest` suites verifying `prism` end-to-end across both **`riscv64`** and **`aarch64`** guests and all four execution engines (`jit`, `ir-interp`, `hvf`, `kvm`):
+Automated Python `pytest` suites verifying `prism` end-to-end across **`riscv64`**, **`aarch64`**, and **`x86_64`** guests and all four execution engines (`jit`, `ir-interp`, `hvf`, `kvm`):
 
 - Official `riscv-tests` (`--exec jit` & `--exec ir-interp`) and upstream MIT `xv6-riscv` (1-CPU & 3-CPU SMP)
 - Upstream RISC-V Linux 6.12 LTS (Alpine `virt` covering ext4, RTC, RNG, interactive TTY/resize, warm reboot, VirtIO-net DHCP/`hostfwd`, VirtIO-fs + DAX, persistent Alpine ext4 `switch_root`, VirtIO-GPU/VNC, VirtIO-snd/ALSA, RISC-V AIA/MSI-X, plus Debian 6.12 `Image-sifive` for heterogeneous `sifive_u` covering Cadence GEM, QSPI2 SD SPI `/dev/mmcblk0`, QSPI0 SPI NOR `mtd0`, and PWM0/1)
 - Upstream ARM64 Linux 6.12 LTS (`test_arm64_linux_boot.py` on JIT/IR, `test_arm64_hvf.py` on macOS Apple Silicon HVF, and `test_arm64_kvm.py` on Linux ARM64 `/dev/kvm`, covering SMP4, GICv3+ITS / GICv2m MSI-X, PL011/PL031, VirtIO-blk/rng/console/net/fs, warm reboot, `--no-reboot`, and hardware-accelerated GDB)
-- Multi-CPU `riscv64-elf-gdb` and `aarch64-elf-gdb` remote debugging (`test_gdb_stub.py`: breakpoints, sysregs, watchpoints, SMP, and detach)
-- Head-to-head benchmarks against `qemu-system-riscv64` and `qemu-system-aarch64` (`JIT` vs `TCG`, `HVF` vs `-accel hvf`, `KVM` vs `-accel kvm`)
+- Upstream `x86_64` Linux 6.12 LTS (`test_x86_64_linux_boot.py` on Q35 JIT, covering SMP4 `INIT-SIPI-SIPI`, LAPIC/IOAPIC + PCIe MSI-X, VirtIO-blk/rng/console (`hvc0` `SIGWINCH` + `Ctrl+C`), VirtIO-net DHCP/HTTP/`hostfwd`, VirtIO-fs PCIe BAR4 DAX multi-queue, VirtIO-GPU/VNC + VirtIO-input + VirtIO-snd WAV, ICH9 `0x0CF9` warm reboot, ACPI S5 poweroff, and `--no-reboot`)
+- Multi-CPU `riscv64-elf-gdb`, `aarch64-elf-gdb`, and `i386:x86-64` (`gdb` / `x86_64-elf-gdb`) remote debugging (`test_gdb_stub.py`: Target XML, canonical registers, x87/SSE/sysregs, breakpoints, pre-/post-access watchpoints, SMP, `Ctrl-C`, and detach)
+- Head-to-head benchmarks against `qemu-system-riscv64`, `qemu-system-aarch64`, and `qemu-system-x86_64` (`JIT` vs `TCG`, `HVF` vs `-accel hvf`, `KVM` vs `-accel kvm`)
 
 ## 1. Build `prism` and Python Virtual Environment Setup
 
@@ -21,9 +22,9 @@ python3 -m venv .venv
 
 ## 2. Building / Fetching Guest Workloads
 
-Keep third-party guest clones in `/tmp/prism-workloads/` (never inside this repository). Linux workloads are cached under `tmp/linux/` and `tmp/linux-arm64/`.
+Keep third-party guest clones in `/tmp/prism-workloads/` (never inside this repository). Linux workloads are cached under `tmp/linux/` (`LINUX_WORKLOAD_DIR`), `tmp/linux-arm64/` (`LINUX_ARM64_WORKLOAD_DIR`), and `tmp/linux-x86_64/` (`LINUX_X86_64_WORKLOAD_DIR`).
 
-### Upstream Linux 6.12 LTS (`riscv64` & `aarch64`)
+### Upstream Linux 6.12 LTS (`riscv64`, `aarch64` & `x86_64`)
 
 ```bash
 # RISC-V QEMU virt (Alpine 6.12 Image, initramfs.cpio.gz, disk.ext4 -> tmp/linux/)
@@ -34,6 +35,9 @@ Keep third-party guest clones in `/tmp/prism-workloads/` (never inside this repo
 
 # ARM64 QEMU virt (Alpine 6.12 aarch64 Image, initramfs.cpio.gz, disk.ext4 -> tmp/linux-arm64/)
 ./scripts/linux.py fetch --arch aarch64
+
+# x86_64 QEMU q35 (Alpine 6.12 x86_64 bzImage, initramfs.cpio.gz, disk.ext4 -> tmp/linux-x86_64/)
+./scripts/linux.py fetch --arch x86_64
 ```
 
 ### Official `riscv-tests` (`isa/`)
@@ -94,8 +98,12 @@ RISCV_TESTS_DIR=/tmp/prism-workloads/riscv-tests/isa .venv/bin/pytest tests/syst
 .venv/bin/pytest tests/system/test_arm64_hvf.py -v
 .venv/bin/pytest tests/system/test_arm64_kvm.py -v
 
-# Multi-CPU GDB stub (both riscv64-elf-gdb and aarch64-elf-gdb)
+# x86_64 Linux 6.12 LTS on Q35 (override workload dir via LINUX_X86_64_WORKLOAD_DIR if needed)
+.venv/bin/pytest tests/system/test_x86_64_linux_boot.py -v
+
+# Multi-CPU GDB stub (riscv64-elf-gdb, aarch64-elf-gdb, and x86_64 gdb / x86_64-elf-gdb)
 .venv/bin/pytest tests/system/test_gdb_stub.py -v
+.venv/bin/pytest tests/system/test_gdb_stub.py -k x86_64 -v
 
 # Headless xv6-riscv (1-CPU and 3-CPU SMP; copies fs.img to a temp file per run)
 XV6_DIR=/tmp/prism-workloads/xv6-riscv .venv/bin/pytest tests/system/test_xv6.py tests/system/test_xv6_smp.py -v
@@ -108,6 +116,7 @@ Run head-to-head Linux 6.12 benchmarks (`boot1`, `boot3`, `e2fsck`, `sha256`, `2
 ```bash
 ./scripts/linux.py bench --arch riscv64 --runs 3             # RV64 JIT vs qemu-system-riscv64 TCG
 ./scripts/linux.py bench --arch aarch64 --runs 3             # ARM64 JIT vs qemu-system-aarch64 TCG
+./scripts/linux.py bench --arch x86_64 --runs 3              # x86_64 JIT vs qemu-system-x86_64 TCG
 ./scripts/linux.py bench --arch aarch64 --exec hvf --runs 3  # macOS HVF vs qemu-system-aarch64 -accel hvf
 ./scripts/linux.py bench --arch aarch64 --exec kvm --runs 3  # Linux KVM vs qemu-system-aarch64 -accel kvm
 ```

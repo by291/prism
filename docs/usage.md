@@ -1,6 +1,6 @@
 # Building, Running Linux & CLI Usage Guide
 
-This guide covers building `prism`, running local static checks, booting upstream Alpine/Debian Linux 6.12 LTS (`riscv64` and `aarch64`), running head-to-head QEMU benchmarks, and invoking the `prism` CLI directly for bare-metal ELFs and GDB debugging.
+This guide covers building `prism`, running local static checks, booting upstream Alpine/Debian Linux 6.12 LTS (`riscv64`, `aarch64`, and `x86_64`), running head-to-head QEMU benchmarks, and invoking the `prism` CLI directly for bare-metal ELFs, Linux kernels, and GDB debugging.
 
 For automated end-to-end `pytest` suites (`riscv-tests`, `xv6-riscv`, Linux, HVF, KVM, GDB), see [tests/system/README.md](../tests/system/README.md).
 
@@ -20,7 +20,7 @@ For automated end-to-end `pytest` suites (`riscv-tests`, `xv6-riscv`, Linux, HVF
 cmake --preset default
 cmake --build --preset default --parallel
 
-# Run all 6 layered CTest binaries (478 unit & IR-vs-JIT differential tests)
+# Run all 6 layered CTest binaries (600 unit & IR-vs-JIT differential tests)
 ctest --preset default --output-on-failure -j 8
 ```
 
@@ -49,7 +49,7 @@ find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 c
 
 ## 2. Interactive Linux 6.12 LTS (`scripts/linux.py`)
 
-### RISC-V (`riscv64`) & ARM64 (`aarch64`) Quick Runs
+### RISC-V (`riscv64`), ARM64 (`aarch64`) & `x86_64` Quick Runs
 
 ```bash
 # RISC-V: fetch upstream Alpine Linux 6.12 LTS + BusyBox initramfs + ext4 disk into tmp/linux/
@@ -61,7 +61,17 @@ find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 c
 ./scripts/linux.py run --arch aarch64 --smp 4 --stats                 # JIT
 ./scripts/linux.py run --arch aarch64 --exec hvf --smp 4 --stats      # macOS Apple Silicon HVF
 ./scripts/linux.py run --arch aarch64 --exec kvm --smp 4 --stats      # Linux ARM64 /dev/kvm
+
+# x86_64 (Q35): fetch Alpine Linux 6.12 LTS x86_64 bzImage into tmp/linux-x86_64/
+./scripts/linux.py fetch --arch x86_64
+./scripts/linux.py run --arch x86_64 --smp 4 --share ./src:src:ro --hostfwd tcp::8080-:80 --stats
 ```
+
+### `x86_64` Q35 Platform Notes (`--arch x86_64 -M q35`)
+
+- **Direct 64-bit Boot (No `--bios`):** `q35` auto-detects bare-metal `EM_X86_64` ELF64 executables or 64-bit Linux `bzImage` kernels (`HdrS` protocol `>= 2.08`), synthesizing 4-level identity page tables, a 64-bit boot GDT, static ACPI v2/v6 tables (`RSDP`/`XSDT`/`FADT`/`MADT`/`MCFG`/`DSDT`), and Linux `boot_params` (carrying `--cmdline` and E820 RAM map) before jumping directly to 64-bit entry (`startup_64`).
+- **PCIe-Only VirtIO 1.2:** All 8 VirtIO device classes (`blk`, `rng`, `console`, `net`, `fs` with PCI BAR4 DAX, `gpu`, `input`, `snd`) attach exclusively via PCIe ECAM + MSI-X (`--virtio-transport mmio` is rejected on `q35`).
+- **Poweroff & Warm Reboot:** ACPI S5 writes to `PM1a_CNT` (`0x0604`) exit cleanly with status `0`; ICH9 `0x0CF9` resets perform a full warm reboot (or exit cleanly with status `0` when `--no-reboot` is passed).
 
 ### Additional Platforms & Modes
 
@@ -73,13 +83,17 @@ find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 c
 # RISC-V AIA (APLIC + IMSIC) with per-queue VirtIO-PCI MSI-X (check: cat /proc/interrupts)
 ./scripts/linux.py run --smp 2 --aia aplic-imsic
 
-# Persistent CLI Alpine ext4 rootfs
+# Persistent CLI Alpine ext4 rootfs (supports --arch riscv64|aarch64|x86_64)
 ./scripts/linux.py fetch --rootfs
 ./scripts/linux.py run --rootfs --smp 3
+./scripts/linux.py fetch --arch x86_64 --rootfs
+./scripts/linux.py run --arch x86_64 --rootfs --smp 4
 
-# Standalone graphical Alpine X11/JWM desktop over VNC (enables --audio auto)
+# Standalone graphical Alpine X11/JWM desktop over VNC (enables --audio auto; supports --arch riscv64|aarch64|x86_64)
 ./scripts/linux.py fetch --desktop
 ./scripts/linux.py run --desktop --vnc 5900,password=prism --display 1024x768
+./scripts/linux.py fetch --arch x86_64 --desktop
+./scripts/linux.py run --arch x86_64 --desktop --vnc 5900,password=prism --display 1024x768
 # Connect on macOS Screen Sharing: open vnc://:prism@127.0.0.1:5900
 # Test audio inside the desktop terminal: speaker-test -t sine -f 440 -l 1
 ```
@@ -89,6 +103,7 @@ find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 c
 ```bash
 ./scripts/linux.py bench --arch riscv64 --runs 3                      # RV64 JIT vs QEMU TCG
 ./scripts/linux.py bench --arch aarch64 --runs 3                      # ARM64 JIT vs QEMU TCG
+./scripts/linux.py bench --arch x86_64 --runs 3                       # x86_64 JIT vs QEMU TCG
 ./scripts/linux.py bench --arch aarch64 --exec hvf --runs 3           # macOS HVF vs QEMU -accel hvf
 ./scripts/linux.py bench --arch aarch64 --exec kvm --runs 3           # Linux KVM vs QEMU -accel kvm
 ```
@@ -99,25 +114,37 @@ Inside interactive TTY mode:
 - `Ctrl-A x`: exit immediately
 - `Ctrl-A a`: send literal `0x01`
 - `Ctrl-A h` / `Ctrl-A ?`: print help
-- `poweroff -f` / `reboot -f`: clean guest shutdown or warm reboot (via OpenSBI SRST / PSCI / SiFive GPIO)
+- `poweroff -f` / `reboot -f`: clean guest shutdown or warm reboot (via OpenSBI SRST / PSCI / SiFive GPIO / Q35 ACPI S5 & `0x0CF9`)
 
 ---
 
 ## 3. Direct CLI & GDB Examples
 
 ```bash
-# Run a bare-metal / riscv-tests ELF with HTIF exit detection
+# Run a bare-metal / riscv-tests ELF with HTIF exit detection (riscv64 only)
 ./build/prism --kernel path/to/rv64ui-p-add --htif --stats
+
+# Direct x86_64 Q35 Linux 6.12 boot with VirtIO-blk, VirtIO-fs (BAR4 DAX), and SMP 4
+./build/prism --arch x86_64 -M q35 \
+  --kernel tmp/linux-x86_64/Image --initrd tmp/linux-x86_64/initramfs.cpio.gz \
+  --cmdline "console=ttyS0 earlycon=uart,io,0x3f8" \
+  --drive tmp/linux-x86_64/disk.ext4 --share ./src:src:ro --ram-mb 256 --smp 4 --stats
 
 # Attach GDB on TCP port 1234 (pauses at entry; pass --gdb-nowait to run immediately)
 ./build/prism --bios fw_dynamic.bin --kernel Image --initrd initramfs.cpio.gz --smp 3 --gdb 1234
-# In another terminal:
+# In another terminal (RISC-V):
 riscv64-elf-gdb -ex "target remote :1234"
+
+# Attach GDB to a 2-CPU x86_64 Q35 Linux guest:
+./build/prism --arch x86_64 -M q35 --kernel tmp/linux-x86_64/Image \
+  --initrd tmp/linux-x86_64/initramfs.cpio.gz --ram-mb 256 --smp 2 --gdb 1234
+# In another terminal (x86_64):
+gdb -ex "target remote :1234"
 ```
 
 Useful debugging & inspection flags:
 - `--trace tb,trap,irq` (or `--trace all`)
 - `--dump-ir`, `--dump-asm`
 - `--stats`, `--inline-stats`
-- `--dtb-dump <path>`
+- `--dtb-dump <path>` (`riscv64` / `aarch64`)
 - `--exec ir-interp`

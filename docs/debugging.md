@@ -1,6 +1,6 @@
 # Multi-Arch & Hardware-Accelerated GDB Debugging, Watchpoints & Disassembly
 
-This document specifies `prism`'s all-stop multi-CPU GDB Remote Serial Protocol (RSP) server across both **`riscv64`** (`riscv64-elf-gdb`) and **`aarch64`** (`aarch64-elf-gdb`) and across all four execution engines (`jit`, `ir-interp`, `hvf`, `kvm`), covering Target XML generation, active/shadow SP banking, breakpoints and pre-access watchpoints (including MMU-OFF and `Sdtrig` priority), HVF/KVM hardware debug integration, and Capstone diagnostics.
+This document specifies `prism`'s all-stop multi-CPU GDB Remote Serial Protocol (RSP) server across **`riscv64`** (`riscv64-elf-gdb`), **`aarch64`** (`aarch64-elf-gdb`), and **`x86_64`** (`gdb` / `x86_64-elf-gdb`) across all four execution engines (`jit`, `ir-interp`, `hvf`, `kvm`), covering Target XML generation, active/shadow SP banking, canonical `i386:x86-64` register serialization, breakpoints and pre-/post-access watchpoints (including MMU-OFF, `Sdtrig`, and x86 `#PF` priority), HVF/KVM hardware debug integration, and Capstone diagnostics.
 
 ---
 
@@ -25,7 +25,7 @@ This document specifies `prism`'s all-stop multi-CPU GDB Remote Serial Protocol 
 
 ## 2. Multi-Arch Register Layouts, Target XML & Memory Inspection
 
-`GdbStub` delegates `BuildTargetXmlMap()`, `CoreRegCount()`, `CoreRegByteSize(regnum)`, `PcRegNum()`, and `ThreadExtraInfo(cpu_id)` to `MachineGdbAdapter` → `ArchCpu`, supporting both uniform 64-bit layouts (`riscv64`) and mixed-width layouts (`aarch64`). On heterogeneous boards (e.g., FU540 E51 + U54), all CPUs align to `PrimaryAppCpuId()`'s XML schema via `ArchCpu::ConfigureGdbSchema(*primary->arch)`.
+`GdbStub` delegates `BuildTargetXmlMap()`, `CoreRegCount()`, `CoreRegByteSize(regnum)`, `PcRegNum()`, and `ThreadExtraInfo(cpu_id)` to `MachineGdbAdapter` → `ArchCpu`, supporting both uniform 64-bit layouts (`riscv64`) and mixed-width layouts (`aarch64`, `x86_64`). On heterogeneous boards (e.g., FU540 E51 + U54), all CPUs align to `PrimaryAppCpuId()`'s XML schema via `ArchCpu::ConfigureGdbSchema(*primary->arch)`.
 
 ### RISC-V (`riscv:rv64`, `src/debug/gdb_target_xml.*`, `src/machine/arch/riscv/riscv_cpu.cpp`)
 
@@ -57,12 +57,32 @@ This document specifies `prism`'s all-stop multi-CPU GDB Remote Serial Protocol 
 - **Writable sysregs & write-dirty tracking:** `vbar_el1`, `elr_el1`, `spsr_el1`, `sp_el0`, `sp_el1`, `tpidr_el0`, `tpidr_el1` are writable (RO/MMU-structural sysregs succeed as no-ops on bulk restore). `MachineGdbAdapter::WriteReg` calls `ctx->engine->MarkContextDirty()` so HVF/KVM pushes modified registers back on the next resume.
 - **Powered-off CPUs:** `ThreadExtraInfo` reports `"CPU <id> (OFF)"` when `IsPoweredOff()` (from userspace `ArmPsciController` on JIT/IR/HVF, or live `KVM_GET_MP_STATE` on Linux KVM), else `"CPU <id> (EL<0|1>)"`. `ServeSession` refuses to `STEP` a powered-off CPU (returning `TRAP` immediately without stalling `KVM_RUN`), and `Machine::RunCpuLoop` skips breakpoint pre-checks on powered-off CPUs.
 
+### `x86_64` (`i386:x86-64`, `src/machine/arch/x86_64/x86_gdb.{hpp,cpp}`, `x86_cpu.cpp`)
+
+All `x86_64` Target XML and register serialization lives in `machine/arch/x86_64/x86_gdb.{hpp,cpp}` (keeping `src/debug/` 100% arch-neutral). `target.xml` (`<architecture>i386:x86-64</architecture>`) includes 4 feature annexes (`64bit-core.xml`, `64bit-sse.xml`, `64bit-segments.xml`, `x86_64-sysregs.xml`) matching GNU GDB's canonical register numbering (`0..70`):
+
+| Register Number(s) | Feature Annex | Register(s) | Width / Notes |
+|---|---|---|---|
+| `0..15` | `64bit-core.xml` (`org.gnu.gdb.i386.core`) | `rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8..r15` | 64-bit LE (mapped from ModR/M `X86Gpr` indices via explicit lookup table; `rbp`/`rsp` typed `data_ptr`) |
+| `16` | `64bit-core.xml` | `rip` | 64-bit LE (`code_ptr`, `PcRegNum() == 16`) |
+| `17` | `64bit-core.xml` | `eflags` | **32-bit LE** (`i386_eflags` bitfield; writes preserve reserved bit 1, reset lazy `kCcOp = EFLAGS`, sync `X86Mmu`) |
+| `18..23` | `64bit-core.xml` | `cs, ss, ds, es, fs, gs` | **32-bit LE** selector values (preserves flat `LONG_64` cache / `CS.RPL`, or updates `sel << 4` base in `REAL_16`) |
+| `24..31` | `64bit-core.xml` | `st0..st7` | **80-bit (`10` B) LE** `i387_ext`, rotated through `X86FpuState::Top()` (`(Top() + i) & 7`, `softfp::Float80` `[0..7]=mant`, `[8..9]=sign_exp`) |
+| `32..39` | `64bit-core.xml` | `fctrl, fstat, ftag, fiseg, fioff, foseg, fooff, fop` | **32-bit LE** (`fcw`, `fsw`, `FullTagWord()`, `fcs`, low 32b `fip`, `fds`, low 32b `fdp`, `fop[10:0]`) |
+| `40..55` | `64bit-sse.xml` (`org.gnu.gdb.i386.sse`) | `xmm0..xmm15` | **128-bit (`16` B) LE** `vec128` union (`fpr[i]` low 64b + `vreg_hi[i]` high 64b) |
+| `56` | `64bit-sse.xml` | `mxcsr` | **32-bit LE** (`i386_mxcsr`, masked by `kX86MxcsrValidMask = 0xFFFF`) |
+| `57..58` | `64bit-segments.xml` (`org.gnu.gdb.i386.segments`) | `fs_base, gs_base` | 64-bit LE (`X86FsBase` / `X86GsBase` in `CpuState::arch_u64`) |
+| `59..70` | `x86_64-sysregs.xml` (`org.prism.x86_64.sysregs`) | `kernel_gs_base, cr0, cr2, cr3, cr4, cr8, efer, star, lstar, sfmask, apic_base, tsc` | 64-bit LE (`group="system"`): `cr8` bridges LAPIC `TPR[7:4]`; MSR writes route through `X86SysRegBank::WriteMsr` (enforcing `EFER` invariants); `cr0`/`cr3`/`cr4`/`efer` flush `X86Mmu` TLB + JIT vaddr/spec/priv caches; `tsc` is read-only (`return false` on write) |
+
+- **Canonical `g`/`G` Layout:** `CoreRegCount() == 57` (`0..56`, total **536 bytes** = `1072` hex chars, matching QEMU `qemu-system-x86_64 -s` and fitting comfortably within `PacketSize=4096`) with atomic snapshot/rollback on `G`; `fs_base`, `gs_base`, and `x86_64-sysregs.xml` (`57..70`) are served via `p`/`P`.
+- **Thread Descriptions:** `FormatThreadExtraInfo` reports `"CPU <id> (OFF)"` for APs parked in `WAIT_FOR_SIPI` (matching AArch64 powered-off handling) and `"CPU <id> (<LM|PM|RM> CPL<0..3>)"` for online CPUs.
+
 ### Side-Effect-Free Memory Inspection (`m`, `M`, `X`)
 
-- Delegates to `ArchCpu::DebugReadMemory` / `DebugWriteMemory` (`GuestMemoryInspector` on RV64; `A64Mmu::DebugRead`/`DebugWrite` on AArch64):
+- Delegates to `ArchCpu::DebugReadMemory` / `DebugWriteMemory` (`GuestMemoryInspector` on RV64; `A64Mmu::DebugRead`/`DebugWrite` on AArch64; `X86Mmu::DebugRead`/`DebugWrite` on `x86_64`):
   - `m` reads cap at `2046` bytes (`PacketSize = 4096`); translation failures return `"E14"`.
-  - Walks using current privilege directly (ignoring RV64 `MPRV`), bypasses PTE/PMP permissions, never mutates A/D bits or `SoftTlb`, never sets `trap_pending`, and reads MMIO via side-effect-free `AddressSpace::PeekPhys`.
-  - `DebugWrite` validates all touched 4 KiB pages before committing any byte, then broadcasts `on_code_page_write_` for cross-CPU SMC coherence.
+  - Walks using current privilege directly (ignoring RV64 `MPRV`; on `x86_64`, walking as `CPL0` with `AC=1` and `X86AccessType::READ` so GDB can inspect and patch read-only kernel text), bypasses PTE/PMP permissions, never mutates A/D bits or `SoftTlb`, never sets `trap_pending`, and reads MMIO/LAPIC via side-effect-free `AddressSpace::PeekPhys` / `X86ApicTarget::PeekMmio`.
+  - **Atomic cross-page `DebugWrite`:** Pre-validates canonicality, page translations, and physical writability (`DramHostPtr` fast path or byte-wise `IsPhysMapped` for MMIO, plus LAPIC page routing on `x86_64`) across **every** touched 4 KiB page before committing any byte (zero partial-page mutation on cross-page failure), then fires `NotifyCodePageWrite` / `on_code_page_write_` once per committed page for cross-CPU SMC coherence.
 
 ---
 
@@ -79,18 +99,36 @@ This document specifies `prism`'s all-stop multi-CPU GDB Remote Serial Protocol 
 
 ---
 
-## 4. Software Breakpoints, Pre-Access Watchpoints & Hardware Debug
+## 4. Software Breakpoints, Pre-/Post-Access Watchpoints & Hardware Debug
 
 ### JIT / IR Breakpoints (`Z0`/`Z1`) & Watchpoints (`Z2`–`Z4`)
 
-- **Virtual-PC Breakpoints:** Stored in `MachineGdbAdapter` (`sw_breakpoints_`, `hw_breakpoints_`, union `all_breakpoints_`) without patching guest DRAM with `ebreak`/`brk`. Mutations flush all JIT caches inside the safepoint; translators truncate TBs right before any breakpoint PC, `pcrel` TBs are disabled while breakpoints exist, and `RunSlice` checks breakpoints before `UpdateJumpCache()`.
-- **Zero-Overhead Page-Gated Pre-Access Watchpoints (`Z2` Write, `Z3` Read, `Z4` Access):**
-  - Suppresses `SoftTlb` data tags on watched pages (RV64: `Mmu::IsPageWatchedForData`; AArch64: `A64Mmu::CheckWatchpoint` runs *before* `SctlrEl1MmuEnabled()`, covering both MMU-OFF and MMU-ON paths) and flushes all 4 `SoftTlb` banks across every CPU on mutation.
-  - Uses dedicated 1-byte `CpuState::debug_exit_pending` (separate from architectural `trap_pending`), firing **before** memory commit and preserving RV64 `lr`/`sc` reservations across GDB's remove-step-reinsert cycle.
-  - `GdbSessionController::ServeSession` tracks `reported_watch_pc[kMaxCpus]` and `reported_bp_cpus[kMaxCpus]`: stepping at a reported watchpoint suppresses `sync_irq_and_deliver` and sets `suppress_gdb_watchpoints_once = true`; continuing steps over all parked sibling CPUs; co-located BP+WP runs `step_one` without suppressing watchpoints so the watchpoint fires cleanly without looping.
+- **Virtual-PC Breakpoints:** Stored in `MachineGdbAdapter` (`sw_breakpoints_`, `hw_breakpoints_`, union `all_breakpoints_`) without patching guest DRAM with `ebreak`/`brk`/`int3`. Mutations flush all JIT caches inside the safepoint; translators truncate TBs right before any breakpoint PC, `pcrel` TBs are disabled while breakpoints exist, and `RunSlice` checks breakpoints before `UpdateJumpCache()`.
+- **Zero-Overhead Page-Gated Watchpoints (`Z2` Write, `Z3` Read, `Z4` Access):**
+  - Suppresses `SoftTlb` data tags on watched pages (RV64: `Mmu::IsPageWatchedForData`; AArch64: `A64Mmu::CheckWatchpoint` runs *before* `SctlrEl1MmuEnabled()`, covering both MMU-OFF and MMU-ON paths; `x86_64`: `X86Mmu` bypasses `SoftTlb` data hits and bulk `REP` acceleration whenever watchpoints are active) and flushes all 4 `SoftTlb` banks across every CPU on mutation.
+  - Uses dedicated 1-byte `CpuState::debug_exit_pending` (separate from architectural `trap_pending`).
+  - **Pre-Access (`riscv64`, `aarch64`):** Fires **before** memory commit and preserves RV64 `lr`/`sc` reservations across GDB's remove-step-reinsert cycle. `GdbSessionController::ServeSession` tracks `reported_watch_pc[kMaxCpus]` and `reported_bp_cpus[kMaxCpus]`: stepping at a reported watchpoint suppresses `sync_irq_and_deliver` and sets `suppress_gdb_watchpoints_once = true`; continuing steps over all parked sibling CPUs; co-located BP+WP runs `step_one` without suppressing watchpoints so the watchpoint fires cleanly without looping.
+  - **Post-Access & `#PF` Priority (`x86_64`):** `X86Cpu::GdbWatchpointPostAccess()` returns `true` to match GNU GDB `amd64-tdep.c` (`DR0..DR3` data-breakpoint trap semantics). Per Intel SDM Vol. 3B §17.3.1.4, `X86Mmu::CheckWatchpointValidated` pre-validates canonicality and page permissions across every touched page without mutating `A`/`D` bits before latching `debug_exit_pending` — ensuring `#PF`/`#GP`/`#SS` faults always take priority over data watchpoints. Before sending `T05{watch,rwatch,awatch}:<hex>;`, `GdbSessionController::ServeSession` retires the watched instruction once (with watchpoints suppressed for that step) so guest memory reflects the store and `$rip` points to the following instruction, while `post_access_watch_stop[cid]` ensures an unreported breakpoint sitting at that next instruction is not skipped.
 - **Host Watchpoints vs. Guest Architectural `Sdtrig` Priority (RISC-V):**
   - *Execute:* Host GDB breakpoint (`Z0`/`Z1`) > Guest `Sdtrig` `execute=1` > IALIGN / Fetch fault.
   - *Data:* Illegal instruction > Host GDB watchpoint (`debug_exit_pending`, preserves reservation) > Guest `Sdtrig` `load`/`store` (`ExceptionCode::BREAKPOINT`, latches `hit0`, clears reservation) > Misaligned > Access / Page Fault.
+
+### `x86_64` Q35 SMP GDB Session Example
+
+```bash
+# Terminal 1: start 2-CPU Alpine Linux 6.12 on Q35 paused at `startup_64`
+./build/prism --arch x86_64 -M q35 \
+  --kernel tmp/linux-x86_64/Image --initrd tmp/linux-x86_64/initramfs.cpio.gz \
+  --cmdline "console=ttyS0 earlycon=uart,io,0x3f8" --ram-mb 256 --smp 2 --gdb 1234
+
+# Terminal 2: attach with `gdb` or `x86_64-elf-gdb`
+gdb -ex "target remote :1234" \
+    -ex "info threads" \
+    -ex "info registers" \
+    -ex "p/x \$cr3" -ex "p/x \$efer" -ex "p/x \$fs_base"
+```
+
+At entry, `info threads` shows `CPU 0 (LM CPL0)` and `CPU 1 (OFF)` (waiting for `INIT-SIPI-SIPI`). Standard `stepi`, `b *<addr>`, `watch`/`rwatch`/`awatch`, `info float`, `p/x $xmm0`, `Ctrl-C` during live execution, and `detach` work identically across `--exec jit` and `--exec ir-interp`.
 
 ### HVF & KVM Hardware Debugging (`--exec hvf|kvm`)
 
