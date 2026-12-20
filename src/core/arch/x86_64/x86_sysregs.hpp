@@ -27,6 +27,7 @@
 #include "core/arch/x86_64/x86_apic_interface.hpp"
 #include "core/arch/x86_64/x86_defs.hpp"
 #include "core/cpu/cpu_state.hpp"
+#include "core/cpu/softfp_f80.hpp"
 #include "core/types.hpp"
 
 namespace prism {
@@ -133,6 +134,166 @@ inline constexpr uint32_t kTimerChanged = 1U << 5;       // Re-evaluate APIC / T
 
 }  // namespace x86_sysreg_change
 
+// Physical x87 FPU and aliased MMX architectural state.
+//
+// `MM0..MM7` physically alias `st_phys[0..7].mant`. The abridged tag word
+// (`ftw_abridged`) matches `FXSAVE`/`FXRSTOR`: bit `k == 1` indicates physical
+// register `R[k]` is non-empty. Legacy 16-bit `FTW` (`FNSTENV`/`FNSAVE`) is
+// derived dynamically via `FullTagWord()`.
+struct X86FpuState {
+  std::array<softfp::Float80, 8> st_phys{};
+  uint16_t fcw = kX86DefaultFcw;
+  uint16_t fsw = 0U;
+  uint8_t ftw_abridged = 0U;  // Bit k == 1 iff physical reg k is non-empty.
+  uint16_t fop = 0U;
+  uint64_t fip = 0ULL;
+  uint64_t fdp = 0ULL;
+  uint16_t fcs = 0U;
+  uint16_t fds = 0U;
+
+  constexpr void Reset() noexcept {
+    st_phys.fill(softfp::Float80{});
+    fcw = kX86DefaultFcw;
+    fsw = 0U;
+    ftw_abridged = 0U;
+    fop = 0U;
+    fip = 0ULL;
+    fdp = 0ULL;
+    fcs = 0U;
+    fds = 0U;
+  }
+
+  constexpr uint8_t Top() const noexcept {
+    return static_cast<uint8_t>((fsw >> kX86FswTopShift) & 7U);
+  }
+
+  constexpr void SetTop(uint8_t top) noexcept {
+    fsw = static_cast<uint16_t>((fsw & ~kX86FswTopMask) |
+                                (static_cast<uint16_t>(top & 7U) << kX86FswTopShift));
+  }
+
+  constexpr uint8_t PhysIndex(uint8_t st_idx) const noexcept {
+    return static_cast<uint8_t>((Top() + st_idx) & 7U);
+  }
+
+  constexpr bool IsEmpty(uint8_t phys) const noexcept {
+    return (ftw_abridged & static_cast<uint8_t>(1U << (phys & 7U))) == 0U;
+  }
+
+  constexpr void SetNonEmpty(uint8_t phys) noexcept {
+    ftw_abridged = static_cast<uint8_t>(ftw_abridged | static_cast<uint8_t>(1U << (phys & 7U)));
+  }
+
+  constexpr void SetEmpty(uint8_t phys) noexcept {
+    ftw_abridged = static_cast<uint8_t>(ftw_abridged & static_cast<uint8_t>(~(1U << (phys & 7U))));
+  }
+
+  constexpr softfp::Float80& St(uint8_t st_idx) noexcept { return st_phys[PhysIndex(st_idx)]; }
+  constexpr const softfp::Float80& ConstSt(uint8_t st_idx) const noexcept {
+    return st_phys[PhysIndex(st_idx)];
+  }
+
+  constexpr bool HasPendingUnmaskedException() const noexcept {
+    return ((fsw & ~fcw) & kX86FswExcMask) != 0U;
+  }
+
+  constexpr void SyncEsAndBusy() noexcept {
+    if (HasPendingUnmaskedException()) {
+      fsw = static_cast<uint16_t>(fsw | kX86FswEs | kX86FswBusy);
+    } else {
+      fsw = static_cast<uint16_t>(fsw & ~(kX86FswEs | kX86FswBusy));
+    }
+  }
+
+  // Pushes `val` onto the x87 stack. On overflow sets `IE|SF|C1` (`#IS`); when
+  // masked writes `kF80Indefinite` and decrements `TOP`, when unmasked leaves
+  // `TOP` and the target slot unchanged. Returns `true` if no `#IS` occurred.
+  constexpr bool Push(softfp::Float80 val) noexcept {
+    const uint8_t new_top = static_cast<uint8_t>((Top() - 1U) & 7U);
+    if (!IsEmpty(new_top)) {
+      fsw = static_cast<uint16_t>(fsw | kX86FswIe | kX86FswSf | kX86FswC1);
+      SyncEsAndBusy();
+      if ((fcw & kX86FswIe) != 0U) {
+        SetTop(new_top);
+        st_phys[new_top] = softfp::kF80Indefinite;
+        SetNonEmpty(new_top);
+      }
+      return false;
+    }
+    SetTop(new_top);
+    st_phys[new_top] = val;
+    SetNonEmpty(new_top);
+    return true;
+  }
+
+  // Pops `ST(0)`. On underflow sets `IE|SF` and clears `C1` (`#IS`); when
+  // masked advances `TOP`, when unmasked leaves `TOP` unchanged.
+  constexpr bool Pop() noexcept {
+    const uint8_t top = Top();
+    if (IsEmpty(top)) {
+      fsw = static_cast<uint16_t>((fsw & ~kX86FswC1) | kX86FswIe | kX86FswSf);
+      SyncEsAndBusy();
+      if ((fcw & kX86FswIe) != 0U) {
+        SetTop(static_cast<uint8_t>((top + 1U) & 7U));
+      }
+      return false;
+    }
+    SetEmpty(top);
+    SetTop(static_cast<uint8_t>((top + 1U) & 7U));
+    return true;
+  }
+
+  // Intel SDM Vol. 1 §9.2.1/§9.4.2: entering MMX state clears `TOP` to 0 and
+  // marks all 8 physical registers non-empty.
+  constexpr void EnterMmx() noexcept {
+    SetTop(0U);
+    ftw_abridged = 0xFFU;
+  }
+
+  constexpr void WriteMmx(uint8_t idx, uint64_t val) noexcept {
+    EnterMmx();
+    st_phys[idx & 7U] = softfp::Float80{val, 0xFFFFU};
+  }
+
+  constexpr uint64_t ReadMmx(uint8_t idx) const noexcept { return st_phys[idx & 7U].mant; }
+
+  constexpr void Emms() noexcept { ftw_abridged = 0x00U; }
+
+  // Derives the legacy 16-bit x87 tag word: `11` = empty, `01` = zero,
+  // `10` = special (NaN, Inf, denormal, pseudo-denormal, unsupported), `00` = valid normal.
+  constexpr uint16_t FullTagWord() const noexcept {
+    uint16_t tag_word = 0U;
+    for (uint8_t phys = 0U; phys < 8U; ++phys) {
+      uint16_t tag = 0U;
+      if (IsEmpty(phys)) {
+        tag = 3U;
+      } else {
+        const softfp::Float80 v = st_phys[phys];
+        if (softfp::F80IsZero(v)) {
+          tag = 1U;
+        } else if (softfp::F80IsNan(v) || softfp::F80IsInf(v) || softfp::F80IsSubnormal(v) ||
+                   softfp::F80IsPseudoDenormal(v) || softfp::F80IsUnsupported(v)) {
+          tag = 2U;
+        } else {
+          tag = 0U;
+        }
+      }
+      tag_word = static_cast<uint16_t>(tag_word | static_cast<uint16_t>(tag << (phys * 2U)));
+    }
+    return tag_word;
+  }
+
+  constexpr void SetFullTagWord(uint16_t ftw) noexcept {
+    uint8_t abridged = 0U;
+    for (uint8_t phys = 0U; phys < 8U; ++phys) {
+      if (((ftw >> (phys * 2U)) & 3U) != 3U) {
+        abridged = static_cast<uint8_t>(abridged | static_cast<uint8_t>(1U << phys));
+      }
+    }
+    ftw_abridged = abridged;
+  }
+};
+
 // Result of a privilege-checked control-register write (`MOV CRn`).
 struct X86SysRegWriteResult {
   bool ok = false;             // `false` signals `#GP(0)` on reserved/invalid writes.
@@ -182,6 +343,12 @@ class X86SysRegBank {
   X86SysRegWriteResult WriteCr3(uint64_t val) noexcept;
   X86SysRegWriteResult WriteCr4(uint64_t val) noexcept;
   X86SysRegWriteResult WriteCr8(uint64_t val) noexcept;
+  // Architectural `CLTS` helper: clears `CR0.TS` and returns `kSpecFlagsChanged` iff modified.
+  uint32_t ClearCr0Ts() noexcept;
+
+  // x87 FPU / aliased MMX register state bank.
+  X86FpuState& Fpu() noexcept { return fpu_; }
+  const X86FpuState& Fpu() const noexcept { return fpu_; }
 
   // Debug registers (`DR0..DR7`).
   uint64_t Dr(size_t idx) const noexcept;
@@ -267,6 +434,7 @@ class X86SysRegBank {
   uint64_t tsc_adjust_ = 0ULL;
   uint64_t pat_ = kDefaultPat;
   uint64_t misc_enable_ = kDefaultMiscEnable;
+  X86FpuState fpu_{};
 };
 
 }  // namespace prism

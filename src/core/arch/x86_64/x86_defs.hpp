@@ -254,6 +254,58 @@ inline constexpr uint64_t kX86DefaultRflags = 0x2ULL;    // Bit 1 reserved-1 on 
 inline constexpr uint64_t kX86DefaultMxcsr = 0x1F80ULL;  // Mask bits [12:7], round-to-nearest.
 
 // -----------------------------------------------------------------------------
+// MXCSR Bit Layout (Intel SDM Vol. 1 §10.2.3)
+// -----------------------------------------------------------------------------
+
+inline constexpr uint32_t kX86MxcsrIe = uint32_t{1} << 0;       // Invalid Operation Flag.
+inline constexpr uint32_t kX86MxcsrDe = uint32_t{1} << 1;       // Denormal Flag.
+inline constexpr uint32_t kX86MxcsrZe = uint32_t{1} << 2;       // Divide-by-Zero Flag.
+inline constexpr uint32_t kX86MxcsrOe = uint32_t{1} << 3;       // Overflow Flag.
+inline constexpr uint32_t kX86MxcsrUe = uint32_t{1} << 4;       // Underflow Flag.
+inline constexpr uint32_t kX86MxcsrPe = uint32_t{1} << 5;       // Precision Flag.
+inline constexpr uint32_t kX86MxcsrExcMask = 0x3FU;             // Sticky exception flags [5:0].
+inline constexpr uint32_t kX86MxcsrDaz = uint32_t{1} << 6;      // Denormals Are Zeros.
+inline constexpr uint32_t kX86MxcsrIm = uint32_t{1} << 7;       // Invalid Operation Mask.
+inline constexpr uint32_t kX86MxcsrDm = uint32_t{1} << 8;       // Denormal Operation Mask.
+inline constexpr uint32_t kX86MxcsrZm = uint32_t{1} << 9;       // Divide-by-Zero Mask.
+inline constexpr uint32_t kX86MxcsrOm = uint32_t{1} << 10;      // Overflow Mask.
+inline constexpr uint32_t kX86MxcsrUm = uint32_t{1} << 11;      // Underflow Mask.
+inline constexpr uint32_t kX86MxcsrPm = uint32_t{1} << 12;      // Precision Mask.
+inline constexpr uint32_t kX86MxcsrMaskAll = 0x1F80U;           // Exception mask bits [12:7].
+inline constexpr uint32_t kX86MxcsrRcShift = 13U;               // Rounding Control shift.
+inline constexpr uint32_t kX86MxcsrRcMask = uint32_t{3} << 13;  // RC[14:13].
+inline constexpr uint32_t kX86MxcsrFtz = uint32_t{1} << 15;     // Flush To Zero.
+inline constexpr uint32_t kX86MxcsrValidMask = 0xFFFFU;         // Implemented bits [15:0].
+
+// -----------------------------------------------------------------------------
+// x87 FPU Control & Status Word Bit Layouts (Intel SDM Vol. 1 §§8.1.3, 8.1.5)
+// -----------------------------------------------------------------------------
+
+inline constexpr uint16_t kX86DefaultFcw = 0x037FU;            // All masked, PC=64b, RC=RN.
+inline constexpr uint16_t kX86FcwExcMask = 0x003FU;            // IM..PM mask bits [5:0].
+inline constexpr uint16_t kX86FcwPcShift = 8U;                 // Precision Control shift.
+inline constexpr uint16_t kX86FcwPcMask = uint16_t{3} << 8;    // PC[9:8].
+inline constexpr uint16_t kX86FcwRcShift = 10U;                // Rounding Control shift.
+inline constexpr uint16_t kX86FcwRcMask = uint16_t{3} << 10;   // RC[11:10].
+
+inline constexpr uint16_t kX86FswIe = uint16_t{1} << 0;        // Invalid Operation Flag.
+inline constexpr uint16_t kX86FswDe = uint16_t{1} << 1;        // Denormalized Operand Flag.
+inline constexpr uint16_t kX86FswZe = uint16_t{1} << 2;        // Zero Divide Flag.
+inline constexpr uint16_t kX86FswOe = uint16_t{1} << 3;        // Overflow Flag.
+inline constexpr uint16_t kX86FswUe = uint16_t{1} << 4;        // Underflow Flag.
+inline constexpr uint16_t kX86FswPe = uint16_t{1} << 5;        // Precision Flag.
+inline constexpr uint16_t kX86FswExcMask = 0x003FU;            // Sticky exception flags [5:0].
+inline constexpr uint16_t kX86FswSf = uint16_t{1} << 6;        // Stack Fault.
+inline constexpr uint16_t kX86FswEs = uint16_t{1} << 7;        // Exception Summary Status.
+inline constexpr uint16_t kX86FswC0 = uint16_t{1} << 8;        // Condition Code 0.
+inline constexpr uint16_t kX86FswC1 = uint16_t{1} << 9;        // Condition Code 1.
+inline constexpr uint16_t kX86FswC2 = uint16_t{1} << 10;       // Condition Code 2.
+inline constexpr uint16_t kX86FswTopShift = 11U;               // Top of Stack Pointer shift.
+inline constexpr uint16_t kX86FswTopMask = uint16_t{7} << 11;  // TOP[13:11].
+inline constexpr uint16_t kX86FswC3 = uint16_t{1} << 14;       // Condition Code 3.
+inline constexpr uint16_t kX86FswBusy = uint16_t{1} << 15;     // FPU Busy (mirrors ES).
+
+// -----------------------------------------------------------------------------
 // Control Registers CR0 / CR4 & Extended Feature Enable MSR (EFER)
 // -----------------------------------------------------------------------------
 
@@ -365,6 +417,9 @@ constexpr TrapCause MakeX86Exception(X86Exception vec, bool has_err = false, uin
 //   - Bit 4       (`sse_en`):      SSE instructions enabled (`!CR0.EM && CR4.OSFXSR`).
 //   - Bit 5       (`fsgsbase_en`): `RDFSBASE`/`WRGSBASE` enabled (`CR4.FSGSBASE == 1`).
 //   - Bit 6       (`pcrel`):       VA-page-independent TB encoding (`cpu.pc_page_base`).
+//   - Bit 7       (`fp_ts`):       Task Switched (`CR0.TS == 1`).
+//   - Bit 8       (`fp_em`):       FPU Emulation (`CR0.EM == 1`).
+//   - Bit 9       (`fp_mp`):       Monitor Coprocessor (`CR0.MP == 1`).
 //   - Bits 23:16  (`isa_profile`): Board-assigned CPU feature profile (`0..255`).
 //   - Bit 31      (`straddle`):    Universal `kTbSpecFlagStraddle` (page-crossing TB).
 struct X86TbSpecFlags {
@@ -376,6 +431,10 @@ struct X86TbSpecFlags {
   bool pcrel = false;                       // VA-page-independent TB encoding.
   uint8_t isa_profile = 0U;                 // Board-assigned CPU profile (`0..255`).
   bool straddle = false;                    // Page-straddling TB (universal bit 31).
+  // Appended after `straddle` to keep existing C++20 designated initializers valid.
+  bool fp_ts = false;  // Bit 7: `CR0.TS == 1`.
+  bool fp_em = false;  // Bit 8: `CR0.EM == 1`.
+  bool fp_mp = false;  // Bit 9: `CR0.MP == 1`.
 
   static constexpr uint32_t kCplShift = 0U;
   static constexpr uint32_t kCplMask = uint32_t{1} << kCplShift;
@@ -385,6 +444,9 @@ struct X86TbSpecFlags {
   static constexpr uint32_t kSseEnMask = uint32_t{1} << 4;
   static constexpr uint32_t kFsgsbaseEnMask = uint32_t{1} << 5;
   static constexpr uint32_t kPcrelMask = uint32_t{1} << 6;
+  static constexpr uint32_t kFpTsMask = uint32_t{1} << 7;
+  static constexpr uint32_t kFpEmMask = uint32_t{1} << 8;
+  static constexpr uint32_t kFpMpMask = uint32_t{1} << 9;
   static constexpr uint32_t kIsaProfileShift = 16U;
   static constexpr uint32_t kIsaProfileMask = uint32_t{0xFF} << kIsaProfileShift;
   static constexpr uint32_t kStraddleMask = kTbSpecFlagStraddle;
@@ -392,9 +454,10 @@ struct X86TbSpecFlags {
   // Compile-time invariants: all specialization fields must be pairwise disjoint
   // and `straddle` must occupy universal bit 31 (`kTbSpecFlagStraddle`).
   static_assert((uint64_t{kCplMask} + kModeMask + kPgMask + kSseEnMask + kFsgsbaseEnMask +
-                 kPcrelMask + kIsaProfileMask + kStraddleMask) ==
-                    (uint64_t{kCplMask} | kModeMask | kPgMask | kSseEnMask | kFsgsbaseEnMask |
-                     kPcrelMask | kIsaProfileMask | kStraddleMask),
+                 kPcrelMask + kFpTsMask + kFpEmMask + kFpMpMask + kIsaProfileMask +
+                 kStraddleMask) == (uint64_t{kCplMask} | kModeMask | kPgMask | kSseEnMask |
+                                    kFsgsbaseEnMask | kPcrelMask | kFpTsMask | kFpEmMask |
+                                    kFpMpMask | kIsaProfileMask | kStraddleMask),
                 "X86TbSpecFlags bitfields must not overlap");
   static_assert(kStraddleMask == kTbSpecFlagStraddle,
                 "X86TbSpecFlags::straddle must align with kTbSpecFlagStraddle");
@@ -405,7 +468,8 @@ struct X86TbSpecFlags {
     return ((static_cast<uint32_t>(cpl) << kCplShift) & kCplMask) |
            ((static_cast<uint32_t>(mode) << kModeShift) & kModeMask) | (pg ? kPgMask : 0U) |
            (sse_en ? kSseEnMask : 0U) | (fsgsbase_en ? kFsgsbaseEnMask : 0U) |
-           (pcrel ? kPcrelMask : 0U) |
+           (pcrel ? kPcrelMask : 0U) | (fp_ts ? kFpTsMask : 0U) | (fp_em ? kFpEmMask : 0U) |
+           (fp_mp ? kFpMpMask : 0U) |
            ((static_cast<uint32_t>(isa_profile) << kIsaProfileShift) & kIsaProfileMask) |
            (straddle ? kStraddleMask : 0U);
   }
@@ -418,6 +482,9 @@ struct X86TbSpecFlags {
     f.sse_en = (bits & kSseEnMask) != 0U;
     f.fsgsbase_en = (bits & kFsgsbaseEnMask) != 0U;
     f.pcrel = (bits & kPcrelMask) != 0U;
+    f.fp_ts = (bits & kFpTsMask) != 0U;
+    f.fp_em = (bits & kFpEmMask) != 0U;
+    f.fp_mp = (bits & kFpMpMask) != 0U;
     f.isa_profile = static_cast<uint8_t>((bits & kIsaProfileMask) >> kIsaProfileShift);
     f.straddle = (bits & kStraddleMask) != 0U;
     return f;

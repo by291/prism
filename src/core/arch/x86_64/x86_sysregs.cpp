@@ -94,6 +94,11 @@ void X86SysRegBank::ResetCommonState(CpuState& cpu) noexcept {
   X86FsBase(cpu) = 0ULL;
   X86GsBase(cpu) = 0ULL;
   X86Mxcsr(cpu) = kX86DefaultMxcsr;
+  fpu_.Reset();
+  for (size_t i = 0U; i < 16U; ++i) {
+    cpu.fpr[i] = 0ULL;
+    cpu.vreg_hi[i] = 0ULL;
+  }
   cpu.priv = PrivMode::SUPERVISOR;
   cpu.reservation_valid = false;
 }
@@ -215,10 +220,18 @@ X86SysRegWriteResult X86SysRegBank::WriteCr0(uint64_t val) noexcept {
   if ((diff & kX86Cr0Wp) != 0ULL) {
     flags |= x86_sysreg_change::kTlbFlushAll;
   }
-  if ((diff & (kX86Cr0Em | kX86Cr0Pe)) != 0ULL) {
+  if ((diff & (kX86Cr0Em | kX86Cr0Pe | kX86Cr0Ts | kX86Cr0Mp)) != 0ULL) {
     flags |= x86_sysreg_change::kSpecFlagsChanged;
   }
   return X86SysRegWriteResult{true, flags};
+}
+
+uint32_t X86SysRegBank::ClearCr0Ts() noexcept {
+  if ((cr0_ & kX86Cr0Ts) == 0ULL) {
+    return x86_sysreg_change::kNone;
+  }
+  cr0_ &= ~kX86Cr0Ts;
+  return x86_sysreg_change::kSpecFlagsChanged;
 }
 
 X86SysRegWriteResult X86SysRegBank::WriteCr2(uint64_t val) noexcept {
@@ -690,6 +703,9 @@ X86TbSpecFlags X86SysRegBank::CaptureSpecFlags(const CpuState& /*cpu*/, bool is_
   flags.sse_en = ((cr0_ & kX86Cr0Em) == 0ULL) && ((cr4_ & kX86Cr4Osfxsr) != 0ULL);
   flags.fsgsbase_en = (cr4_ & kX86Cr4Fsgsbase) != 0ULL;
   flags.pcrel = allow_pcrel;
+  flags.fp_ts = (cr0_ & kX86Cr0Ts) != 0ULL;
+  flags.fp_em = (cr0_ & kX86Cr0Em) != 0ULL;
+  flags.fp_mp = (cr0_ & kX86Cr0Mp) != 0ULL;
   flags.isa_profile = isa_profile;
   flags.straddle = is_straddle;
   return flags;
