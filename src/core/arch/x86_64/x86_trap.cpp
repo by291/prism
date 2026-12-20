@@ -200,7 +200,8 @@ bool EscalateTrapFault(uint8_t active_vec, bool active_is_interrupt, bool active
   constexpr uint8_t kVecDf = static_cast<uint8_t>(X86Exception::DF);
   constexpr uint8_t kVecPf = static_cast<uint8_t>(X86Exception::PF);
 
-  if (active_vec == kVecDf) {
+  // Vector 8 is only `#DF` for hardware exceptions, not software `INT 8` or external IRQ 8.
+  if (!active_is_interrupt && !active_is_soft_int && active_vec == kVecDf) {
     return false;
   }
 

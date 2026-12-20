@@ -865,6 +865,40 @@ TEST(X86TrapTest, Idt64Ring3To0IstIretqSyscallSysretAndNonCanonicalSysret) {
   EXPECT_EQ(rig.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR_SUM);
 }
 
+TEST(X86TrapTest, SoftwareInt8AndIrq8DeliveryFaultsDoNotTripleFault) {
+  X86TestRig rig;
+  constexpr size_t kRsp = static_cast<size_t>(prism::X86Gpr::RSP);
+
+  // 1. Ring 3 software `INT 8` against DPL=0 gate 8 must NOT triple-fault; it
+  //    delivers `#GP((8 << 3) | 2)` (`0x42`) to the `#GP` handler (vector 13).
+  rig.EnterRing3(X86TestRig::kUserRip, X86TestRig::kUserStackTop,
+                 prism::kX86RflagsReserved1 | prism::kX86RflagsIf);
+  ASSERT_TRUE(prism::DeliverX86Trap(rig.cpu, rig.sysregs, rig.mmu, prism::MakeX86SoftInt(8U)));
+  EXPECT_EQ(rig.sysregs.Cpl(), 0U);
+  EXPECT_EQ(rig.cpu.pc, X86TestRig::kGpHandler);
+  uint64_t gp_err = 0ULL;
+  ASSERT_TRUE(rig.bus.ReadPhys(rig.cpu.gpr[kRsp], 8U, gp_err));
+  EXPECT_EQ(gp_err, (8ULL << 3) | 0x2ULL);
+
+  // 2. External IRQ 8 hitting an invalid gate 8 must NOT triple-fault; it
+  //    delivers `#GP((8 << 3) | 2 | 1)` (`0x43`) with the EXT bit set.
+  WriteIdtGate64(rig.bus, X86TestRig::kIdtPa, 8U, 0x08U, X86TestRig::kDfHandler, 1U, 0x80U);
+  rig.EnterRing3(X86TestRig::kUserRip, X86TestRig::kUserStackTop,
+                 prism::kX86RflagsReserved1 | prism::kX86RflagsIf);
+  ASSERT_TRUE(
+      prism::DeliverX86Trap(rig.cpu, rig.sysregs, rig.mmu, prism::TrapCause::RawInterrupt(8U)));
+  EXPECT_EQ(rig.sysregs.Cpl(), 0U);
+  EXPECT_EQ(rig.cpu.pc, X86TestRig::kGpHandler);
+  ASSERT_TRUE(rig.bus.ReadPhys(rig.cpu.gpr[kRsp], 8U, gp_err));
+  EXPECT_EQ(gp_err, (8ULL << 3) | 0x3ULL);
+
+  // 3. True hardware `#DF` encountering a delivery fault on gate 8 must still
+  //    triple-fault (`return false`) and leave `trap_pending == false`.
+  EXPECT_FALSE(prism::DeliverX86Trap(rig.cpu, rig.sysregs, rig.mmu,
+                                     prism::MakeX86Exception(X86Exception::DF, true, 0U)));
+  EXPECT_FALSE(rig.cpu.trap_pending);
+}
+
 TEST(X86RuntimeHelpersTest, IoPortsDivMulRepStringAtomicsMsrAndCr) {
   X86TestRig rig;
   const prism::X86HelperTable helpers = prism::MakeDefaultX86Helpers();
