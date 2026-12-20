@@ -327,6 +327,18 @@ bool X86ApicController::HasDeliverableIrqLocked(const LapicState& lapic) const n
   return (static_cast<uint8_t>(highest_irr) >> 4) > (ComputePprLocked(lapic) >> 4);
 }
 
+void X86ApicController::UpdateTimerDeadlineAtomicLocked(uint32_t cpu_id) noexcept {
+  if (cpu_id >= num_cpus_) {
+    return;
+  }
+  const LapicState& lapic = lapics_[cpu_id];
+  const bool visible = lapic.timer_active && ((lapic.lvt_timer & kLvtMaskBit) == 0U) &&
+                       ((lapic.svr & kSvrEnableBit) != 0U) &&
+                       ((lapic.apic_base & kApicBaseEnableBit) != 0ULL);
+  timer_deadline_[cpu_id].store(visible ? lapic.active_deadline : UINT64_MAX,
+                                std::memory_order_release);
+}
+
 void X86ApicController::UpdateWakeAtomicLocked(uint32_t cpu_id, PendingEvents& events) noexcept {
   if (cpu_id >= num_cpus_) {
     return;
@@ -375,13 +387,16 @@ uint32_t X86ApicController::MatchDestinationLocked(uint8_t dest_field,
   return mask;
 }
 
-void X86ApicController::DeliverFixedToCpuLocked(uint32_t cpu_id, uint8_t vector,
+bool X86ApicController::DeliverFixedToCpuLocked(uint32_t cpu_id, uint8_t vector,
                                                 bool level_triggered,
                                                 PendingEvents& events) noexcept {
   if (cpu_id >= num_cpus_ || vector < kMinApicVector) {
-    return;
+    return false;
   }
   LapicState& lapic = lapics_[cpu_id];
+  if ((lapic.apic_base & kApicBaseEnableBit) == 0ULL) {
+    return false;
+  }
   SetVecBit(lapic.irr, vector);
   if (level_triggered) {
     SetVecBit(lapic.tmr, vector);
@@ -389,6 +404,7 @@ void X86ApicController::DeliverFixedToCpuLocked(uint32_t cpu_id, uint8_t vector,
     ClearVecBit(lapic.tmr, vector);
   }
   UpdateWakeAtomicLocked(cpu_id, events);
+  return true;
 }
 
 bool X86ApicController::DeliverMessageLocked(uint32_t target_mask, uint32_t delivery_mode,
@@ -400,16 +416,18 @@ bool X86ApicController::DeliverMessageLocked(uint32_t target_mask, uint32_t deli
   }
 
   switch (delivery_mode) {
-    case kDeliveryModeFixed:
+    case kDeliveryModeFixed: {
       if (vector < kMinApicVector) {
         return false;
       }
+      bool delivered = false;
       for (uint32_t c = 0U; c < num_cpus_; ++c) {
         if ((target_mask & (uint32_t{1} << c)) != 0U) {
-          DeliverFixedToCpuLocked(c, vector, level_triggered, events);
+          delivered |= DeliverFixedToCpuLocked(c, vector, level_triggered, events);
         }
       }
-      return true;
+      return delivered;
+    }
 
     case kDeliveryModeLowestPrio: {
       if (vector < kMinApicVector) {
@@ -418,7 +436,8 @@ bool X86ApicController::DeliverMessageLocked(uint32_t target_mask, uint32_t deli
       uint32_t best_cpu = num_cpus_;
       uint8_t best_ppr = 0xFFU;
       for (uint32_t c = 0U; c < num_cpus_; ++c) {
-        if ((target_mask & (uint32_t{1} << c)) == 0U) {
+        if ((target_mask & (uint32_t{1} << c)) == 0U ||
+            (lapics_[c].apic_base & kApicBaseEnableBit) == 0ULL) {
           continue;
         }
         const uint8_t ppr = ComputePprLocked(lapics_[c]);
@@ -428,8 +447,7 @@ bool X86ApicController::DeliverMessageLocked(uint32_t target_mask, uint32_t deli
         }
       }
       if (best_cpu < num_cpus_) {
-        DeliverFixedToCpuLocked(best_cpu, vector, level_triggered, events);
-        return true;
+        return DeliverFixedToCpuLocked(best_cpu, vector, level_triggered, events);
       }
       return false;
     }
@@ -720,7 +738,9 @@ void X86ApicController::FireTimerLocked(uint32_t cpu_id, uint64_t now_ticks,
                                         PendingEvents& events) noexcept {
   LapicState& lapic = lapics_[cpu_id];
   const uint32_t mode = (lapic.lvt_timer & kLvtTimerModeMask) >> kLvtTimerModeShift;
-  const bool unmasked = (lapic.lvt_timer & kLvtMaskBit) == 0U;
+  const bool can_deliver = ((lapic.lvt_timer & kLvtMaskBit) == 0U) &&
+                           ((lapic.svr & kSvrEnableBit) != 0U) &&
+                           ((lapic.apic_base & kApicBaseEnableBit) != 0ULL);
   const uint8_t vec = static_cast<uint8_t>(lapic.lvt_timer & 0xFFU);
 
   if (mode == kTimerModePeriodic && lapic.timer_period > 0ULL) {
@@ -733,18 +753,17 @@ void X86ApicController::FireTimerLocked(uint32_t cpu_id, uint64_t now_ticks,
     } else {
       lapic.active_deadline = UINT64_MAX - 1ULL;
     }
-    timer_deadline_[cpu_id].store(lapic.active_deadline, std::memory_order_release);
   } else {
     lapic.timer_active = false;
     lapic.active_deadline = UINT64_MAX;
     if (mode == kTimerModeTscDeadline) {
       lapic.tsc_deadline = 0ULL;
     }
-    timer_deadline_[cpu_id].store(UINT64_MAX, std::memory_order_release);
   }
+  UpdateTimerDeadlineAtomicLocked(cpu_id);
 
-  if (unmasked) {
-    DeliverFixedToCpuLocked(cpu_id, vec, /*level_triggered=*/false, events);
+  if (can_deliver) {
+    (void)DeliverFixedToCpuLocked(cpu_id, vec, /*level_triggered=*/false, events);
   }
 }
 
@@ -839,10 +858,19 @@ void X86ApicController::WriteLapicRegLocked(uint32_t cpu_id, uint32_t reg_offset
     case kLapicRegDfr:
       lapic.dfr = (val & 0xF000'0000U) | 0x0FFF'FFFFU;
       break;
-    case kLapicRegSvr:
-      lapic.svr = val & kSvrWriteMask;
+    case kLapicRegSvr: {
+      const uint32_t old_svr = lapic.svr;
+      const uint32_t next_svr = val & kSvrWriteMask;
+      if ((old_svr & kSvrEnableBit) == 0U && (next_svr & kSvrEnableBit) != 0U &&
+          lapic.timer_active && now_ticks >= lapic.active_deadline) {
+        // Advance/disarm any timer that expired while software-disabled before enabling delivery.
+        FireTimerLocked(cpu_id, now_ticks, events);
+      }
+      lapic.svr = next_svr;
+      UpdateTimerDeadlineAtomicLocked(cpu_id);
       UpdateWakeAtomicLocked(cpu_id, events);
       break;
+    }
     case kLapicRegEsr:
       lapic.esr = 0U;
       break;
@@ -853,17 +881,23 @@ void X86ApicController::WriteLapicRegLocked(uint32_t cpu_id, uint32_t reg_offset
       lapic.icr_hi = val & 0xFF00'0000U;
       break;
     case kLapicRegLvtTimer: {
-      const uint32_t old_mode = lapic.lvt_timer & kLvtTimerModeMask;
-      lapic.lvt_timer = val & kLvtTimerWriteMask;
-      const uint32_t new_mode = lapic.lvt_timer & kLvtTimerModeMask;
+      const uint32_t old_lvt = lapic.lvt_timer;
+      const uint32_t old_mode = old_lvt & kLvtTimerModeMask;
+      const uint32_t next_lvt = val & kLvtTimerWriteMask;
+      const uint32_t new_mode = next_lvt & kLvtTimerModeMask;
       if (new_mode != old_mode) {
         // Intel SDM Vol. 3A §10.5.4.1: switching timer mode disarms any active deadline.
         lapic.timer_active = false;
         lapic.timer_period = 0ULL;
         lapic.active_deadline = UINT64_MAX;
         lapic.tsc_deadline = 0ULL;
-        timer_deadline_[cpu_id].store(UINT64_MAX, std::memory_order_release);
+      } else if ((old_lvt & kLvtMaskBit) != 0U && (next_lvt & kLvtMaskBit) == 0U &&
+                 lapic.timer_active && now_ticks >= lapic.active_deadline) {
+        // Advance/disarm any timer that expired while masked before unmasking.
+        FireTimerLocked(cpu_id, now_ticks, events);
       }
+      lapic.lvt_timer = next_lvt;
+      UpdateTimerDeadlineAtomicLocked(cpu_id);
       break;
     }
     case kLapicRegLvtThermal:
@@ -891,7 +925,7 @@ void X86ApicController::WriteLapicRegLocked(uint32_t cpu_id, uint32_t reg_offset
         lapic.timer_active = false;
         lapic.timer_period = 0ULL;
         lapic.active_deadline = UINT64_MAX;
-        timer_deadline_[cpu_id].store(UINT64_MAX, std::memory_order_release);
+        UpdateTimerDeadlineAtomicLocked(cpu_id);
         break;
       }
       const uint64_t period = static_cast<uint64_t>(val) * TimerDivisor(lapic.timer_dcr);
@@ -899,7 +933,7 @@ void X86ApicController::WriteLapicRegLocked(uint32_t cpu_id, uint32_t reg_offset
       lapic.timer_active = true;
       lapic.active_deadline =
           (UINT64_MAX - now_ticks <= period) ? (UINT64_MAX - 1ULL) : (now_ticks + period);
-      timer_deadline_[cpu_id].store(lapic.active_deadline, std::memory_order_release);
+      UpdateTimerDeadlineAtomicLocked(cpu_id);
       break;
     }
     case kLapicRegTimerDcr:
@@ -937,7 +971,9 @@ void X86ApicController::WriteLapic(uint32_t cpu_id, uint64_t offset, uint8_t siz
   if (byte_off >= 4ULL) {
     return;
   }
-  const uint64_t now_ticks = (reg_off == kLapicRegTimerIcr) ? ReadCounterUnlocked() : 0ULL;
+  const bool needs_now =
+      reg_off == kLapicRegTimerIcr || reg_off == kLapicRegLvtTimer || reg_off == kLapicRegSvr;
+  const uint64_t now_ticks = needs_now ? ReadCounterUnlocked() : 0ULL;
 
   PendingEvents events;
   {
@@ -1016,10 +1052,22 @@ void X86ApicController::WriteApicBase(uint32_t cpu_id, uint64_t val) noexcept {
   if (cpu_id >= num_cpus_) {
     return;
   }
+  const uint64_t now_ticks = ReadCounterUnlocked();
+
   PendingEvents events;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    lapics_[cpu_id].apic_base = val;
+    LapicState& lapic = lapics_[cpu_id];
+    const uint64_t old_base = lapic.apic_base;
+    // Bit 8 (`BSP`) is read-only per Intel SDM Vol. 3A §10.4.4.
+    const uint64_t next_base = (val & ~kApicBaseBspBit) | (old_base & kApicBaseBspBit);
+    if ((old_base & kApicBaseEnableBit) == 0ULL && (next_base & kApicBaseEnableBit) != 0ULL &&
+        lapic.timer_active && now_ticks >= lapic.active_deadline) {
+      // Advance/disarm any timer that expired while globally disabled before re-enabling.
+      FireTimerLocked(cpu_id, now_ticks, events);
+    }
+    lapic.apic_base = next_base;
+    UpdateTimerDeadlineAtomicLocked(cpu_id);
     UpdateWakeAtomicLocked(cpu_id, events);
     CaptureCallbacksLocked(events);
   }
@@ -1052,15 +1100,17 @@ void X86ApicController::WriteTscDeadline(uint32_t cpu_id, uint64_t deadline) noe
       lapic.tsc_deadline = 0ULL;
       lapic.timer_active = false;
       lapic.active_deadline = UINT64_MAX;
-      timer_deadline_[cpu_id].store(UINT64_MAX, std::memory_order_release);
+      UpdateTimerDeadlineAtomicLocked(cpu_id);
       return;
     }
     lapic.tsc_deadline = deadline;
     lapic.timer_active = true;
     lapic.active_deadline = deadline;
-    timer_deadline_[cpu_id].store(deadline, std::memory_order_release);
     if (now_ticks >= deadline) {
+      // Never transiently publish an already-expired deadline to lock-free waiters.
       FireTimerLocked(cpu_id, now_ticks, events);
+    } else {
+      UpdateTimerDeadlineAtomicLocked(cpu_id);
     }
     CaptureCallbacksLocked(events);
   }
@@ -1071,8 +1121,15 @@ bool X86ApicController::AcknowledgePendingVector(uint32_t cpu_id, uint8_t& vecto
   if (cpu_id >= num_cpus_) {
     return false;
   }
+  const bool timer_armed = timer_deadline_[cpu_id].load(std::memory_order_acquire) != UINT64_MAX;
+  const uint64_t now_ticks = timer_armed ? ReadCounterUnlocked() : 0ULL;
+
+  PendingEvents events;
   std::lock_guard<std::mutex> lock(mu_);
   LapicState& lapic = lapics_[cpu_id];
+  if (timer_armed && lapic.timer_active && now_ticks >= lapic.active_deadline) {
+    FireTimerLocked(cpu_id, now_ticks, events);
+  }
   if (!HasDeliverableIrqLocked(lapic)) {
     return false;
   }

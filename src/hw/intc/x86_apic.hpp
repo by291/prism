@@ -214,6 +214,7 @@ class X86ApicController final : public PlatformIrqController {
   void DispatchEvents(PendingEvents& events) const noexcept;
 
   void ResetLapicLocked(uint32_t cpu_id) noexcept;
+  void UpdateTimerDeadlineAtomicLocked(uint32_t cpu_id) noexcept;
   void UpdateWakeAtomicLocked(uint32_t cpu_id, PendingEvents& events) noexcept;
   bool HasDeliverableIrqLocked(const LapicState& lapic) const noexcept;
   uint8_t ComputePprLocked(const LapicState& lapic) const noexcept;
@@ -225,7 +226,7 @@ class X86ApicController final : public PlatformIrqController {
   uint32_t MatchDestinationLocked(uint8_t dest_field, bool is_logical) const noexcept;
   bool DeliverMessageLocked(uint32_t target_mask, uint32_t delivery_mode, uint8_t vector,
                             bool level_triggered, PendingEvents& events) noexcept;
-  void DeliverFixedToCpuLocked(uint32_t cpu_id, uint8_t vector, bool level_triggered,
+  bool DeliverFixedToCpuLocked(uint32_t cpu_id, uint8_t vector, bool level_triggered,
                                PendingEvents& events) noexcept;
   void HandleEoiLocked(uint32_t cpu_id, PendingEvents& events) noexcept;
   void HandleIcrWriteLocked(uint32_t cpu_id, uint32_t val, PendingEvents& events) noexcept;

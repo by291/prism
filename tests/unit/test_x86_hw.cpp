@@ -412,4 +412,126 @@ TEST(X86ApicTest, IcrBroadcastNmiSipiCallbackOutsideLockAndMsiDelivery) {
   EXPECT_FALSE(apic.HasPendingWake(0U));
 }
 
+TEST(X86ApicTest, MaskedOrDisabledTimerHidesDeadlineAndUnmaskDropsStaleExpiration) {
+  uint64_t now = 1000ULL;
+  int wake_count = 0;
+  X86ApicController apic(/*num_cpus=*/1U, [&]() { return now; });
+  apic.SetIrqWakeCallback([&]() { ++wake_count; });
+
+  auto* cpu0 = apic.CpuApicTarget(0U);
+  ASSERT_NE(cpu0, nullptr);
+  cpu0->WriteMmio(kLapicRegSvr, 4U, kSvrEnable | 0xFFU);
+  cpu0->WriteMmio(kLapicRegTimerDcr, 4U, 0xBU);  // Divide by 1.
+
+  // 1. Masked One-Shot still counts down `TIMER_CCR` internally but hides `TimerDeadline()`.
+  cpu0->WriteMmio(kLapicRegLvtTimer, 4U, kLvtMask | 0xEFU);
+  cpu0->WriteMmio(kLapicRegTimerIcr, 4U, 200U);
+  EXPECT_EQ(apic.TimerDeadline(0U), UINT64_MAX);
+  now = 1080ULL;
+  EXPECT_EQ(cpu0->ReadMmio(kLapicRegTimerCcr, 4U), 120U);
+
+  // Unmasking after expiration must disarm without firing a stale interrupt.
+  now = 1250ULL;
+  cpu0->WriteMmio(kLapicRegLvtTimer, 4U, 0xEFU);
+  EXPECT_EQ(apic.TimerDeadline(0U), UINT64_MAX);
+  EXPECT_EQ(cpu0->ReadMmio(kLapicRegTimerCcr, 4U), 0U);
+  EXPECT_FALSE(cpu0->HasPendingInterrupt(true));
+  EXPECT_EQ(wake_count, 0);
+
+  // 2. Masked Periodic hides deadline; unmasking after past-due advances phase with no stale IRQ.
+  now = 2000ULL;
+  cpu0->WriteMmio(kLapicRegLvtTimer, 4U, kLvtMask | kLvtPeriodic | 0xEEU);
+  cpu0->WriteMmio(kLapicRegTimerIcr, 4U, 100U);
+  EXPECT_EQ(apic.TimerDeadline(0U), UINT64_MAX);
+  now = 2250ULL;
+  cpu0->WriteMmio(kLapicRegLvtTimer, 4U, kLvtPeriodic | 0xEEU);
+  EXPECT_EQ(apic.TimerDeadline(0U), 2300ULL);
+  EXPECT_FALSE(cpu0->HasPendingInterrupt(true));
+
+  // 3. TSC-Deadline hidden when masked, SVR[8]==0, or APIC_BASE[11]==0.
+  cpu0->WriteMmio(kLapicRegLvtTimer, 4U, kLvtMask | kLvtTscDeadline | 0xECU);
+  cpu0->WriteTscDeadline(3000ULL);
+  EXPECT_EQ(apic.TimerDeadline(0U), UINT64_MAX);
+  cpu0->WriteMmio(kLapicRegLvtTimer, 4U, kLvtTscDeadline | 0xECU);
+  EXPECT_EQ(apic.TimerDeadline(0U), 3000ULL);
+
+  // Disabling SVR[8] hides deadline; re-enabling after expiration drops stale IRQ.
+  cpu0->WriteMmio(kLapicRegSvr, 4U, 0xFFU);
+  EXPECT_EQ(apic.TimerDeadline(0U), UINT64_MAX);
+  now = 3100ULL;
+  cpu0->WriteMmio(kLapicRegSvr, 4U, kSvrEnable | 0xFFU);
+  EXPECT_EQ(apic.TimerDeadline(0U), UINT64_MAX);
+  EXPECT_EQ(cpu0->ReadTscDeadline(), 0ULL);
+  EXPECT_FALSE(cpu0->HasPendingInterrupt(true));
+
+  // Disabling APIC_BASE[11] hides deadline; re-enabling after expiration drops stale IRQ.
+  cpu0->WriteTscDeadline(4000ULL);
+  EXPECT_EQ(apic.TimerDeadline(0U), 4000ULL);
+  const uint64_t base_en = cpu0->ReadApicBase();
+  cpu0->WriteApicBase(base_en & ~X86ApicController::kApicBaseEnableBit);
+  EXPECT_EQ(apic.TimerDeadline(0U), UINT64_MAX);
+  now = 4100ULL;
+  cpu0->WriteApicBase(base_en);
+  EXPECT_EQ(apic.TimerDeadline(0U), UINT64_MAX);
+  EXPECT_EQ(cpu0->ReadTscDeadline(), 0ULL);
+  EXPECT_FALSE(cpu0->HasPendingInterrupt(true));
+  EXPECT_EQ(wake_count, 0);
+}
+
+TEST(X86ApicTest, WriteApicBasePreservesBspAndDisabledLapicBlocksIrrAndRemoteIrr) {
+  uint64_t now = 1000ULL;
+  X86ApicController apic(/*num_cpus=*/2U, [&]() { return now; });
+  auto* cpu0 = apic.CpuApicTarget(0U);
+  auto* cpu1 = apic.CpuApicTarget(1U);
+  ASSERT_NE(cpu0, nullptr);
+  ASSERT_NE(cpu1, nullptr);
+
+  // BSP bit 8 is read-only: cannot clear on CPU 0 or set on AP CPU 1.
+  const uint64_t new_base = 0xFEE1'0000ULL | X86ApicController::kApicBaseEnableBit;
+  cpu0->WriteApicBase(new_base);
+  EXPECT_EQ(cpu0->ReadApicBase(), new_base | X86ApicController::kApicBaseBspBit);
+  cpu1->WriteApicBase(new_base | X86ApicController::kApicBaseBspBit);
+  EXPECT_EQ(cpu1->ReadApicBase(), new_base);
+
+  // Globally disable CPU 0 (`APIC_BASE[11] = 0`).
+  cpu0->WriteMmio(kLapicRegSvr, 4U, kSvrEnable | 0xFFU);
+  cpu0->WriteApicBase(0xFEE1'0000ULL);
+  ConfigureRedirEntry(apic, 16U, (1U << 15) | (1U << 13) | 0x30U, 0x0000'0000U);
+
+  // Level IOAPIC IRQ, MSI, and Fixed IPI must NOT latch IRR or Remote IRR on disabled CPU 0.
+  apic.SetIrq(16U, true);
+  EXPECT_EQ(ReadIoapicReg(apic, static_cast<uint8_t>(0x10U + 16U * 2U)) & (1U << 14), 0U);
+  apic.WriteMsi(0xFEE0'0000ULL, 0x71U, 0U);
+  cpu1->WriteMmio(kLapicRegIcrHi, 4U, 0U);
+  cpu1->WriteMmio(kLapicRegIcrLo, 4U, 0x55U);
+
+  // Re-enabling CPU 0 must expose zero stranded IRR vectors; Remote IRR remained clear
+  // so subsequent assertion delivers cleanly.
+  cpu0->WriteApicBase(0xFEE1'0000ULL | X86ApicController::kApicBaseEnableBit);
+  EXPECT_FALSE(TestBit(apic, 0U, kLapicRegIrr0, 0x30U));
+  EXPECT_FALSE(TestBit(apic, 0U, kLapicRegIrr0, 0x71U));
+  EXPECT_FALSE(TestBit(apic, 0U, kLapicRegIrr0, 0x55U));
+  EXPECT_FALSE(cpu0->HasPendingInterrupt(true));
+  apic.SetIrq(16U, true);
+  EXPECT_TRUE(TestBit(apic, 0U, kLapicRegIrr0, 0x30U));
+  EXPECT_NE(ReadIoapicReg(apic, static_cast<uint8_t>(0x10U + 16U * 2U)) & (1U << 14), 0U);
+  uint8_t irq_vec = 0U;
+  ASSERT_TRUE(cpu0->AcknowledgePendingVector(irq_vec));
+  EXPECT_EQ(irq_vec, 0x30U);
+  apic.SetIrq(16U, false);
+  cpu0->WriteMmio(kLapicRegEoi, 4U, 0U);
+
+  // Verify `AcknowledgePendingVector` polls an expired armed timer directly.
+  cpu0->WriteMmio(kLapicRegLvtTimer, 4U, kLvtTscDeadline | 0xECU);
+  cpu0->WriteTscDeadline(1500ULL);
+  uint8_t vec = 0U;
+  now = 1499ULL;
+  EXPECT_FALSE(cpu0->AcknowledgePendingVector(vec));
+  now = 1500ULL;
+  ASSERT_TRUE(cpu0->AcknowledgePendingVector(vec));
+  EXPECT_EQ(vec, 0xECU);
+  EXPECT_EQ(cpu0->ReadTscDeadline(), 0ULL);
+  EXPECT_EQ(apic.TimerDeadline(0U), UINT64_MAX);
+}
+
 }  // namespace
