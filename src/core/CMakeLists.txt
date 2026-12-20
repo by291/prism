@@ -12,6 +12,7 @@ add_library(prism_core STATIC
   cpu/softfp.cpp
   host_entropy.cpp
   mmu/address_space.cpp
+  mmu/io_port_space.cpp
   mmu/soft_tlb.cpp
 
   # RISC-V architectural CPU state, CSRs, ISA config, PMP, traps, triggers,

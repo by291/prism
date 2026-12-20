@@ -19,8 +19,10 @@
 #include "core/arch/riscv/page_table_walker.hpp"
 #include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
+#include "core/io_port_device.hpp"
 #include "core/mmio_device.hpp"
 #include "core/mmu/address_space.hpp"
+#include "core/mmu/io_port_space.hpp"
 #include "core/mmu/soft_tlb.hpp"
 #include "core/types.hpp"
 #include "hw/intc/plic.hpp"
@@ -34,6 +36,8 @@ using prism::CpuState;
 using prism::CsrBank;
 using prism::Device;
 using prism::ExceptionCode;
+using prism::IoPortDevice;
+using prism::IoPortSpace;
 using prism::IsaConfig;
 using prism::Mmu;
 using prism::PrivMode;
@@ -2566,6 +2570,191 @@ TEST(AddressSpaceTest, MultiSegmentDramRoutingMmioHoleAndCodePages) {
   EXPECT_EQ(moved_bus.TotalDramSize(), kSeg0Size + kSeg1Size + kSeg2Size + kSeg3Size);
   ASSERT_TRUE(moved_bus.ReadPhys(kSeg3Base + 0x40ULL, 8, read_val));
   EXPECT_EQ(read_val, 0xABCD'1234'5678'9EF0ULL);
+}
+
+// Mock 16-bit I/O port device recording reads, side-effect-free peeks, writes, and resets.
+class MockIoPortDevice final : public IoPortDevice {
+ public:
+  struct Access {
+    bool is_write = false;
+    bool is_peek = false;
+    uint16_t offset = 0;
+    uint8_t size = 0;
+    uint32_t value = 0;
+  };
+
+  uint32_t ReadPort(uint16_t offset, uint8_t size) override {
+    ++side_effect_count;
+    history.push_back(Access{false, false, offset, size, next_read_value});
+    return next_read_value;
+  }
+
+  uint32_t PeekPort(uint16_t offset, uint8_t size) override {
+    history.push_back(Access{false, true, offset, size, next_read_value});
+    return next_read_value;
+  }
+
+  void WritePort(uint16_t offset, uint8_t size, uint32_t value) override {
+    ++side_effect_count;
+    history.push_back(Access{true, false, offset, size, value});
+  }
+
+  void Reset() override { ++reset_count; }
+
+  uint32_t next_read_value = 0x1234'56ABU;
+  uint32_t side_effect_count = 0;
+  uint32_t reset_count = 0;
+  std::vector<Access> history;
+};
+
+// Minimal pure-read I/O port device inheriting `IoPortDevice::PeekPort` default delegation.
+class DefaultPeekIoPortDevice final : public IoPortDevice {
+ public:
+  uint32_t ReadPort(uint16_t offset, uint8_t size) override {
+    last_offset = offset;
+    last_size = size;
+    return value;
+  }
+
+  void WritePort(uint16_t /*offset*/, uint8_t /*size*/, uint32_t /*value*/) override {}
+  void Reset() override { ++reset_count; }
+
+  uint32_t value = 0xCAFE'BABEU;
+  uint16_t last_offset = 0;
+  uint8_t last_size = 0;
+  uint32_t reset_count = 0;
+};
+
+// Review Focus #3: Disjoint I/O port registration, relative offset dispatch, width masking,
+// side-effect-free Peek, straddle/wrap floating-bus semantics, and invalid-width rejection.
+TEST(IoPortSpaceTest, DisjointRegistrationDispatchBoundsAndUnmappedSemantics) {
+  IoPortSpace io;
+  MockIoPortDevice com1;
+  MockIoPortDevice pci;
+
+  ASSERT_TRUE(io.RegisterPortRange(0x03F8U, 8U, &com1).IsOk());
+  ASSERT_TRUE(io.RegisterPortRange(0x0CF8U, 8U, &pci).IsOk());
+
+  // 1/2/4-byte Write, Read, and Peek route with exact relative offsets and width masking.
+  io.Write(0x03FBU, 1U, 0x1234'5678U);
+  io.Write(0x0CFCU, 2U, 0xABCD'1234U);
+  io.Write(0x0CF8U, 4U, 0x8000'0004U);
+
+  ASSERT_EQ(com1.history.size(), 1U);
+  EXPECT_TRUE(com1.history[0].is_write);
+  EXPECT_EQ(com1.history[0].offset, 3U);
+  EXPECT_EQ(com1.history[0].size, 1U);
+  EXPECT_EQ(com1.history[0].value, 0x78U);
+
+  ASSERT_EQ(pci.history.size(), 2U);
+  EXPECT_TRUE(pci.history[0].is_write);
+  EXPECT_EQ(pci.history[0].offset, 4U);
+  EXPECT_EQ(pci.history[0].size, 2U);
+  EXPECT_EQ(pci.history[0].value, 0x1234U);
+  EXPECT_TRUE(pci.history[1].is_write);
+  EXPECT_EQ(pci.history[1].offset, 0U);
+  EXPECT_EQ(pci.history[1].size, 4U);
+  EXPECT_EQ(pci.history[1].value, 0x8000'0004U);
+
+  com1.next_read_value = 0x1234'56ABU;
+  pci.next_read_value = 0xCAFE'BABEU;
+  EXPECT_EQ(io.Read(0x03FDU, 1U), 0xABU);
+  EXPECT_EQ(io.Read(0x03FAU, 2U), 0x56ABU);
+  EXPECT_EQ(io.Read(0x0CFCU, 4U), 0xCAFE'BABEU);
+  EXPECT_EQ(com1.side_effect_count, 3U);
+  EXPECT_EQ(pci.side_effect_count, 3U);
+
+  // Peek dispatches PeekPort without incrementing side_effect_count and still width-masks.
+  EXPECT_EQ(io.Peek(0x03FDU, 1U), 0xABU);
+  EXPECT_EQ(io.Peek(0x03FAU, 2U), 0x56ABU);
+  EXPECT_EQ(io.Peek(0x0CFCU, 4U), 0xCAFE'BABEU);
+  EXPECT_EQ(com1.side_effect_count, 3U);
+  EXPECT_EQ(pci.side_effect_count, 3U);
+  ASSERT_EQ(com1.history.size(), 5U);
+  EXPECT_TRUE(com1.history[3].is_peek);
+  EXPECT_EQ(com1.history[3].offset, 5U);
+  EXPECT_TRUE(com1.history[4].is_peek);
+  EXPECT_EQ(com1.history[4].offset, 2U);
+  ASSERT_EQ(pci.history.size(), 4U);
+  EXPECT_TRUE(pci.history[3].is_peek);
+  EXPECT_EQ(pci.history[3].offset, 4U);
+
+  // IsPortMapped reflects exact range containment and valid port widths.
+  EXPECT_TRUE(io.IsPortMapped(0x03F8U, 1U));
+  EXPECT_TRUE(io.IsPortMapped(0x03FCU, 4U));
+  EXPECT_TRUE(io.IsPortMapped(0x03FFU, 1U));
+  EXPECT_FALSE(io.IsPortMapped(0x03F7U, 1U));
+  EXPECT_FALSE(io.IsPortMapped(0x0400U, 1U));
+  EXPECT_FALSE(io.IsPortMapped(0x03FEU, 4U));
+  EXPECT_FALSE(io.IsPortMapped(0xFFFEU, 4U));
+  EXPECT_FALSE(io.IsPortMapped(0x03F8U, 0U));
+  EXPECT_FALSE(io.IsPortMapped(0x03F8U, 3U));
+  EXPECT_FALSE(io.IsPortMapped(0x03F8U, 8U));
+
+  // Unmapped port reads return all-ones floating bus values; writes are silently dropped.
+  const size_t com1_hist_before = com1.history.size();
+  const size_t pci_hist_before = pci.history.size();
+  EXPECT_EQ(io.Read(0x0080U, 1U), 0xFFU);
+  EXPECT_EQ(io.Read(0x0080U, 2U), 0xFFFFU);
+  EXPECT_EQ(io.Read(0x0080U, 4U), 0xFFFF'FFFFU);
+  EXPECT_EQ(io.Peek(0x0080U, 1U), 0xFFU);
+  EXPECT_EQ(io.Peek(0x0080U, 2U), 0xFFFFU);
+  EXPECT_EQ(io.Peek(0x0080U, 4U), 0xFFFF'FFFFU);
+  io.Write(0x0080U, 4U, 0xDEAD'BEEFU);
+  EXPECT_EQ(com1.history.size(), com1_hist_before);
+  EXPECT_EQ(pci.history.size(), pci_hist_before);
+
+  // Review Focus #3: straddling and wrapping ports return all-ones without calling devices;
+  // invalid widths outside {1, 2, 4} return 0 without calling any device.
+  EXPECT_EQ(io.Read(0x03FEU, 4U), 0xFFFF'FFFFU);
+  EXPECT_EQ(io.Peek(0x03FEU, 4U), 0xFFFF'FFFFU);
+  io.Write(0x03FEU, 4U, 0x1122'3344U);
+  EXPECT_EQ(io.Read(0x03FFU, 2U), 0xFFFFU);
+  io.Write(0x03FFU, 2U, 0x5566U);
+
+  EXPECT_EQ(io.Read(0xFFFEU, 4U), 0xFFFF'FFFFU);
+  EXPECT_EQ(io.Peek(0xFFFEU, 4U), 0xFFFF'FFFFU);
+  io.Write(0xFFFEU, 4U, 0x7788'99AAU);
+
+  for (const uint8_t bad_size : {uint8_t{0}, uint8_t{3}, uint8_t{8}}) {
+    EXPECT_EQ(io.Read(0x03F8U, bad_size), 0U);
+    EXPECT_EQ(io.Peek(0x03F8U, bad_size), 0U);
+    io.Write(0x03F8U, bad_size, 0x1234U);
+    EXPECT_EQ(io.Read(0x0080U, bad_size), 0U);
+    EXPECT_EQ(io.Peek(0x0080U, bad_size), 0U);
+    io.Write(0x0080U, bad_size, 0x1234U);
+  }
+  EXPECT_EQ(com1.history.size(), com1_hist_before);
+  EXPECT_EQ(pci.history.size(), pci_hist_before);
+
+  // Registration validation: reject nullptr, count == 0, 16-bit port-space overflow, and overlaps.
+  EXPECT_EQ(io.RegisterPortRange(0x02F8U, 8U, nullptr).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(io.RegisterPortRange(0x02F8U, 0U, &com1).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(io.RegisterPortRange(0xFFFCU, 8U, &com1).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(io.RegisterPortRange(0x0010U, 0xFFFF'FFFFU, &com1).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+
+  EXPECT_EQ(io.RegisterPortRange(0x03F8U, 8U, &com1).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(io.RegisterPortRange(0x03F4U, 8U, &com1).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(io.RegisterPortRange(0x03FCU, 8U, &com1).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(io.RegisterPortRange(0x03F0U, 32U, &com1).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(io.RegisterPortRange(0x03FAU, 2U, &com1).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+
+  // Multi-range registration for a single device, exact 0x10000 boundary, default PeekPort, and
+  // deduplicated ResetAll().
+  DefaultPeekIoPortDevice top_dev;
+  ASSERT_TRUE(io.RegisterPortRange(0x02F8U, 8U, &com1).IsOk());
+  ASSERT_TRUE(io.RegisterPortRange(0xFFF8U, 8U, &top_dev).IsOk());
+  EXPECT_EQ(io.Peek(0xFFF9U, 2U), 0xBABEU);
+  EXPECT_EQ(top_dev.last_offset, 1U);
+  EXPECT_EQ(top_dev.last_size, 2U);
+  EXPECT_EQ(io.Read(0xFFFEU, 4U), 0xFFFF'FFFFU);
+  EXPECT_EQ(top_dev.last_offset, 1U);
+
+  io.ResetAll();
+  EXPECT_EQ(com1.reset_count, 1U);
+  EXPECT_EQ(pci.reset_count, 1U);
+  EXPECT_EQ(top_dev.reset_count, 1U);
 }
 
 }  // namespace
