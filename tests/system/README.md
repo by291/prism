@@ -36,7 +36,7 @@ Keep third-party guest clones in `/tmp/prism-workloads/` (never inside this repo
 # ARM64 QEMU virt (Alpine 6.12 aarch64 Image, initramfs.cpio.gz, disk.ext4 -> tmp/linux-arm64/)
 ./scripts/linux.py fetch --arch aarch64
 
-# x86_64 QEMU q35 (Alpine 6.12 x86_64 bzImage, initramfs.cpio.gz, disk.ext4 -> tmp/linux-x86_64/)
+# x86_64 QEMU q35 (Alpine 6.12 x86_64 bzImage as Image, initramfs.cpio.gz, disk.ext4 -> tmp/linux-x86_64/)
 ./scripts/linux.py fetch --arch x86_64
 ```
 
