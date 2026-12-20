@@ -496,14 +496,15 @@ bool X86ApicController::DeliverMessageLocked(uint32_t target_mask, uint32_t deli
           continue;
         }
         LapicState& lapic = lapics_[c];
-        lapic.tpr = 0U;
-        lapic.isr.fill(0U);
-        lapic.tmr.fill(0U);
-        lapic.irr.fill(0U);
-        lapic.timer_active = false;
-        lapic.active_deadline = UINT64_MAX;
-        lapic.tsc_deadline = 0ULL;
-        lapic.nmi_pending = false;
+        const uint32_t saved_apic_id = lapic.apic_id;
+        const uint64_t saved_apic_base = lapic.apic_base;
+        // Per Intel SDM Vol. 3A Table 10-7, INIT resets LAPIC registers
+        // (including SVR[8]=0, LDR=0, DFR=0xFFFFFFFF, masked LVTs, timers, and
+        // ESR) while preserving APIC ID and IA32_APIC_BASE so an INIT-parked AP
+        // cannot absorb Lowest-Priority / RH=1 interrupts.
+        lapic = LapicState{};
+        lapic.apic_id = saved_apic_id;
+        lapic.apic_base = saved_apic_base;
         nmi_pending_atomic_[c].store(false, std::memory_order_release);
         timer_deadline_[c].store(UINT64_MAX, std::memory_order_release);
         wake_pending_[c].store(false, std::memory_order_release);

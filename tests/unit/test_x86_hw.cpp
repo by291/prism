@@ -469,7 +469,12 @@ TEST(X86ApicTest, InitSipiCallbackOrderingBroadcastClusterAndMsiRedirectionHint)
   cpu0->WriteMmio(kLapicRegIcrLo, 4U, (3U << 18) | (1U << 14) | (6U << 8) | 0x08U);
   EXPECT_EQ(events, (std::vector<std::string>{"sipi:1:8", "sipi:2:8", "sipi:3:8", "wake"}));
 
-  // 3. Cluster logical mode (`DFR = 0x0000'0000`) broadcast `0xFF` matches all CPUs.
+  // 3. Re-enable LAPICs after INIT-SIPI-SIPI (mirroring `setup_local_APIC()`)
+  //    and verify cluster logical mode (`DFR = 0x0000'0000`) broadcast `0xFF`.
+  for (uint32_t c = 1U; c < 4U; ++c) {
+    EXPECT_EQ(apic.PeekLapic(c, kLapicRegSvr, 4U), 0x0000'00FFU);
+    apic.CpuApicTarget(c)->WriteMmio(kLapicRegSvr, 4U, kSvrEnable | 0xFFU);
+  }
   cpu0->WriteMmio(kLapicRegDfr, 4U, 0x0000'0000U);
   cpu0->WriteMmio(kLapicRegLdr, 4U, 0x0100'0000U);  // Cluster 0, bit 0
   cpu1->WriteMmio(kLapicRegDfr, 4U, 0x0000'0000U);
@@ -534,6 +539,50 @@ TEST(X86ApicTest, InitSipiCallbackOrderingBroadcastClusterAndMsiRedirectionHint)
   EXPECT_FALSE(cpu1->HasPendingInterrupt(true));
   EXPECT_FALSE(cpu2->HasPendingInterrupt(true));
   EXPECT_TRUE(cpu3->HasPendingInterrupt(true));
+  ASSERT_TRUE(cpu3->AcknowledgePendingVector(vec));
+  EXPECT_EQ(vec, 0x65U);
+  cpu3->WriteMmio(kLapicRegEoi, 4U, 0U);
+
+  // 5. INIT resets all Intel SDM Table 10-7 LAPIC registers (SVR[8]=0, LDR=0,
+  //    DFR=0xFFFFFFFF, masked LVTs, timer ICR/DCR, ESR) while preserving APIC ID
+  //    and IA32_APIC_BASE, so an INIT-parked AP with TPR=0 cannot absorb a
+  //    subsequent LowestPrio / RH=1 MSI.
+  cpu1->WriteMmio(kLapicRegSvr, 4U, kSvrEnable | 0xEFU);
+  cpu1->WriteMmio(kLapicRegLdr, 4U, 0x0200'0000U);
+  cpu1->WriteMmio(kLapicRegDfr, 4U, 0x0000'0000U);
+  cpu1->WriteMmio(kLapicRegLvtTimer, 4U, 0x40U);
+  cpu1->WriteMmio(kLapicRegTimerDcr, 4U, 0x03U);
+  cpu1->WriteMmio(kLapicRegTimerIcr, 4U, 1000U);
+  cpu1->WriteTpr(0x00U);
+  cpu0->WriteTpr(0x60U);
+  cpu2->WriteTpr(0x60U);
+  cpu3->WriteTpr(0x20U);
+
+  const uint64_t saved_cpu1_base = cpu1->ReadApicBase();
+  cpu0->WriteMmio(kLapicRegIcrHi, 4U, 1U << 24);
+  cpu0->WriteMmio(kLapicRegIcrLo, 4U, (1U << 14) | (5U << 8));  // INIT assert CPU 1.
+
+  EXPECT_EQ(apic.PeekLapic(1U, kLapicRegId, 4U), 1U << 24);
+  EXPECT_EQ(cpu1->ReadApicBase(), saved_cpu1_base);
+  EXPECT_EQ(apic.PeekLapic(1U, kLapicRegSvr, 4U), 0x0000'00FFU);
+  EXPECT_EQ(apic.PeekLapic(1U, kLapicRegLdr, 4U), 0U);
+  EXPECT_EQ(apic.PeekLapic(1U, kLapicRegDfr, 4U), 0xFFFF'FFFFU);
+  for (uint32_t lvt_off : {0x320U, 0x330U, 0x340U, 0x350U, 0x360U, 0x370U}) {
+    EXPECT_EQ(apic.PeekLapic(1U, lvt_off, 4U), 0x0001'0000U) << "lvt_off=0x" << std::hex << lvt_off;
+  }
+  EXPECT_EQ(apic.PeekLapic(1U, kLapicRegTimerIcr, 4U), 0U);
+  EXPECT_EQ(apic.PeekLapic(1U, kLapicRegTimerDcr, 4U), 0U);
+  EXPECT_EQ(apic.PeekLapic(1U, kLapicRegEsr, 4U), 0U);
+
+  // Physical RH=1 broadcast must skip INIT-parked CPU 1 (TPR=0, SVR[8]=0) and route to CPU 3.
+  apic.WriteMsi(0xFEEF'F008ULL, 0x66U, 0U);
+  EXPECT_FALSE(cpu0->HasPendingInterrupt(true));
+  EXPECT_FALSE(cpu1->HasPendingInterrupt(true));
+  EXPECT_FALSE(cpu2->HasPendingInterrupt(true));
+  EXPECT_TRUE(cpu3->HasPendingInterrupt(true));
+  ASSERT_TRUE(cpu3->AcknowledgePendingVector(vec));
+  EXPECT_EQ(vec, 0x66U);
+  cpu3->WriteMmio(kLapicRegEoi, 4U, 0U);
 }
 
 TEST(X86ApicTest, MaskedOrDisabledTimerHidesDeadlineAndUnmaskDropsStaleExpiration) {

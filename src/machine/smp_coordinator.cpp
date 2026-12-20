@@ -80,6 +80,7 @@ SmpCoordinator::SmpCoordinator(PlatformBoard& board, std::vector<std::unique_ptr
                                HostConsole& console, std::shared_ptr<spdlog::logger> logger)
     : board_(board), cpus_(cpus), console_(console), logger_(std::move(logger)) {
   cpu_next_timer_.fill(std::numeric_limits<uint64_t>::max());
+  cpu_wfi_wake_mask_.fill(0ULL);
 }
 
 void SmpCoordinator::ResetRunState() {
@@ -95,6 +96,7 @@ void SmpCoordinator::PrepareForReboot() {
   worker_error_ = Status::Ok();
   sleeping_cpus_ = 0;
   cpu_next_timer_.fill(std::numeric_limits<uint64_t>::max());
+  cpu_wfi_wake_mask_.fill(0ULL);
   wfi_wake_epoch_.store(0ULL, std::memory_order_release);
 
   {
@@ -466,6 +468,7 @@ bool SmpCoordinator::WaitWhilePoweredOff(CpuContext& ctx) {
     PoweredOffSafepointGuard guard(*this);
     std::unique_lock<std::mutex> lock(wake_mu_);
     cpu_next_timer_[ctx.cpu_id] = std::numeric_limits<uint64_t>::max();
+    cpu_wfi_wake_mask_[ctx.cpu_id] = 0ULL;
     ++sleeping_cpus_;
 
     wake_cv_.wait(lock, [&]() {
@@ -562,6 +565,7 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(CpuContext& ctx,
     WfiSafepointGuard safepoint_guard(*this);
     std::unique_lock<std::mutex> lock(wake_mu_);
     cpu_next_timer_[ctx.cpu_id] = next_timer;
+    cpu_wfi_wake_mask_[ctx.cpu_id] = wake_mask;
     ++sleeping_cpus_;
 
     if (!has_enabled_wake()) {
@@ -575,17 +579,35 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(CpuContext& ctx,
 
         const bool has_ext = ext_sources_active();
         if (min_timer == std::numeric_limits<uint64_t>::max() && !has_ext) {
-          --sleeping_cpus_;
-          cpu_next_timer_[ctx.cpu_id] = std::numeric_limits<uint64_t>::max();
-          lock.unlock();
-          if (logger_ != nullptr) {
-            logger_->warn("WFI executed with no enabled timers or host wake sources; halting");
+          // Guard against halting the VM while a sibling CPU already has a
+          // pending power-on (e.g., SIPI/PSCI CPU_ON) or enabled WFI IRQ that
+          // has not yet exited its wait loop and decremented `sleeping_cpus_`.
+          auto any_sibling_waking = [&]() -> bool {
+            for (size_t i = 0U; i < cpus_.size(); ++i) {
+              if (cpus_[i]->arch->HasPendingPowerOn() ||
+                  board_.HasPendingWfiIrq(static_cast<uint32_t>(i), cpu_wfi_wake_mask_[i],
+                                          std::numeric_limits<uint64_t>::max())) {
+                return true;
+              }
+            }
+            return false;
+          };
+          if (any_sibling_waking()) {
+            wake_cv_.wait_for(lock, std::chrono::milliseconds(1), [&]() {
+              return has_enabled_wake() || sleeping_cpus_ < cpus_.size() || !any_sibling_waking();
+            });
+          } else {
+            --sleeping_cpus_;
+            cpu_next_timer_[ctx.cpu_id] = std::numeric_limits<uint64_t>::max();
+            cpu_wfi_wake_mask_[ctx.cpu_id] = 0ULL;
+            lock.unlock();
+            if (logger_ != nullptr) {
+              logger_->warn("WFI executed with no enabled timers or host wake sources; halting");
+            }
+            RequestStop(0);
+            return {.keep_running = false, .external_wake = false};
           }
-          RequestStop(0);
-          return {.keep_running = false, .external_wake = false};
-        }
-
-        if (board_.TimerIsWallClock()) {
+        } else if (board_.TimerIsWallClock()) {
           // Wall-clock mode (Linux): wait for real time or any async I/O / IRQ
           // wakeup without warping the platform counter ahead.
           uint64_t wait_us = 10'000ULL;
@@ -631,6 +653,7 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(CpuContext& ctx,
 
     --sleeping_cpus_;
     cpu_next_timer_[ctx.cpu_id] = std::numeric_limits<uint64_t>::max();
+    cpu_wfi_wake_mask_[ctx.cpu_id] = 0ULL;
   }
 
   const bool ext_woke = extra_wake_ready && extra_wake_ready();

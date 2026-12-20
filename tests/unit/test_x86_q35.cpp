@@ -2618,6 +2618,8 @@ std::vector<uint8_t> BuildSmpFourCpuPayload() {
     a.CmpImm(8U, X86Gpr::RAX, 3);
     a.JccRel8(5U, 0);
     patch_rel8(a.Size() - 2U, wait_ack);
+    // Strict acquire fence on weakly-ordered hosts (ARM64) before reading per-AP flags.
+    a.Mfence();
 
     // 10. Validate all counts & per-AP flags; emit `'A'` on pass, `'F'` on failure.
     std::vector<size_t> fail_jumps;

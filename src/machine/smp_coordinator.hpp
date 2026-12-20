@@ -187,6 +187,7 @@ class SmpCoordinator {
   std::condition_variable wake_cv_;
   uint32_t sleeping_cpus_ = 0;
   std::array<uint64_t, kMaxCpus> cpu_next_timer_{};
+  std::array<uint64_t, kMaxCpus> cpu_wfi_wake_mask_{};
   std::atomic<uint64_t> wfi_wake_epoch_{0ULL};
 
   std::mutex safepoint_mu_;
