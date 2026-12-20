@@ -377,6 +377,18 @@ void SimdIntMemInfo(X86SimdIntOp op, bool is_mmx, size_t& len_out, bool& align16
       align16_out = false;
       return;
 
+    // Intel SDM Vol. 2B: SSE4.2 packed string comparisons explicitly allow
+    // unaligned 128-bit memory operands without raising `#GP(0)` (e.g., GCC
+    // `libcpp` `search_line_sse42` executes `pcmpestri $0, (%rdi), %xmm0` on
+    // unaligned source buffers prior to 16-byte loop alignment).
+    case X86SimdIntOp::PCMPESTRM:
+    case X86SimdIntOp::PCMPESTRI:
+    case X86SimdIntOp::PCMPISTRM:
+    case X86SimdIntOp::PCMPISTRI:
+      len_out = 16U;
+      align16_out = false;
+      return;
+
     default:
       len_out = is_mmx ? 8U : 16U;
       align16_out = !is_mmx;

@@ -1442,6 +1442,33 @@ TEST(X86SimdHelpersTest, Sse42PcmpStrAllFourFormsAndFlags) {
   EXPECT_EQ(fx.cpu.vreg_hi[0], 0ULL);
   EXPECT_EQ(prism::X86Rflags(fx.cpu) & prism::kX86RflagsArithMask,
             prism::kX86RflagsCf | prism::kX86RflagsOf);
+
+  // 5. Unaligned 128-bit memory operand (`m128` at `addr & 0xF != 0`) must NOT
+  //    raise `#GP(0)` for SSE4.2 `PCMPESTRI`/`PCMPESTRM`/`PCMPISTRI`/`PCMPISTRM`.
+  constexpr uint64_t kUnalignedEa = 0x1'0003ULL;
+  const char haystack[16] = {'#', 'i', 'f', 'n', 'd', 'e',  'f', ' ',
+                             '_', 'S', 'T', 'D', 'C', '\n', 0,   0};
+  fx.WriteBytes(kUnalignedEa, haystack, sizeof(haystack));
+  load_str(1U, "\r\n\\?", 4U);
+  fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RAX)] = 4ULL;
+  fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RDX)] = 16ULL;
+  fx.cpu.trap_pending = false;
+  fx.helpers.simd_int_exec(
+      &fx.cpu,
+      prism::PackX86SimdIntArg(X86SimdIntOp::PCMPESTRI, 1U, 0U, 0x00U, /*is_mmx=*/false,
+                               /*is_mem=*/true, /*is_ss=*/false, /*is_64=*/false),
+      kUnalignedEa, 0x400ULL, 1ULL);
+  EXPECT_FALSE(fx.cpu.trap_pending);
+  EXPECT_EQ(fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RCX)], 13ULL);
+
+  fx.cpu.trap_pending = false;
+  fx.helpers.simd_int_exec(
+      &fx.cpu,
+      prism::PackX86SimdIntArg(X86SimdIntOp::PCMPISTRI, 1U, 0U, 0x00U, /*is_mmx=*/false,
+                               /*is_mem=*/true, /*is_ss=*/false, /*is_64=*/false),
+      kUnalignedEa, 0x400ULL, 1ULL);
+  EXPECT_FALSE(fx.cpu.trap_pending);
+  EXPECT_EQ(fx.cpu.gpr[static_cast<size_t>(prism::X86Gpr::RCX)], 13ULL);
 }
 
 TEST(X86SimdHelpersTest, X87ExecFwaitMfFnsaveFrstorFxsave64AndClts) {
