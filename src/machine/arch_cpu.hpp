@@ -111,11 +111,47 @@ class ArchCpu {
   virtual const IrRuntimeHooks& IrHooks() const noexcept = 0;
   virtual void BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks) = 0;
 
-  // Architectural trigger checks, fetch translation, IR block translation, and
-  // trap/IRQ delivery.
+  // Architectural debug trigger checks, fetch translation, IR block translation,
+  // and trap/IRQ delivery.
+  //
+  // `HasExecTriggerOnPage(cpu, pc)` signals that `pc` must execute one
+  // instruction at a time via `RunIrInterpBlock(..., max_insns_override = 1U)`
+  // and suppresses direct TB chaining / `JumpCache` installation into `pc`
+  // (covering RV64 `Sdtrig`, x86_64 `DR0..DR3` exec / `RFLAGS.TF` / `RFLAGS.RF`
+  // / `MOV SS` shadow, and AArch64 `DBGBVR` / `MDSCR_EL1.SS`).
   virtual bool HasExecTriggerOnPage(const CpuState& cpu, Addr pc) const noexcept = 0;
   virtual bool CheckAndDeliverExecTrigger(CpuContext& ctx, bool trace_trap,
                                           spdlog::logger* logger) = 0;
+
+  // Optional hook called right before `RunIrBlock` executes inside a
+  // single-instruction `RunIrInterpBlock(..., max_insns_override = 1U)` step,
+  // allowing the architecture to mark single-step debug context (e.g., x86_64
+  // `in_guest_debug_step_` so data watchpoints latch post-access instead of
+  // requesting deferred replay). Default is a no-op.
+  virtual void SetGuestDebugSingleStep(bool /*active*/) noexcept {}
+
+  // Invoked in `RunIrInterpBlock` immediately after `RunIrBlock` finishes
+  // (when `!cpu.debug_exit_pending`) to deliver post-instruction guest debug
+  // exceptions or state transitions (e.g., x86_64 `RFLAGS.TF` / `DR0..DR3`
+  // data `#DB` / `RFLAGS.RF` clear / `MOV SS` shadow, or AArch64 Software
+  // Step `Active-not-pending` -> `Active-pending` transition).
+  // `retired_without_trap` is `!cpu.trap_pending` (never inferred from
+  // `instret` alone because `SVC`/`INT` increment `instret` on trap).
+  // Returns `true` if a guest debug exception was delivered (in which case
+  // the caller must break out of the current slice loop cleanly).
+  virtual bool CheckAndDeliverPostInsnDebug(CpuContext& /*ctx*/, bool /*retired_without_trap*/,
+                                            bool /*trace_trap*/, spdlog::logger* /*logger*/) {
+    return false;
+  }
+
+  // Returns `true` when `cpu.trap_pending` holds a deferred post-access guest
+  // debug trap raised mid-TB before mutating memory (e.g., x86_64 `DR0..DR3`
+  // data watchpoint inside a multi-instruction JIT or IR-interp TB), asking
+  // `ExecutionEngine` to clear `trap_pending` and replay that 1 instruction
+  // via `RunIrInterpBlock(..., max_insns_override = 1U)` with single-step
+  // context active so memory commits before the post-access trap fires.
+  virtual bool NeedsPostAccessDebugReplay(const CpuState& /*cpu*/) const noexcept { return false; }
+
   virtual TbFetchResult PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakpoints,
                                        uint8_t isa_profile, bool mark_before_lookup,
                                        const std::function<void(CpuContext&, Addr)>& mark_code_page,

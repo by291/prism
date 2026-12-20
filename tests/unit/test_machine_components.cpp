@@ -2485,4 +2485,558 @@ TEST(MachineComponentsTest, X86Q35BoardDefaultsValidationAndBootArgs) {
   EXPECT_EQ(cpu_boot.arch_boot_args[3], 0xDEAD'BEEF'CAFE'BABEULL);
 }
 
+// Minimal arch-neutral `ArchCpu` double exercising `ExecutionEngine`'s
+// post-instruction guest debug hooks (`SetGuestDebugSingleStep`,
+// `CheckAndDeliverPostInsnDebug`) and deferred post-access replay contract
+// (`NeedsPostAccessDebugReplay`) across both `IrInterpExecutionEngine` and
+// `JitExecutionEngine`.
+class MockDebugArchCpu final : public prism::ArchCpu {
+ public:
+  static constexpr prism::Addr kBasePc = 0x1000ULL;
+  static constexpr prism::Addr kWatchedPc = 0x1004ULL;
+  static constexpr prism::Addr kDebugHandlerPc = 0x9000ULL;
+  static constexpr uint64_t kDeferredReplayTrapCode = 0x1001ULL;
+  static constexpr uint64_t kSyncFaultTrapCode = 0x0013ULL;
+
+  enum class InsnAction : uint8_t {
+    NORMAL = 0,
+    SYNC_TRAP = 1,
+    HOST_GDB_WATCH = 2,
+    DEFERRED_DATA_WATCH = 3,
+    DEFERRED_THEN_HOST_GDB_WATCH = 4,
+  };
+
+  static uint64_t StepHelper(prism::CpuState* cpu, uint64_t insn_pc, uint64_t insns_so_far,
+                             uint64_t /*a2*/, uint64_t /*a3*/) {
+    auto* self = static_cast<MockDebugArchCpu*>(cpu->machine_ptr);
+    self->helper_pcs.push_back(insn_pc);
+    self->helper_saw_single_step.push_back(self->single_step_active);
+
+    const InsnAction act =
+        (insn_pc == self->special_pc) ? self->special_action : InsnAction::NORMAL;
+
+    if (act == InsnAction::HOST_GDB_WATCH) {
+      cpu->pc = insn_pc;
+      cpu->instret += insns_so_far;
+      cpu->debug_exit_pending = true;
+      return 0ULL;
+    }
+
+    if (act == InsnAction::SYNC_TRAP) {
+      cpu->pc = insn_pc;
+      cpu->instret += insns_so_far;
+      cpu->trap_pending = true;
+      cpu->pending_trap = prism::TrapCause::RawException(kSyncFaultTrapCode, 0xDEADULL);
+      return 0ULL;
+    }
+
+    if (act == InsnAction::DEFERRED_DATA_WATCH) {
+      if (!self->single_step_active || self->always_request_replay) {
+        cpu->pc = insn_pc;
+        cpu->instret += insns_so_far;
+        cpu->trap_pending = true;
+        cpu->pending_trap = prism::TrapCause::RawException(kDeferredReplayTrapCode, 0x2000ULL);
+        return 0ULL;
+      }
+      // Single-step replay: commit architectural side effect and latch post-access debug.
+      cpu->gpr[2] = 42ULL;
+      self->pending_data_watch = true;
+      return 0ULL;
+    }
+
+    if (act == InsnAction::DEFERRED_THEN_HOST_GDB_WATCH) {
+      if (!self->single_step_active) {
+        cpu->pc = insn_pc;
+        cpu->instret += insns_so_far;
+        cpu->trap_pending = true;
+        cpu->pending_trap = prism::TrapCause::RawException(kDeferredReplayTrapCode, 0x2000ULL);
+        return 0ULL;
+      }
+      // During replay, a host GDB watchpoint on the same instruction takes priority.
+      cpu->pc = insn_pc;
+      cpu->instret += insns_so_far;
+      cpu->debug_exit_pending = true;
+      return 0ULL;
+    }
+
+    cpu->gpr[1] += 1ULL;
+    return 0ULL;
+  }
+
+  static uint64_t DummySlowPath(prism::CpuState* /*cpu*/, uint64_t /*a0*/, uint64_t /*a1*/,
+                                uint64_t /*a2*/, uint64_t /*a3*/) {
+    return 0ULL;
+  }
+
+  prism::GuestArch Arch() const noexcept override { return prism::GuestArch::RISCV64; }
+  uint8_t ActivePrivBank(const prism::CpuState& /*cpu*/) const noexcept override { return 0U; }
+  std::string_view PrivModeLabel(const prism::CpuState& /*cpu*/) const noexcept override {
+    return "M";
+  }
+  uint32_t MaxTbInsns() const noexcept override { return 8U; }
+
+  prism::JitSlowPathHelpers SlowPathHelpers() const noexcept override {
+    return prism::JitSlowPathHelpers{
+        .load_slow = &DummySlowPath,
+        .store_slow = &DummySlowPath,
+        .cbo_zero = &DummySlowPath,
+    };
+  }
+  const prism::IrRuntimeHooks& IrHooks() const noexcept override { return ir_hooks_; }
+  void BindRuntimeHooks(prism::CpuContext& ctx, const prism::CpuRuntimeHooks& /*hooks*/) override {
+    ctx.cpu.machine_ptr = this;
+  }
+
+  bool HasExecTriggerOnPage(const prism::CpuState& /*cpu*/,
+                            prism::Addr /*pc*/) const noexcept override {
+    return exec_trigger_on_page;
+  }
+
+  bool CheckAndDeliverExecTrigger(prism::CpuContext& /*ctx*/, bool /*trace_trap*/,
+                                  spdlog::logger* /*logger*/) override {
+    ++exec_trigger_checks;
+    return false;
+  }
+
+  void SetGuestDebugSingleStep(bool active) noexcept override {
+    single_step_active = active;
+    single_step_transitions.push_back(active);
+  }
+
+  bool CheckAndDeliverPostInsnDebug(prism::CpuContext& ctx, bool retired_without_trap,
+                                    bool /*trace_trap*/, spdlog::logger* /*logger*/) override {
+    post_insn_retired_flags.push_back(retired_without_trap);
+    events.push_back(retired_without_trap ? "post_insn:retired" : "post_insn:trap");
+    if (!retired_without_trap) {
+      pending_data_watch = false;
+      return false;
+    }
+    if (deliver_post_insn_debug || pending_data_watch) {
+      pending_data_watch = false;
+      ctx.cpu.pc = kDebugHandlerPc;
+      return true;
+    }
+    return false;
+  }
+
+  bool NeedsPostAccessDebugReplay(const prism::CpuState& cpu) const noexcept override {
+    ++needs_replay_checks;
+    return cpu.trap_pending && cpu.pending_trap.code == kDeferredReplayTrapCode;
+  }
+
+  prism::TbFetchResult PrepareTbFetch(
+      prism::CpuContext& /*ctx*/, prism::Addr pc, bool /*has_breakpoints*/, uint8_t /*isa_profile*/,
+      bool /*mark_before_lookup*/,
+      const std::function<void(prism::CpuContext&, prism::Addr)>& /*mark_code_page*/,
+      bool /*trace_trap*/, spdlog::logger* /*logger*/) override {
+    if (force_non_cacheable) {
+      return prism::TbFetchResult{.outcome = prism::TbFetchResult::Outcome::NON_CACHEABLE_FALLBACK};
+    }
+    return prism::TbFetchResult{
+        .outcome = prism::TbFetchResult::Outcome::READY,
+        .phys_pc = pc,
+        .phys_page1 = prism::kInvalidPhysPage,
+        .spec_flags = 0U,
+        .allow_pcrel = false,
+    };
+  }
+
+  prism::IrBlock TranslateBlock(prism::CpuContext& /*ctx*/, prism::Addr pc,
+                                const std::unordered_set<prism::Addr>* /*breakpoints*/,
+                                uint32_t max_insns_override, uint32_t /*spec_flags*/) override {
+    const uint32_t count = (max_insns_override == 1U) ? 1U : multi_insn_count;
+    prism::IrBlock block{};
+    block.start_pc = pc;
+    block.guest_insn_count = count;
+    block.pcrel = false;
+
+    prism::IrTemp next_temp = 0U;
+    for (uint32_t i = 0U; i < count; ++i) {
+      const prism::Addr insn_pc = pc + (static_cast<prism::Addr>(i) * 4ULL);
+      const prism::IrTemp t_pc = next_temp++;
+      const prism::IrTemp t_insns = next_temp++;
+
+      prism::IrInst c_pc{};
+      c_pc.op = prism::IrOp::CONST_I64;
+      c_pc.dst = t_pc;
+      c_pc.imm = insn_pc;
+      block.insts.push_back(c_pc);
+
+      prism::IrInst c_insns{};
+      c_insns.op = prism::IrOp::CONST_I64;
+      c_insns.dst = t_insns;
+      c_insns.imm = i;
+      block.insts.push_back(c_insns);
+
+      prism::IrInst call{};
+      call.op = prism::IrOp::CALL_HELPER;
+      call.dst = prism::kInvalidTemp;
+      call.imm = reinterpret_cast<uint64_t>(&StepHelper);
+      call.subop = static_cast<uint8_t>(prism::CallHelperEffect::CLOBBER_ALL);
+      call.helper_argc = 2U;
+      call.helper_args[0] = t_pc;
+      call.helper_args[1] = t_insns;
+      call.guest_pc = insn_pc;
+      call.insns_so_far = static_cast<uint16_t>(i);
+      block.insts.push_back(call);
+    }
+
+    prism::IrInst exit_inst{};
+    exit_inst.op = prism::IrOp::EXIT_DIRECT;
+    exit_inst.subop = 0U;
+    exit_inst.imm = pc + (static_cast<prism::Addr>(count) * 4ULL);
+    exit_inst.insns_so_far = static_cast<uint16_t>(count);
+    block.insts.push_back(exit_inst);
+
+    block.temp_count = next_temp;
+    return block;
+  }
+
+  void DeliverPendingTrap(prism::CpuContext& /*ctx*/, const prism::TrapCause& trap,
+                          bool /*trace_trap*/, spdlog::logger* /*logger*/) override {
+    delivered_traps.push_back(trap);
+    events.push_back("deliver_trap");
+  }
+
+  bool DeliverPendingIrq(prism::CpuContext& /*ctx*/, bool /*trace_irq*/,
+                         spdlog::logger* /*logger*/) override {
+    return false;
+  }
+
+  bool IsWfiRequested() const noexcept override { return false; }
+  void ClearWfiRequested() noexcept override {}
+  bool HasWfiWakeEvent() const noexcept override { return false; }
+  uint64_t SnapshotWfiWakeMask(uint64_t& cpu_timer_deadline_out) const noexcept override {
+    cpu_timer_deadline_out = UINT64_MAX;
+    return 0ULL;
+  }
+  bool ComputeNextTimerDeadline(uint64_t /*timer_now*/, uint64_t /*board_timer_cmp*/,
+                                bool /*board_timer_cmp_valid*/,
+                                uint64_t& next_deadline_out) const noexcept override {
+    next_deadline_out = UINT64_MAX;
+    return false;
+  }
+
+  void ResetToBoot(prism::CpuContext& /*ctx*/, const prism::CpuBootParams& /*boot*/,
+                   bool /*is_warm_reboot*/) override {}
+  void FlushAllTlb(prism::CpuContext& /*ctx*/) override {}
+  void SetGdbWatchpoints(const std::vector<prism::Watchpoint>* /*watchpoints*/) override {}
+  void SetSuppressWatchpointsOnce(bool /*suppress*/) noexcept override {}
+  prism::WatchpointHit LastWatchpointHit() const noexcept override { return {}; }
+  std::unordered_map<std::string, std::string> BuildGdbTargetXmlMap() const override { return {}; }
+  uint32_t GdbCoreRegCount() const noexcept override { return 0U; }
+  size_t GdbCoreRegByteSize(uint32_t /*regnum*/) const noexcept override { return 8U; }
+  bool ReadGdbReg(const prism::CpuContext& /*ctx*/, uint32_t /*regnum*/,
+                  std::vector<uint8_t>& /*out*/) const override {
+    return false;
+  }
+  bool WriteGdbReg(prism::CpuContext& /*ctx*/, uint32_t /*regnum*/,
+                   std::span<const uint8_t> /*data*/) override {
+    return false;
+  }
+  bool DebugReadMemory(const prism::CpuContext& /*ctx*/, prism::Addr /*vaddr*/, size_t /*len*/,
+                       std::vector<uint8_t>& /*out*/) const override {
+    return false;
+  }
+  bool DebugWriteMemory(const prism::CpuContext& /*ctx*/, prism::Addr /*vaddr*/,
+                        std::span<const uint8_t> /*data*/) override {
+    return false;
+  }
+  std::string FormatThreadExtraInfo(const prism::CpuContext& /*ctx*/) const override { return ""; }
+
+  void ResetObservations() {
+    single_step_active = false;
+    pending_data_watch = false;
+    exec_trigger_checks = 0U;
+    needs_replay_checks = 0U;
+    helper_pcs.clear();
+    helper_saw_single_step.clear();
+    single_step_transitions.clear();
+    post_insn_retired_flags.clear();
+    delivered_traps.clear();
+    events.clear();
+  }
+
+  // Configuration knobs.
+  bool exec_trigger_on_page = false;
+  bool force_non_cacheable = false;
+  bool deliver_post_insn_debug = false;
+  bool always_request_replay = false;
+  uint32_t multi_insn_count = 2U;
+  prism::Addr special_pc = kBasePc;
+  InsnAction special_action = InsnAction::NORMAL;
+
+  // Live state & recorded observations.
+  bool single_step_active = false;
+  bool pending_data_watch = false;
+  uint32_t exec_trigger_checks = 0U;
+  mutable uint32_t needs_replay_checks = 0U;
+  std::vector<prism::Addr> helper_pcs;
+  std::vector<bool> helper_saw_single_step;
+  std::vector<bool> single_step_transitions;
+  std::vector<bool> post_insn_retired_flags;
+  std::vector<prism::TrapCause> delivered_traps;
+  std::vector<std::string> events;
+
+ private:
+  prism::IrRuntimeHooks ir_hooks_{};
+};
+
+TEST(MachineComponentsTest, PostInsnDebugHooksRespectTrapAndHostGdbPriority) {
+  auto make_ctx = [](MockDebugArchCpu*& arch_out) {
+    auto ctx = std::make_unique<prism::CpuContext>(0U);
+    auto mock = std::make_unique<MockDebugArchCpu>();
+    arch_out = mock.get();
+    ctx->arch = std::move(mock);
+    prism::CpuRuntimeHooks hooks{};
+    ctx->arch->BindRuntimeHooks(*ctx, hooks);
+    ctx->cpu.tlb_ptr = ctx->tlb.Data();
+    return ctx;
+  };
+
+  prism::ExecutionOptions opts{};
+  opts.code_cache_bytes = 2ULL * 1024ULL * 1024ULL;
+  prism::AddressSpace dummy_bus(/*dram_base=*/0x0ULL, /*dram_size=*/64ULL * 1024ULL);
+  prism::ExecutionCallbacks cbs{};
+
+  auto run_suite = [&](bool use_jit) {
+    MockDebugArchCpu* mock = nullptr;
+    auto ctx = make_ctx(mock);
+    if (use_jit) {
+      auto jit_res = prism::CreateJitExecutionEngine(*ctx, dummy_bus, opts, cbs);
+      ASSERT_TRUE(jit_res.IsOk()) << jit_res.GetStatus().Message();
+      ctx->engine = std::move(jit_res).Value();
+    } else {
+      ctx->engine = prism::CreateIrInterpExecutionEngine(opts);
+    }
+
+    // 1. Clean retirement under single-step (`HasExecTriggerOnPage == true`):
+    //    `SetGuestDebugSingleStep(true)` is active during `RunIrBlock` and
+    //    restored to `false` on exit; when `CheckAndDeliverPostInsnDebug`
+    //    delivers a guest debug exception, `exec_budget` is zeroed so the slice
+    //    breaks cleanly after 1 instruction instead of looping `slice_budget`.
+    mock->ResetObservations();
+    mock->exec_trigger_on_page = true;
+    mock->deliver_post_insn_debug = true;
+    mock->special_action = MockDebugArchCpu::InsnAction::NORMAL;
+    ctx->cpu.pc = MockDebugArchCpu::kBasePc;
+    ctx->cpu.instret = 0ULL;
+    ctx->cpu.gpr[1] = 0ULL;
+    ctx->cpu.exec_budget = 64;
+
+    auto res1 = ctx->engine->RunSlice(*ctx, /*slice_budget=*/64ULL, nullptr);
+    ASSERT_TRUE(res1.IsOk()) << res1.GetStatus().Message();
+    EXPECT_FALSE(res1.Value().hit_watchpoint);
+    EXPECT_EQ(ctx->cpu.instret, 1ULL);
+    EXPECT_EQ(ctx->cpu.gpr[1], 1ULL);
+    EXPECT_EQ(ctx->cpu.pc, MockDebugArchCpu::kDebugHandlerPc);
+    EXPECT_EQ(ctx->cpu.exec_budget, 0);
+    EXPECT_FALSE(mock->single_step_active);
+    EXPECT_EQ(mock->helper_saw_single_step, (std::vector<bool>{true}));
+    EXPECT_EQ(mock->single_step_transitions, (std::vector<bool>{true, false}));
+    EXPECT_EQ(mock->post_insn_retired_flags, (std::vector<bool>{true}));
+    EXPECT_TRUE(mock->delivered_traps.empty());
+
+    // 2. Synchronous trap (`retired_without_trap == false`):
+    //    `CheckAndDeliverPostInsnDebug(ctx, false, ...)` runs BEFORE
+    //    `DeliverPendingTrap(...)`, and single-step context is restored.
+    mock->ResetObservations();
+    mock->exec_trigger_on_page = true;
+    mock->deliver_post_insn_debug = true;
+    mock->special_pc = MockDebugArchCpu::kBasePc;
+    mock->special_action = MockDebugArchCpu::InsnAction::SYNC_TRAP;
+    ctx->cpu.pc = MockDebugArchCpu::kBasePc;
+    ctx->cpu.instret = 0ULL;
+    ctx->cpu.exec_budget = 64;
+
+    auto res2 = ctx->engine->RunSlice(*ctx, /*slice_budget=*/64ULL, nullptr);
+    ASSERT_TRUE(res2.IsOk()) << res2.GetStatus().Message();
+    EXPECT_FALSE(res2.Value().hit_watchpoint);
+    EXPECT_FALSE(ctx->cpu.trap_pending);
+    EXPECT_FALSE(mock->single_step_active);
+    EXPECT_EQ(mock->single_step_transitions, (std::vector<bool>{true, false}));
+    EXPECT_EQ(mock->post_insn_retired_flags, (std::vector<bool>{false}));
+    ASSERT_EQ(mock->delivered_traps.size(), 1U);
+    EXPECT_EQ(mock->delivered_traps[0].code, MockDebugArchCpu::kSyncFaultTrapCode);
+    EXPECT_EQ(mock->delivered_traps[0].tval, 0xDEADULL);
+    EXPECT_EQ(mock->events, (std::vector<std::string>{"post_insn:trap", "deliver_trap"}));
+
+    // 3. Host GDB watchpoint priority (`debug_exit_pending == true`):
+    //    `CheckAndDeliverPostInsnDebug`, `NeedsPostAccessDebugReplay`, and
+    //    `DeliverPendingTrap` are ALL skipped; `debug_exit_pending` is cleared;
+    //    `hit_watchpoint` is `true`; single-step context is restored.
+    mock->ResetObservations();
+    mock->exec_trigger_on_page = true;
+    mock->deliver_post_insn_debug = true;
+    mock->special_pc = MockDebugArchCpu::kBasePc;
+    mock->special_action = MockDebugArchCpu::InsnAction::HOST_GDB_WATCH;
+    ctx->cpu.pc = MockDebugArchCpu::kBasePc;
+    ctx->cpu.instret = 0ULL;
+
+    auto res3 = ctx->engine->RunSlice(*ctx, /*slice_budget=*/64ULL, nullptr);
+    ASSERT_TRUE(res3.IsOk()) << res3.GetStatus().Message();
+    EXPECT_TRUE(res3.Value().hit_watchpoint);
+    EXPECT_FALSE(ctx->cpu.debug_exit_pending);
+    EXPECT_FALSE(mock->single_step_active);
+    EXPECT_EQ(mock->single_step_transitions, (std::vector<bool>{true, false}));
+    EXPECT_TRUE(mock->post_insn_retired_flags.empty());
+    EXPECT_EQ(mock->needs_replay_checks, 0U);
+    EXPECT_TRUE(mock->delivered_traps.empty());
+    // 4. In JIT mode, `NON_CACHEABLE_FALLBACK` (`HandleNonCacheableFallback`)
+    //    routes through `RunIrInterpBlock(..., max_insns_override = 1U)` and
+    //    invokes `SetGuestDebugSingleStep` + `CheckAndDeliverPostInsnDebug`.
+    if (use_jit) {
+      mock->ResetObservations();
+      mock->exec_trigger_on_page = false;
+      mock->force_non_cacheable = true;
+      mock->deliver_post_insn_debug = true;
+      mock->special_action = MockDebugArchCpu::InsnAction::NORMAL;
+      ctx->cpu.pc = MockDebugArchCpu::kBasePc;
+      ctx->cpu.instret = 0ULL;
+      ctx->cpu.gpr[1] = 0ULL;
+      ctx->cpu.exec_budget = 64;
+      ctx->engine->FlushAll(*ctx);
+
+      auto res4 = ctx->engine->RunSlice(*ctx, /*slice_budget=*/64ULL, nullptr);
+      ASSERT_TRUE(res4.IsOk()) << res4.GetStatus().Message();
+      EXPECT_FALSE(res4.Value().hit_watchpoint);
+      EXPECT_EQ(ctx->cpu.instret, 1ULL);
+      EXPECT_EQ(ctx->cpu.gpr[1], 1ULL);
+      EXPECT_EQ(ctx->cpu.pc, MockDebugArchCpu::kDebugHandlerPc);
+      EXPECT_EQ(ctx->cpu.exec_budget, 0);
+      EXPECT_FALSE(mock->single_step_active);
+      EXPECT_EQ(mock->helper_saw_single_step, (std::vector<bool>{true}));
+      EXPECT_EQ(mock->single_step_transitions, (std::vector<bool>{true, false}));
+      EXPECT_EQ(mock->post_insn_retired_flags, (std::vector<bool>{true}));
+      mock->force_non_cacheable = false;
+    }
+  };
+
+  run_suite(/*use_jit=*/false);
+  if (prism::HostHasJitBackend()) {
+    run_suite(/*use_jit=*/true);
+  }
+}
+
+TEST(MachineComponentsTest, DeferredPostAccessDebugReplayInIrInterpAndJit) {
+  auto make_ctx = [](MockDebugArchCpu*& arch_out) {
+    auto ctx = std::make_unique<prism::CpuContext>(0U);
+    auto mock = std::make_unique<MockDebugArchCpu>();
+    arch_out = mock.get();
+    ctx->arch = std::move(mock);
+    prism::CpuRuntimeHooks hooks{};
+    ctx->arch->BindRuntimeHooks(*ctx, hooks);
+    ctx->cpu.tlb_ptr = ctx->tlb.Data();
+    return ctx;
+  };
+
+  prism::ExecutionOptions opts{};
+  opts.code_cache_bytes = 2ULL * 1024ULL * 1024ULL;
+  prism::AddressSpace dummy_bus(/*dram_base=*/0x0ULL, /*dram_size=*/64ULL * 1024ULL);
+  prism::ExecutionCallbacks cbs{};
+
+  auto run_replay_suite = [&](bool use_jit) {
+    MockDebugArchCpu* mock = nullptr;
+    auto ctx = make_ctx(mock);
+    if (use_jit) {
+      auto jit_res = prism::CreateJitExecutionEngine(*ctx, dummy_bus, opts, cbs);
+      ASSERT_TRUE(jit_res.IsOk()) << jit_res.GetStatus().Message();
+      ctx->engine = std::move(jit_res).Value();
+    } else {
+      ctx->engine = prism::CreateIrInterpExecutionEngine(opts);
+    }
+
+    // 1. Multi-instruction TB (`0x1000` normal, `0x1004` deferred data watch):
+    //    First pass executes `0x1000` and aborts `0x1004` before committing;
+    //    `ExecutionEngine` clears `trap_pending` and replays `0x1004` with
+    //    `SetGuestDebugSingleStep(true)`, committing `gpr[2] = 42` and then
+    //    delivering the post-access debug trap via `CheckAndDeliverPostInsnDebug`.
+    mock->ResetObservations();
+    mock->exec_trigger_on_page = false;
+    mock->deliver_post_insn_debug = false;
+    mock->always_request_replay = false;
+    mock->multi_insn_count = 2U;
+    mock->special_pc = MockDebugArchCpu::kWatchedPc;
+    mock->special_action = MockDebugArchCpu::InsnAction::DEFERRED_DATA_WATCH;
+    ctx->cpu.pc = MockDebugArchCpu::kBasePc;
+    ctx->cpu.instret = 0ULL;
+    ctx->cpu.gpr[1] = 0ULL;
+    ctx->cpu.gpr[2] = 0ULL;
+
+    auto res1 = ctx->engine->RunSlice(*ctx, /*slice_budget=*/64ULL, nullptr);
+    ASSERT_TRUE(res1.IsOk()) << res1.GetStatus().Message();
+    EXPECT_FALSE(res1.Value().hit_watchpoint);
+    EXPECT_FALSE(ctx->cpu.trap_pending);
+    EXPECT_EQ(ctx->cpu.gpr[1], 1ULL);
+    EXPECT_EQ(ctx->cpu.gpr[2], 42ULL);
+    EXPECT_EQ(ctx->cpu.instret, 2ULL);
+    EXPECT_EQ(ctx->cpu.pc, MockDebugArchCpu::kDebugHandlerPc);
+    EXPECT_EQ(ctx->cpu.exec_budget, 0);
+    EXPECT_FALSE(mock->single_step_active);
+    EXPECT_EQ(mock->helper_pcs,
+              (std::vector<prism::Addr>{MockDebugArchCpu::kBasePc, MockDebugArchCpu::kWatchedPc,
+                                        MockDebugArchCpu::kWatchedPc}));
+    EXPECT_EQ(mock->helper_saw_single_step, (std::vector<bool>{false, false, true}));
+    EXPECT_EQ(mock->single_step_transitions, (std::vector<bool>{true, false}));
+    EXPECT_EQ(mock->post_insn_retired_flags, (std::vector<bool>{true}));
+    EXPECT_TRUE(mock->delivered_traps.empty());
+
+    // 2. Host GDB watchpoint encountered during deferred replay still wins
+    //    over guest post-access debug and propagates `hit_watchpoint == true`.
+    mock->ResetObservations();
+    mock->special_pc = MockDebugArchCpu::kWatchedPc;
+    mock->special_action = MockDebugArchCpu::InsnAction::DEFERRED_THEN_HOST_GDB_WATCH;
+    ctx->cpu.pc = MockDebugArchCpu::kBasePc;
+    ctx->cpu.instret = 0ULL;
+    ctx->cpu.gpr[1] = 0ULL;
+    ctx->cpu.gpr[2] = 0ULL;
+    ctx->engine->FlushAll(*ctx);
+
+    auto res2 = ctx->engine->RunSlice(*ctx, /*slice_budget=*/64ULL, nullptr);
+    ASSERT_TRUE(res2.IsOk()) << res2.GetStatus().Message();
+    EXPECT_TRUE(res2.Value().hit_watchpoint);
+    EXPECT_FALSE(ctx->cpu.debug_exit_pending);
+    EXPECT_FALSE(ctx->cpu.trap_pending);
+    EXPECT_EQ(ctx->cpu.pc, MockDebugArchCpu::kWatchedPc);
+    EXPECT_EQ(ctx->cpu.instret, 1ULL);
+    EXPECT_FALSE(mock->single_step_active);
+    EXPECT_EQ(mock->single_step_transitions, (std::vector<bool>{true, false}));
+    EXPECT_TRUE(mock->post_insn_retired_flags.empty());
+    EXPECT_TRUE(mock->delivered_traps.empty());
+
+    // 3. Recursion guard (`!is_debug_replay`): even if `NeedsPostAccessDebugReplay`
+    //    stays `true` during the replay step itself, `RunIrInterpBlock` replays
+    //    at most once and falls back to `CheckAndDeliverPostInsnDebug(..., false)`
+    //    + `DeliverPendingTrap(...)` without recursing infinitely.
+    mock->ResetObservations();
+    mock->always_request_replay = true;
+    mock->special_pc = MockDebugArchCpu::kWatchedPc;
+    mock->special_action = MockDebugArchCpu::InsnAction::DEFERRED_DATA_WATCH;
+    ctx->cpu.pc = MockDebugArchCpu::kBasePc;
+    ctx->cpu.instret = 0ULL;
+    ctx->cpu.gpr[1] = 0ULL;
+    ctx->cpu.gpr[2] = 0ULL;
+    ctx->engine->FlushAll(*ctx);
+
+    auto res3 = ctx->engine->RunSlice(*ctx, /*slice_budget=*/64ULL, nullptr);
+    ASSERT_TRUE(res3.IsOk()) << res3.GetStatus().Message();
+    EXPECT_FALSE(res3.Value().hit_watchpoint);
+    EXPECT_FALSE(ctx->cpu.trap_pending);
+    EXPECT_FALSE(mock->single_step_active);
+    EXPECT_EQ(mock->helper_pcs,
+              (std::vector<prism::Addr>{MockDebugArchCpu::kBasePc, MockDebugArchCpu::kWatchedPc,
+                                        MockDebugArchCpu::kWatchedPc}));
+    EXPECT_EQ(mock->single_step_transitions, (std::vector<bool>{true, false}));
+    EXPECT_EQ(mock->post_insn_retired_flags, (std::vector<bool>{false}));
+    ASSERT_EQ(mock->delivered_traps.size(), 1U);
+    EXPECT_EQ(mock->delivered_traps[0].code, MockDebugArchCpu::kDeferredReplayTrapCode);
+    EXPECT_EQ(mock->events, (std::vector<std::string>{"post_insn:trap", "deliver_trap"}));
+  };
+
+  run_replay_suite(/*use_jit=*/false);
+  if (prism::HostHasJitBackend()) {
+    run_replay_suite(/*use_jit=*/true);
+  }
+}
+
 }  // namespace

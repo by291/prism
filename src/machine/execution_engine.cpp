@@ -35,13 +35,42 @@ namespace {
 
 constexpr uint32_t kMaxJitHopsPerSlice = 256U;
 
+// RAII guard toggling `ArchCpu::SetGuestDebugSingleStep` around a single-insn
+// `RunIrBlock` execution so transient single-step state is always restored even
+// on early returns or deferred post-access watchpoint replays.
+class GuestDebugStepGuard {
+ public:
+  GuestDebugStepGuard(ArchCpu& arch, bool active) noexcept : arch_(arch), active_(active) {
+    if (active_) {
+      arch_.SetGuestDebugSingleStep(true);
+    }
+  }
+
+  ~GuestDebugStepGuard() {
+    if (active_) {
+      arch_.SetGuestDebugSingleStep(false);
+    }
+  }
+
+  GuestDebugStepGuard(const GuestDebugStepGuard&) = delete;
+  GuestDebugStepGuard& operator=(const GuestDebugStepGuard&) = delete;
+
+ private:
+  ArchCpu& arch_;
+  bool active_ = false;
+};
+
 // Translates and executes one flat-IR block on `ctx`, checking any armed
-// architectural execute trigger BEFORE fetching/translating `pc` and delivering
-// any pending synchronous trap via `ctx.arch->DeliverPendingTrap`.
+// architectural execute trigger BEFORE fetching/translating `pc`, replaying a
+// deferred post-access guest data watchpoint as a single instruction (at most
+// once, guarded by `is_debug_replay`), and delivering post-instruction guest
+// debug exceptions or pending synchronous traps via `ctx.arch`.
 // Returns `true` if a host GDB watchpoint stopped the block (consuming
-// `cpu.debug_exit_pending` without touching `trap_pending`).
+// `cpu.debug_exit_pending` without touching `trap_pending` or invoking guest
+// post-instruction debug hooks).
 bool RunIrInterpBlock(CpuContext& ctx, const ExecutionOptions& opts,
-                      const std::unordered_set<Addr>* breakpoints, uint32_t max_insns_override) {
+                      const std::unordered_set<Addr>* breakpoints, uint32_t max_insns_override,
+                      bool is_debug_replay = false) {
   if (ctx.arch->CheckAndDeliverExecTrigger(ctx, opts.trace_trap, opts.logger.get())) {
     return false;
   }
@@ -60,21 +89,39 @@ bool RunIrInterpBlock(CpuContext& ctx, const ExecutionOptions& opts,
   }
 
   ctx.cpu.pc_page_base = ctx.cpu.pc & ~kPageMask;
-  RunIrBlock(block, ctx.cpu, ctx.arch->IrHooks());
+  {
+    const GuestDebugStepGuard debug_step_guard(*ctx.arch, max_insns_override == 1U);
+    RunIrBlock(block, ctx.cpu, ctx.arch->IrHooks());
+  }
 
   if (ctx.cpu.debug_exit_pending) {
     // Host GDB watchpoint fired pre-access: consume `debug_exit_pending`
     // cleanly so no caller observes an armed abort flag, leaving architectural
-    // `trap_pending` and `pending_trap` untouched.
+    // `trap_pending`, `pending_trap`, and guest post-insn debug untouched.
     ctx.cpu.debug_exit_pending = false;
     return true;
   }
 
   if (ctx.cpu.trap_pending) {
+    if (!is_debug_replay && ctx.arch->NeedsPostAccessDebugReplay(ctx.cpu)) {
+      ctx.cpu.trap_pending = false;
+      ctx.cpu.pending_trap = {};
+      return RunIrInterpBlock(ctx, opts, breakpoints, /*max_insns_override=*/1U,
+                              /*is_debug_replay=*/true);
+    }
+
     const TrapCause trap = ctx.cpu.pending_trap;
     ctx.cpu.trap_pending = false;
     ctx.cpu.pending_trap = {};
+    (void)ctx.arch->CheckAndDeliverPostInsnDebug(ctx, /*retired_without_trap=*/false,
+                                                 opts.trace_trap, opts.logger.get());
     ctx.arch->DeliverPendingTrap(ctx, trap, opts.trace_trap, opts.logger.get());
+    return false;
+  }
+
+  if (ctx.arch->CheckAndDeliverPostInsnDebug(ctx, /*retired_without_trap=*/true, opts.trace_trap,
+                                             opts.logger.get())) {
+    ctx.cpu.exec_budget = 0;
   }
 
   return false;
@@ -641,8 +688,10 @@ class JitExecutionEngine final : public ExecutionEngine {
           hit_watch = true;
           break;
         }
-        if (ctx.cpu.instret == instret_before || ctx.arch->IsWfiRequested()) {
-          // A synchronous trap (including execute trigger breakpoint) or WFI fired.
+        if (ctx.cpu.instret == instret_before || ctx.arch->IsWfiRequested() ||
+            ctx.cpu.exec_budget <= 0) {
+          // A synchronous trap (including execute trigger or post-insn guest
+          // debug exception), serializing helper, or WFI fired.
           break;
         }
         --ctx.cpu.exec_budget;
@@ -690,6 +739,16 @@ class JitExecutionEngine final : public ExecutionEngine {
       }
 
       if (ctx.cpu.trap_pending) {
+        if (ctx.arch->NeedsPostAccessDebugReplay(ctx.cpu)) {
+          ctx.cpu.trap_pending = false;
+          ctx.cpu.pending_trap = {};
+          if (RunIrInterpBlock(ctx, opts_, breakpoints, /*max_insns_override=*/1U,
+                               /*is_debug_replay=*/true)) {
+            hit_watch = true;
+          }
+          break;
+        }
+
         const TrapCause trap = ctx.cpu.pending_trap;
         ctx.cpu.trap_pending = false;
         ctx.cpu.pending_trap = {};
