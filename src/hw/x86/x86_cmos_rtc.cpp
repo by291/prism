@@ -346,6 +346,9 @@ void X86CmosRtc::ExecuteTimerAction(PendingTimerAction act) {
   if (act.cancel_id != 0ULL && act.cancel_cb) {
     act.cancel_cb(act.cancel_id);
   }
+  if (act.cancel2_id != 0ULL && act.cancel2_cb) {
+    act.cancel2_cb(act.cancel2_id);
+  }
   if (!act.schedule || !act.schedule_cb) {
     return;
   }
@@ -404,17 +407,45 @@ void X86CmosRtc::SetAlarmScheduler(ScheduleTimerFn schedule_cb, CancelTimerFn ca
   PendingTimerAction act{};
   {
     std::unique_lock<std::mutex> lock(mu_);
-    // Capture cancellation without incrementing `pending_timer_ops_` so the
-    // wait below never deadlocks on this call's own pending action.
+    // Capture cancellation and detach existing callbacks BEFORE waiting so no
+    // concurrent `WritePort` or `OnAlarmTimerFired` can arm a new timer across
+    // the drain wait, and without incrementing `pending_timer_ops_` so we
+    // never deadlock on our own pending action.
     act = BuildCancelActionLocked(/*track_op=*/false);
+    schedule_cb_ = {};
+    cancel_cb_ = {};
+
+    // Drain any in-flight timer callback invocation before installing new
+    // callbacks or returning (e.g., `DetachEventLoop` / `~X86CmosRtc`).
+    timer_op_cv_.wait(lock, [this]() { return pending_timer_ops_ == 0U; });
+
+    // Defensively capture any timer installed by a concurrent
+    // `SetAlarmScheduler` call while we waited before overwriting `cancel_cb_`.
+    if (active_timer_id_ != 0ULL) {
+      if (act.cancel_id == 0ULL) {
+        act.cancel_id = active_timer_id_;
+        act.cancel_cb = cancel_cb_;
+      } else {
+        act.cancel2_id = active_timer_id_;
+        act.cancel2_cb = cancel_cb_;
+      }
+      active_timer_id_ = 0ULL;
+    }
+
     schedule_cb_ = std::move(schedule_cb);
     cancel_cb_ = std::move(cancel_cb);
-    // Drain any in-flight timer callback invocation before returning so callers
-    // (such as `DetachEventLoop` / `~X86CmosRtc`) never race host timer teardown.
-    timer_op_cv_.wait(lock, [this]() { return pending_timer_ops_ == 0U; });
     if (schedule_cb_ && (reg_b_ & kRegBAie) != 0U && (reg_b_ & kRegBSet) == 0U) {
       const uint64_t min_sec = alarm_armed_ ? armed_target_sec_ : (GuestNowSecLocked() + 1ULL);
       PendingTimerAction arm = BuildArmActionLocked(min_sec, /*track_op=*/false);
+      if (arm.cancel_id != 0ULL) {
+        if (act.cancel_id == 0ULL) {
+          act.cancel_id = arm.cancel_id;
+          act.cancel_cb = std::move(arm.cancel_cb);
+        } else {
+          act.cancel2_id = arm.cancel_id;
+          act.cancel2_cb = std::move(arm.cancel_cb);
+        }
+      }
       if (arm.schedule) {
         act.schedule = arm.schedule;
         act.delay_ms = arm.delay_ms;

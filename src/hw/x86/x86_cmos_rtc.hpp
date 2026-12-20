@@ -26,8 +26,8 @@
 // 1. Lock order: `X86CmosRtc::mu_` -> `PlatformIrqController::mu_` (leaf).
 // 2. Host alarm timer scheduling/cancellation (`schedule_cb_` / `cancel_cb_`)
 //    ALWAYS executes strictly outside `mu_` using the same `pending_timer_ops_`
-//    drain barrier as `Pl031` so `SetAlarmScheduler({}, {})` and destructor
-//    teardown never deadlock with `IoEventLoop::RemoveTimer()`.
+//    drain barrier as `GoldfishRtc` so `SetAlarmScheduler({}, {})` and
+//    destructor teardown never deadlock with `IoEventLoop::RemoveTimer()`.
 // =============================================================================
 
 #include <array>
@@ -116,6 +116,8 @@ class X86CmosRtc final : public IoPortDevice {
   struct PendingTimerAction {
     uint64_t cancel_id = 0ULL;
     CancelTimerFn cancel_cb;
+    uint64_t cancel2_id = 0ULL;
+    CancelTimerFn cancel2_cb;
     bool schedule = false;
     uint64_t delay_ms = 0ULL;
     uint64_t generation = 0ULL;
@@ -123,7 +125,8 @@ class X86CmosRtc final : public IoPortDevice {
     CancelTimerFn schedule_cancel_cb;
 
     bool HasWork() const noexcept {
-      return (cancel_id != 0ULL && cancel_cb) || (schedule && schedule_cb);
+      return (cancel_id != 0ULL && cancel_cb) || (cancel2_id != 0ULL && cancel2_cb) ||
+             (schedule && schedule_cb);
     }
   };
 
