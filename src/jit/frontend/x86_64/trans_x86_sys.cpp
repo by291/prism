@@ -87,6 +87,19 @@ void TranslateInsOuts(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   const uint16_t next_insns = static_cast<uint16_t>(ctx.insns_so_far + 1U);
 
   auto emit_one = [&]() {
+    if (ctx.spec.cpl != 0U) {
+      // Enforce `CPL <= IOPL` strictly before any memory access so `OUTS`/`INS`
+      // with an unmapped pointer raises `#GP(0)` rather than `#PF`.
+      const IrTemp iopl = b.EmitAlu(IrOp::AND,
+                                    b.EmitAlu(IrOp::SHR_U, b.EmitReadCpuU64(x86_slot::kRflags),
+                                              b.EmitConst(kX86RflagsIoplShift)),
+                                    b.EmitConst(3ULL));
+      const size_t ok_br = b.EmitBranchCond(CondCode::EQ, iopl, b.EmitConst(3ULL), 0ULL);
+      ctx.EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::GP), true, 0U), 0ULL);
+      b.PatchBranchTarget(ok_br, b.NextInstIndex());
+      ctx.block_ended = false;
+    }
+
     const IrTemp port = ctx.ReadGpr(kRdx, 2U);
     const IrTemp ptr = ctx.ReadGpr(ptr_reg, addr_sz, /*has_rex=*/true);
     if (is_ins) {
@@ -483,6 +496,9 @@ bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn) {
         };
         b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.stac_clac), args, 3U,
                          /*has_ret=*/false, CallHelperEffect::CLOBBER_ALL);
+        // Terminate the TB so JIT backends reload pinned `tlb_ptr` after bank switch.
+        b.EmitExitDirect(/*exit_slot=*/0U, ctx.next_rip, next_insns);
+        ctx.block_ended = true;
       }
       return true;
 

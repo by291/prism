@@ -1665,8 +1665,10 @@ uint64_t HelperX86StacClac(CpuState* cpu, uint64_t is_stac, uint64_t pc, uint64_
   } else {
     X86Rflags(*cpu) &= ~kX86RflagsAc;
   }
-  // Switch between `SUPERVISOR` and `SUPERVISOR_SUM` in O(1) without flushing TBs.
+  // Switch between `SUPERVISOR` and `SUPERVISOR_SUM` in O(1) without flushing TBs,
+  // and zero `exec_budget` so JIT backends exit and reload pinned `tlb_ptr`.
   env->mmu->SyncActiveTlb(*cpu, *env->sysregs);
+  cpu->exec_budget = 0;
   return 0ULL;
 }
 
@@ -1694,8 +1696,17 @@ uint64_t HelperX86Popf(CpuState* cpu, uint64_t popped, uint64_t op_size, uint64_
   if (op_size != 2ULL) {
     next &= ~(kX86RflagsRf | kX86RflagsVm);
   }
-  X86Rflags(*cpu) = next | kX86RflagsReserved1;
+  const uint64_t next_rflags = next | kX86RflagsReserved1;
+  X86Rflags(*cpu) = next_rflags;
   X86CcOpSlot(*cpu) = static_cast<uint64_t>(X86CcOp::EFLAGS);
+  if (env->mmu != nullptr && cpl < 3U && ((cur ^ next_rflags) & kX86RflagsAc) != 0ULL &&
+      (env->sysregs->Cr4() & kX86Cr4Smap) != 0ULL) {
+    env->mmu->SyncActiveTlb(*cpu, *env->sysregs);
+    cpu->exec_budget = 0;
+  }
+  if ((cur & kX86RflagsIf) == 0ULL && (next_rflags & kX86RflagsIf) != 0ULL) {
+    cpu->exec_budget = 0;
+  }
   return 0ULL;
 }
 

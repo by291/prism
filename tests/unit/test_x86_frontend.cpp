@@ -1980,21 +1980,60 @@ TEST(X86TranslatorCtrlSysTest, FusedJccCmovSetccCallRetRepStringsAndSysOps) {
     const size_t tlb_idx = (kX86DataBase >> prism::kPageShift) & prism::SoftTlb::kIndexMask;
     EXPECT_EQ(sup_entries[tlb_idx].read_tag, kX86DataBase & ~prism::kPageMask);
 
+    // Multi-instruction sequence `STAC; MOV RAX, [RDI]; CLAC`: `STAC` terminates its
+    // TB with `exec_budget == 0` so the subsequent TB reloads the switched `tlb_ptr`.
+    h.WriteU64(kX86DataBase + 0x40ULL, 0x0123'4567'89AB'CDEFULL);
     a.Clear();
     a.Stac();
+    a.LoadMem(8, X86Gpr::RAX, X86Gpr::RDI, 0);
+    a.Clac();
     h.WriteBytes(kX86CodeBase, a.Bytes());
-    h.RunAt(kX86CodeBase, 1U);
+    h.SetGpr(X86Gpr::RDI, kX86DataBase + 0x40ULL);
+    h.SetGpr(X86Gpr::RAX, 0ULL);
+    h.cpu.exec_budget = 100;
+    const prism::IrBlock stac_blk = h.RunAt(kX86CodeBase);
+    EXPECT_EQ(stac_blk.guest_insn_count, 1U);
+    EXPECT_EQ(h.cpu.pc, kX86CodeBase + 3ULL);
+    EXPECT_EQ(h.cpu.exec_budget, 0);
     EXPECT_NE(h.Rflags() & prism::kX86RflagsAc, 0ULL);
     EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR_SUM);
     EXPECT_EQ(h.cpu.tlb_ptr, h.tlb.Data(prism::TlbBank::SUPERVISOR_SUM));
     EXPECT_EQ(sup_entries[tlb_idx].read_tag, kX86DataBase & ~prism::kPageMask);
 
-    a.Clear();
-    a.Clac();
-    h.WriteBytes(kX86CodeBase, a.Bytes());
-    h.RunAt(kX86CodeBase, 1U);
+    h.cpu.exec_budget = 100;
+    const prism::IrBlock load_clac_blk = h.RunAt(kX86CodeBase + 3ULL);
+    EXPECT_EQ(load_clac_blk.guest_insn_count, 2U);
+    EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0x0123'4567'89AB'CDEFULL);
     EXPECT_EQ(h.Rflags() & prism::kX86RflagsAc, 0ULL);
     EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
+    EXPECT_EQ(h.cpu.exec_budget, 0);
+
+    // `POPFQ` at CPL 0 flipping `AC` under `CR4.SMAP` syncs `SoftTlb` bank, zeroes
+    // `exec_budget`, and terminates the TB; flipping `IF` 0 -> 1 also yields budget.
+    a.Clear();
+    a.EmitByte(0x9DU).Nop();  // POPFQ; NOP
+    h.WriteBytes(kX86CodeBase, a.Bytes());
+    h.SetRflags(prism::kX86RflagsReserved1);
+    h.WriteU64(kX86StackTop - 8ULL, prism::kX86RflagsReserved1 | prism::kX86RflagsAc);
+    h.SetGpr(X86Gpr::RSP, kX86StackTop - 8ULL);
+    h.cpu.exec_budget = 100;
+    const prism::IrBlock popf_ac_on = h.RunAt(kX86CodeBase);
+    EXPECT_EQ(popf_ac_on.guest_insn_count, 1U);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsAc, 0ULL);
+    EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR_SUM);
+    EXPECT_EQ(h.cpu.tlb_ptr, h.tlb.Data(prism::TlbBank::SUPERVISOR_SUM));
+    EXPECT_EQ(h.cpu.exec_budget, 0);
+
+    h.WriteU64(kX86StackTop - 8ULL, prism::kX86RflagsReserved1 | prism::kX86RflagsIf);
+    h.SetGpr(X86Gpr::RSP, kX86StackTop - 8ULL);
+    h.cpu.exec_budget = 100;
+    const prism::IrBlock popf_ac_off_if_on = h.RunAt(kX86CodeBase);
+    EXPECT_EQ(popf_ac_off_if_on.guest_insn_count, 1U);
+    EXPECT_EQ(h.Rflags() & prism::kX86RflagsAc, 0ULL);
+    EXPECT_NE(h.Rflags() & prism::kX86RflagsIf, 0ULL);
+    EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
+    EXPECT_EQ(h.cpu.tlb_ptr, h.tlb.Data(prism::TlbBank::SUPERVISOR));
+    EXPECT_EQ(h.cpu.exec_budget, 0);
 
     // STAC at CPL 3 raises `#UD`.
     set_user_page(h, true);
@@ -2041,6 +2080,21 @@ TEST(X86TranslatorCtrlSysTest, FusedJccCmovSetccCallRetRepStringsAndSysOps) {
     h.RunAt(kX86CodeBase, 3U);
     EXPECT_EQ(io_dev.regs[2], 0xA5U);
     EXPECT_EQ(*h.bus.DramHostPtr(kX86DataBase + 16ULL, 1U), 0xA5U);
+
+    // `OUTSB` at CPL 3 with `IOPL == 0` and unmapped `[RSI]` must raise `#GP(0)`, not `#PF`.
+    set_user_page(h, true);
+    h.sysregs.SetCpl(3U);
+    h.mmu.SyncActiveTlb(h.cpu, h.sysregs);
+    h.SetRflags(prism::kX86RflagsReserved1);
+    h.SetGpr(X86Gpr::RDX, 0x82U);
+    h.SetGpr(X86Gpr::RSI, 0x0000'0000'DEAD'0000ULL);
+    h.WriteBytes(kX86CodeBase, {0x6E});  // OUTSB
+    h.RunAt(kX86CodeBase, 1U);
+    EXPECT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
+              static_cast<uint8_t>(prism::X86Exception::GP));
+    EXPECT_TRUE(prism::UnpackX86TrapHasErrorCode(h.cpu.pending_trap.code));
+    EXPECT_EQ(prism::UnpackX86TrapErrorCode(h.cpu.pending_trap.code), 0U);
   }
 
   // 8. `CPUID`, `RDTSC`/`RDTSCP`, `RDMSR`/`WRMSR`, `MOV CR*`/`DR*`, `SYSCALL`/`SYSRET`,
@@ -2218,7 +2272,7 @@ TEST(X86TranslatorCtrlSysTest, FusedJccCmovSetccCallRetRepStringsAndSysOps) {
     EXPECT_EQ(h.sysregs.Gdtr().base, 0x0000'0000'0004'0000ULL);
     EXPECT_EQ(h.sysregs.Gdtr().limit, 0x7FU);
 
-    // `PUSH FS` / `MOV AX, CS` / `SLDT` / `STR` / `LAR` / `LSL` / `VERR` / `VERW`.
+    // `MOV EAX, CS` / `LAR` / `LSL` / `VERR` / `VERW`.
     constexpr uint64_t kCodeDesc = 0x00AF'9B00'0000'FFFFULL;  // DPL=0, S=1, RX, G=1, L=1, P=1
     constexpr uint64_t kDataDesc = 0x00CF'9300'0000'FFFFULL;  // DPL=0, S=1, RW, G=1, DB=1, P=1
     h.WriteU64(kX86DataBase + 0x08ULL, kCodeDesc);

@@ -37,11 +37,6 @@ constexpr uint8_t kRcx = static_cast<uint8_t>(X86Gpr::RCX);
 constexpr uint8_t kRsp = static_cast<uint8_t>(X86Gpr::RSP);
 constexpr uint8_t kRbp = static_cast<uint8_t>(X86Gpr::RBP);
 
-// Architectural RFLAGS bits writable by `POPF`/`POPFQ` at CPL 0 (`RF`/`VM` cleared).
-constexpr uint64_t kPopfValidMask = kX86RflagsArithMask | kX86RflagsReserved1 | kX86RflagsTf |
-                                    kX86RflagsIf | kX86RflagsDf | kX86RflagsIoplMask |
-                                    kX86RflagsNt | kX86RflagsAc | kX86RflagsId;
-
 // Masks `SF`, `ZF`, `AF`, `PF`, and `CF` transferred by `LAHF`/`SAHF`.
 constexpr uint64_t kSahfMask =
     kX86RflagsSf | kX86RflagsZf | kX86RflagsAf | kX86RflagsPf | kX86RflagsCf;
@@ -274,30 +269,21 @@ void TranslatePushf(X86TransCtx& ctx, const X86DecodedInsn& insn) {
 void TranslatePopf(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   IrBuilder& b = ctx.builder;
   const uint8_t sz = insn.op_size;
+  const uint16_t next_insns = static_cast<uint16_t>(ctx.insns_so_far + 1U);
   const IrTemp old_rsp = ctx.ReadGpr(kRsp, 8U);
   const IrTemp popped = ctx.EmitLoadMem(old_rsp, sz, /*sign_extend=*/false, /*is_ss_seg=*/true);
   ctx.WriteGpr(kRsp, b.EmitAlu(IrOp::ADD, old_rsp, b.EmitConst(sz)), 8U);
 
-  if (ctx.spec.cpl == 0U) {
-    const IrTemp cur = ctx.EmitMaterializeRflags();
-    const uint64_t writable = (sz == 2U) ? (kPopfValidMask & 0xFFFFULL) : kPopfValidMask;
-    const IrTemp kept = b.EmitAlu(IrOp::AND, cur, b.EmitConst(~writable));
-    const IrTemp taken = b.EmitAlu(IrOp::AND, popped, b.EmitConst(writable));
-    IrTemp next = b.EmitAlu(IrOp::OR, kept, taken);
-    if (sz != 2U) {
-      next = b.EmitAlu(IrOp::AND, next, b.EmitConst(~(kX86RflagsRf | kX86RflagsVm)));
-    }
-    next = b.EmitAlu(IrOp::OR, next, b.EmitConst(kX86RflagsReserved1));
-    b.EmitWriteCpuU64(x86_slot::kRflags, next);
-    return;
-  }
-
-  // Non-zero CPL delegates to `HelperX86Popf` for exact `CPL`/`IOPL` gating.
+  // Delegate to `HelperX86Popf` for exact `CPL`/`IOPL` gating, `SMAP` `AC`
+  // SoftTLB bank sync, and `IF` 0->1 budget yield, then end the TB so JIT
+  // backends reload pinned `tlb_ptr` and evaluate newly deliverable IRQs.
   ctx.FlushLazyCc();
   const IrTemp args[2] = {popped, b.EmitConst(sz)};
   b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.popf), args, 2U, /*has_ret=*/false,
                    CallHelperEffect::CLOBBER_ALL);
   ctx.InvalidateLazyCc();
+  b.EmitExitDirect(/*exit_slot=*/0U, ctx.next_rip, next_insns);
+  ctx.block_ended = true;
 }
 
 void TranslateStringOp(X86TransCtx& ctx, const X86DecodedInsn& insn) {
