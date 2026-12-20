@@ -2890,6 +2890,7 @@ TEST(GdbX86MachineTest, TargetXmlCanonicalGprOrderAllRegBanksAndAtomicRollback) 
               std::string::npos);
     EXPECT_NE(core_xml.find("name=\"eflags\" bitsize=\"32\" type=\"i386_eflags\" regnum=\"17\""),
               std::string::npos);
+    EXPECT_NE(core_xml.find("<field name=\"IOPL\" start=\"12\" end=\"13\"/>"), std::string::npos);
     EXPECT_NE(core_xml.find("name=\"st0\" bitsize=\"80\" type=\"i387_ext\" regnum=\"24\""),
               std::string::npos);
     EXPECT_NE(
@@ -2972,7 +2973,13 @@ TEST(GdbX86MachineTest, TargetXmlCanonicalGprOrderAllRegBanksAndAtomicRollback) 
     EXPECT_EQ(machine->Cpu(0U).gpr[static_cast<size_t>(prism::X86Gpr::RBX)],
               0x1122'3344'5566'7788ULL);
 
-    // 3. Segment registers (`cs..gs` = 18..23 = 0x12..0x17) and `CS.RPL -> CPL` sync.
+    // 3. `eflags` (`17 = 0x11`: reserved bit 1 always preserved), segment
+    //    registers (`cs..gs` = 18..23 = 0x12..0x17), and `CS.RPL -> CPL` sync.
+    ASSERT_TRUE(client.Exchange("P11=" + EncodeRegLe32(0x0000'0044U), reply));  // PF|ZF, bit 1 = 0
+    EXPECT_EQ(reply, "OK");
+    ASSERT_TRUE(client.Exchange("p11", reply));
+    EXPECT_EQ(reply, EncodeRegLe32(0x0000'0046U));  // Reserved bit 1 forced set.
+
     ASSERT_TRUE(client.Exchange("P14=" + EncodeRegLe32(0x23U), reply));  // ds
     EXPECT_EQ(reply, "OK");
     ASSERT_TRUE(client.Exchange("p14", reply));
@@ -3052,6 +3059,20 @@ TEST(GdbX86MachineTest, TargetXmlCanonicalGprOrderAllRegBanksAndAtomicRollback) 
     EXPECT_EQ(reply, st3_hex);
     ASSERT_TRUE(client.Exchange(fmt::format("p{:x}", prism::kX86GdbRegStBase + 5U), reply));
     EXPECT_EQ(reply, st0_hex);
+
+    // Explicitly clear all x87 tags via `ftag` (`P22`), then write `+0.0` into
+    // empty `st0` (phys slot 0) and verify `ftag` tags slot 0 as zero (`01` -> `0xFFFD`).
+    ASSERT_TRUE(client.Exchange(
+        fmt::format("P{:x}={}", prism::kX86GdbRegFtag, EncodeRegLe32(0xFFFFU)), reply));
+    EXPECT_EQ(reply, "OK");
+    ASSERT_TRUE(client.Exchange(fmt::format("p{:x}", prism::kX86GdbRegFtag), reply));
+    EXPECT_EQ(reply, EncodeRegLe32(0xFFFFU));
+    const std::string pos_zero_hex = EncodeRegLe80(0ULL, 0U);
+    ASSERT_TRUE(client.Exchange(fmt::format("P{:x}={}", prism::kX86GdbRegStBase + 0U, pos_zero_hex),
+                                reply));
+    EXPECT_EQ(reply, "OK");
+    ASSERT_TRUE(client.Exchange(fmt::format("p{:x}", prism::kX86GdbRegFtag), reply));
+    EXPECT_EQ(reply, EncodeRegLe32(0xFFFDU));
 
     // 5. SSE `xmm0..xmm15` (16 bytes) and `mxcsr` (masked by `kX86MxcsrValidMask = 0xFFFF`).
     const std::string xmm7_hex = EncodeRegLe128(0x0123'4567'89AB'CDEFULL, 0xFEDC'BA98'7654'3210ULL);
@@ -3252,11 +3273,18 @@ TEST(GdbX86MachineTest, AtomicCrossPageDebugWriteRollsBackOnUnmappedSecondPage) 
   EXPECT_EQ(unpaged_tail, 0x1111'2222'3333'4444ULL);
   EXPECT_EQ(smc_calls, 0U);
 
-  // Valid in-bounds `DebugWrite` succeeds and fires SMC callback once.
-  EXPECT_TRUE(mmu.DebugWrite(cpu, sysregs, kPage0Pa + 0xFF8ULL, cross_data.data(), 8U));
+  // Valid 2-page `DebugWrite` across two marked code pages (`0x8FF8..0x9007`)
+  // succeeds and fires SMC notifications for both pages (`smc_calls == 2`).
+  constexpr prism::Addr kPage1Pa = 0x9000ULL;
+  bus.MarkCodePage(kPage1Pa);
+  EXPECT_TRUE(
+      mmu.DebugWrite(cpu, sysregs, kPage0Pa + 0xFF8ULL, cross_data.data(), cross_data.size()));
   ASSERT_TRUE(bus.ReadPhys(kPage0Pa + 0xFF8ULL, 8U, page0_tail));
   EXPECT_EQ(page0_tail, 0x8877'6655'4433'2211ULL);
-  EXPECT_EQ(smc_calls, 1U);
+  uint64_t page1_head = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(kPage1Pa, 8U, page1_head));
+  EXPECT_EQ(page1_head, 0x01FF'EEDD'CCBB'AA99ULL);
+  EXPECT_EQ(smc_calls, 2U);
 }
 
 TEST(GdbX86MachineTest, BreakpointsSingleStepAndWatchpointsWithStepOver) {
@@ -3264,15 +3292,14 @@ TEST(GdbX86MachineTest, BreakpointsSingleStepAndWatchpointsWithStepOver) {
   constexpr uint64_t kDataAddr = 0x20'0000ULL;
 
   // Build bare-metal x86_64 test program with known instruction offsets:
-  //   off_step0: mov rbx, kDataAddr
+  //   entry:     mov rbx, kDataAddr
   //   off_step1: mov eax, 0x42
   //   off_swbp:  mov qword ptr [rbx], rax       (Z0 swbreak + Z2 write watchpoint)
   //   off_hwbp:  mov rcx, qword ptr [rbx]       (Z1 hwbreak + Z3 read watchpoint)
-  //   off_awp:   add qword ptr [rbx], 1         (Z4 access watchpoint)
-  //   off_done:  mov rdx, 0x99
+  //   off_awp:   mov qword ptr [rbx + 8], rcx   (Z4 access watchpoint)
+  //              mov r8d, 0x99
   //              <ACPI S5 poweroff>
   prism::test_asm::X86Asm a;
-  const uint64_t off_step0 = a.Size();
   a.MovRegImm64(prism::X86Gpr::RBX, kDataAddr);
   const uint64_t off_step1 = a.Size();
   a.MovRegImm32(prism::X86Gpr::RAX, 0x42U);
@@ -3281,13 +3308,9 @@ TEST(GdbX86MachineTest, BreakpointsSingleStepAndWatchpointsWithStepOver) {
   const uint64_t off_hwbp = a.Size();
   a.LoadMem(8U, prism::X86Gpr::RCX, prism::X86Gpr::RBX, 0);
   const uint64_t off_awp = a.Size();
-  // `add qword ptr [rbx + 8], rcx`? Use simple `mov [rbx + 8], rcx` at `kDataAddr + 8` for `Z4`.
   a.StoreMem(8U, prism::X86Gpr::RBX, 8, prism::X86Gpr::RCX);
-  const uint64_t off_done = a.Size();
   a.MovRegImm32(prism::X86Gpr::R8, 0x99U);
   EmitQ35Poweroff(a);
-  (void)off_step0;
-  (void)off_done;
 
   for (const auto mode : ActiveX86GdbExecModes()) {
     SCOPED_TRACE(mode == prism::MachineConfig::ExecMode::JIT ? "jit" : "ir-interp");
@@ -3452,15 +3475,22 @@ TEST(GdbX86MachineTest, SmpThreadExtraInfoSelectionVContAndRealModeCsRebase) {
     EXPECT_EQ(read_extra_info("1"), "CPU 0 (LM CPL0)");
     EXPECT_EQ(read_extra_info("2"), "CPU 1 (OFF)");
 
-    // 2. Continue briefly so CPU 0 sends INIT+SIPI and CPU 1 enters Real Mode,
-    //    then interrupt with async `Ctrl-C`.
-    ASSERT_TRUE(client.SendPacket("c"));
-    prism::test::SleepMs(30);
-    ASSERT_TRUE(client.SendRaw("\x03"));
-    ASSERT_TRUE(client.RecvPacket(reply));
-    EXPECT_TRUE(reply.starts_with("T02thread:")) << "Unexpected stop reply: " << reply;
-
-    EXPECT_EQ(read_extra_info("2"), "CPU 1 (RM CPL0)");
+    // 2. Continue in short slices until CPU 0 sends INIT+SIPI and CPU 1 enters
+    //    Real Mode (`CPU 1 (RM CPL0)`), avoiding fixed-sleep flakes under load.
+    bool ap_online = false;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+      ASSERT_TRUE(client.SendPacket("c"));
+      prism::test::SleepMs(10);
+      ASSERT_TRUE(client.SendRaw("\x03"));
+      ASSERT_TRUE(client.RecvPacket(reply));
+      ASSERT_TRUE(reply.starts_with("T02thread:")) << "Unexpected stop reply: " << reply;
+      if (read_extra_info("2") == "CPU 1 (RM CPL0)") {
+        ap_online = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(ap_online) << "AP did not enter Real Mode; last extra info: "
+                           << read_extra_info("2");
 
     // 3. Switch general thread to CPU 1 (`Hg2`), inspect `cs == 0x0800`, and
     //    step CPU 1 via `vCont;s:2` while verifying CPU 0's `r12` does not move.

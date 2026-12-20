@@ -1552,26 +1552,7 @@ bool X86Mmu::DebugWrite(const CpuState& cpu, const X86SysRegBank& sysregs, Addr 
   dbg_sys.SetCpl(0U);
   const uint64_t dbg_rflags = X86Rflags(cpu) | kX86RflagsAc;
 
-  struct DebugWriteChunk {
-    Addr paddr = 0ULL;
-    size_t src_offset = 0U;
-    size_t len = 0U;
-    uint8_t* dram_ptr = nullptr;
-    bool is_lapic = false;
-  };
-
-  // Phase 1: pre-validate canonicality, page translations, and physical
-  // writability across ALL touched pages before mutating any guest byte or
-  // firing SMC callbacks, guaranteeing atomic cross-page failure semantics.
-  std::vector<DebugWriteChunk> chunks;
-  chunks.reserve((len / kPageSize) + 2U);
-
-  size_t done = 0U;
-  while (done < len) {
-    const Addr cur_va = vaddr + done;
-    const size_t chunk =
-        std::min(len - done, static_cast<size_t>(kPageSize - (cur_va & kPageMask)));
-    Addr pa = cur_va;
+  auto translate_chunk = [&](Addr cur_va, Addr& pa_out) noexcept -> bool {
     if (paging_on) {
       if (!IsCanonicalX86Addr(cur_va)) {
         return false;
@@ -1582,51 +1563,64 @@ bool X86Mmu::DebugWrite(const CpuState& cpu, const X86SysRegBank& sysregs, Addr 
       if (!walk.ok) {
         return false;
       }
-      pa = walk.paddr;
-    } else if (cur_va >= kMaxPhysAddr) {
+      pa_out = walk.paddr;
+      return true;
+    }
+    if (cur_va >= kMaxPhysAddr) {
       return false;
     }
+    pa_out = cur_va;
+    return true;
+  };
 
-    const bool is_lapic = IsLocalApicPage(sysregs, pa);
-    uint8_t* dram_ptr = nullptr;
-    if (!is_lapic) {
-      dram_ptr = bus_.DramHostPtr(pa, chunk);
-      if (dram_ptr == nullptr) {
-        for (size_t i = 0U; i < chunk; ++i) {
-          if (!bus_.IsPhysMapped(pa + i, 1U)) {
-            return false;
-          }
-        }
-      }
+  // Pass 1 (zero-allocation): validate canonicality, page translations, and
+  // physical writability across EVERY touched page before mutating any guest
+  // byte or firing SMC callbacks, guaranteeing atomic cross-page failure
+  // semantics with strict `noexcept` safety.
+  size_t done = 0U;
+  while (done < len) {
+    const Addr cur_va = vaddr + done;
+    const size_t chunk =
+        std::min(len - done, static_cast<size_t>(kPageSize - (cur_va & kPageMask)));
+    Addr pa = 0ULL;
+    if (!translate_chunk(cur_va, pa)) {
+      return false;
     }
-
-    chunks.push_back(DebugWriteChunk{
-        .paddr = pa,
-        .src_offset = done,
-        .len = chunk,
-        .dram_ptr = dram_ptr,
-        .is_lapic = is_lapic,
-    });
-    done += chunk;
-  }
-
-  // Phase 2: all touched pages validated — commit bytes and notify SMC once
-  // per committed non-LAPIC page.
-  for (const DebugWriteChunk& c : chunks) {
-    if (c.is_lapic) {
-      WriteApicBytes(*sysregs.ApicTarget(), c.paddr, src + c.src_offset, c.len);
-      continue;
-    }
-    if (c.dram_ptr != nullptr) {
-      std::memcpy(c.dram_ptr, src + c.src_offset, c.len);
-    } else {
-      for (size_t i = 0U; i < c.len; ++i) {
-        if (!bus_.WritePhys(c.paddr + i, 1U, src[c.src_offset + i])) {
+    if (!IsLocalApicPage(sysregs, pa) && bus_.DramHostPtr(pa, chunk) == nullptr) {
+      for (size_t i = 0U; i < chunk; ++i) {
+        if (!bus_.IsPhysMapped(pa + i, 1U)) {
           return false;
         }
       }
     }
-    NotifyCodePageWrite(c.paddr);
+    done += chunk;
+  }
+
+  // Pass 2: all touched pages validated — commit bytes and notify SMC once
+  // per committed non-LAPIC page.
+  done = 0U;
+  while (done < len) {
+    const Addr cur_va = vaddr + done;
+    const size_t chunk =
+        std::min(len - done, static_cast<size_t>(kPageSize - (cur_va & kPageMask)));
+    Addr pa = 0ULL;
+    if (!translate_chunk(cur_va, pa)) {
+      return false;
+    }
+    if (IsLocalApicPage(sysregs, pa)) {
+      WriteApicBytes(*sysregs.ApicTarget(), pa, src + done, chunk);
+    } else if (uint8_t* const dram_ptr = bus_.DramHostPtr(pa, chunk); dram_ptr != nullptr) {
+      std::memcpy(dram_ptr, src + done, chunk);
+      NotifyCodePageWrite(pa);
+    } else {
+      for (size_t i = 0U; i < chunk; ++i) {
+        if (!bus_.WritePhys(pa + i, 1U, src[done + i])) {
+          return false;
+        }
+      }
+      NotifyCodePageWrite(pa);
+    }
+    done += chunk;
   }
   return true;
 }

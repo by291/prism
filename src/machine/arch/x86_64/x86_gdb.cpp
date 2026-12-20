@@ -134,6 +134,7 @@ std::string BuildCoreXml() {
       "    <field name=\"IF\" start=\"9\" end=\"9\"/>\n"
       "    <field name=\"DF\" start=\"10\" end=\"10\"/>\n"
       "    <field name=\"OF\" start=\"11\" end=\"11\"/>\n"
+      "    <field name=\"IOPL\" start=\"12\" end=\"13\"/>\n"
       "    <field name=\"NT\" start=\"14\" end=\"14\"/>\n"
       "    <field name=\"RF\" start=\"16\" end=\"16\"/>\n"
       "    <field name=\"VM\" start=\"17\" end=\"17\"/>\n"
@@ -525,9 +526,9 @@ bool WriteX86GdbReg(CpuContext& ctx, X86SysRegBank& sysregs, X86Mmu& mmu, uint32
     v.sign_exp = static_cast<uint16_t>(data[8]) |
                  static_cast<uint16_t>(static_cast<uint16_t>(data[9]) << 8U);
     fpu.st_phys[phys] = v;
-    if (v.mant != 0ULL || v.sign_exp != 0U) {
-      fpu.SetNonEmpty(phys);
-    }
+    // Mark slot non-empty unconditionally so standalone `P` writes of `+0.0`
+    // and `-0.0` behave identically (`G` restores `ftag` afterward at reg 34).
+    fpu.SetNonEmpty(phys);
     return true;
   }
   if (regnum >= kX86GdbRegFctrl && regnum <= kX86GdbRegFop) {
