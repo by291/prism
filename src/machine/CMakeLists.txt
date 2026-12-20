@@ -29,7 +29,8 @@ add_library(prism_machine STATIC
   arch/riscv/riscv_cpu.cpp
   arch/x86_64/x86_cpu.cpp
 
-  # Firmware/ELF64 boot image loaders and generic `libfdt` v17 builder.
+  # Firmware/ELF64 boot image loaders, `libfdt` v17 builder, and ACPI/AML encoder.
+  boot/acpi_builder.cpp
   boot/boot_loader.cpp
   boot/elf_loader.cpp
   boot/fdt_builder.cpp
@@ -41,6 +42,9 @@ add_library(prism_machine STATIC
   boards/arm_virt/arm_psci.cpp
   boards/arm_virt/arm_virt_board.cpp
   boards/arm_virt/arm_virt_fdt.cpp
+
+  # Self-contained x86_64 QEMU `q35` static ACPI tables.
+  boards/x86_q35/x86_acpi.cpp
 
   # Self-contained QEMU `virt` board assembly and Devicetree builder.
   boards/virt/virt_board.cpp
