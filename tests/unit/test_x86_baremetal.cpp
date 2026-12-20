@@ -119,7 +119,8 @@ struct X86TestHarness {
   std::atomic<bool> stop{false};
   std::vector<Addr> smc_writes;
 
-  X86TestHarness(AddressSpace& b, IoPortSpace* io, bool use_jit, uint32_t cpu_id = 0U)
+  X86TestHarness(AddressSpace& b, IoPortSpace* io, bool use_jit, uint32_t cpu_id = 0U,
+                 prism::X86ApicTarget* apic_target = nullptr)
       : bus(b), io_ports(io), ctx(cpu_id) {
     auto smc_cb = [this](uint64_t paddr) {
       smc_writes.push_back(paddr);
@@ -128,7 +129,9 @@ struct X86TestHarness {
       }
     };
 
-    auto cpu = std::make_unique<X86Cpu>(bus_, ctx.tlb, cpu_id, io_ports, smc_cb);
+    auto cpu =
+        std::make_unique<X86Cpu>(bus_, ctx.tlb, cpu_id, io_ports, smc_cb,
+                                 /*smp_mode=*/false, std::function<uint64_t()>{}, apic_target);
     x86 = cpu.get();
     ctx.arch = std::move(cpu);
 
@@ -2064,6 +2067,98 @@ TEST(X86BareMetalTest, RetfqSameAndOuterPrivilegeAndInvalidCsFault) {
     EXPECT_TRUE(ctx.cpu.trap_pending);
     EXPECT_EQ(prism::UnpackX86TrapVector(ctx.cpu.pending_trap.code),
               static_cast<uint8_t>(prism::X86Exception::GP));
+  }
+}
+
+TEST(X86BareMetalTest, StiInterruptShadowAcrossPageBoundaryAndSingleStep) {
+  auto bus_res = AddressSpace::Create(kDramBase, kDramSize);
+  ASSERT_TRUE(bus_res.IsOk()) << bus_res.GetStatus().Message();
+  AddressSpace bus = std::move(bus_res.Value());
+
+  struct StubPendingApic final : prism::X86ApicTarget {
+    bool irq_pending = true;
+    bool nmi_pending = false;
+    uint8_t vec = 0x40U;
+    uint32_t ack_count = 0U;
+
+    uint8_t ReadTpr() const noexcept override { return 0U; }
+    void WriteTpr(uint8_t) noexcept override {}
+    uint64_t ReadApicBase() const noexcept override { return 0xFEE0'0900ULL; }
+    void WriteApicBase(uint64_t) noexcept override {}
+    uint64_t ReadTscDeadline() const noexcept override { return 0ULL; }
+    void WriteTscDeadline(uint64_t) noexcept override {}
+    bool HasPendingNmi() const noexcept override { return nmi_pending; }
+    void ConsumePendingNmi() noexcept override { nmi_pending = false; }
+    bool HasPendingInterrupt(bool if_enabled) const noexcept override {
+      return if_enabled && irq_pending;
+    }
+    bool AcknowledgePendingVector(uint8_t& vector_out) noexcept override {
+      if (!irq_pending) {
+        return false;
+      }
+      irq_pending = false;
+      vector_out = vec;
+      ++ack_count;
+      return true;
+    }
+    uint64_t TimerDeadline() const noexcept override {
+      return std::numeric_limits<uint64_t>::max();
+    }
+  };
+
+  // Place `STI` at the final byte of page 2 (`0x2FFF`) and `HLT` at `0x3000`.
+  constexpr Addr kGdtBase = 0x1000ULL;
+  constexpr Addr kStiPc = 0x2FFFULL;
+  constexpr Addr kHltPc = 0x3000ULL;
+  constexpr Addr kIdtBase = 0x4000ULL;
+  constexpr Addr kIsrPc = 0x5000ULL;
+  WriteU64Phys(bus, kGdtBase + 0U, 0ULL);
+  WriteU64Phys(bus, kGdtBase + 8U, 0x00AF'9A00'0000'FFFFULL);  // 0x08: 64-bit code
+  bus.WritePhys(kStiPc, 1U, 0xFBU);                            // STI
+  bus.WritePhys(kHltPc, 1U, 0xF4U);                            // HLT
+  bus.WritePhys(kIsrPc, 1U, 0xF4U);                            // ISR: HLT
+
+  // Minimal 64-bit IDT entry for vector `0x40` pointing to `kIsrPc`.
+  const Addr gate = kIdtBase + 0x40U * 16U;
+  const uint64_t lo = (kIsrPc & 0xFFFFULL) | (uint64_t{0x08U} << 16) | (uint64_t{0x8E00U} << 32) |
+                      (((kIsrPc >> 16) & 0xFFFFULL) << 48);
+  const uint64_t hi = kIsrPc >> 32;
+  WriteU64Phys(bus, gate + 0U, lo);
+  WriteU64Phys(bus, gate + 8U, hi);
+
+  for (const bool use_jit : {false, true}) {
+    StubPendingApic apic;
+    X86TestHarness h(bus, /*io=*/nullptr, use_jit, /*cpu_id=*/0U, &apic);
+    CpuBootParams boot{};
+    boot.entry_pc = kStiPc;
+    boot.arch_boot_args[2] = kGdtBase;
+    h.Boot(boot);
+    h.x86->SysRegs().SetGdtr(prism::X86DescTable{kGdtBase, 0x1FU});
+    h.x86->SysRegs().SetIdtr(prism::X86DescTable{kIdtBase, 0x0FFFU});
+    h.ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RSP)] = 0x9000ULL;
+
+    // 1. Execute `STI` at `0x2FFF`: page boundary forces TB exit at `0x3000`.
+    auto r1 = h.ctx.engine->RunSlice(h.ctx, 64U, /*breakpoints=*/nullptr);
+    ASSERT_TRUE(r1.IsOk());
+    EXPECT_EQ(h.ctx.cpu.pc, kHltPc);
+    EXPECT_FALSE(h.x86->IsWfiRequested());
+
+    // 2. Immediate `DeliverPendingIrq` at `0x3000` MUST inhibit maskable IRQ due to `STI` shadow.
+    EXPECT_FALSE(h.x86->DeliverPendingIrq(h.ctx, false, nullptr));
+    EXPECT_EQ(apic.ack_count, 0U);
+    EXPECT_EQ(h.ctx.cpu.pc, kHltPc);
+
+    // 3. Next slice executes `HLT` at `0x3000` with `IF = 1`, advancing PC to `0x3001`.
+    auto r2 = h.ctx.engine->RunSlice(h.ctx, 64U, /*breakpoints=*/nullptr);
+    ASSERT_TRUE(r2.IsOk());
+    EXPECT_TRUE(h.x86->IsWfiRequested());
+    EXPECT_EQ(h.ctx.cpu.pc, kHltPc + 1ULL);
+
+    // 4. Now the shadow has expired and `DeliverPendingIrq` delivers vector `0x40` cleanly.
+    EXPECT_TRUE(h.x86->DeliverPendingIrq(h.ctx, false, nullptr));
+    EXPECT_EQ(apic.ack_count, 1U);
+    EXPECT_EQ(h.ctx.cpu.pc, kIsrPc);
+    EXPECT_FALSE(h.x86->IsWfiRequested());
   }
 }
 

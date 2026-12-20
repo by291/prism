@@ -296,6 +296,7 @@ void X86Cpu::DeliverPendingTrap(CpuContext& ctx, const TrapCause& trap, bool tra
   const bool delivered = DeliverX86Trap(ctx.cpu, sysregs_, mmu_, trap);
   ctx.cpu.trap_pending = false;
   ctx.cpu.pending_trap = {};
+  env_.sti_shadow_active = false;
   mmu_.SyncActiveTlb(ctx.cpu, sysregs_);
 
   if (!delivered) {
@@ -349,6 +350,12 @@ bool X86Cpu::DeliverPendingIrq(CpuContext& ctx, bool trace_irq, spdlog::logger* 
       logger->info("[cpu{}] x86_64 NMI pc=0x{:x} -> pc=0x{:x}", ctx.cpu_id, old_pc, ctx.cpu.pc);
     }
     return true;
+  }
+
+  const bool inhibit_maskable = env_.sti_shadow_active && (ctx.cpu.pc == env_.sti_shadow_pc);
+  env_.sti_shadow_active = false;
+  if (inhibit_maskable) {
+    return false;
   }
 
   const bool if_enabled = (ReadMaterializedRflags(ctx.cpu) & kX86RflagsIf) != 0ULL;
@@ -428,6 +435,8 @@ void X86Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*is_w
   triple_faulted_ = false;
   env_.hlt_requested = false;
   env_.hlt_if_enabled = true;
+  env_.sti_shadow_active = false;
+  env_.sti_shadow_pc = 0ULL;
   env_.gdb_watch_info = {};
 
   std::memset(ctx.cpu.gpr, 0, sizeof(ctx.cpu.gpr));
@@ -500,6 +509,8 @@ bool X86Cpu::ConsumePendingPowerOn(CpuContext& ctx) {
   triple_faulted_ = false;
   env_.hlt_requested = false;
   env_.hlt_if_enabled = true;
+  env_.sti_shadow_active = false;
+  env_.sti_shadow_pc = 0ULL;
   env_.gdb_watch_info = {};
 
   std::memset(ctx.cpu.gpr, 0, sizeof(ctx.cpu.gpr));

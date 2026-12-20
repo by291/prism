@@ -300,12 +300,13 @@ bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn) {
           return true;
         }
         ctx.FlushLazyCc();
-        const IrTemp args[3] = {
+        const IrTemp args[4] = {
             b.EmitConst(is_sti ? 1ULL : 0ULL),
             ctx.EmitPcAddr(0),
             b.EmitConst(ctx.insns_so_far),
+            ctx.EmitPcAddr(static_cast<int64_t>(ctx.next_rip - ctx.pc)),
         };
-        b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.cli_sti), args, 3U, /*has_ret=*/false,
+        b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.cli_sti), args, 4U, /*has_ret=*/false,
                          CallHelperEffect::CLOBBER_ALL);
         if (is_sti) {
           // Enforce Intel's 1-instruction `STI` interrupt shadow by keeping the

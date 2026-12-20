@@ -137,6 +137,13 @@ struct X86RuntimeEnv {
   // Latched `RFLAGS.IF` snapshot captured by `HelperX86Hlt` so `CLI; HLT`
   // ignores maskable interrupts and timers while still waking on NMI/reset.
   bool hlt_if_enabled = true;
+  // Architectural 1-instruction `STI` interrupt shadow backstop (Intel SDM
+  // Vol. 2B `STI`): set when `STI` transitions `IF` `0 -> 1` and cleared on the
+  // next `DeliverPendingIrq` / trap / reset. Ensures maskable IRQs cannot slip
+  // between `STI` and a shadowed `HLT` even across 4 KiB page boundaries or
+  // single-step TB exits.
+  bool sti_shadow_active = false;
+  Addr sti_shadow_pc = 0ULL;
   WatchpointHit gdb_watch_info{};
 
   // Optional deterministic guest TSC callback used by `RDTSC`/`RDTSCP` (falls
@@ -339,9 +346,9 @@ uint64_t HelperX86ReadDr(CpuState* cpu, uint64_t dr_idx, uint64_t pc, uint64_t i
 // `a0 = dr_idx (0..7), a1 = val, a2 = pc, a3 = insns -> 0` (CPL 0)
 uint64_t HelperX86WriteDr(CpuState* cpu, uint64_t dr_idx, uint64_t val, uint64_t pc,
                           uint64_t insns) noexcept;
-// `a0 = is_sti (0/1), a1 = pc, a2 = insns, a3 = unused -> 0` (enforces `CPL <= IOPL`)
+// `a0 = is_sti (0/1), a1 = pc, a2 = insns, a3 = next_rip -> 0` (enforces `CPL <= IOPL`)
 uint64_t HelperX86CliSti(CpuState* cpu, uint64_t is_sti, uint64_t pc, uint64_t insns,
-                         uint64_t unused) noexcept;
+                         uint64_t next_rip) noexcept;
 // `a0 = is_stac (0/1), a1 = pc, a2 = insns, a3 = unused -> 0` (CPL 0 + `CR4.SMAP`; O(1) TLB sync)
 uint64_t HelperX86StacClac(CpuState* cpu, uint64_t is_stac, uint64_t pc, uint64_t insns,
                            uint64_t unused) noexcept;

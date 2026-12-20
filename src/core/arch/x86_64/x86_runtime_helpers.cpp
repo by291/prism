@@ -1668,7 +1668,7 @@ uint64_t HelperX86WriteDr(CpuState* cpu, uint64_t dr_idx, uint64_t val, uint64_t
 }
 
 uint64_t HelperX86CliSti(CpuState* cpu, uint64_t is_sti, uint64_t pc, uint64_t insns,
-                         uint64_t /*unused*/) noexcept {
+                         uint64_t next_rip) noexcept {
   X86RuntimeEnv* env = EnvOf(cpu);
   if (env == nullptr || env->sysregs == nullptr) {
     return 0ULL;
@@ -1679,10 +1679,16 @@ uint64_t HelperX86CliSti(CpuState* cpu, uint64_t is_sti, uint64_t pc, uint64_t i
     return 0ULL;
   }
   if (is_sti != 0ULL) {
+    const bool was_if_zero = (X86Rflags(*cpu) & kX86RflagsIf) == 0ULL;
     X86Rflags(*cpu) |= kX86RflagsIf;
+    if (was_if_zero) {
+      env->sti_shadow_active = true;
+      env->sti_shadow_pc = next_rip;
+    }
     cpu->exec_budget = 0;
   } else {
     X86Rflags(*cpu) &= ~kX86RflagsIf;
+    env->sti_shadow_active = false;
   }
   return 0ULL;
 }
