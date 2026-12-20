@@ -23,8 +23,10 @@
 //    banks — zero cross-object lock ordering hazards.
 // 2. Lock-free `wake_pending_` and `timer_deadline_` atomics let `SmpCoordinator`
 //    and board `HasPendingWfiIrq()` polls stay strictly lock-free.
-// 3. External callbacks (`counter_now_fn_`, `irq_wake_cb_`, `on_sipi_cb_`) are
-//    ALWAYS invoked strictly OUTSIDE `mu_`.
+// 3. External callbacks (`counter_now_fn_`, `on_init_cb_`, `on_sipi_cb_`,
+//    `irq_wake_cb_`) are ALWAYS invoked strictly OUTSIDE `mu_`. `on_init_cb_`
+//    and `on_sipi_cb_` run strictly before `irq_wake_cb_` so target
+//    `X86Cpu::power_state_` updates are visible before sleeping vCPUs wake.
 // 4. Lock order: peripheral mutex -> `X86ApicController::mu_` (leaf).
 // =============================================================================
 
@@ -58,6 +60,7 @@ class X86ApicController final : public PlatformIrqController {
   static constexpr uint64_t kApicBaseEnableBit = uint64_t{1} << 11;
 
   using CounterNowFn = std::function<uint64_t()>;
+  using InitCallback = std::function<void(uint32_t target_cpu)>;
   using SipiCallback = std::function<void(uint32_t target_cpu, uint8_t vector)>;
 
   explicit X86ApicController(uint32_t num_cpus, CounterNowFn counter_now_fn = {},
@@ -97,7 +100,11 @@ class X86ApicController final : public PlatformIrqController {
   // Samples the configured counter source outside `mu_` and calls `PollTimers`.
   void SyncCpuTimer(uint32_t cpu_id);
 
-  // Installs or replaces the SIPI callback (invoked strictly outside `mu_`).
+  // Installs or replaces the INIT callback (invoked strictly outside `mu_`,
+  // before `irq_wake_cb_`).
+  void SetInitCallback(InitCallback cb);
+  // Installs or replaces the SIPI callback (invoked strictly outside `mu_`,
+  // before `irq_wake_cb_`).
   void SetSipiCallback(SipiCallback cb);
   // Installs or replaces the monotonic TSC counter callback (invoked outside `mu_`).
   void SetCounterSource(CounterNowFn counter_now_fn);
@@ -206,9 +213,11 @@ class X86ApicController final : public PlatformIrqController {
   // Deferred external callbacks gathered under `mu_` and dispatched after unlock.
   struct PendingEvents {
     bool wake = false;
+    uint32_t init_mask = 0U;
     uint32_t sipi_mask = 0U;
     std::array<uint8_t, kMaxCpus> sipi_vectors{};
     std::function<void()> wake_cb;
+    InitCallback init_cb;
     SipiCallback sipi_cb;
   };
 
@@ -273,6 +282,7 @@ class X86ApicController final : public PlatformIrqController {
   // External callbacks (always copied under `mu_` and called outside `mu_`).
   CounterNowFn counter_now_fn_;
   std::function<void()> irq_wake_cb_;
+  InitCallback on_init_cb_;
   SipiCallback on_sipi_cb_;
 
   IoapicView ioapic_view_;

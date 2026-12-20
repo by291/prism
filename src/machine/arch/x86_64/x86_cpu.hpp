@@ -71,9 +71,12 @@ class X86Cpu final : public ArchCpu {
   X86RuntimeEnv& Env() noexcept { return env_; }
   const X86RuntimeEnv& Env() const noexcept { return env_; }
 
-  // Thread-safe Startup IPI (SIPI) handoff for secondary APs parked in
-  // `WAIT_FOR_SIPI` (`secondary_start_off == true`). `ConsumePendingPowerOn`
-  // resets the AP into 16-bit Real Mode at `CS = vector << 8, IP = 0`.
+  // Thread-safe INIT and Startup IPI (SIPI) handoff for SMP bring-up and AP
+  // re-INIT. `RequestInit` never mutates non-atomic `CpuState` fields; the
+  // owning AP thread performs the architectural Real Mode reset inside
+  // `ConsumePendingPowerOn`. `RequestSipi` atomically accepts both `kPowerOff`
+  // and `kPowerInitPending` so a SIPI closely following INIT is never dropped.
+  void RequestInit() noexcept;
   bool RequestSipi(uint8_t vector) noexcept;
   bool IsTripleFaulted() const noexcept { return triple_faulted_; }
 
@@ -146,6 +149,8 @@ class X86Cpu final : public ArchCpu {
   std::string FormatThreadExtraInfo(const CpuContext& ctx) const override;
 
  private:
+  void ResetToRealModeLocal(CpuContext& ctx, uint16_t cs_selector);
+
   X86HelperTable helpers_;
   AddressSpace& bus_;
   X86SysRegBank sysregs_;
@@ -154,13 +159,16 @@ class X86Cpu final : public ArchCpu {
   X86Mmu mmu_;
   X86ApicTarget* apic_target_ = nullptr;
 
-  // Packed AP `WAIT_FOR_SIPI` power state & atomic SIPI vector handoff:
+  // Packed AP `WAIT_FOR_SIPI` power state & atomic INIT/SIPI handoff:
   //   - `kPowerRunning` (0x000): online / executing
   //   - `kPowerOff` (0x100): parked in `WAIT_FOR_SIPI`
   //   - `kPowerSipiPending | vector` (0x200 | [7:0]): SIPI pending with vector
+  //   - `kPowerInitPending` (0x400): INIT received; AP thread must reset to
+  //     Real Mode and park in `kPowerOff` on its own loop iteration
   static constexpr uint32_t kPowerRunning = 0x000U;
   static constexpr uint32_t kPowerOff = 0x100U;
   static constexpr uint32_t kPowerSipiPending = 0x200U;
+  static constexpr uint32_t kPowerInitPending = 0x400U;
   static constexpr uint32_t kPowerSipiVectorMask = 0xFFU;
 
   std::atomic<uint32_t> power_state_{kPowerRunning};

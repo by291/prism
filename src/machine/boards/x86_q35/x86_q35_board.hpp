@@ -29,6 +29,7 @@
 //   `apic_` -> `counter_` -> `io_ports_` -> `bus_`.
 // =============================================================================
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -51,6 +52,8 @@
 #include "machine/platform_board.hpp"
 
 namespace prism {
+
+class X86Cpu;
 
 // Thread-safe 64-bit invariant TSC counter clocked at `x86_q35_map::kTscFreqHz`
 // (`1,000 MHz`, 1 tick = 1 ns). Uses host monotonic `steady_clock` when booting
@@ -187,6 +190,12 @@ class X86Q35Board final : public PlatformBoard {
   X86AcpiPm acpi_pm_;
   std::unique_ptr<VirtioBoardHost> virtio_host_;
   std::unique_ptr<X86PciIo> pci_io_;
+
+  // Lock-free per-CPU registry populated in `CreateArchCpu()` for SMP
+  // `INIT`/`SIPI` delivery from `apic_` callbacks. Preserved across warm
+  // reboot (`ResetDevices()`) and cleared after detaching callbacks in
+  // `~X86Q35Board()`.
+  std::array<std::atomic<X86Cpu*>, kMaxCpus> cpus_{};
 
   // Immutable geometry & boot configuration retained for warm reboot (`0x0CF9`).
   uint32_t num_cpus_ = 1U;

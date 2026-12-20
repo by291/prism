@@ -430,6 +430,112 @@ TEST(X86ApicTest, IcrBroadcastNmiSipiCallbackOutsideLockAndMsiDelivery) {
   EXPECT_FALSE(apic.HasPendingWake(0U));
 }
 
+TEST(X86ApicTest, InitSipiCallbackOrderingBroadcastClusterAndMsiRedirectionHint) {
+  X86ApicController apic(/*num_cpus=*/4U);
+  std::vector<std::string> events;
+  apic.SetInitCallback([&](uint32_t target_cpu) {
+    // Re-entering `apic` proves `mu_` is not held during INIT callback.
+    EXPECT_EQ(apic.PeekLapic(target_cpu, kLapicRegId, 4U), target_cpu << 24);
+    events.push_back("init:" + std::to_string(target_cpu));
+  });
+  apic.SetSipiCallback([&](uint32_t target_cpu, uint8_t vector) {
+    EXPECT_EQ(apic.PeekLapic(target_cpu, kLapicRegId, 4U), target_cpu << 24);
+    events.push_back("sipi:" + std::to_string(target_cpu) + ":" + std::to_string(vector));
+  });
+  apic.SetIrqWakeCallback([&]() { events.push_back("wake"); });
+
+  auto* cpu0 = apic.CpuApicTarget(0U);
+  auto* cpu1 = apic.CpuApicTarget(1U);
+  auto* cpu2 = apic.CpuApicTarget(2U);
+  auto* cpu3 = apic.CpuApicTarget(3U);
+
+  for (uint32_t c = 0U; c < 4U; ++c) {
+    apic.CpuApicTarget(c)->WriteMmio(kLapicRegSvr, 4U, kSvrEnable | 0xFFU);
+  }
+
+  // 1. All-excluding-self INIT assert invokes `on_init_cb_` for CPUs 1..3 strictly before `wake`.
+  events.clear();
+  cpu0->WriteMmio(kLapicRegIcrLo, 4U, (3U << 18) | (1U << 14) | (5U << 8));
+  EXPECT_EQ(events, (std::vector<std::string>{"init:1", "init:2", "init:3", "wake"}));
+
+  // Legacy INIT level de-assert (`level=0, trigger=1`) must be ignored completely.
+  events.clear();
+  cpu0->WriteMmio(kLapicRegIcrLo, 4U, (3U << 18) | (1U << 15) | (5U << 8));
+  EXPECT_TRUE(events.empty());
+
+  // 2. All-excluding-self SIPI broadcast invokes `on_sipi_cb_` for CPUs 1..3 strictly before
+  //    `wake`.
+  events.clear();
+  cpu0->WriteMmio(kLapicRegIcrLo, 4U, (3U << 18) | (1U << 14) | (6U << 8) | 0x08U);
+  EXPECT_EQ(events, (std::vector<std::string>{"sipi:1:8", "sipi:2:8", "sipi:3:8", "wake"}));
+
+  // 3. Cluster logical mode (`DFR = 0x0000'0000`) broadcast `0xFF` matches all CPUs.
+  cpu0->WriteMmio(kLapicRegDfr, 4U, 0x0000'0000U);
+  cpu0->WriteMmio(kLapicRegLdr, 4U, 0x0100'0000U);  // Cluster 0, bit 0
+  cpu1->WriteMmio(kLapicRegDfr, 4U, 0x0000'0000U);
+  cpu1->WriteMmio(kLapicRegLdr, 4U, 0x0200'0000U);  // Cluster 0, bit 1
+  cpu2->WriteMmio(kLapicRegDfr, 4U, 0x0000'0000U);
+  cpu2->WriteMmio(kLapicRegLdr, 4U, 0x1100'0000U);  // Cluster 1, bit 0
+  cpu3->WriteMmio(kLapicRegDfr, 4U, 0x0000'0000U);
+  cpu3->WriteMmio(kLapicRegLdr, 4U, 0x1200'0000U);  // Cluster 1, bit 1
+
+  apic.WriteMsi(0xFEEF'F004ULL, 0x61U, 0U);         // DM=1, RH=0, Dest=0xFF (cluster broadcast).
+  for (uint32_t c = 0U; c < 4U; ++c) {
+    uint8_t vec = 0U;
+    ASSERT_TRUE(apic.CpuApicTarget(c)->AcknowledgePendingVector(vec)) << "cpu=" << c;
+    EXPECT_EQ(vec, 0x61U);
+    apic.CpuApicTarget(c)->WriteMmio(kLapicRegEoi, 4U, 0U);
+  }
+
+  // Targeted cluster match (`0x12` matches only CPU 3).
+  apic.WriteMsi(0xFEE1'2004ULL, 0x62U, 0U);
+  EXPECT_FALSE(cpu0->HasPendingInterrupt(true));
+  EXPECT_FALSE(cpu1->HasPendingInterrupt(true));
+  EXPECT_FALSE(cpu2->HasPendingInterrupt(true));
+  EXPECT_TRUE(cpu3->HasPendingInterrupt(true));
+  uint8_t vec = 0U;
+  ASSERT_TRUE(cpu3->AcknowledgePendingVector(vec));
+  EXPECT_EQ(vec, 0x62U);
+  cpu3->WriteMmio(kLapicRegEoi, 4U, 0U);
+
+  // 4. Redirection Hint (`RH=1`, bit 3) selects a single lowest-PPR SVR-enabled target CPU.
+  cpu0->WriteTpr(0x80U);
+  cpu1->WriteMmio(kLapicRegSvr, 4U, 0xFFU);  // Software-disabled APIC must be skipped.
+  cpu2->WriteTpr(0x20U);                     // Lowest PPR among enabled CPUs.
+  cpu3->WriteTpr(0x50U);
+  apic.WriteMsi(0xFEEF'F00CULL, 0x63U, 0U);  // DM=1, RH=1, Dest=0xFF, Fixed -> LowestPrio.
+  EXPECT_FALSE(cpu0->HasPendingInterrupt(true));
+  EXPECT_FALSE(cpu1->HasPendingInterrupt(true));
+  EXPECT_TRUE(cpu2->HasPendingInterrupt(true));
+  EXPECT_FALSE(cpu3->HasPendingInterrupt(true));
+  ASSERT_TRUE(cpu2->AcknowledgePendingVector(vec));
+  EXPECT_EQ(vec, 0x63U);
+  cpu2->WriteMmio(kLapicRegEoi, 4U, 0U);
+
+  // Physical RH=1 (`DM=0, RH=1, Dest=0xFF`) also picks the single lowest-PPR enabled target.
+  cpu2->WriteTpr(0x70U);
+  cpu3->WriteTpr(0x10U);
+  apic.WriteMsi(0xFEEF'F008ULL, 0x64U, 0U);  // DM=0, RH=1, Dest=0xFF, Fixed -> LowestPrio.
+  EXPECT_FALSE(cpu0->HasPendingInterrupt(true));
+  EXPECT_FALSE(cpu1->HasPendingInterrupt(true));
+  EXPECT_FALSE(cpu2->HasPendingInterrupt(true));
+  EXPECT_TRUE(cpu3->HasPendingInterrupt(true));
+  ASSERT_TRUE(cpu3->AcknowledgePendingVector(vec));
+  EXPECT_EQ(vec, 0x64U);
+  cpu3->WriteMmio(kLapicRegEoi, 4U, 0U);
+
+  // Explicit LowestPrio delivery mode skips software-disabled CPU 1 even with lowest TPR.
+  cpu1->WriteTpr(0x00U);
+  cpu0->WriteTpr(0x40U);
+  cpu2->WriteTpr(0x40U);
+  cpu3->WriteTpr(0x30U);
+  apic.WriteMsi(0xFEEF'F004ULL, (1U << 8) | 0x65U, 0U);
+  EXPECT_FALSE(cpu0->HasPendingInterrupt(true));
+  EXPECT_FALSE(cpu1->HasPendingInterrupt(true));
+  EXPECT_FALSE(cpu2->HasPendingInterrupt(true));
+  EXPECT_TRUE(cpu3->HasPendingInterrupt(true));
+}
+
 TEST(X86ApicTest, MaskedOrDisabledTimerHidesDeadlineAndUnmaskDropsStaleExpiration) {
   uint64_t now = 1000ULL;
   int wake_count = 0;

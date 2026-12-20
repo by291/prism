@@ -496,6 +496,13 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(CpuContext& ctx,
     return {.keep_running = false, .external_wake = false};
   }
 
+  if (ctx.arch->IsPoweredOff()) {
+    // Exit HLT immediately when an INIT IPI transitions a live AP to powered-off
+    // so `Machine::RunCpuLoop` enters the owning-thread reset and park path.
+    ctx.arch->ClearWfiRequested();
+    return {.keep_running = true, .external_wake = true};
+  }
+
   if (extra_wake_ready && extra_wake_ready()) {
     ctx.arch->ClearWfiRequested();
     return {.keep_running = true, .external_wake = true};
@@ -526,7 +533,7 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(CpuContext& ctx,
   };
 
   auto has_enabled_wake = [&]() -> bool {
-    if (ShouldStop() || SafepointRequested() ||
+    if (ShouldStop() || SafepointRequested() || ctx.arch->IsPoweredOff() ||
         wfi_wake_epoch_.load(std::memory_order_acquire) != wake_epoch) {
       return true;
     }
@@ -628,7 +635,7 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(CpuContext& ctx,
 
   const bool ext_woke = extra_wake_ready && extra_wake_ready();
   board_.SyncCpuIrqLines(ctx.cpu_id, *ctx.arch);
-  if (ext_woke || ctx.arch->HasWfiWakeEvent()) {
+  if (ext_woke || ctx.arch->HasWfiWakeEvent() || ctx.arch->IsPoweredOff()) {
     ctx.arch->ClearWfiRequested();
   }
 

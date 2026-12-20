@@ -140,7 +140,14 @@ X86Q35Board::X86Q35Board(AddressSpace bus, uint64_t pcie_mmio64_base,
       initrd_path_(cfg.initrd_path),
       cmdline_(cfg.cmdline) {}
 
-X86Q35Board::~X86Q35Board() = default;
+X86Q35Board::~X86Q35Board() {
+  apic_.SetSipiCallback({});
+  apic_.SetInitCallback({});
+  apic_.SetIrqWakeCallback({});
+  for (auto& cpu : cpus_) {
+    cpu.store(nullptr, std::memory_order_release);
+  }
+}
 
 Result<std::unique_ptr<X86Q35Board>> X86Q35Board::Create(const PlatformBoardConfig& cfg) {
   if (cfg.num_cpus == 0U || cfg.num_cpus > kMaxCpus) {
@@ -207,6 +214,25 @@ Result<std::unique_ptr<X86Q35Board>> X86Q35Board::Create(const PlatformBoardConf
   if (cfg.on_irq_wake) {
     board->apic_.SetIrqWakeCallback(cfg.on_irq_wake);
   }
+  X86Q35Board* const board_ptr = board.get();
+  board->apic_.SetInitCallback([board_ptr](uint32_t target_cpu) {
+    if (target_cpu >= kMaxCpus) {
+      return;
+    }
+    if (X86Cpu* const cpu = board_ptr->cpus_[target_cpu].load(std::memory_order_acquire);
+        cpu != nullptr) {
+      cpu->RequestInit();
+    }
+  });
+  board->apic_.SetSipiCallback([board_ptr](uint32_t target_cpu, uint8_t vector) {
+    if (target_cpu >= kMaxCpus) {
+      return;
+    }
+    if (X86Cpu* const cpu = board_ptr->cpus_[target_cpu].load(std::memory_order_acquire);
+        cpu != nullptr) {
+      (void)cpu->RequestSipi(vector);
+    }
+  });
 
   // Register IOAPIC (`0xFEC0'0000`) and fallback xAPIC (`0xFEE0'0000`) MMIO windows.
   if (const Status st = board->apic_.RegisterMmio(board->bus_); !st.IsOk()) {
@@ -310,9 +336,13 @@ Status X86Q35Board::LoadConfiguredBootImages() {
 std::unique_ptr<ArchCpu> X86Q35Board::CreateArchCpu(
     uint32_t cpu_id, SoftTlb& tlb, std::function<void(uint64_t)> on_code_page_write,
     bool smp_mode) {
-  return std::make_unique<X86Cpu>(
+  auto cpu = std::make_unique<X86Cpu>(
       bus_, tlb, cpu_id, &io_ports_, std::move(on_code_page_write), smp_mode,
       [this]() { return counter_.Now(); }, apic_.CpuApicTarget(cpu_id), num_cpus_);
+  if (cpu_id < kMaxCpus) {
+    cpus_[cpu_id].store(cpu.get(), std::memory_order_release);
+  }
+  return cpu;
 }
 
 void X86Q35Board::SyncCpuIrqLines(uint32_t cpu_id, ArchCpu& arch_cpu) const noexcept {

@@ -243,6 +243,11 @@ void X86ApicController::SetIrqWakeCallback(std::function<void()> cb) {
   irq_wake_cb_ = std::move(cb);
 }
 
+void X86ApicController::SetInitCallback(InitCallback cb) {
+  std::lock_guard<std::mutex> lock(mu_);
+  on_init_cb_ = std::move(cb);
+}
+
 void X86ApicController::SetSipiCallback(SipiCallback cb) {
   std::lock_guard<std::mutex> lock(mu_);
   on_sipi_cb_ = std::move(cb);
@@ -288,14 +293,24 @@ void X86ApicController::CaptureCallbacksLocked(PendingEvents& events) const {
   if (events.wake) {
     events.wake_cb = irq_wake_cb_;
   }
+  if (events.init_mask != 0U) {
+    events.init_cb = on_init_cb_;
+  }
   if (events.sipi_mask != 0U) {
     events.sipi_cb = on_sipi_cb_;
   }
 }
 
 void X86ApicController::DispatchEvents(PendingEvents& events) const noexcept {
-  if (events.wake && events.wake_cb) {
-    events.wake_cb();
+  // Always invoke INIT/SIPI state transitions strictly BEFORE `wake_cb()` so
+  // `X86Cpu::power_state_` updates are already visible when `NotifyWakeAll()`
+  // wakes sleeping threads out of `HandleWfiIdle()` or `WaitWhilePoweredOff()`.
+  if (events.init_mask != 0U && events.init_cb) {
+    for (uint32_t c = 0U; c < num_cpus_; ++c) {
+      if ((events.init_mask & (uint32_t{1} << c)) != 0U) {
+        events.init_cb(c);
+      }
+    }
   }
   if (events.sipi_mask != 0U && events.sipi_cb) {
     for (uint32_t c = 0U; c < num_cpus_; ++c) {
@@ -303,6 +318,9 @@ void X86ApicController::DispatchEvents(PendingEvents& events) const noexcept {
         events.sipi_cb(c, events.sipi_vectors[c]);
       }
     }
+  }
+  if (events.wake && events.wake_cb) {
+    events.wake_cb();
   }
 }
 
@@ -380,7 +398,9 @@ uint32_t X86ApicController::MatchDestinationLocked(uint8_t dest_field,
       }
     } else if (dfr == 0x00U) {
       // Cluster logical destination model (upper nibble cluster, lower nibble mask).
-      if (((ldr & 0xF0U) == (dest_field & 0xF0U)) && ((ldr & dest_field & 0x0FU) != 0U)) {
+      // Per Intel SDM Vol. 3A §10.6.2.2, `0xFF` broadcasts to all clusters/CPUs.
+      if (dest_field == 0xFFU ||
+          (((ldr & 0xF0U) == (dest_field & 0xF0U)) && ((ldr & dest_field & 0x0FU) != 0U))) {
         mask |= (uint32_t{1} << c);
       }
     }
@@ -438,7 +458,8 @@ bool X86ApicController::DeliverMessageLocked(uint32_t target_mask, uint32_t deli
       uint8_t best_ppr = 0xFFU;
       for (uint32_t c = 0U; c < num_cpus_; ++c) {
         if ((target_mask & (uint32_t{1} << c)) == 0U ||
-            (lapics_[c].apic_base & kApicBaseEnableBit) == 0ULL) {
+            (lapics_[c].apic_base & kApicBaseEnableBit) == 0ULL ||
+            (lapics_[c].svr & kSvrEnableBit) == 0U) {
           continue;
         }
         const uint8_t ppr = ComputePprLocked(lapics_[c]);
@@ -486,6 +507,8 @@ bool X86ApicController::DeliverMessageLocked(uint32_t target_mask, uint32_t deli
         nmi_pending_atomic_[c].store(false, std::memory_order_release);
         timer_deadline_[c].store(UINT64_MAX, std::memory_order_release);
         wake_pending_[c].store(false, std::memory_order_release);
+        events.init_mask |= (uint32_t{1} << c);
+        events.wake = true;
       }
       return true;
 
@@ -494,6 +517,7 @@ bool X86ApicController::DeliverMessageLocked(uint32_t target_mask, uint32_t deli
         if ((target_mask & (uint32_t{1} << c)) != 0U) {
           events.sipi_mask |= (uint32_t{1} << c);
           events.sipi_vectors[c] = vector;
+          events.wake = true;
         }
       }
       return true;
@@ -546,8 +570,15 @@ void X86ApicController::WriteMsi(uint64_t addr, uint32_t data, uint32_t /*reques
 
   const uint8_t dest_id = static_cast<uint8_t>((addr >> 12) & 0xFFULL);
   const bool is_logical = ((addr >> 2) & 1ULL) != 0ULL;
+  const bool redir_hint = ((addr >> 3) & 1ULL) != 0ULL;
   const uint8_t vector = static_cast<uint8_t>(data & 0xFFU);
-  const uint32_t delivery_mode = (data >> 8) & 7U;
+  uint32_t delivery_mode = (data >> 8) & 7U;
+  // Honor DM regardless of RH for compatibility with Linux logical Fixed MSIs
+  // (`RH=0, DM=1`) and QEMU's xAPIC sink; when Redirection Hint (`RH=1`) is set
+  // on a Fixed message, route to a single lowest-PPR enabled target CPU.
+  if (redir_hint && delivery_mode == kDeliveryModeFixed) {
+    delivery_mode = kDeliveryModeLowestPrio;
+  }
 
   PendingEvents events;
   {

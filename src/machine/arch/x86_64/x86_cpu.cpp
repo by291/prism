@@ -106,14 +106,34 @@ X86Cpu::X86Cpu(AddressSpace& bus, SoftTlb& tlb, uint32_t cpu_id, IoPortSpace* io
   env_.on_code_page_write = std::move(on_code_page_write);
 }
 
+void X86Cpu::RequestInit() noexcept {
+  // Never touch non-atomic `CpuState` fields from the sender thread: mark
+  // running or unconsumed-SIPI CPUs `kPowerInitPending` so the owning AP thread
+  // performs the Real Mode reset cleanly before parking in `kPowerOff`.
+  uint32_t expected = power_state_.load(std::memory_order_acquire);
+  while (expected != kPowerOff && expected != kPowerInitPending) {
+    if (power_state_.compare_exchange_weak(expected, kPowerInitPending, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+      return;
+    }
+  }
+}
+
 bool X86Cpu::RequestSipi(uint8_t vector) noexcept {
-  // Atomically transition `kPowerOff -> (kPowerSipiPending | vector)` so a
-  // concurrent `ConsumePendingPowerOn` or duplicate `RequestSipi` cannot tear
-  // the vector or leave a stale pending SIPI behind.
-  uint32_t expected = kPowerOff;
+  // Atomically transition `kPowerOff` or `kPowerInitPending` to
+  // `(kPowerSipiPending | vector)` so a concurrent `ConsumePendingPowerOn` or
+  // duplicate `RequestSipi` cannot tear the vector or leave a stale SIPI, and a
+  // SIPI racing immediately behind INIT before the AP finishes its slice is
+  // never dropped.
+  uint32_t expected = power_state_.load(std::memory_order_acquire);
   const uint32_t desired = kPowerSipiPending | static_cast<uint32_t>(vector);
-  return power_state_.compare_exchange_strong(expected, desired, std::memory_order_acq_rel,
-                                              std::memory_order_acquire);
+  while (expected == kPowerOff || expected == kPowerInitPending) {
+    if (power_state_.compare_exchange_weak(expected, desired, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 uint8_t X86Cpu::ActivePrivBank(const CpuState& /*cpu*/) const noexcept {
@@ -489,22 +509,7 @@ void X86Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*is_w
   }
 }
 
-bool X86Cpu::ConsumePendingPowerOn(CpuContext& ctx) {
-  uint32_t state = power_state_.load(std::memory_order_acquire);
-  if ((state & kPowerSipiPending) == 0U) {
-    return false;
-  }
-  // Atomically consume `(kPowerSipiPending | vector) -> kPowerRunning` while
-  // reading `vector` from the observed word so no concurrent `RequestSipi` can
-  // tear the vector or leave a stale pending flag.
-  if (!power_state_.compare_exchange_strong(state, kPowerRunning, std::memory_order_acq_rel,
-                                            std::memory_order_acquire)) {
-    return false;
-  }
-
-  const uint8_t vector = static_cast<uint8_t>(state & kPowerSipiVectorMask);
-  const uint16_t cs_selector = static_cast<uint16_t>(static_cast<uint16_t>(vector) << 8);
-
+void X86Cpu::ResetToRealModeLocal(CpuContext& ctx, uint16_t cs_selector) {
   sysregs_.SetCpuId(ctx.cpu_id);
   mmu_.FlushAllTlb();
   triple_faulted_ = false;
@@ -526,7 +531,37 @@ bool X86Cpu::ConsumePendingPowerOn(CpuContext& ctx) {
   if (ctx.engine != nullptr) {
     ctx.engine->SyncPriv(ctx, ActivePrivBank(ctx.cpu));
   }
-  return true;
+}
+
+bool X86Cpu::ConsumePendingPowerOn(CpuContext& ctx) {
+  uint32_t state = power_state_.load(std::memory_order_acquire);
+  for (;;) {
+    if (state == kPowerInitPending) {
+      // Transition `kPowerInitPending -> kPowerOff` on the owning AP thread and
+      // reset local architectural state. If a concurrent `RequestSipi` wins the
+      // CAS first (`kPowerInitPending -> kPowerSipiPending | vec`), loop around
+      // and consume the winning SIPI immediately without dropping it.
+      if (power_state_.compare_exchange_weak(state, kPowerOff, std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+        ResetToRealModeLocal(ctx, 0U);
+        return false;
+      }
+      continue;
+    }
+    if ((state & kPowerSipiPending) != 0U) {
+      // Atomically consume `(kPowerSipiPending | vector) -> kPowerRunning`
+      // while reading `vector` from the observed word so no concurrent
+      // `RequestSipi` can tear the vector or leave a stale pending flag.
+      if (power_state_.compare_exchange_weak(state, kPowerRunning, std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+        const uint8_t vector = static_cast<uint8_t>(state & kPowerSipiVectorMask);
+        ResetToRealModeLocal(ctx, static_cast<uint16_t>(static_cast<uint16_t>(vector) << 8));
+        return true;
+      }
+      continue;
+    }
+    return false;
+  }
 }
 
 void X86Cpu::FlushAllTlb(CpuContext& ctx) {

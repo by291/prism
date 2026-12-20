@@ -1135,6 +1135,39 @@ TEST(X86BareMetalTest, HltWakeIrqTripleFaultAndAtomicSipi) {
     // Second consume and SIPI while running must both fail cleanly.
     EXPECT_FALSE(ap->ConsumePendingPowerOn(ap_ctx));
     EXPECT_FALSE(ap->RequestSipi(0x0CU));
+
+    // RequestInit() on kPowerOff is an idempotent no-op.
+    ap->SetPoweredOff(true);
+    ap->RequestInit();
+    EXPECT_TRUE(ap->IsPoweredOff());
+    EXPECT_FALSE(ap->HasPendingPowerOn());
+    EXPECT_FALSE(ap->ConsumePendingPowerOn(ap_ctx));
+
+    // RequestInit() on kPowerRunning enters kPowerInitPending; ConsumePendingPowerOn()
+    // resets to Real Mode at CS=0 and parks in kPowerOff (returns false).
+    ap->SetPoweredOff(false);
+    ap_ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RAX)] = 0xDEAD'BEEFULL;
+    ap_ctx.cpu.pc = 0x1234'5678ULL;
+    ap->RequestInit();
+    EXPECT_TRUE(ap->IsPoweredOff());
+    EXPECT_FALSE(ap->HasPendingPowerOn());
+    EXPECT_FALSE(ap->ConsumePendingPowerOn(ap_ctx));
+    EXPECT_TRUE(ap->IsPoweredOff());
+    EXPECT_EQ(ap_ctx.cpu.gpr[static_cast<size_t>(X86Gpr::RAX)], 0ULL);
+    EXPECT_EQ(ap->SysRegs().Seg(prism::X86Seg::CS).selector, 0U);
+    EXPECT_EQ(ap_ctx.cpu.pc, 0ULL);
+
+    // SIPI arriving immediately after INIT (while kPowerInitPending is still unconsumed)
+    // must NOT be dropped and must boot with the winning SIPI vector.
+    ap->SetPoweredOff(false);
+    ap->RequestInit();
+    EXPECT_TRUE(ap->RequestSipi(0x09U));
+    EXPECT_TRUE(ap->HasPendingPowerOn());
+    EXPECT_FALSE(ap->RequestSipi(0x0DU));  // Duplicate SIPI rejected.
+    EXPECT_TRUE(ap->ConsumePendingPowerOn(ap_ctx));
+    EXPECT_FALSE(ap->IsPoweredOff());
+    EXPECT_EQ(ap->SysRegs().Seg(prism::X86Seg::CS).selector, 0x0900U);
+    EXPECT_EQ(ap_ctx.cpu.pc, 0x9000ULL);
   }
 }
 
