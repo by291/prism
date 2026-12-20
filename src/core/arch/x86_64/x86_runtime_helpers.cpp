@@ -1,0 +1,1441 @@
+// =============================================================================
+// core/arch/x86_64/x86_runtime_helpers.cpp — x86_64 C-ABI Runtime Helpers
+// =============================================================================
+
+#include "core/arch/x86_64/x86_runtime_helpers.hpp"
+
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+#include "core/arch/x86_64/x86_defs.hpp"
+#include "core/arch/x86_64/x86_flags.hpp"
+#include "core/arch/x86_64/x86_trap.hpp"
+#include "core/mmu/io_port_space.hpp"
+
+namespace prism {
+namespace {
+
+constexpr size_t kRax = static_cast<size_t>(X86Gpr::RAX);
+constexpr size_t kRcx = static_cast<size_t>(X86Gpr::RCX);
+constexpr size_t kRdx = static_cast<size_t>(X86Gpr::RDX);
+constexpr size_t kRbx = static_cast<size_t>(X86Gpr::RBX);
+constexpr size_t kRsi = static_cast<size_t>(X86Gpr::RSI);
+constexpr size_t kRdi = static_cast<size_t>(X86Gpr::RDI);
+
+constexpr uint32_t kSegTypeExecutable = 0x0000'0800U;
+constexpr uint32_t kSegTypeWritable = 0x0000'0200U;
+constexpr uint32_t kSegTypeConforming = 0x0000'0400U;
+constexpr uint32_t kSegTypeLdt = 0x0000'0200U;
+constexpr uint32_t kSegTypeTss64Avail = 0x0000'0900U;
+
+X86RuntimeEnv* EnvOf(CpuState* cpu) noexcept {
+  return (cpu != nullptr) ? static_cast<X86RuntimeEnv*>(cpu->machine_ptr) : nullptr;
+}
+
+void RecordTrapOrWatchExit(CpuState* cpu, uint64_t pc, uint64_t insns) noexcept {
+  cpu->pc = pc;
+  cpu->instret += insns;
+  cpu->exec_budget = 0;
+}
+
+void RaiseAndExit(CpuState* cpu, const TrapCause& trap, uint64_t pc, uint64_t insns) noexcept {
+  cpu->trap_pending = true;
+  cpu->pending_trap = trap;
+  RecordTrapOrWatchExit(cpu, pc, insns);
+}
+
+void ApplySysRegChanges(CpuState* cpu, X86RuntimeEnv* env, uint32_t change_flags) noexcept {
+  if (change_flags == x86_sysreg_change::kNone) {
+    return;
+  }
+
+  if ((change_flags & x86_sysreg_change::kTlbFlushAll) != 0U) {
+    env->mmu->FlushPagedTlb();
+    if (env->on_flush_vaddr_cache) {
+      env->on_flush_vaddr_cache();
+    }
+  } else if ((change_flags & x86_sysreg_change::kTlbFlushNonGlobal) != 0U) {
+    env->mmu->FlushNonGlobalTlb();
+    if (env->on_flush_non_global_vaddr) {
+      env->on_flush_non_global_vaddr();
+    }
+  }
+
+  if ((change_flags & x86_sysreg_change::kTlbBankSwitch) != 0U) {
+    env->mmu->SyncActiveTlb(*cpu, *env->sysregs);
+    cpu->exec_budget = 0;
+  }
+
+  if ((change_flags & x86_sysreg_change::kSpecFlagsChanged) != 0U) {
+    if (env->on_flush_spec_vaddr) {
+      env->on_flush_spec_vaddr(/*user_only=*/false, /*fp_only=*/false);
+    } else if (env->on_flush_vaddr_cache) {
+      env->on_flush_vaddr_cache();
+    }
+    cpu->exec_budget = 0;
+  }
+
+  if ((change_flags & (x86_sysreg_change::kTimerChanged | x86_sysreg_change::kIrqStateChanged)) !=
+      0U) {
+    cpu->exec_budget = 0;
+  }
+}
+
+constexpr bool WidthToMemWidth(uint8_t width, MemWidth& out) noexcept {
+  switch (width) {
+    case 1U:
+      out = MemWidth::U8;
+      return true;
+    case 2U:
+      out = MemWidth::U16;
+      return true;
+    case 4U:
+      out = MemWidth::U32;
+      return true;
+    case 8U:
+      out = MemWidth::U64;
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Writes `val` to a GPR following x86_64 partial-register rules: 1/2-byte
+// writes preserve upper bytes, 4-byte writes zero-extend to 64 bits.
+void WriteSizedGpr(uint64_t& reg, uint8_t width, uint64_t val) noexcept {
+  switch (width) {
+    case 1U:
+      reg = (reg & ~0xFFULL) | (val & 0xFFULL);
+      break;
+    case 2U:
+      reg = (reg & ~0xFFFFULL) | (val & 0xFFFFULL);
+      break;
+    case 4U:
+      reg = val & 0xFFFF'FFFFULL;
+      break;
+    case 8U:
+      reg = val;
+      break;
+    default:
+      break;
+  }
+}
+
+bool CheckIoPrivilege(CpuState* cpu, X86RuntimeEnv* env, uint64_t pc, uint64_t insns) noexcept {
+  const uint64_t iopl = (ReadMaterializedRflags(*cpu) & kX86RflagsIoplMask) >> kX86RflagsIoplShift;
+  if (env->sysregs->Cpl() > iopl) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return false;
+  }
+  return true;
+}
+
+constexpr uint64_t FloatingBusRead(uint8_t width) noexcept {
+  switch (width) {
+    case 1U:
+      return 0xFFULL;
+    case 2U:
+      return 0xFFFFULL;
+    case 4U:
+      return 0xFFFF'FFFFULL;
+    default:
+      return 0ULL;
+  }
+}
+
+// Unsigned 128-by-64 division; caller must guarantee `d != 0 && hi < d`.
+void DivModU128By64(uint64_t hi, uint64_t lo, uint64_t d, uint64_t& q_out,
+                    uint64_t& r_out) noexcept {
+#if defined(__SIZEOF_INT128__)
+  __extension__ using u128 = unsigned __int128;
+  const u128 num = (static_cast<u128>(hi) << 64U) | static_cast<u128>(lo);
+  q_out = static_cast<uint64_t>(num / d);
+  r_out = static_cast<uint64_t>(num % d);
+#else
+  uint64_t rem = hi;
+  uint64_t quot = 0ULL;
+  for (int i = 63; i >= 0; --i) {
+    const bool rem_msb = (rem >> 63) != 0ULL;
+    rem = (rem << 1) | ((lo >> i) & 1ULL);
+    if (rem_msb || rem >= d) {
+      rem -= d;
+      quot |= uint64_t{1} << i;
+    }
+  }
+  q_out = quot;
+  r_out = rem;
+#endif
+}
+
+// 64x64->128 multiply returning `(lo, hi)`.
+void Mul64To128(uint64_t a, uint64_t b, bool is_signed, uint64_t& lo_out,
+                uint64_t& hi_out) noexcept {
+#if defined(__SIZEOF_INT128__)
+  if (is_signed) {
+    __extension__ using i128 = __int128;
+    const i128 prod =
+        static_cast<i128>(static_cast<int64_t>(a)) * static_cast<i128>(static_cast<int64_t>(b));
+    lo_out = static_cast<uint64_t>(prod);
+    hi_out = static_cast<uint64_t>(static_cast<unsigned __int128>(prod) >> 64U);
+  } else {
+    __extension__ using u128 = unsigned __int128;
+    const u128 prod = static_cast<u128>(a) * static_cast<u128>(b);
+    lo_out = static_cast<uint64_t>(prod);
+    hi_out = static_cast<uint64_t>(prod >> 64U);
+  }
+#else
+  const uint64_t a_lo = a & 0xFFFF'FFFFULL;
+  const uint64_t a_hi = a >> 32;
+  const uint64_t b_lo = b & 0xFFFF'FFFFULL;
+  const uint64_t b_hi = b >> 32;
+  const uint64_t p0 = a_lo * b_lo;
+  const uint64_t p1 = a_lo * b_hi;
+  const uint64_t p2 = a_hi * b_lo;
+  const uint64_t p3 = a_hi * b_hi;
+  const uint64_t mid = (p0 >> 32) + (p1 & 0xFFFF'FFFFULL) + (p2 & 0xFFFF'FFFFULL);
+  uint64_t lo = (p0 & 0xFFFF'FFFFULL) | (mid << 32);
+  uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+  if (is_signed) {
+    if (static_cast<int64_t>(a) < 0) {
+      hi -= b;
+    }
+    if (static_cast<int64_t>(b) < 0) {
+      hi -= a;
+    }
+  }
+  lo_out = lo;
+  hi_out = hi;
+#endif
+}
+
+X86CcOp SelectCcOp(X86CcOp base8, uint8_t size) noexcept {
+  const uint8_t off = (size == 1U) ? 0U : (size == 2U) ? 1U : (size == 4U) ? 2U : 3U;
+  return static_cast<X86CcOp>(static_cast<uint8_t>(base8) + off);
+}
+
+void SetLazyCc(CpuState& cpu, X86CcOp op, uint64_t dst, uint64_t src, uint64_t src2) noexcept {
+  X86CcOpSlot(cpu) = static_cast<uint64_t>(op);
+  X86CcDst(cpu) = dst;
+  X86CcSrc(cpu) = src;
+  X86CcSrc2(cpu) = src2;
+}
+
+// Materializes flags for 8/16-bit `ADC`/`SBB` (lazy `X86CcOp` carries 32/64-bit tags).
+void SetSmallAdcSbbFlags(CpuState& cpu, uint8_t size, bool is_sub, uint64_t old_val,
+                         uint64_t operand, bool carry_in, uint64_t new_val) noexcept {
+  const unsigned bits = static_cast<unsigned>(size) * 8U;
+  const uint64_t mask = WidthMask(size);
+  const uint64_t sign_bit = uint64_t{1} << (bits - 1U);
+  const uint64_t a = old_val & mask;
+  const uint64_t b = operand & mask;
+  const uint64_t d = new_val & mask;
+  const uint64_t cin = carry_in ? 1ULL : 0ULL;
+
+  const bool cf = is_sub ? ((a < b) || ((cin != 0ULL) && (a == b))) : ((a + b + cin) > mask);
+  const bool af = (((a ^ b ^ d) & 0x10ULL) != 0ULL);
+  const bool of = is_sub ? ((((a ^ b) & (a ^ d)) & sign_bit) != 0ULL)
+                         : (((~(a ^ b) & (a ^ d)) & sign_bit) != 0ULL);
+  const bool zf = (d == 0ULL);
+  const bool sf = ((d & sign_bit) != 0ULL);
+  const bool pf = ((std::popcount(static_cast<uint8_t>(d)) & 1) == 0);
+
+  uint64_t rflags = MaterializeRflags(cpu) & ~kX86RflagsArithMask;
+  if (cf) {
+    rflags |= kX86RflagsCf;
+  }
+  if (pf) {
+    rflags |= kX86RflagsPf;
+  }
+  if (af) {
+    rflags |= kX86RflagsAf;
+  }
+  if (zf) {
+    rflags |= kX86RflagsZf;
+  }
+  if (sf) {
+    rflags |= kX86RflagsSf;
+  }
+  if (of) {
+    rflags |= kX86RflagsOf;
+  }
+  X86Rflags(cpu) = rflags;
+}
+
+void UpdateAtomicRmwFlags(CpuState& cpu, uint8_t size, X86AtomicOp op, uint64_t old_val,
+                          uint64_t operand, bool carry_in, uint64_t new_val) noexcept {
+  switch (op) {
+    case X86AtomicOp::ADD:
+    case X86AtomicOp::XADD:
+      SetLazyCc(cpu, SelectCcOp(X86CcOp::ADD8, size), new_val, old_val, operand);
+      break;
+    case X86AtomicOp::SUB:
+      SetLazyCc(cpu, SelectCcOp(X86CcOp::SUB8, size), new_val, old_val, operand);
+      break;
+    case X86AtomicOp::AND:
+    case X86AtomicOp::OR:
+    case X86AtomicOp::XOR:
+      SetLazyCc(cpu, SelectCcOp(X86CcOp::LOGIC8, size), new_val, old_val, operand);
+      break;
+    case X86AtomicOp::INC: {
+      const uint64_t prior_cf = ReadMaterializedRflags(cpu) & kX86RflagsCf;
+      SetLazyCc(cpu, SelectCcOp(X86CcOp::INC8, size), new_val, old_val, prior_cf);
+      break;
+    }
+    case X86AtomicOp::DEC: {
+      const uint64_t prior_cf = ReadMaterializedRflags(cpu) & kX86RflagsCf;
+      SetLazyCc(cpu, SelectCcOp(X86CcOp::DEC8, size), new_val, old_val, prior_cf);
+      break;
+    }
+    case X86AtomicOp::NEG:
+      SetLazyCc(cpu, SelectCcOp(X86CcOp::SUB8, size), new_val, 0ULL, old_val);
+      break;
+    case X86AtomicOp::ADC:
+      if (size == 4U || size == 8U) {
+        SetLazyCc(cpu, (size == 4U) ? X86CcOp::ADC32 : X86CcOp::ADC64, new_val, old_val,
+                  carry_in ? 1ULL : 0ULL);
+      } else {
+        SetSmallAdcSbbFlags(cpu, size, false, old_val, operand, carry_in, new_val);
+      }
+      break;
+    case X86AtomicOp::SBB:
+      if (size == 4U || size == 8U) {
+        SetLazyCc(cpu, (size == 4U) ? X86CcOp::SBB32 : X86CcOp::SBB64, new_val, old_val,
+                  carry_in ? 1ULL : 0ULL);
+      } else {
+        SetSmallAdcSbbFlags(cpu, size, true, old_val, operand, carry_in, new_val);
+      }
+      break;
+    case X86AtomicOp::BTS:
+    case X86AtomicOp::BTR:
+    case X86AtomicOp::BTC: {
+      const unsigned bit =
+          static_cast<unsigned>(operand & ((static_cast<uint64_t>(size) * 8U) - 1U));
+      const bool old_bit = ((old_val >> bit) & 1ULL) != 0ULL;
+      uint64_t rflags = MaterializeRflags(cpu) & ~kX86RflagsCf;
+      if (old_bit) {
+        rflags |= kX86RflagsCf;
+      }
+      X86Rflags(cpu) = rflags;
+      break;
+    }
+    case X86AtomicOp::NOT:
+    case X86AtomicOp::XCHG:
+      break;
+  }
+}
+
+uint64_t ReadIndexReg(const CpuState& cpu, size_t idx, bool addr32) noexcept {
+  return addr32 ? (cpu.gpr[idx] & 0xFFFF'FFFFULL) : cpu.gpr[idx];
+}
+
+void WriteIndexReg(CpuState& cpu, size_t idx, uint64_t val, bool addr32) noexcept {
+  cpu.gpr[idx] = addr32 ? (val & 0xFFFF'FFFFULL) : val;
+}
+
+uint64_t StepAddr(uint64_t addr, int64_t step, bool addr32) noexcept {
+  const uint64_t next = addr + static_cast<uint64_t>(step);
+  return addr32 ? (next & 0xFFFF'FFFFULL) : next;
+}
+
+}  // namespace
+
+X86HelperTable MakeDefaultX86Helpers() noexcept {
+  X86HelperTable t{};
+  t.load_slow = &HelperX86LoadSlow;
+  t.store_slow = &HelperX86StoreSlow;
+  t.load_ss_slow = &HelperX86LoadSsSlow;
+  t.store_ss_slow = &HelperX86StoreSsSlow;
+  t.compute_rflags = &HelperX86ComputeRflags;
+  t.eval_cond = &HelperX86EvalCond;
+  t.div_u64 = &HelperX86DivU64;
+  t.div_s64 = &HelperX86DivS64;
+  t.mul_128 = &HelperX86Mul128;
+  t.atomic_rmw = &HelperX86AtomicRmw;
+  t.cmpxchg = &HelperX86Cmpxchg;
+  t.cmpxchg16b = &HelperX86Cmpxchg16b;
+  t.rep_string = &HelperX86RepString;
+  t.io_in = &HelperX86IoIn;
+  t.io_out = &HelperX86IoOut;
+  t.cpuid = &HelperX86Cpuid;
+  t.rdmsr = &HelperX86Rdmsr;
+  t.wrmsr = &HelperX86Wrmsr;
+  t.read_cr = &HelperX86ReadCr;
+  t.write_cr = &HelperX86WriteCr;
+  t.rdtsc = &HelperX86Rdtsc;
+  t.invlpg = &HelperX86Invlpg;
+  t.syscall = &HelperX86Syscall;
+  t.sysret = &HelperX86Sysret;
+  t.iretq = &HelperX86Iretq;
+  t.hlt = &HelperX86Hlt;
+  t.lgdt_lidt = &HelperX86LgdtLidt;
+  t.ltr_lldt = &HelperX86LtrLldt;
+  t.load_seg = &HelperX86LoadSeg;
+  t.swapgs = &HelperX86Swapgs;
+  t.trap = &HelperX86Trap;
+  return t;
+}
+
+uint64_t HelperX86LoadSlow(CpuState* cpu, uint64_t vaddr, uint64_t mem_arg, uint64_t pc,
+                           uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+
+  const MemWidth width = UnpackMemWidth(mem_arg);
+  const uint16_t insns = UnpackMemInsns(mem_arg);
+  uint64_t val = 0ULL;
+  if (!env->mmu->Load(*cpu, *env->sysregs, vaddr, width, val, /*is_ss_seg=*/false,
+                      &env->gdb_watch_info)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+  return val;
+}
+
+uint64_t HelperX86StoreSlow(CpuState* cpu, uint64_t vaddr, uint64_t val, uint64_t mem_arg,
+                            uint64_t pc) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+
+  const MemWidth width = UnpackMemWidth(mem_arg);
+  const uint16_t insns = UnpackMemInsns(mem_arg);
+  if (!env->mmu->Store(*cpu, *env->sysregs, vaddr, width, val, /*is_ss_seg=*/false,
+                       &env->gdb_watch_info)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+  if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
+    cpu->exec_budget = 0;
+  }
+  return 0ULL;
+}
+
+uint64_t HelperX86LoadSsSlow(CpuState* cpu, uint64_t vaddr, uint64_t mem_arg, uint64_t pc,
+                             uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+
+  const MemWidth width = UnpackMemWidth(mem_arg);
+  const uint16_t insns = UnpackMemInsns(mem_arg);
+  uint64_t val = 0ULL;
+  if (!env->mmu->Load(*cpu, *env->sysregs, vaddr, width, val, /*is_ss_seg=*/true,
+                      &env->gdb_watch_info)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+  return val;
+}
+
+uint64_t HelperX86StoreSsSlow(CpuState* cpu, uint64_t vaddr, uint64_t val, uint64_t mem_arg,
+                              uint64_t pc) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+
+  const MemWidth width = UnpackMemWidth(mem_arg);
+  const uint16_t insns = UnpackMemInsns(mem_arg);
+  if (!env->mmu->Store(*cpu, *env->sysregs, vaddr, width, val, /*is_ss_seg=*/true,
+                       &env->gdb_watch_info)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+  if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
+    cpu->exec_budget = 0;
+  }
+  return 0ULL;
+}
+
+uint64_t HelperX86ComputeRflags(CpuState* /*cpu*/, uint64_t cc_op, uint64_t dst, uint64_t src,
+                                uint64_t src2) noexcept {
+  return ComputeX86CcFlags(static_cast<X86CcOp>(cc_op), dst, src, src2);
+}
+
+uint64_t HelperX86EvalCond(CpuState* cpu, uint64_t cc, uint64_t /*unused1*/, uint64_t /*unused2*/,
+                           uint64_t /*unused3*/) noexcept {
+  if (cpu == nullptr) {
+    return 0ULL;
+  }
+  return EvaluateX86Cond(static_cast<uint8_t>(cc & 0x0FU), *cpu) ? 1ULL : 0ULL;
+}
+
+uint64_t HelperX86DivU64(CpuState* cpu, uint64_t divisor, uint64_t width, uint64_t pc,
+                         uint64_t insns) noexcept {
+  if (cpu == nullptr) {
+    return 0ULL;
+  }
+
+  switch (static_cast<uint8_t>(width)) {
+    case 1U: {
+      const uint16_t num = static_cast<uint16_t>(cpu->gpr[kRax] & 0xFFFFULL);
+      const uint8_t den = static_cast<uint8_t>(divisor & 0xFFULL);
+      if (den == 0U || (num / den) > 0xFFU) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+      const uint64_t q = static_cast<uint64_t>(num / den);
+      const uint64_t r = static_cast<uint64_t>(num % den);
+      cpu->gpr[kRax] = (cpu->gpr[kRax] & ~0xFFFFULL) | q | (r << 8);
+      return 0ULL;
+    }
+    case 2U: {
+      const uint32_t num = static_cast<uint32_t>(((cpu->gpr[kRdx] & 0xFFFFULL) << 16) |
+                                                 (cpu->gpr[kRax] & 0xFFFFULL));
+      const uint16_t den = static_cast<uint16_t>(divisor & 0xFFFFULL);
+      if (den == 0U || (num / den) > 0xFFFFU) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+      WriteSizedGpr(cpu->gpr[kRax], 2U, num / den);
+      WriteSizedGpr(cpu->gpr[kRdx], 2U, num % den);
+      return 0ULL;
+    }
+    case 4U: {
+      const uint64_t num =
+          ((cpu->gpr[kRdx] & 0xFFFF'FFFFULL) << 32) | (cpu->gpr[kRax] & 0xFFFF'FFFFULL);
+      const uint64_t den = divisor & 0xFFFF'FFFFULL;
+      if (den == 0ULL || (num / den) > 0xFFFF'FFFFULL) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+      WriteSizedGpr(cpu->gpr[kRax], 4U, num / den);
+      WriteSizedGpr(cpu->gpr[kRdx], 4U, num % den);
+      return 0ULL;
+    }
+    case 8U: {
+      const uint64_t hi = cpu->gpr[kRdx];
+      const uint64_t lo = cpu->gpr[kRax];
+      if (divisor == 0ULL || hi >= divisor) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+      uint64_t q = 0ULL;
+      uint64_t r = 0ULL;
+      DivModU128By64(hi, lo, divisor, q, r);
+      cpu->gpr[kRax] = q;
+      cpu->gpr[kRdx] = r;
+      return 0ULL;
+    }
+    default:
+      RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+      return 0ULL;
+  }
+}
+
+uint64_t HelperX86DivS64(CpuState* cpu, uint64_t divisor, uint64_t width, uint64_t pc,
+                         uint64_t insns) noexcept {
+  if (cpu == nullptr) {
+    return 0ULL;
+  }
+
+  switch (static_cast<uint8_t>(width)) {
+    case 1U: {
+      const int16_t num = static_cast<int16_t>(cpu->gpr[kRax] & 0xFFFFULL);
+      const int8_t den = static_cast<int8_t>(divisor & 0xFFULL);
+      if (den == 0 || (num == std::numeric_limits<int16_t>::min() && den == -1)) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+      const int32_t q = static_cast<int32_t>(num) / den;
+      const int32_t r = static_cast<int32_t>(num) % den;
+      if (q < std::numeric_limits<int8_t>::min() || q > std::numeric_limits<int8_t>::max()) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+      const uint16_t packed = static_cast<uint16_t>(
+          static_cast<uint8_t>(q) | (static_cast<uint16_t>(static_cast<uint8_t>(r)) << 8));
+      cpu->gpr[kRax] = (cpu->gpr[kRax] & ~0xFFFFULL) | packed;
+      return 0ULL;
+    }
+    case 2U: {
+      const int32_t num =
+          static_cast<int32_t>(((cpu->gpr[kRdx] & 0xFFFFULL) << 16) | (cpu->gpr[kRax] & 0xFFFFULL));
+      const int16_t den = static_cast<int16_t>(divisor & 0xFFFFULL);
+      if (den == 0 || (num == std::numeric_limits<int32_t>::min() && den == -1)) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+      const int32_t q = num / den;
+      const int32_t r = num % den;
+      if (q < std::numeric_limits<int16_t>::min() || q > std::numeric_limits<int16_t>::max()) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+      WriteSizedGpr(cpu->gpr[kRax], 2U, static_cast<uint16_t>(q));
+      WriteSizedGpr(cpu->gpr[kRdx], 2U, static_cast<uint16_t>(r));
+      return 0ULL;
+    }
+    case 4U: {
+      const int64_t num = static_cast<int64_t>(((cpu->gpr[kRdx] & 0xFFFF'FFFFULL) << 32) |
+                                               (cpu->gpr[kRax] & 0xFFFF'FFFFULL));
+      const int32_t den = static_cast<int32_t>(divisor & 0xFFFF'FFFFULL);
+      if (den == 0 || (num == std::numeric_limits<int64_t>::min() && den == -1)) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+      const int64_t q = num / den;
+      const int64_t r = num % den;
+      if (q < std::numeric_limits<int32_t>::min() || q > std::numeric_limits<int32_t>::max()) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+      WriteSizedGpr(cpu->gpr[kRax], 4U, static_cast<uint32_t>(q));
+      WriteSizedGpr(cpu->gpr[kRdx], 4U, static_cast<uint32_t>(r));
+      return 0ULL;
+    }
+    case 8U: {
+      const int64_t hi = static_cast<int64_t>(cpu->gpr[kRdx]);
+      const uint64_t lo = cpu->gpr[kRax];
+      const int64_t den = static_cast<int64_t>(divisor);
+      if (den == 0) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+
+      // Compute unsigned magnitudes to handle `-2^127 / -1` and `INT64_MIN`
+      // without signed overflow UB.
+      const bool num_neg = (hi < 0);
+      const bool den_neg = (den < 0);
+      uint64_t abs_hi = static_cast<uint64_t>(hi);
+      uint64_t abs_lo = lo;
+      if (num_neg) {
+        abs_lo = uint64_t{0} - abs_lo;
+        abs_hi = ~abs_hi + ((abs_lo == 0ULL) ? 1ULL : 0ULL);
+      }
+      const uint64_t abs_den =
+          den_neg ? (uint64_t{0} - static_cast<uint64_t>(den)) : static_cast<uint64_t>(den);
+
+      if (abs_hi >= abs_den) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+
+      uint64_t uq = 0ULL;
+      uint64_t ur = 0ULL;
+      DivModU128By64(abs_hi, abs_lo, abs_den, uq, ur);
+
+      const bool q_neg = (num_neg != den_neg);
+      if ((!q_neg && uq > 0x7FFF'FFFF'FFFF'FFFFULL) || (q_neg && uq > 0x8000'0000'0000'0000ULL)) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+        return 0ULL;
+      }
+
+      cpu->gpr[kRax] = q_neg ? (uint64_t{0} - uq) : uq;
+      cpu->gpr[kRdx] = num_neg ? (uint64_t{0} - ur) : ur;
+      return 0ULL;
+    }
+    default:
+      RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
+      return 0ULL;
+  }
+}
+
+uint64_t HelperX86Mul128(CpuState* cpu, uint64_t lhs, uint64_t rhs, uint64_t is_signed,
+                         uint64_t /*unused*/) noexcept {
+  if (cpu == nullptr) {
+    return 0ULL;
+  }
+  const bool sign = (is_signed != 0ULL);
+  uint64_t lo = 0ULL;
+  uint64_t hi = 0ULL;
+  Mul64To128(lhs, rhs, sign, lo, hi);
+  cpu->gpr[kRax] = lo;
+  cpu->gpr[kRdx] = hi;
+
+  const bool overflow =
+      sign ? (hi != ((static_cast<int64_t>(lo) < 0) ? ~uint64_t{0} : 0ULL)) : (hi != 0ULL);
+  uint64_t rflags = MaterializeRflags(*cpu) & ~(kX86RflagsCf | kX86RflagsOf);
+  if (overflow) {
+    rflags |= kX86RflagsCf | kX86RflagsOf;
+  }
+  X86Rflags(*cpu) = rflags;
+  return lo;
+}
+
+uint64_t HelperX86AtomicRmw(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64_t operand,
+                            uint64_t pc) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+
+  const uint8_t size = static_cast<uint8_t>(packed & 0xFFULL);
+  const auto op = static_cast<X86AtomicOp>((packed >> 8) & 0xFFULL);
+  const bool is_ss_seg = ((packed >> 16) & 1ULL) != 0ULL;
+  const uint16_t insns = static_cast<uint16_t>((packed >> 32) & 0xFFFFULL);
+  const bool carry_in = (op == X86AtomicOp::ADC || op == X86AtomicOp::SBB) &&
+                        ((ReadMaterializedRflags(*cpu) & kX86RflagsCf) != 0ULL);
+
+  uint64_t old_val = 0ULL;
+  uint64_t new_val = 0ULL;
+  if (!env->mmu->AtomicRmw(*cpu, *env->sysregs, vaddr, size, op, operand, carry_in, old_val,
+                           new_val, env->mmio_amo_mutex, is_ss_seg, &env->gdb_watch_info)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+
+  UpdateAtomicRmwFlags(*cpu, size, op, old_val, operand, carry_in, new_val);
+  if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
+    cpu->exec_budget = 0;
+  }
+  return old_val;
+}
+
+uint64_t HelperX86Cmpxchg(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64_t desired,
+                          uint64_t pc) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+
+  const uint8_t size = static_cast<uint8_t>(packed & 0xFFULL);
+  const bool is_ss_seg = ((packed >> 8) & 1ULL) != 0ULL;
+  const uint16_t insns = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
+  const uint64_t mask = WidthMask(size);
+  const uint64_t expected = cpu->gpr[kRax] & mask;
+
+  uint64_t old_val = 0ULL;
+  bool matched = false;
+  if (!env->mmu->AtomicCmpxchg(*cpu, *env->sysregs, vaddr, size, expected, desired, old_val,
+                               matched, env->mmio_amo_mutex, is_ss_seg, &env->gdb_watch_info)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+
+  SetLazyCc(*cpu, SelectCcOp(X86CcOp::SUB8, size), (expected - old_val) & mask, expected, old_val);
+  if (!matched) {
+    WriteSizedGpr(cpu->gpr[kRax], size, old_val);
+  }
+  if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
+    cpu->exec_budget = 0;
+  }
+  return matched ? 1ULL : 0ULL;
+}
+
+uint64_t HelperX86Cmpxchg16b(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64_t pc,
+                             uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+
+  const bool is_ss_seg = (packed & 1ULL) != 0ULL;
+  const uint16_t insns = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
+  uint64_t old_lo = 0ULL;
+  uint64_t old_hi = 0ULL;
+  bool matched = false;
+
+  if (!env->mmu->AtomicCmpxchg16b(*cpu, *env->sysregs, vaddr, cpu->gpr[kRax], cpu->gpr[kRdx],
+                                  cpu->gpr[kRbx], cpu->gpr[kRcx], old_lo, old_hi, matched,
+                                  env->mmio_amo_mutex, is_ss_seg, &env->gdb_watch_info)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+
+  uint64_t rflags = MaterializeRflags(*cpu) & ~kX86RflagsZf;
+  if (matched) {
+    rflags |= kX86RflagsZf;
+  } else {
+    cpu->gpr[kRax] = old_lo;
+    cpu->gpr[kRdx] = old_hi;
+  }
+  X86Rflags(*cpu) = rflags;
+  if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
+    cpu->exec_budget = 0;
+  }
+  return matched ? 1ULL : 0ULL;
+}
+
+uint64_t HelperX86RepString(CpuState* cpu, uint64_t packed, uint64_t pc, uint64_t /*unused1*/,
+                            uint64_t /*unused2*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+
+  const auto op = static_cast<X86StringOp>(packed & 0xFULL);
+  const uint8_t width = static_cast<uint8_t>((packed >> 4) & 0xFULL);
+  const auto rep = static_cast<X86RepPrefix>((packed >> 8) & 0xFULL);
+  const uint8_t addr_size = static_cast<uint8_t>((packed >> 12) & 0xFULL);
+  const uint16_t insns = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
+
+  MemWidth mw = MemWidth::U8;
+  if (!WidthToMemWidth(width, mw)) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::UD), pc, insns);
+    return 0ULL;
+  }
+
+  const bool addr32 = (addr_size == 4U);
+  const bool has_rep = (rep != X86RepPrefix::NONE);
+  uint64_t count = has_rep ? ReadIndexReg(*cpu, kRcx, addr32) : 1ULL;
+  if (count == 0ULL) {
+    return 0ULL;
+  }
+
+  const bool df = (X86Rflags(*cpu) & kX86RflagsDf) != 0ULL;
+  const int64_t step = df ? -static_cast<int64_t>(width) : static_cast<int64_t>(width);
+  const uint64_t mask = WidthMask(width);
+
+  uint64_t rsi = ReadIndexReg(*cpu, kRsi, addr32);
+  uint64_t rdi = ReadIndexReg(*cpu, kRdi, addr32);
+
+  while (count > 0ULL) {
+    switch (op) {
+      case X86StringOp::MOVS: {
+        uint64_t val = 0ULL;
+        if (!env->mmu->Load(*cpu, *env->sysregs, rsi, mw, val, false, &env->gdb_watch_info) ||
+            !env->mmu->Store(*cpu, *env->sysregs, rdi, mw, val, false, &env->gdb_watch_info)) {
+          RecordTrapOrWatchExit(cpu, pc, insns);
+          return 0ULL;
+        }
+        rsi = StepAddr(rsi, step, addr32);
+        rdi = StepAddr(rdi, step, addr32);
+        WriteIndexReg(*cpu, kRsi, rsi, addr32);
+        WriteIndexReg(*cpu, kRdi, rdi, addr32);
+        break;
+      }
+      case X86StringOp::STOS: {
+        if (!env->mmu->Store(*cpu, *env->sysregs, rdi, mw, cpu->gpr[kRax] & mask, false,
+                             &env->gdb_watch_info)) {
+          RecordTrapOrWatchExit(cpu, pc, insns);
+          return 0ULL;
+        }
+        rdi = StepAddr(rdi, step, addr32);
+        WriteIndexReg(*cpu, kRdi, rdi, addr32);
+        break;
+      }
+      case X86StringOp::LODS: {
+        uint64_t val = 0ULL;
+        if (!env->mmu->Load(*cpu, *env->sysregs, rsi, mw, val, false, &env->gdb_watch_info)) {
+          RecordTrapOrWatchExit(cpu, pc, insns);
+          return 0ULL;
+        }
+        WriteSizedGpr(cpu->gpr[kRax], width, val);
+        rsi = StepAddr(rsi, step, addr32);
+        WriteIndexReg(*cpu, kRsi, rsi, addr32);
+        break;
+      }
+      case X86StringOp::CMPS: {
+        uint64_t lhs = 0ULL;
+        uint64_t rhs = 0ULL;
+        if (!env->mmu->Load(*cpu, *env->sysregs, rsi, mw, lhs, false, &env->gdb_watch_info) ||
+            !env->mmu->Load(*cpu, *env->sysregs, rdi, mw, rhs, false, &env->gdb_watch_info)) {
+          RecordTrapOrWatchExit(cpu, pc, insns);
+          return 0ULL;
+        }
+        const uint64_t diff = (lhs - rhs) & mask;
+        SetLazyCc(*cpu, SelectCcOp(X86CcOp::SUB8, width), diff, lhs, rhs);
+        rsi = StepAddr(rsi, step, addr32);
+        rdi = StepAddr(rdi, step, addr32);
+        WriteIndexReg(*cpu, kRsi, rsi, addr32);
+        WriteIndexReg(*cpu, kRdi, rdi, addr32);
+        --count;
+        if (has_rep) {
+          WriteIndexReg(*cpu, kRcx, count, addr32);
+          const bool zf = (diff == 0ULL);
+          if ((rep == X86RepPrefix::REPE && !zf) || (rep == X86RepPrefix::REPNE && zf)) {
+            return 0ULL;
+          }
+        }
+        if (env->stop_requested != nullptr &&
+            env->stop_requested->load(std::memory_order_acquire)) {
+          cpu->exec_budget = 0;
+          return 0ULL;
+        }
+        continue;
+      }
+      case X86StringOp::SCAS: {
+        uint64_t rhs = 0ULL;
+        if (!env->mmu->Load(*cpu, *env->sysregs, rdi, mw, rhs, false, &env->gdb_watch_info)) {
+          RecordTrapOrWatchExit(cpu, pc, insns);
+          return 0ULL;
+        }
+        const uint64_t lhs = cpu->gpr[kRax] & mask;
+        const uint64_t diff = (lhs - rhs) & mask;
+        SetLazyCc(*cpu, SelectCcOp(X86CcOp::SUB8, width), diff, lhs, rhs);
+        rdi = StepAddr(rdi, step, addr32);
+        WriteIndexReg(*cpu, kRdi, rdi, addr32);
+        --count;
+        if (has_rep) {
+          WriteIndexReg(*cpu, kRcx, count, addr32);
+          const bool zf = (diff == 0ULL);
+          if ((rep == X86RepPrefix::REPE && !zf) || (rep == X86RepPrefix::REPNE && zf)) {
+            return 0ULL;
+          }
+        }
+        if (env->stop_requested != nullptr &&
+            env->stop_requested->load(std::memory_order_acquire)) {
+          cpu->exec_budget = 0;
+          return 0ULL;
+        }
+        continue;
+      }
+    }
+
+    --count;
+    if (has_rep) {
+      WriteIndexReg(*cpu, kRcx, count, addr32);
+    }
+    if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
+      cpu->exec_budget = 0;
+      return 0ULL;
+    }
+  }
+  return 0ULL;
+}
+
+uint64_t HelperX86IoIn(CpuState* cpu, uint64_t port, uint64_t width, uint64_t pc,
+                       uint64_t insns) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  if (!CheckIoPrivilege(cpu, env, pc, insns)) {
+    return 0ULL;
+  }
+
+  const uint8_t size = static_cast<uint8_t>(width);
+  if (env->io_ports == nullptr) {
+    return FloatingBusRead(size);
+  }
+  return static_cast<uint64_t>(env->io_ports->Read(static_cast<uint16_t>(port), size));
+}
+
+uint64_t HelperX86IoOut(CpuState* cpu, uint64_t port, uint64_t value, uint64_t packed,
+                        uint64_t pc) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+
+  const uint8_t size = static_cast<uint8_t>(packed & 0xFFULL);
+  const uint16_t insns = static_cast<uint16_t>((packed >> 8) & 0xFFFFULL);
+  if (!CheckIoPrivilege(cpu, env, pc, insns)) {
+    return 0ULL;
+  }
+
+  if (env->io_ports != nullptr) {
+    env->io_ports->Write(static_cast<uint16_t>(port), size, static_cast<uint32_t>(value));
+  }
+  if (env->stop_requested != nullptr && env->stop_requested->load(std::memory_order_acquire)) {
+    cpu->exec_budget = 0;
+  }
+  return 0ULL;
+}
+
+uint64_t HelperX86Cpuid(CpuState* cpu, uint64_t /*unused1*/, uint64_t /*unused2*/,
+                        uint64_t /*unused3*/, uint64_t /*unused4*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  const X86CpuidResult res = env->sysregs->ExecuteCpuid(static_cast<uint32_t>(cpu->gpr[kRax]),
+                                                        static_cast<uint32_t>(cpu->gpr[kRcx]));
+  cpu->gpr[kRax] = res.eax;
+  cpu->gpr[kRbx] = res.ebx;
+  cpu->gpr[kRcx] = res.ecx;
+  cpu->gpr[kRdx] = res.edx;
+  return 0ULL;
+}
+
+uint64_t HelperX86Rdmsr(CpuState* cpu, uint64_t msr, uint64_t pc, uint64_t insns,
+                        uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  if (env->sysregs->Cpl() != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+
+  uint64_t val = 0ULL;
+  if (!env->sysregs->ReadMsr(static_cast<uint32_t>(msr), *cpu, val)) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+  cpu->gpr[kRax] = val & 0xFFFF'FFFFULL;
+  cpu->gpr[kRdx] = val >> 32;
+  return 0ULL;
+}
+
+uint64_t HelperX86Wrmsr(CpuState* cpu, uint64_t msr, uint64_t val, uint64_t pc,
+                        uint64_t insns) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  if (env->sysregs->Cpl() != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+
+  uint32_t change_flags = x86_sysreg_change::kNone;
+  if (!env->sysregs->WriteMsr(static_cast<uint32_t>(msr), val, *cpu, change_flags)) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+  ApplySysRegChanges(cpu, env, change_flags);
+  return 0ULL;
+}
+
+uint64_t HelperX86ReadCr(CpuState* cpu, uint64_t cr_idx, uint64_t pc, uint64_t insns,
+                         uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  if (env->sysregs->Cpl() != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+
+  switch (cr_idx) {
+    case 0ULL:
+      return env->sysregs->Cr0();
+    case 2ULL:
+      return env->sysregs->Cr2();
+    case 3ULL:
+      return env->sysregs->Cr3();
+    case 4ULL:
+      return env->sysregs->Cr4();
+    case 8ULL:
+      return env->sysregs->Cr8();
+    default:
+      RaiseAndExit(cpu, MakeX86Exception(X86Exception::UD), pc, insns);
+      return 0ULL;
+  }
+}
+
+uint64_t HelperX86WriteCr(CpuState* cpu, uint64_t cr_idx, uint64_t val, uint64_t pc,
+                          uint64_t insns) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  if (env->sysregs->Cpl() != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+
+  X86SysRegWriteResult res{};
+  switch (cr_idx) {
+    case 0ULL:
+      res = env->sysregs->WriteCr0(val);
+      break;
+    case 2ULL:
+      res = env->sysregs->WriteCr2(val);
+      break;
+    case 3ULL:
+      res = env->sysregs->WriteCr3(val);
+      break;
+    case 4ULL:
+      res = env->sysregs->WriteCr4(val);
+      break;
+    case 8ULL:
+      res = env->sysregs->WriteCr8(val);
+      break;
+    default:
+      RaiseAndExit(cpu, MakeX86Exception(X86Exception::UD), pc, insns);
+      return 0ULL;
+  }
+
+  if (!res.ok) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+  ApplySysRegChanges(cpu, env, res.change_flags);
+  return 0ULL;
+}
+
+uint64_t HelperX86Rdtsc(CpuState* cpu, uint64_t is_rdtscp, uint64_t /*unused1*/,
+                        uint64_t /*unused2*/, uint64_t /*unused3*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  const uint64_t base_tsc = env->tsc_source ? env->tsc_source() : cpu->instret;
+  const uint64_t tsc = base_tsc + env->sysregs->TscAdjust();
+  cpu->gpr[kRax] = tsc & 0xFFFF'FFFFULL;
+  cpu->gpr[kRdx] = tsc >> 32;
+  if (is_rdtscp != 0ULL) {
+    cpu->gpr[kRcx] = env->sysregs->TscAux() & 0xFFFF'FFFFULL;
+  }
+  return tsc;
+}
+
+uint64_t HelperX86Invlpg(CpuState* cpu, uint64_t vaddr, uint64_t pc, uint64_t insns,
+                         uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  if (env->sysregs->Cpl() != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+  env->mmu->Invlpg(vaddr);
+  if (env->on_flush_vaddr_page) {
+    env->on_flush_vaddr_page(vaddr, /*napot_active=*/false, /*asid_scoped=*/false);
+  }
+  cpu->exec_budget = 0;
+  return 0ULL;
+}
+
+uint64_t HelperX86Syscall(CpuState* cpu, uint64_t next_rip, uint64_t pc, uint64_t insns,
+                          uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr || env->mmu == nullptr) {
+    return 0ULL;
+  }
+  const uint8_t old_cpl = env->sysregs->Cpl();
+  if (!ExecuteX86Syscall(*cpu, *env->sysregs, *env->mmu, next_rip)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+  if (old_cpl != env->sysregs->Cpl() && env->on_priv_change) {
+    env->on_priv_change((env->sysregs->Cpl() == 3U) ? 0U : 1U);
+  }
+  cpu->exec_budget = 0;
+  return cpu->pc;
+}
+
+uint64_t HelperX86Sysret(CpuState* cpu, uint64_t is_64bit, uint64_t pc, uint64_t insns,
+                         uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr || env->mmu == nullptr) {
+    return 0ULL;
+  }
+  const uint8_t old_cpl = env->sysregs->Cpl();
+  if (!ExecuteX86Sysret(*cpu, *env->sysregs, *env->mmu, is_64bit != 0ULL)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+  if (old_cpl != env->sysregs->Cpl() && env->on_priv_change) {
+    env->on_priv_change((env->sysregs->Cpl() == 3U) ? 0U : 1U);
+  }
+  cpu->exec_budget = 0;
+  return cpu->pc;
+}
+
+uint64_t HelperX86Iretq(CpuState* cpu, uint64_t pc, uint64_t insns, uint64_t /*unused1*/,
+                        uint64_t /*unused2*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr || env->mmu == nullptr) {
+    return 0ULL;
+  }
+  const uint8_t old_cpl = env->sysregs->Cpl();
+  if (!ExecuteX86Iretq(*cpu, *env->sysregs, *env->mmu)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+  if (old_cpl != env->sysregs->Cpl() && env->on_priv_change) {
+    env->on_priv_change((env->sysregs->Cpl() == 3U) ? 0U : 1U);
+  }
+  cpu->exec_budget = 0;
+  return cpu->pc;
+}
+
+uint64_t HelperX86Hlt(CpuState* cpu, uint64_t next_rip, uint64_t pc, uint64_t insns,
+                      uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  if (env->sysregs->Cpl() != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+  env->hlt_requested = true;
+  cpu->pc = next_rip;
+  cpu->next_pc = next_rip;
+  cpu->exec_budget = 0;
+  return 0ULL;
+}
+
+uint64_t HelperX86LgdtLidt(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64_t pc,
+                           uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  const bool is_lidt = (packed & 1ULL) != 0ULL;
+  const bool is_64 = (packed & 2ULL) != 0ULL;
+  const uint16_t insns = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
+
+  if (env->sysregs->Cpl() != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+
+  std::array<uint8_t, 10> buf{};
+  const size_t len = is_64 ? 10U : 6U;
+  if (!env->mmu->LoadBytes(*cpu, *env->sysregs, vaddr, buf.data(), len, /*is_ss_seg=*/false,
+                           &env->gdb_watch_info)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+
+  uint16_t limit = 0U;
+  std::memcpy(&limit, buf.data(), 2U);
+  uint64_t base = 0ULL;
+  if (is_64) {
+    std::memcpy(&base, buf.data() + 2U, 8U);
+  } else {
+    uint32_t base32 = 0U;
+    std::memcpy(&base32, buf.data() + 2U, 4U);
+    base = base32;
+  }
+
+  const X86DescTable dt{base, limit};
+  if (is_lidt) {
+    env->sysregs->SetIdtr(dt);
+  } else {
+    env->sysregs->SetGdtr(dt);
+  }
+  return 0ULL;
+}
+
+uint64_t HelperX86LtrLldt(CpuState* cpu, uint64_t selector, uint64_t packed, uint64_t pc,
+                          uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  const bool is_ltr = (packed & 1ULL) != 0ULL;
+  const uint16_t insns = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
+  const uint16_t sel = static_cast<uint16_t>(selector & 0xFFFFULL);
+
+  if (env->sysregs->Cpl() != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+
+  if ((sel & 0xFFFCU) == 0U) {
+    if (is_ltr) {
+      RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    } else {
+      env->sysregs->SetLdtr(X86SegDesc{});
+    }
+    return 0ULL;
+  }
+
+  const uint32_t sel_err = static_cast<uint32_t>(sel & ~3U);
+  if ((sel & 4U) != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, sel_err), pc, insns);
+    return 0ULL;
+  }
+
+  const bool is_lma = (env->sysregs->Efer() & kX86EferLma) != 0ULL;
+  const size_t desc_size = is_lma ? 16U : 8U;
+  const uint32_t offset = static_cast<uint32_t>(sel & 0xFFF8U);
+  if (offset + desc_size - 1U > env->sysregs->Gdtr().limit) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, sel_err), pc, insns);
+    return 0ULL;
+  }
+
+  const Addr desc_addr = env->sysregs->Gdtr().base + offset;
+  std::array<uint8_t, 16> raw{};
+  if (!ReadX86DescTableBytes(*cpu, *env->sysregs, *env->mmu, desc_addr, raw.data(), desc_size)) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+
+  uint64_t lo = 0ULL;
+  uint64_t hi = 0ULL;
+  std::memcpy(&lo, raw.data(), 8U);
+  if (is_lma) {
+    std::memcpy(&hi, raw.data() + 8U, 8U);
+  }
+
+  X86SegDesc desc = ParseX86LegacySegDesc(lo, sel);
+  if (is_lma) {
+    desc.base |= (hi & 0xFFFF'FFFFULL) << 32;
+  }
+
+  const uint32_t type = desc.flags & x86_seg_flag::kTypeMask;
+  const bool is_sys = (desc.flags & x86_seg_flag::kS) == 0U;
+  const uint32_t expected_type = is_ltr ? kSegTypeTss64Avail : kSegTypeLdt;
+  if (!is_sys || type != expected_type) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, sel_err), pc, insns);
+    return 0ULL;
+  }
+  if ((desc.flags & x86_seg_flag::kP) == 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::NP, true, sel_err), pc, insns);
+    return 0ULL;
+  }
+
+  if (is_ltr) {
+    // Transition available TSS (0x9) -> busy TSS (0xB) in the guest GDT.
+    const uint8_t busy_attr = static_cast<uint8_t>(raw[5] | 0x02U);
+    if (!WriteX86DescTableBytes(*cpu, *env->sysregs, *env->mmu, desc_addr + 5U, &busy_attr, 1U)) {
+      RecordTrapOrWatchExit(cpu, pc, insns);
+      return 0ULL;
+    }
+    desc.flags |= 0x0000'0200U;
+    env->sysregs->SetTr(desc);
+  } else {
+    env->sysregs->SetLdtr(desc);
+  }
+  return 0ULL;
+}
+
+uint64_t HelperX86LoadSeg(CpuState* cpu, uint64_t selector, uint64_t packed, uint64_t pc,
+                          uint64_t /*unused*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->mmu == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+
+  const uint8_t seg_idx = static_cast<uint8_t>(packed & 0xFULL);
+  const uint16_t insns = static_cast<uint16_t>((packed >> 16) & 0xFFFFULL);
+  if (seg_idx > static_cast<uint8_t>(X86Seg::GS) || seg_idx == static_cast<uint8_t>(X86Seg::CS)) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::UD), pc, insns);
+    return 0ULL;
+  }
+
+  const auto seg = static_cast<X86Seg>(seg_idx);
+  const uint16_t sel = static_cast<uint16_t>(selector & 0xFFFFULL);
+
+  // Real mode: base is simply `selector << 4` with no descriptor fetch.
+  if ((env->sysregs->Cr0() & kX86Cr0Pe) == 0ULL) {
+    X86SegDesc desc = env->sysregs->Seg(seg);
+    desc.selector = sel;
+    desc.base = static_cast<uint64_t>(sel) << 4;
+    env->sysregs->SetSeg(seg, desc);
+    if (seg == X86Seg::FS) {
+      X86FsBase(*cpu) = desc.base;
+    } else if (seg == X86Seg::GS) {
+      X86GsBase(*cpu) = desc.base;
+    }
+    return 0ULL;
+  }
+
+  const uint8_t cpl = env->sysregs->Cpl();
+  const bool is_lma = (env->sysregs->Efer() & kX86EferLma) != 0ULL;
+
+  // Null selector handling.
+  if ((sel & 0xFFFCU) == 0U) {
+    if (seg == X86Seg::SS) {
+      if (!is_lma || cpl == 3U || (sel & 3U) != cpl) {
+        RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+        return 0ULL;
+      }
+      env->sysregs->SetSeg(X86Seg::SS, X86SegDesc{sel, 0ULL, 0U, 0U});
+      return 0ULL;
+    }
+    env->sysregs->SetSeg(seg, X86SegDesc{sel, 0ULL, 0U, 0U});
+    if (seg == X86Seg::FS) {
+      X86FsBase(*cpu) = 0ULL;
+    } else if (seg == X86Seg::GS) {
+      X86GsBase(*cpu) = 0ULL;
+    }
+    return 0ULL;
+  }
+
+  const uint32_t sel_err = static_cast<uint32_t>(sel & ~3U);
+  const bool in_ldt = (sel & 4U) != 0U;
+  const uint32_t offset = static_cast<uint32_t>(sel & 0xFFF8U);
+  uint64_t table_base = 0ULL;
+  uint32_t table_limit = 0U;
+  if (in_ldt) {
+    if ((env->sysregs->Ldtr().flags & x86_seg_flag::kP) == 0U) {
+      RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, sel_err), pc, insns);
+      return 0ULL;
+    }
+    table_base = env->sysregs->Ldtr().base;
+    table_limit = env->sysregs->Ldtr().limit;
+  } else {
+    table_base = env->sysregs->Gdtr().base;
+    table_limit = env->sysregs->Gdtr().limit;
+  }
+  if (offset + 7U > table_limit) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, sel_err), pc, insns);
+    return 0ULL;
+  }
+
+  std::array<uint8_t, 8> raw{};
+  if (!ReadX86DescTableBytes(*cpu, *env->sysregs, *env->mmu, table_base + offset, raw.data(),
+                             raw.size())) {
+    RecordTrapOrWatchExit(cpu, pc, insns);
+    return 0ULL;
+  }
+
+  uint64_t raw_u64 = 0ULL;
+  std::memcpy(&raw_u64, raw.data(), 8U);
+  const X86SegDesc desc = ParseX86LegacySegDesc(raw_u64, sel);
+  const uint8_t dpl =
+      static_cast<uint8_t>((desc.flags & x86_seg_flag::kDplMask) >> x86_seg_flag::kDplShift);
+  const uint8_t rpl = static_cast<uint8_t>(sel & 3U);
+  const bool is_code_data = (desc.flags & x86_seg_flag::kS) != 0U;
+  const bool is_exec = (desc.flags & kSegTypeExecutable) != 0U;
+  const bool is_writable = (desc.flags & kSegTypeWritable) != 0U;
+  const bool is_conforming = (desc.flags & kSegTypeConforming) != 0U;
+
+  if (seg == X86Seg::SS) {
+    if (!is_code_data || is_exec || !is_writable || rpl != cpl || dpl != cpl) {
+      RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, sel_err), pc, insns);
+      return 0ULL;
+    }
+    if ((desc.flags & x86_seg_flag::kP) == 0U) {
+      RaiseAndExit(cpu, MakeX86Exception(X86Exception::SS, true, sel_err), pc, insns);
+      return 0ULL;
+    }
+  } else {
+    const bool readable_code = is_exec && ((desc.flags & kSegTypeWritable) != 0U);
+    if (!is_code_data || (is_exec && !readable_code) ||
+        ((!is_exec || !is_conforming) && (dpl < cpl || dpl < rpl))) {
+      RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, sel_err), pc, insns);
+      return 0ULL;
+    }
+    if ((desc.flags & x86_seg_flag::kP) == 0U) {
+      RaiseAndExit(cpu, MakeX86Exception(X86Exception::NP, true, sel_err), pc, insns);
+      return 0ULL;
+    }
+  }
+
+  env->sysregs->SetSeg(seg, desc);
+  if (seg == X86Seg::FS) {
+    X86FsBase(*cpu) = desc.base;
+  } else if (seg == X86Seg::GS) {
+    X86GsBase(*cpu) = desc.base;
+  }
+  return 0ULL;
+}
+
+uint64_t HelperX86Swapgs(CpuState* cpu, uint64_t pc, uint64_t insns, uint64_t /*unused1*/,
+                         uint64_t /*unused2*/) noexcept {
+  X86RuntimeEnv* env = EnvOf(cpu);
+  if (env == nullptr || env->sysregs == nullptr) {
+    return 0ULL;
+  }
+  if (env->sysregs->ExecMode() != X86ExecMode::LONG_64) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::UD), pc, insns);
+    return 0ULL;
+  }
+  if (env->sysregs->Cpl() != 0U) {
+    RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
+    return 0ULL;
+  }
+  env->sysregs->SwapGs(*cpu);
+  return 0ULL;
+}
+
+uint64_t HelperX86Trap(CpuState* cpu, uint64_t trap_code, uint64_t tval, uint64_t insns,
+                       uint64_t pc) noexcept {
+  if (cpu == nullptr) {
+    return 0ULL;
+  }
+  RaiseAndExit(cpu, TrapCause::RawException(trap_code, tval), pc, insns);
+  return 0ULL;
+}
+
+}  // namespace prism

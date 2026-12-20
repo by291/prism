@@ -4,15 +4,26 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "core/arch/x86_64/x86_apic_interface.hpp"
 #include "core/arch/x86_64/x86_defs.hpp"
 #include "core/arch/x86_64/x86_flags.hpp"
+#include "core/arch/x86_64/x86_mmu.hpp"
+#include "core/arch/x86_64/x86_runtime_helpers.hpp"
 #include "core/arch/x86_64/x86_sysregs.hpp"
+#include "core/arch/x86_64/x86_trap.hpp"
 #include "core/cpu/cpu_state.hpp"
+#include "core/io_port_device.hpp"
+#include "core/mmu/address_space.hpp"
+#include "core/mmu/io_port_space.hpp"
+#include "core/mmu/soft_tlb.hpp"
 
 namespace {
 
@@ -429,6 +440,738 @@ TEST(X86SysRegsTest, ControlRegsMsrsSwapGsCpuidAndSpecFlags) {
   sys.SetIdtr(X86DescTable{0x5000ULL, 0x0FFFU});
   EXPECT_EQ(sys.Idtr().base, 0x5000ULL);
   EXPECT_EQ(sys.Idtr().limit, 0x0FFFU);
+}
+
+// -----------------------------------------------------------------------------
+// Helpers for IDT64 trap delivery and C-ABI runtime helper tests
+// -----------------------------------------------------------------------------
+
+constexpr uint64_t kTestPteP = uint64_t{1} << 0;
+constexpr uint64_t kTestPteW = uint64_t{1} << 1;
+constexpr uint64_t kTestPteU = uint64_t{1} << 2;
+
+void WritePtEntry(prism::AddressSpace& bus, uint64_t table_pa, uint64_t va, unsigned shift,
+                  uint64_t val) {
+  ASSERT_TRUE(bus.WritePhys(table_pa + (((va >> shift) & 0x1FFULL) * 8ULL), 8U, val));
+}
+
+void Map4kPage(prism::AddressSpace& bus, uint64_t pt_pa, uint64_t va, uint64_t pa, uint64_t flags) {
+  WritePtEntry(bus, pt_pa, va, 12U, pa | flags);
+}
+
+// Builds an 8-byte GDT code/data segment descriptor.
+constexpr uint64_t MakeGdtDesc(uint32_t base, uint32_t limit, uint16_t type_attr,
+                               uint8_t flags_hi) noexcept {
+  const uint64_t lo =
+      static_cast<uint64_t>(limit & 0xFFFFU) | (static_cast<uint64_t>(base & 0xFFFFU) << 16);
+  const uint64_t hi = (static_cast<uint64_t>((base >> 16) & 0xFFU)) |
+                      (static_cast<uint64_t>(type_attr) << 8) |
+                      (static_cast<uint64_t>((limit >> 16) & 0xFU) << 16) |
+                      (static_cast<uint64_t>(flags_hi & 0xFU) << 20) |
+                      (static_cast<uint64_t>((base >> 24) & 0xFFU) << 24);
+  return lo | (hi << 32);
+}
+
+void WriteIdtGate64(prism::AddressSpace& bus, uint64_t idt_pa, uint8_t vec, uint16_t sel,
+                    uint64_t handler, uint8_t ist, uint8_t type_attr) {
+  std::array<uint8_t, 16> gate{};
+  const uint16_t off_lo = static_cast<uint16_t>(handler & 0xFFFFULL);
+  const uint16_t off_mid = static_cast<uint16_t>((handler >> 16) & 0xFFFFULL);
+  const uint32_t off_hi = static_cast<uint32_t>((handler >> 32) & 0xFFFF'FFFFULL);
+  std::memcpy(gate.data() + 0, &off_lo, 2U);
+  std::memcpy(gate.data() + 2, &sel, 2U);
+  gate[4] = ist & 0x7U;
+  gate[5] = type_attr;
+  std::memcpy(gate.data() + 6, &off_mid, 2U);
+  std::memcpy(gate.data() + 8, &off_hi, 4U);
+  for (size_t i = 0U; i < gate.size(); ++i) {
+    ASSERT_TRUE(bus.WritePhys(idt_pa + (static_cast<uint64_t>(vec) * 16ULL) + i, 1U, gate[i]));
+  }
+}
+
+void WriteTssDesc64(prism::AddressSpace& bus, uint64_t gdt_pa, uint16_t sel, uint64_t base,
+                    uint32_t limit, uint8_t type_attr) {
+  const uint64_t lo =
+      MakeGdtDesc(static_cast<uint32_t>(base & 0xFFFF'FFFFULL), limit, type_attr, 0x0U);
+  const uint64_t hi = base >> 32;
+  ASSERT_TRUE(bus.WritePhys(gdt_pa + (sel & 0xFFF8U), 8U, lo));
+  ASSERT_TRUE(bus.WritePhys(gdt_pa + (sel & 0xFFF8U) + 8U, 8U, hi));
+}
+
+class FakeIoPortDevice final : public prism::IoPortDevice {
+ public:
+  uint32_t ReadPort(uint16_t offset, uint8_t size) override {
+    uint32_t val = 0U;
+    if (offset + size <= regs_.size()) {
+      std::memcpy(&val, regs_.data() + offset, size);
+    }
+    ++reads_;
+    return val;
+  }
+
+  void WritePort(uint16_t offset, uint8_t size, uint32_t value) override {
+    if (offset + size <= regs_.size()) {
+      std::memcpy(regs_.data() + offset, &value, size);
+    }
+    last_write_offset_ = offset;
+    last_write_size_ = size;
+    last_write_val_ = value;
+    ++writes_;
+  }
+
+  void Reset() override {
+    regs_.fill(0U);
+    reads_ = 0U;
+    writes_ = 0U;
+  }
+
+  std::array<uint8_t, 16> regs_{};
+  uint32_t reads_ = 0U;
+  uint32_t writes_ = 0U;
+  uint16_t last_write_offset_ = 0U;
+  uint8_t last_write_size_ = 0U;
+  uint32_t last_write_val_ = 0U;
+};
+
+struct X86TestRig {
+  prism::AddressSpace bus{0x0ULL, 2ULL * 1024ULL * 1024ULL};
+  prism::SoftTlb tlb{};
+  prism::X86Mmu mmu{bus, tlb};
+  X86SysRegBank sysregs{0U};
+  prism::IoPortSpace io_ports{};
+  std::mutex amo_mu{};
+  CpuState cpu{};
+  prism::X86RuntimeEnv env{};
+
+  static constexpr uint64_t kGdtPa = 0x1000ULL;
+  static constexpr uint64_t kIdtPa = 0x2000ULL;
+  static constexpr uint64_t kTssPa = 0x3000ULL;
+  static constexpr uint64_t kPml4Pa = 0x4000ULL;
+  static constexpr uint64_t kPdptPa = 0x5000ULL;
+  static constexpr uint64_t kPdPa = 0x6000ULL;
+  static constexpr uint64_t kPtPa = 0x7000ULL;
+  static constexpr uint64_t kRsp0Top = 0x11000ULL;
+  static constexpr uint64_t kIst1Top = 0x13000ULL;
+  static constexpr uint64_t kUserStackTop = 0x31000ULL;
+  static constexpr uint64_t kUserRip = 0x40100ULL;
+  static constexpr uint64_t kPfHandler = 0x20000ULL;
+  static constexpr uint64_t kDfHandler = 0x20100ULL;
+  static constexpr uint64_t kBpHandler = 0x20200ULL;
+  static constexpr uint64_t kInt80Handler = 0x20300ULL;
+  static constexpr uint64_t kGpHandler = 0x20400ULL;
+  static constexpr uint64_t kNmiHandler = 0x20500ULL;
+  static constexpr uint64_t kSyscallEntry = 0x21000ULL;
+
+  X86TestRig() {
+    sysregs.ResetToLongMode(cpu, kPfHandler, kPml4Pa, kGdtPa);
+    sysregs.SetGdtr(X86DescTable{kGdtPa, 0x3FU});
+    sysregs.SetIdtr(X86DescTable{kIdtPa, 0x0FFFU});
+
+    // Identity-map low 0x0..0x41000: supervisor pages U=0, user pages U=1.
+    WritePtEntry(bus, kPml4Pa, 0ULL, 39U, kPdptPa | kTestPteP | kTestPteW | kTestPteU);
+    WritePtEntry(bus, kPdptPa, 0ULL, 30U, kPdPa | kTestPteP | kTestPteW | kTestPteU);
+    WritePtEntry(bus, kPdPa, 0ULL, 21U, kPtPa | kTestPteP | kTestPteW | kTestPteU);
+    for (uint64_t pa = 0x0ULL; pa < 0x30000ULL; pa += 0x1000ULL) {
+      Map4kPage(bus, kPtPa, pa, pa, kTestPteP | kTestPteW);
+    }
+    for (uint64_t pa = 0x30000ULL; pa < 0x42000ULL; pa += 0x1000ULL) {
+      Map4kPage(bus, kPtPa, pa, pa, kTestPteP | kTestPteW | kTestPteU);
+    }
+
+    // GDT: 0x00 null, 0x08 KCS64, 0x10 KDS, 0x18 UDS (0x1B), 0x20 UCS64 (0x23), 0x28 TSS64.
+    bus.WritePhys(kGdtPa + 0x08U, 8U, MakeGdtDesc(0U, 0xFFFFFU, 0x9BU, 0xAU));  // L=1, D=0, G=1.
+    bus.WritePhys(kGdtPa + 0x10U, 8U, MakeGdtDesc(0U, 0xFFFFFU, 0x93U, 0xCU));  // D/B=1, G=1.
+    bus.WritePhys(kGdtPa + 0x18U, 8U, MakeGdtDesc(0U, 0xFFFFFU, 0xF3U, 0xCU));  // DPL=3 data.
+    bus.WritePhys(kGdtPa + 0x20U, 8U, MakeGdtDesc(0U, 0xFFFFFU, 0xFBU, 0xAU));  // DPL=3 code64.
+    WriteTssDesc64(bus, kGdtPa, 0x28U, kTssPa, 0x67U, 0x89U);                   // Available TSS64.
+
+    // Populate TSS64: RSP0 at +4, IST1 at +36.
+    bus.WritePhys(kTssPa + 4U, 8U, kRsp0Top);
+    bus.WritePhys(kTssPa + 36U, 8U, kIst1Top);
+    sysregs.SetTr(X86SegDesc{0x28U, kTssPa, 0x67U, segf::kP | segf::kTypeTss64Busy});
+
+    // IDT64 gates.
+    WriteIdtGate64(bus, kIdtPa, 2U, 0x08U, kNmiHandler, 1U, 0x8EU);       // NMI: Int, IST1.
+    WriteIdtGate64(bus, kIdtPa, 3U, 0x08U, kBpHandler, 0U, 0xEFU);        // #BP: Trap, DPL=3.
+    WriteIdtGate64(bus, kIdtPa, 8U, 0x08U, kDfHandler, 1U, 0x8EU);        // #DF: Int, IST1.
+    WriteIdtGate64(bus, kIdtPa, 13U, 0x08U, kGpHandler, 0U, 0x8EU);       // #GP: Int, DPL=0.
+    WriteIdtGate64(bus, kIdtPa, 14U, 0x08U, kPfHandler, 0U, 0x8EU);       // #PF: Int, DPL=0.
+    WriteIdtGate64(bus, kIdtPa, 0x80U, 0x08U, kInt80Handler, 0U, 0x8EU);  // INT 0x80: DPL=0.
+
+    env.sysregs = &sysregs;
+    env.mmu = &mmu;
+    env.tlb = &tlb;
+    env.bus = &bus;
+    env.io_ports = &io_ports;
+    env.mmio_amo_mutex = &amo_mu;
+    cpu.machine_ptr = &env;
+    mmu.SyncActiveTlb(cpu, sysregs);
+  }
+
+  void EnterRing3(uint64_t rip, uint64_t rsp, uint64_t rflags) {
+    sysregs.SetCpl(3U);
+    cpu.priv = prism::PrivMode::USER;
+    sysregs.SetSeg(X86Seg::CS, X86SegDesc{0x23U, 0ULL, 0xFFFF'FFFFU,
+                                          segf::kP | segf::kS | segf::kG | segf::kL |
+                                              (3U << segf::kDplShift) | segf::kTypeCodeReadExec});
+    sysregs.SetSeg(X86Seg::SS, X86SegDesc{0x1BU, 0ULL, 0xFFFF'FFFFU,
+                                          segf::kP | segf::kS | segf::kG | segf::kDb |
+                                              (3U << segf::kDplShift) | segf::kTypeDataReadWrite});
+    cpu.pc = rip;
+    cpu.gpr[static_cast<size_t>(prism::X86Gpr::RSP)] = rsp;
+    prism::X86Rflags(cpu) = rflags | prism::kX86RflagsReserved1;
+    prism::X86CcOpSlot(cpu) = static_cast<uint64_t>(X86CcOp::EFLAGS);
+    mmu.SyncActiveTlb(cpu, sysregs);
+  }
+};
+
+TEST(X86TrapTest, Idt64Ring3To0IstIretqSyscallSysretAndNonCanonicalSysret) {
+  X86TestRig rig;
+  constexpr size_t kRsp = static_cast<size_t>(prism::X86Gpr::RSP);
+  constexpr size_t kRcx = static_cast<size_t>(prism::X86Gpr::RCX);
+  constexpr size_t kR11 = static_cast<size_t>(prism::X86Gpr::R11);
+
+  // 1. Ring 3 `#PF` switches to `TSS.RSP0` (16B-aligned), pushes 6-qword frame,
+  //    sets `CR2`, clears `IF`/`AC`, updates CS/CPL and SoftTLB bank.
+  const uint64_t user_rflags =
+      prism::kX86RflagsReserved1 | prism::kX86RflagsIf | prism::kX86RflagsAc | kZf | kCf;
+  rig.EnterRing3(X86TestRig::kUserRip, X86TestRig::kUserStackTop - 8ULL, user_rflags);
+  EXPECT_EQ(rig.tlb.ActiveBank(), prism::TlbBank::USER);
+
+  constexpr uint64_t kFaultVa = 0xDEAD'BEEF'1234'0000ULL;
+  const auto pf_trap = prism::MakeX86Exception(X86Exception::PF, true, 0x05U, kFaultVa);
+  ASSERT_TRUE(prism::DeliverX86Trap(rig.cpu, rig.sysregs, rig.mmu, pf_trap));
+
+  EXPECT_EQ(rig.sysregs.Cpl(), 0U);
+  EXPECT_EQ(rig.cpu.priv, prism::PrivMode::SUPERVISOR);
+  EXPECT_EQ(rig.sysregs.Seg(X86Seg::CS).selector, 0x08U);
+  EXPECT_EQ(rig.cpu.pc, X86TestRig::kPfHandler);
+  EXPECT_EQ(rig.sysregs.Cr2(), kFaultVa);
+  EXPECT_EQ(prism::X86Rflags(rig.cpu) & (prism::kX86RflagsIf | prism::kX86RflagsAc), 0ULL);
+  EXPECT_NE(rig.tlb.ActiveBank(), prism::TlbBank::USER);
+
+  const uint64_t expected_frame_sp = X86TestRig::kRsp0Top - 48ULL;
+  EXPECT_EQ(rig.cpu.gpr[kRsp], expected_frame_sp);
+  uint64_t q[6]{};
+  for (size_t i = 0U; i < 6U; ++i) {
+    ASSERT_TRUE(rig.bus.ReadPhys(expected_frame_sp + (i * 8U), 8U, q[i]));
+  }
+  EXPECT_EQ(q[0], 0x05ULL);                           // error code
+  EXPECT_EQ(q[1], X86TestRig::kUserRip);              // RIP
+  EXPECT_EQ(q[2], 0x23ULL);                           // CS
+  EXPECT_EQ(q[3], user_rflags);                       // RFLAGS
+  EXPECT_EQ(q[4], X86TestRig::kUserStackTop - 8ULL);  // RSP
+  EXPECT_EQ(q[5], 0x1BULL);                           // SS
+
+  // `#PF` ISR discards the pushed error code (`add rsp, 8`) before `IRETQ`,
+  // which restores Ring 3 state and SoftTLB bank cleanly.
+  rig.cpu.gpr[kRsp] += 8ULL;
+  ASSERT_TRUE(prism::ExecuteX86Iretq(rig.cpu, rig.sysregs, rig.mmu));
+  EXPECT_EQ(rig.sysregs.Cpl(), 3U);
+  EXPECT_EQ(rig.cpu.priv, prism::PrivMode::USER);
+  EXPECT_EQ(rig.sysregs.Seg(X86Seg::CS).selector, 0x23U);
+  EXPECT_EQ(rig.sysregs.Seg(X86Seg::SS).selector, 0x1BU);
+  EXPECT_EQ(rig.cpu.pc, X86TestRig::kUserRip);
+  EXPECT_EQ(rig.cpu.gpr[kRsp], X86TestRig::kUserStackTop - 8ULL);
+  EXPECT_EQ(prism::X86Rflags(rig.cpu), user_rflags);
+  EXPECT_EQ(rig.tlb.ActiveBank(), prism::TlbBank::USER);
+
+  // `IRETQ` from Ring 3 cannot escalate `IOPL` or toggle `IF` when `CPL > IOPL`.
+  constexpr uint64_t kUserIretFrame = X86TestRig::kUserStackTop - 0x100ULL;
+  ASSERT_TRUE(rig.bus.WritePhys(kUserIretFrame + 0U, 8U, X86TestRig::kUserRip + 4ULL));
+  ASSERT_TRUE(rig.bus.WritePhys(kUserIretFrame + 8U, 8U, 0x23ULL));
+  ASSERT_TRUE(rig.bus.WritePhys(
+      kUserIretFrame + 16U, 8U,
+      prism::kX86RflagsReserved1 | prism::kX86RflagsIoplMask | prism::kX86RflagsIf | kCf));
+  ASSERT_TRUE(rig.bus.WritePhys(kUserIretFrame + 24U, 8U, X86TestRig::kUserStackTop));
+  ASSERT_TRUE(rig.bus.WritePhys(kUserIretFrame + 32U, 8U, 0x1BULL));
+  rig.cpu.gpr[kRsp] = kUserIretFrame;
+  prism::X86Rflags(rig.cpu) = prism::kX86RflagsReserved1;  // IOPL=0, IF=0.
+  ASSERT_TRUE(prism::ExecuteX86Iretq(rig.cpu, rig.sysregs, rig.mmu));
+  EXPECT_EQ(prism::X86Rflags(rig.cpu), prism::kX86RflagsReserved1 | kCf);
+
+  // `IRETQ` rejects a non-canonical target `RIP` with `#GP(0)` without changing CPL.
+  rig.sysregs.SetCpl(0U);
+  rig.cpu.priv = prism::PrivMode::SUPERVISOR;
+  rig.mmu.SyncActiveTlb(rig.cpu, rig.sysregs);
+  ASSERT_TRUE(rig.bus.WritePhys(kUserIretFrame + 0U, 8U, 0x0000'8000'0000'0000ULL));
+  rig.cpu.gpr[kRsp] = kUserIretFrame;
+  EXPECT_FALSE(prism::ExecuteX86Iretq(rig.cpu, rig.sysregs, rig.mmu));
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::GP));
+  EXPECT_EQ(rig.sysregs.Cpl(), 0U);
+  rig.cpu.trap_pending = false;
+
+  // 2. IST vector (`NMI`, IST1) switches to `TSS.IST[1]` even when already in Ring 0.
+  rig.sysregs.SetCpl(0U);
+  rig.cpu.priv = prism::PrivMode::SUPERVISOR;
+  rig.sysregs.SetSeg(
+      X86Seg::CS, X86SegDesc{0x08U, 0ULL, 0xFFFF'FFFFU,
+                             segf::kP | segf::kS | segf::kG | segf::kL | segf::kTypeCodeReadExec});
+  rig.sysregs.SetSeg(X86Seg::SS, X86SegDesc{0x10U, 0ULL, 0xFFFF'FFFFU,
+                                            segf::kP | segf::kS | segf::kG | segf::kDb |
+                                                segf::kTypeDataReadWrite});
+  rig.cpu.gpr[kRsp] = X86TestRig::kRsp0Top - 0x200ULL;
+  rig.cpu.pc = X86TestRig::kPfHandler + 0x10ULL;
+  prism::X86Rflags(rig.cpu) = prism::kX86RflagsReserved1 | prism::kX86RflagsIf;
+  rig.mmu.SyncActiveTlb(rig.cpu, rig.sysregs);
+
+  ASSERT_TRUE(prism::DeliverX86Trap(rig.cpu, rig.sysregs, rig.mmu,
+                                    prism::MakeX86Exception(X86Exception::NMI)));
+  EXPECT_EQ(rig.cpu.pc, X86TestRig::kNmiHandler);
+  EXPECT_EQ(rig.cpu.gpr[kRsp], X86TestRig::kIst1Top - 40ULL);  // 5-qword frame on IST1.
+  EXPECT_EQ(prism::X86Rflags(rig.cpu) & prism::kX86RflagsIf, 0ULL);
+
+  // 3. Trap Gate (`#BP`, DPL=3, type=0xF) preserves `IF` and passes software DPL check.
+  rig.EnterRing3(X86TestRig::kUserRip, X86TestRig::kUserStackTop,
+                 prism::kX86RflagsReserved1 | prism::kX86RflagsIf);
+  ASSERT_TRUE(prism::DeliverX86Trap(rig.cpu, rig.sysregs, rig.mmu, prism::MakeX86SoftInt(3U)));
+  EXPECT_EQ(rig.cpu.pc, X86TestRig::kBpHandler);
+  EXPECT_NE(prism::X86Rflags(rig.cpu) & prism::kX86RflagsIf, 0ULL);
+
+  // 4. Software `INT 0x80` from Ring 3 against DPL=0 gate raises `#GP(0x80*8 + 2)`.
+  rig.EnterRing3(X86TestRig::kUserRip, X86TestRig::kUserStackTop,
+                 prism::kX86RflagsReserved1 | prism::kX86RflagsIf);
+  ASSERT_TRUE(prism::DeliverX86Trap(rig.cpu, rig.sysregs, rig.mmu, prism::MakeX86SoftInt(0x80U)));
+  EXPECT_EQ(rig.cpu.pc, X86TestRig::kGpHandler);
+  uint64_t gp_err = 0ULL;
+  ASSERT_TRUE(rig.bus.ReadPhys(rig.cpu.gpr[kRsp], 8U, gp_err));
+  EXPECT_EQ(gp_err, (0x80ULL * 8ULL) + 2ULL);
+
+  // 5. Nested `#PF` while pushing onto an unmapped `TSS.RSP0` escalates to `#DF(0)` on `IST1`.
+  ASSERT_TRUE(rig.bus.WritePhys(X86TestRig::kTssPa + 4U, 8U, 0x50000ULL));
+  rig.EnterRing3(X86TestRig::kUserRip, X86TestRig::kUserStackTop,
+                 prism::kX86RflagsReserved1 | prism::kX86RflagsIf);
+  ASSERT_TRUE(prism::DeliverX86Trap(
+      rig.cpu, rig.sysregs, rig.mmu,
+      prism::MakeX86Exception(X86Exception::PF, true, 0x05U, 0xCAFE'0000ULL)));
+  EXPECT_EQ(rig.cpu.pc, X86TestRig::kDfHandler);
+  EXPECT_EQ(rig.cpu.gpr[kRsp], X86TestRig::kIst1Top - 48ULL);
+  uint64_t df_err = 1ULL;
+  ASSERT_TRUE(rig.bus.ReadPhys(rig.cpu.gpr[kRsp], 8U, df_err));
+  EXPECT_EQ(df_err, 0ULL);
+  EXPECT_EQ(rig.sysregs.Cr2(), 0x50000ULL - 48ULL);
+  ASSERT_TRUE(rig.bus.WritePhys(X86TestRig::kTssPa + 4U, 8U, X86TestRig::kRsp0Top));
+
+  // 6. Triple fault returns `false` when delivering `#DF` itself faults (unmapped IDT).
+  rig.sysregs.SetIdtr(X86DescTable{0x9'0000ULL, 0x0FFFU});
+  EXPECT_FALSE(prism::DeliverX86Trap(rig.cpu, rig.sysregs, rig.mmu,
+                                     prism::MakeX86Exception(X86Exception::GP, true, 0U)));
+  EXPECT_FALSE(rig.cpu.trap_pending);
+  rig.sysregs.SetIdtr(X86DescTable{X86TestRig::kIdtPa, 0x0FFFU});
+
+  // 7. `SYSCALL` -> `SYSRET` round-trip (`CPL 3 -> 0 -> 3`), `SFMASK`, and non-canonical `RCX`.
+  uint32_t msr_chg = 0U;
+  ASSERT_TRUE(rig.sysregs.WriteMsr(prism::kX86MsrEfer, rig.sysregs.Efer() | prism::kX86EferSce,
+                                   rig.cpu, msr_chg));
+  // STAR[47:32] = 0x0008 (KCS=0x08, KSS=0x10); STAR[63:48] = 0x0010 (USS=0x1B, UCS64=0x23).
+  const uint64_t star = (uint64_t{0x0010U} << 48) | (uint64_t{0x0008U} << 32);
+  ASSERT_TRUE(rig.sysregs.WriteMsr(prism::kX86MsrStar, star, rig.cpu, msr_chg));
+  ASSERT_TRUE(
+      rig.sysregs.WriteMsr(prism::kX86MsrLstar, X86TestRig::kSyscallEntry, rig.cpu, msr_chg));
+  ASSERT_TRUE(rig.sysregs.WriteMsr(prism::kX86MsrSfmask,
+                                   prism::kX86RflagsIf | prism::kX86RflagsDf | prism::kX86RflagsTf,
+                                   rig.cpu, msr_chg));
+
+  // Verify `SYSCALL` with EFER.SCE=0 raises `#UD`.
+  ASSERT_TRUE(rig.sysregs.WriteMsr(prism::kX86MsrEfer, rig.sysregs.Efer() & ~prism::kX86EferSce,
+                                   rig.cpu, msr_chg));
+  rig.EnterRing3(X86TestRig::kUserRip, X86TestRig::kUserStackTop,
+                 prism::kX86RflagsReserved1 | prism::kX86RflagsIf | prism::kX86RflagsDf | kSf);
+  EXPECT_FALSE(
+      prism::ExecuteX86Syscall(rig.cpu, rig.sysregs, rig.mmu, X86TestRig::kUserRip + 2ULL));
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::UD));
+  rig.cpu.trap_pending = false;
+
+  ASSERT_TRUE(rig.sysregs.WriteMsr(prism::kX86MsrEfer, rig.sysregs.Efer() | prism::kX86EferSce,
+                                   rig.cpu, msr_chg));
+  ASSERT_TRUE(prism::ExecuteX86Syscall(rig.cpu, rig.sysregs, rig.mmu, X86TestRig::kUserRip + 2ULL));
+  EXPECT_EQ(rig.sysregs.Cpl(), 0U);
+  EXPECT_EQ(rig.sysregs.Seg(X86Seg::CS).selector, 0x08U);
+  EXPECT_EQ(rig.sysregs.Seg(X86Seg::SS).selector, 0x10U);
+  EXPECT_EQ(rig.cpu.pc, X86TestRig::kSyscallEntry);
+  EXPECT_EQ(rig.cpu.gpr[kRcx], X86TestRig::kUserRip + 2ULL);
+  EXPECT_EQ(rig.cpu.gpr[kR11],
+            prism::kX86RflagsReserved1 | prism::kX86RflagsIf | prism::kX86RflagsDf | kSf);
+  EXPECT_EQ(prism::X86Rflags(rig.cpu), prism::kX86RflagsReserved1 | kSf);
+
+  // Critical security invariant: non-canonical `RCX` on `SYSRET` raises `#GP(0)` at CPL 0.
+  const uint64_t saved_rcx = rig.cpu.gpr[kRcx];
+  rig.cpu.gpr[kRcx] = 0x0000'8000'0000'0000ULL;
+  EXPECT_FALSE(prism::ExecuteX86Sysret(rig.cpu, rig.sysregs, rig.mmu, /*is_64bit=*/true));
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::GP));
+  EXPECT_TRUE(prism::UnpackX86TrapHasErrorCode(rig.cpu.pending_trap.code));
+  EXPECT_EQ(prism::UnpackX86TrapErrorCode(rig.cpu.pending_trap.code), 0U);
+  EXPECT_EQ(rig.sysregs.Cpl(), 0U);
+  EXPECT_EQ(rig.cpu.priv, prism::PrivMode::SUPERVISOR);
+  EXPECT_EQ(rig.sysregs.Seg(X86Seg::CS).selector, 0x08U);
+  rig.cpu.trap_pending = false;
+
+  // Valid `SYSRET` returns to Ring 3 with `RFLAGS = (R11 & 0x3C7FD7) | 2`.
+  rig.cpu.gpr[kRcx] = saved_rcx;
+  rig.cpu.gpr[kR11] |= prism::kX86RflagsRf | prism::kX86RflagsVm;
+  ASSERT_TRUE(prism::ExecuteX86Sysret(rig.cpu, rig.sysregs, rig.mmu, /*is_64bit=*/true));
+  EXPECT_EQ(rig.sysregs.Cpl(), 3U);
+  EXPECT_EQ(rig.cpu.priv, prism::PrivMode::USER);
+  EXPECT_EQ(rig.sysregs.Seg(X86Seg::CS).selector, 0x23U);
+  EXPECT_EQ(rig.sysregs.Seg(X86Seg::SS).selector, 0x1BU);
+  EXPECT_EQ(rig.cpu.pc, saved_rcx);
+  EXPECT_EQ(prism::X86Rflags(rig.cpu),
+            prism::kX86RflagsReserved1 | prism::kX86RflagsIf | prism::kX86RflagsDf | kSf);
+  EXPECT_EQ(rig.tlb.ActiveBank(), prism::TlbBank::USER);
+
+  // `SYSRET` from CPL 3 raises `#GP(0)`.
+  EXPECT_FALSE(prism::ExecuteX86Sysret(rig.cpu, rig.sysregs, rig.mmu, /*is_64bit=*/true));
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::GP));
+}
+
+TEST(X86RuntimeHelpersTest, IoPortsDivMulRepStringAtomicsMsrAndCr) {
+  X86TestRig rig;
+  const prism::X86HelperTable helpers = prism::MakeDefaultX86Helpers();
+  EXPECT_NE(helpers.load_slow, nullptr);
+  EXPECT_NE(helpers.store_slow, nullptr);
+  EXPECT_NE(helpers.trap, nullptr);
+
+  constexpr size_t kRax = static_cast<size_t>(prism::X86Gpr::RAX);
+  constexpr size_t kRbx = static_cast<size_t>(prism::X86Gpr::RBX);
+  constexpr size_t kRcx = static_cast<size_t>(prism::X86Gpr::RCX);
+  constexpr size_t kRdx = static_cast<size_t>(prism::X86Gpr::RDX);
+  constexpr size_t kRsi = static_cast<size_t>(prism::X86Gpr::RSI);
+  constexpr size_t kRdi = static_cast<size_t>(prism::X86Gpr::RDI);
+
+  // 1. I/O ports: dispatch through `env.io_ports` and enforce CPL <= IOPL.
+  FakeIoPortDevice io_dev;
+  ASSERT_TRUE(rig.io_ports.RegisterPortRange(0x03F8U, 8U, &io_dev).IsOk());
+  prism::HelperX86IoOut(&rig.cpu, 0x03F8U, 0x41U, prism::PackX86IoOutArg(1U, 1U), 0x1000ULL);
+  EXPECT_EQ(io_dev.writes_, 1U);
+  EXPECT_EQ(io_dev.last_write_offset_, 0U);
+  EXPECT_EQ(io_dev.last_write_val_, 0x41U);
+  EXPECT_EQ(prism::HelperX86IoIn(&rig.cpu, 0x03F8U, 1U, 0x1000ULL, 1U), 0x41ULL);
+  prism::HelperX86IoOut(&rig.cpu, 0x03FCU, 0x1234'5678U, prism::PackX86IoOutArg(4U, 1U), 0x1000ULL);
+  EXPECT_EQ(prism::HelperX86IoIn(&rig.cpu, 0x03FCU, 4U, 0x1000ULL, 1U), 0x1234'5678ULL);
+
+  // CPL 3 with IOPL 0 must raise `#GP(0)` on both IN and OUT.
+  rig.sysregs.SetCpl(3U);
+  prism::X86Rflags(rig.cpu) = prism::kX86RflagsReserved1;
+  prism::HelperX86IoIn(&rig.cpu, 0x03F8U, 1U, 0x2000ULL, 2U);
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::GP));
+  rig.cpu.trap_pending = false;
+  prism::HelperX86IoOut(&rig.cpu, 0x03F8U, 0x55U, prism::PackX86IoOutArg(1U, 2U), 0x2000ULL);
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::GP));
+  rig.cpu.trap_pending = false;
+
+  // CPL 3 with IOPL 3 is permitted to access I/O ports.
+  prism::X86Rflags(rig.cpu) = prism::kX86RflagsReserved1 | prism::kX86RflagsIoplMask;
+  prism::HelperX86IoOut(&rig.cpu, 0x03F8U, 0x7AU, prism::PackX86IoOutArg(1U, 1U), 0x2000ULL);
+  EXPECT_FALSE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::HelperX86IoIn(&rig.cpu, 0x03F8U, 1U, 0x2000ULL, 1U), 0x7AULL);
+
+  // Null `io_ports` returns all-1s floating bus value on read.
+  rig.sysregs.SetCpl(0U);
+  rig.env.io_ports = nullptr;
+  EXPECT_EQ(prism::HelperX86IoIn(&rig.cpu, 0x03F8U, 2U, 0x1000ULL, 0U), 0xFFFFULL);
+  rig.env.io_ports = &rig.io_ports;
+
+  // 2. `DIV` / `IDIV` / `MUL128`.
+  rig.cpu.gpr[kRax] = 0x1111'2222'0000'0019ULL;
+  prism::HelperX86DivU64(&rig.cpu, 4U, 1U, 0x1000ULL, 0U);
+  EXPECT_EQ(rig.cpu.gpr[kRax], 0x1111'2222'0000'0106ULL);  // AH=1, AL=6, upper 48b preserved.
+
+  rig.cpu.gpr[kRdx] = 0xFFFF'FFFF'FFFF'FFFFULL;
+  rig.cpu.gpr[kRax] = 0xFFFF'FFFF'FFFF'FFFFULL;
+  prism::HelperX86DivU64(&rig.cpu, 0ULL, 8U, 0x1000ULL, 0U);
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::DE));
+  rig.cpu.trap_pending = false;
+
+  // Overflow: hi == divisor -> `#DE`.
+  rig.cpu.gpr[kRdx] = 5ULL;
+  rig.cpu.gpr[kRax] = 0ULL;
+  prism::HelperX86DivU64(&rig.cpu, 5ULL, 8U, 0x1000ULL, 0U);
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::DE));
+  rig.cpu.trap_pending = false;
+
+  // Signed 32-bit `IDIV` zero-extends upper 32 bits of `RAX`/`RDX`.
+  rig.cpu.gpr[kRdx] = 0xFFFF'FFFF'FFFF'FFFFULL;
+  rig.cpu.gpr[kRax] = 0xFFFF'FFFF'FFFF'FFE9ULL;  // -23
+  prism::HelperX86DivS64(&rig.cpu, 5U, 4U, 0x1000ULL, 0U);
+  EXPECT_EQ(rig.cpu.gpr[kRax], static_cast<uint32_t>(-4));
+  EXPECT_EQ(rig.cpu.gpr[kRdx], static_cast<uint32_t>(-3));
+
+  // Signed 64-bit `IDIV` overflow (`-2^127 / -1`) raises `#DE` without host UB.
+  rig.cpu.gpr[kRdx] = uint64_t{1} << 63;
+  rig.cpu.gpr[kRax] = 0ULL;
+  prism::HelperX86DivS64(&rig.cpu, ~uint64_t{0}, 8U, 0x1000ULL, 0U);
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::DE));
+  rig.cpu.trap_pending = false;
+
+  // `MUL128`: unsigned overflow sets CF|OF.
+  EXPECT_EQ(prism::HelperX86Mul128(&rig.cpu, uint64_t{1} << 40, uint64_t{1} << 32, 0U, 0U), 0ULL);
+  EXPECT_EQ(rig.cpu.gpr[kRdx], uint64_t{1} << 8);
+  EXPECT_EQ(prism::ReadMaterializedRflags(rig.cpu) & (kCf | kOf), kCf | kOf);
+
+  // 3. `REP` string ops: `MOVS`, `STOS`, `LODS`, `CMPS`, `SCAS` + precise fault.
+  constexpr uint64_t kSrcBuf = 0x14000ULL;
+  constexpr uint64_t kDstBuf = 0x15000ULL;
+  for (uint64_t i = 0U; i < 4U; ++i) {
+    ASSERT_TRUE(rig.bus.WritePhys(kSrcBuf + (i * 8U), 8U, 0x100ULL + i));
+  }
+  prism::X86Rflags(rig.cpu) = prism::kX86RflagsReserved1;
+  rig.cpu.gpr[kRsi] = kSrcBuf;
+  rig.cpu.gpr[kRdi] = kDstBuf;
+  rig.cpu.gpr[kRcx] = 4ULL;
+  prism::HelperX86RepString(
+      &rig.cpu,
+      prism::PackX86RepStringArg(prism::X86StringOp::MOVS, 8U, prism::X86RepPrefix::REP, 8U, 0U),
+      0x1000ULL, 0U, 0U);
+  EXPECT_EQ(rig.cpu.gpr[kRcx], 0ULL);
+  EXPECT_EQ(rig.cpu.gpr[kRsi], kSrcBuf + 32ULL);
+  EXPECT_EQ(rig.cpu.gpr[kRdi], kDstBuf + 32ULL);
+  uint64_t check = 0ULL;
+  ASSERT_TRUE(rig.bus.ReadPhys(kDstBuf + 24ULL, 8U, check));
+  EXPECT_EQ(check, 0x103ULL);
+
+  // Backward `DF = 1` `STOS` (width 2).
+  prism::X86Rflags(rig.cpu) = prism::kX86RflagsReserved1 | prism::kX86RflagsDf;
+  rig.cpu.gpr[kRdi] = kDstBuf + 6ULL;
+  rig.cpu.gpr[kRax] = 0xBEEFULL;
+  rig.cpu.gpr[kRcx] = 3ULL;
+  prism::HelperX86RepString(
+      &rig.cpu,
+      prism::PackX86RepStringArg(prism::X86StringOp::STOS, 2U, prism::X86RepPrefix::REP, 8U, 0U),
+      0x1000ULL, 0U, 0U);
+  EXPECT_EQ(rig.cpu.gpr[kRdi], kDstBuf);
+  ASSERT_TRUE(rig.bus.ReadPhys(kDstBuf + 2ULL, 2U, check));
+  EXPECT_EQ(check, 0xBEEFULL);
+
+  // `REPE CMPS` stops at first mismatch (index 1).
+  ASSERT_TRUE(rig.bus.WritePhys(kSrcBuf, 4U, 0xAAU));
+  ASSERT_TRUE(rig.bus.WritePhys(kSrcBuf + 4U, 4U, 0xBBU));
+  ASSERT_TRUE(rig.bus.WritePhys(kDstBuf, 4U, 0xAAU));
+  ASSERT_TRUE(rig.bus.WritePhys(kDstBuf + 4U, 4U, 0xCCU));
+  prism::X86Rflags(rig.cpu) = prism::kX86RflagsReserved1;
+  rig.cpu.gpr[kRsi] = kSrcBuf;
+  rig.cpu.gpr[kRdi] = kDstBuf;
+  rig.cpu.gpr[kRcx] = 4ULL;
+  prism::HelperX86RepString(
+      &rig.cpu,
+      prism::PackX86RepStringArg(prism::X86StringOp::CMPS, 4U, prism::X86RepPrefix::REPE, 8U, 0U),
+      0x1000ULL, 0U, 0U);
+  EXPECT_EQ(rig.cpu.gpr[kRcx], 2ULL);
+  EXPECT_EQ(prism::ReadMaterializedRflags(rig.cpu) & kZf, 0ULL);
+
+  // `REPNE SCAS` finds matching byte at index 2.
+  ASSERT_TRUE(rig.bus.WritePhys(kDstBuf, 1U, 0x11U));
+  ASSERT_TRUE(rig.bus.WritePhys(kDstBuf + 1U, 1U, 0x22U));
+  ASSERT_TRUE(rig.bus.WritePhys(kDstBuf + 2U, 1U, 0x33U));
+  rig.cpu.gpr[kRax] = 0x33ULL;
+  rig.cpu.gpr[kRdi] = kDstBuf;
+  rig.cpu.gpr[kRcx] = 5ULL;
+  prism::HelperX86RepString(
+      &rig.cpu,
+      prism::PackX86RepStringArg(prism::X86StringOp::SCAS, 1U, prism::X86RepPrefix::REPNE, 8U, 0U),
+      0x1000ULL, 0U, 0U);
+  EXPECT_EQ(rig.cpu.gpr[kRcx], 2ULL);
+  EXPECT_NE(prism::ReadMaterializedRflags(rig.cpu) & kZf, 0ULL);
+
+  // `REP STOS` faulting mid-loop on unmapped page `0x42000` leaves `RDI` and `RCX`
+  // pointing at the faulting iteration (iteration 0 at `0x41FF8` succeeded).
+  rig.cpu.gpr[kRdi] = 0x41000ULL + 0xFF8ULL;
+  rig.cpu.gpr[kRcx] = 3ULL;
+  prism::HelperX86RepString(
+      &rig.cpu,
+      prism::PackX86RepStringArg(prism::X86StringOp::STOS, 8U, prism::X86RepPrefix::REP, 8U, 0U),
+      0x1000ULL, 0U, 0U);
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::PF));
+  EXPECT_EQ(rig.cpu.gpr[kRdi], 0x42000ULL);
+  EXPECT_EQ(rig.cpu.gpr[kRcx], 2ULL);
+  rig.cpu.trap_pending = false;
+
+  // `REP` with `RCX == 0` performs zero iterations and does not fault on unmapped address.
+  rig.cpu.gpr[kRdi] = 0x50000ULL;
+  rig.cpu.gpr[kRcx] = 0ULL;
+  prism::HelperX86RepString(
+      &rig.cpu,
+      prism::PackX86RepStringArg(prism::X86StringOp::STOS, 8U, prism::X86RepPrefix::REP, 8U, 0U),
+      0x1000ULL, 0U, 0U);
+  EXPECT_FALSE(rig.cpu.trap_pending);
+  EXPECT_EQ(rig.cpu.gpr[kRdi], 0x50000ULL);
+
+  // `LODS` (width 2) preserves upper 48 bits of `RAX`.
+  ASSERT_TRUE(rig.bus.WritePhys(kSrcBuf, 2U, 0xCAFEU));
+  prism::X86Rflags(rig.cpu) = prism::kX86RflagsReserved1;
+  rig.cpu.gpr[kRax] = 0x1234'5678'9ABC'0000ULL;
+  rig.cpu.gpr[kRsi] = kSrcBuf;
+  prism::HelperX86RepString(
+      &rig.cpu,
+      prism::PackX86RepStringArg(prism::X86StringOp::LODS, 2U, prism::X86RepPrefix::NONE, 8U, 0U),
+      0x1000ULL, 0U, 0U);
+  EXPECT_EQ(rig.cpu.gpr[kRax], 0x1234'5678'9ABC'CAFEULL);
+  EXPECT_EQ(rig.cpu.gpr[kRsi], kSrcBuf + 2ULL);
+
+  // 4. `AtomicRmw` / `Cmpxchg` / `Cmpxchg16b`.
+  constexpr uint64_t kAmoAddr = 0x16000ULL;
+  ASSERT_TRUE(rig.bus.WritePhys(kAmoAddr, 8U, 10ULL));
+  const uint64_t old_v = prism::HelperX86AtomicRmw(
+      &rig.cpu, kAmoAddr, prism::PackX86AtomicArg(8U, prism::X86AtomicOp::ADD, false, 0U), 5ULL,
+      0x1000ULL);
+  EXPECT_EQ(old_v, 10ULL);
+  EXPECT_EQ(prism::ReadMaterializedRflags(rig.cpu) & kZf, 0ULL);
+
+  rig.cpu.gpr[kRax] = 15ULL;
+  EXPECT_EQ(prism::HelperX86Cmpxchg(&rig.cpu, kAmoAddr, prism::PackX86CmpxchgArg(8U, false, 0U),
+                                    42ULL, 0x1000ULL),
+            1ULL);
+  EXPECT_NE(prism::ReadMaterializedRflags(rig.cpu) & kZf, 0ULL);
+
+  rig.cpu.gpr[kRax] = 99ULL;
+  EXPECT_EQ(prism::HelperX86Cmpxchg(&rig.cpu, kAmoAddr, prism::PackX86CmpxchgArg(8U, false, 0U),
+                                    77ULL, 0x1000ULL),
+            0ULL);
+  EXPECT_EQ(rig.cpu.gpr[kRax], 42ULL);
+  EXPECT_EQ(prism::ReadMaterializedRflags(rig.cpu) & kZf, 0ULL);
+
+  ASSERT_TRUE(rig.bus.WritePhys(kAmoAddr + 8ULL, 8U, 100ULL));
+  rig.cpu.gpr[kRax] = 42ULL;
+  rig.cpu.gpr[kRdx] = 100ULL;
+  rig.cpu.gpr[kRbx] = 1ULL;
+  rig.cpu.gpr[kRcx] = 2ULL;
+  EXPECT_EQ(prism::HelperX86Cmpxchg16b(&rig.cpu, kAmoAddr, 0ULL, 0x1000ULL, 0U), 1ULL);
+  EXPECT_NE(prism::ReadMaterializedRflags(rig.cpu) & kZf, 0ULL);
+
+  // 5. `RDMSR` / `WRMSR` / `ReadCr` / `WriteCr` / `CPUID` / `RDTSC` / `INVLPG` / `HLT`.
+  prism::HelperX86Wrmsr(&rig.cpu, prism::kX86MsrKernelGsBase, 0xFFFF'8880'0000'5000ULL, 0x1000ULL,
+                        0U);
+  prism::HelperX86Rdmsr(&rig.cpu, prism::kX86MsrKernelGsBase, 0x1000ULL, 0U, 0U);
+  EXPECT_EQ(rig.cpu.gpr[kRax], 0x0000'5000ULL);
+  EXPECT_EQ(rig.cpu.gpr[kRdx], 0xFFFF'8880ULL);
+
+  prism::HelperX86WriteCr(&rig.cpu, 3U, X86TestRig::kPml4Pa, 0x1000ULL, 0U);
+  EXPECT_EQ(prism::HelperX86ReadCr(&rig.cpu, 3U, 0x1000ULL, 0U, 0U), X86TestRig::kPml4Pa);
+  prism::HelperX86WriteCr(&rig.cpu, 0U, uint64_t{1} << 40, 0x1000ULL, 0U);
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  rig.cpu.trap_pending = false;
+
+  rig.cpu.gpr[kRax] = 0U;
+  rig.cpu.gpr[kRcx] = 0U;
+  prism::HelperX86Cpuid(&rig.cpu, 0U, 0U, 0U, 0U);
+  EXPECT_GE(rig.cpu.gpr[kRax], 0x16ULL);
+
+  rig.env.tsc_source = []() { return 0x1'0000'1234ULL; };
+  EXPECT_EQ(prism::HelperX86Rdtsc(&rig.cpu, 0U, 0U, 0U, 0U), 0x1'0000'1234ULL);
+  EXPECT_EQ(rig.cpu.gpr[kRax], 0x1234ULL);
+  EXPECT_EQ(rig.cpu.gpr[kRdx], 0x1ULL);
+
+  prism::HelperX86Swapgs(&rig.cpu, 0x1000ULL, 0U, 0U, 0U);
+  EXPECT_EQ(prism::X86GsBase(rig.cpu), 0xFFFF'8880'0000'5000ULL);
+
+  prism::HelperX86Hlt(&rig.cpu, 0x1001ULL, 0x1000ULL, 1U, 0U);
+  EXPECT_TRUE(rig.env.hlt_requested);
+  EXPECT_EQ(rig.cpu.pc, 0x1001ULL);
+
+  // 6. Slow-path loads/stores (including SS non-canonical `#SS(0)`), `LGDT`/`LTR`/`LoadSeg`,
+  //    `INVLPG`, `ComputeRflags`/`EvalCond`, `SYSCALL`/`SYSRET` `on_priv_change`, and `Trap`.
+  prism::HelperX86StoreSlow(&rig.cpu, kAmoAddr, 0xDEAD'BEEF'CAFE'BABEULL,
+                            prism::PackMemArg(prism::MemWidth::U64, 0U), 0x1000ULL);
+  EXPECT_EQ(prism::HelperX86LoadSlow(&rig.cpu, kAmoAddr,
+                                     prism::PackMemArg(prism::MemWidth::U64, 0U), 0x1000ULL, 0U),
+            0xDEAD'BEEF'CAFE'BABEULL);
+  prism::HelperX86StoreSsSlow(&rig.cpu, 0x0000'8000'0000'0000ULL, 1ULL,
+                              prism::PackMemArg(prism::MemWidth::U64, 0U), 0x1000ULL);
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::SS));
+  rig.cpu.trap_pending = false;
+  prism::HelperX86LoadSsSlow(&rig.cpu, 0x0000'8000'0000'0000ULL,
+                             prism::PackMemArg(prism::MemWidth::U64, 0U), 0x1000ULL, 0U);
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code),
+            static_cast<uint8_t>(X86Exception::SS));
+  rig.cpu.trap_pending = false;
+
+  EXPECT_EQ(prism::HelperX86ComputeRflags(&rig.cpu, static_cast<uint64_t>(X86CcOp::SUB64), 0ULL,
+                                          5ULL, 5ULL),
+            kZf | kPf);
+  prism::X86Rflags(rig.cpu) = prism::kX86RflagsReserved1 | kZf;
+  prism::X86CcOpSlot(rig.cpu) = static_cast<uint64_t>(X86CcOp::EFLAGS);
+  EXPECT_EQ(prism::HelperX86EvalCond(&rig.cpu, 0x4U, 0U, 0U, 0U), 1ULL);
+
+  // `LGDT` 10-byte descriptor load.
+  constexpr uint64_t kDescPtrAddr = 0x17000ULL;
+  const uint16_t new_limit = 0x003FU;
+  const uint64_t new_base = X86TestRig::kGdtPa;
+  ASSERT_TRUE(rig.bus.WritePhys(kDescPtrAddr, 2U, new_limit));
+  ASSERT_TRUE(rig.bus.WritePhys(kDescPtrAddr + 2U, 8U, new_base));
+  prism::HelperX86LgdtLidt(&rig.cpu, kDescPtrAddr, prism::PackX86DescTableArg(false, true, 0U),
+                           0x1000ULL, 0U);
+  EXPECT_EQ(rig.sysregs.Gdtr().base, new_base);
+  EXPECT_EQ(rig.sysregs.Gdtr().limit, new_limit);
+
+  // `LTR` loads available TSS64 descriptor and sets busy bit (0x89 -> 0x8B) in guest GDT.
+  prism::HelperX86LtrLldt(&rig.cpu, 0x28U, prism::PackX86SysSelArg(true, 0U), 0x1000ULL, 0U);
+  EXPECT_FALSE(rig.cpu.trap_pending);
+  uint64_t gdt_tss_attr = 0ULL;
+  ASSERT_TRUE(rig.bus.ReadPhys(X86TestRig::kGdtPa + 0x28U + 5U, 1U, gdt_tss_attr));
+  EXPECT_EQ(gdt_tss_attr, 0x8BU);
+
+  // `LoadSeg` loads data segment `DS = 0x10`.
+  prism::HelperX86LoadSeg(&rig.cpu, 0x10U, prism::PackX86LoadSegArg(X86Seg::DS, 0U), 0x1000ULL, 0U);
+  EXPECT_FALSE(rig.cpu.trap_pending);
+  EXPECT_EQ(rig.sysregs.Seg(X86Seg::DS).selector, 0x10U);
+
+  // `INVLPG` invokes `on_flush_vaddr_page` hook.
+  uint64_t flushed_va = 0ULL;
+  rig.env.on_flush_vaddr_page = [&](uint64_t va, bool /*napot*/, bool /*asid*/) {
+    flushed_va = va;
+  };
+  prism::HelperX86Invlpg(&rig.cpu, 0x14000ULL, 0x1000ULL, 0U, 0U);
+  EXPECT_EQ(flushed_va, 0x14000ULL);
+
+  // `HelperX86Syscall` / `HelperX86Sysret` fire `on_priv_change` on CPL transitions.
+  uint32_t msr_chg = 0U;
+  ASSERT_TRUE(rig.sysregs.WriteMsr(prism::kX86MsrEfer, rig.sysregs.Efer() | prism::kX86EferSce,
+                                   rig.cpu, msr_chg));
+  ASSERT_TRUE(rig.sysregs.WriteMsr(
+      prism::kX86MsrStar, (uint64_t{0x0010U} << 48) | (uint64_t{0x0008U} << 32), rig.cpu, msr_chg));
+  ASSERT_TRUE(
+      rig.sysregs.WriteMsr(prism::kX86MsrLstar, X86TestRig::kSyscallEntry, rig.cpu, msr_chg));
+  std::vector<uint8_t> priv_events;
+  rig.env.on_priv_change = [&](uint8_t bank) { priv_events.push_back(bank); };
+  rig.EnterRing3(X86TestRig::kUserRip, X86TestRig::kUserStackTop,
+                 prism::kX86RflagsReserved1 | prism::kX86RflagsIf);
+  EXPECT_EQ(
+      prism::HelperX86Syscall(&rig.cpu, X86TestRig::kUserRip + 2ULL, X86TestRig::kUserRip, 1U, 0U),
+      X86TestRig::kSyscallEntry);
+  EXPECT_EQ(prism::HelperX86Sysret(&rig.cpu, 1U, X86TestRig::kSyscallEntry, 1U, 0U),
+            X86TestRig::kUserRip + 2ULL);
+  ASSERT_EQ(priv_events.size(), 2U);
+  EXPECT_EQ(priv_events[0], 1U);  // Entered supervisor.
+  EXPECT_EQ(priv_events[1], 0U);  // Returned to user.
+
+  // `HelperX86Trap` sets pending trap cleanly and stops slice budget.
+  rig.cpu.exec_budget = 10;
+  prism::HelperX86Trap(&rig.cpu, prism::PackX86TrapCode(6U, false, 0U), 0ULL, 1U, 0x2000ULL);
+  EXPECT_TRUE(rig.cpu.trap_pending);
+  EXPECT_EQ(prism::UnpackX86TrapVector(rig.cpu.pending_trap.code), 6U);
+  EXPECT_EQ(rig.cpu.exec_budget, 0);
 }
 
 }  // namespace

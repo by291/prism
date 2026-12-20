@@ -1,0 +1,89 @@
+#pragma once
+
+// =============================================================================
+// core/arch/x86_64/x86_trap.hpp — x86_64 IDT64 Trap, `IRETQ` & `SYSCALL`/`SYSRET`
+// =============================================================================
+//
+// Provides pure architectural control-transfer primitives for IA-32e (64-bit)
+// exception/interrupt entry and return:
+//   - `MakeX86SoftInt`: builds a `TrapCause` flagged as a software interrupt
+//     (`INT n`, `INT3`, `INTO`) so `DeliverX86Trap` enforces `old_cpl <= gate.DPL`
+//     without altering the shared `PackX86TrapCode` layout in `x86_defs.hpp`.
+//   - `DeliverX86Trap`: 64-bit IDT gate lookup, software DPL check, `TSS64.IST`
+//     / `TSS64.RSP[new_cpl]` stack switching, 16-byte stack alignment, atomic
+//     frame push, `CR2` update on `#PF`, `IF` clearing on Interrupt Gate (`0xE`)
+//     and preservation on Trap Gate (`0xF`), `SoftTlb` sync, double-fault
+//     escalation (`#DF(0)`), and triple-fault shutdown (`return false`).
+//   - `ExecuteX86Iretq`: pops `RIP`/`CS`/`RFLAGS`/`RSP`/`SS`, validates canonical
+//     `RIP` and privilege transition, enforces `IOPL`/`IF` privilege rules,
+//     updates `SoftTlb`, and returns `false` (with `cpu.trap_pending`) on fault.
+//   - `ExecuteX86Syscall` / `ExecuteX86Sysret`: IA-32e fast system-call entry
+//     and return via `EFER.SCE`, `STAR`, `LSTAR`, and `SFMASK`, validating
+//     canonical `RCX` on `SYSRET` strictly BEFORE dropping to CPL 3.
+//   - `ReadX86DescTableBytes` / `WriteX86DescTableBytes` /
+//     `ParseX86LegacySegDesc`: CPL-0-scoped descriptor-table access helpers
+//     reused by `x86_runtime_helpers.cpp` (`LGDT`/`LIDT`/`LLDT`/`LTR`/`MOV Sreg`).
+// =============================================================================
+
+#include <cstddef>
+#include <cstdint>
+
+#include "core/arch/x86_64/x86_defs.hpp"
+#include "core/arch/x86_64/x86_mmu.hpp"
+#include "core/arch/x86_64/x86_sysregs.hpp"
+#include "core/cpu/cpu_state.hpp"
+
+namespace prism {
+
+// Unused bit within `TrapCause::code` (between `kX86TrapHasErrorBit` at bit 8
+// and `kX86TrapErrorShift` at bit 32) marking software `INT n` / `INT3` / `INTO`
+// traps that must pass the `old_cpl <= gate.DPL` check in `DeliverX86Trap`.
+inline constexpr uint64_t kX86TrapSoftIntBit = uint64_t{1} << 9;
+
+constexpr bool UnpackX86TrapIsSoftInt(uint64_t code) noexcept {
+  return (code & kX86TrapSoftIntBit) != 0ULL;
+}
+
+// Builds a software-interrupt `TrapCause` (`INT n`, `INT3`, `INTO`) that
+// enforces IDT gate DPL against the caller's pre-transition CPL.
+constexpr TrapCause MakeX86SoftInt(uint8_t vector) noexcept {
+  return TrapCause::RawException(PackX86TrapCode(vector, false, 0U) | kX86TrapSoftIntBit, 0ULL);
+}
+
+// Decodes an 8-byte legacy GDT/LDT code or data descriptor into `X86SegDesc`.
+X86SegDesc ParseX86LegacySegDesc(uint64_t raw, uint16_t selector) noexcept;
+
+// Reads `len` bytes from a descriptor table or TSS at `linear_addr` with
+// temporary supervisor privilege (CPL 0), restoring the caller's original CPL,
+// `CpuState::priv`, and active `SoftTlb` bank on both success and failure.
+bool ReadX86DescTableBytes(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, Addr linear_addr,
+                           uint8_t* dst, size_t len) noexcept;
+
+// Writes `len` bytes to a descriptor table (e.g., marking a TSS busy bit in
+// GDT) with temporary supervisor privilege (CPL 0), restoring caller state.
+bool WriteX86DescTableBytes(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, Addr linear_addr,
+                            const uint8_t* src, size_t len) noexcept;
+
+// Delivers an x86_64 exception, software interrupt, or external interrupt via
+// the 64-bit IDT (`IDTR`). Escalates nested delivery faults to `#DF(0)` and
+// returns `false` on triple fault (after clearing `cpu.trap_pending`).
+bool DeliverX86Trap(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu,
+                    const TrapCause& trap) noexcept;
+
+// Executes 64-bit `IRETQ`, popping `RIP/CS/RFLAGS/RSP/SS` from `RSP` and
+// switching `CPL` and `SoftTlb`. Returns `false` with `cpu.trap_pending` set
+// when the frame fetch or descriptor/canonical validation faults.
+bool ExecuteX86Iretq(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu) noexcept;
+
+// Executes IA-32e `SYSCALL`, saving `RCX = next_rip` and `R11 = RFLAGS`,
+// masking `RFLAGS &= ~SFMASK`, loading `CS`/`SS` from `STAR[47:32]`, switching
+// to CPL 0 at `RIP = LSTAR`, and syncing `SoftTlb`. Returns `false` with `#UD`
+// pending when `EFER.SCE == 0` or not in 64-bit long mode.
+bool ExecuteX86Syscall(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, Addr next_rip) noexcept;
+
+// Executes IA-32e `SYSRET` (`is_64bit == true` for REX.W `SYSRETQ`). Checks
+// `EFER.SCE`, `CPL == 0`, and `IsCanonicalX86Addr(RCX)` strictly BEFORE
+// dropping to CPL 3 so non-canonical `RCX` raises `#GP(0)` at CPL 0.
+bool ExecuteX86Sysret(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, bool is_64bit) noexcept;
+
+}  // namespace prism
