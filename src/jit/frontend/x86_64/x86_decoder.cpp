@@ -74,8 +74,8 @@ enum class EntryKind : uint8_t {
   GRP9,            // 0F C7 (/1 mem = CMPXCHG8B/16B).
   GRP11,           // C6/C7 (/0 = MOV r/m, imm).
   GRP15,           // 0F AE (LFENCE/MFENCE/SFENCE/CLFLUSH/CLFLUSHOPT/RD|WR{FS,GS}BASE).
-  MOVBE_LOAD,      // 0F 38 F0 (no F2/F3, mem only).
-  MOVBE_STORE,     // 0F 38 F1 (no F2/F3, mem only).
+  MOVBE_LOAD,      // 0F 38 F0 (no F2/F3, mem only) / F2 [66] 0F 38 F0 (CRC32 r, r/m8).
+  MOVBE_STORE,     // 0F 38 F1 (no F2/F3, mem only) / F2 [66] 0F 38 F1 (CRC32 r, r/m16/32/64).
   POPCNT_F3,       // F3 0F B8.
   BSF_OR_TZCNT,    // 0F BC / F3 0F BC.
   BSR_OR_LZCNT,    // 0F BD / F3 0F BD.
@@ -86,7 +86,192 @@ enum class EntryKind : uint8_t {
   LEA_OP,          // 8D (mem only).
   SEG_STACK_OP,    // 0F A0/A1/A8/A9 (PUSH/POP FS/GS).
   CC_OP,           // 70..7F, 0F 80..8F, 0F 40..4F, 0F 90..9F (`cc = opcode & 0x0F`).
+  NO_LOCK_OP,      // Standalone op rejecting LOCK (FWAIT, CLTS).
+  X87_ESC,         // D8..DF x87 escape decoder (mem + reg encodings).
+  PREFETCH_OP,     // 0F 18 /0..7 hint/NOP (rejects LOCK).
+  EMMS_OP,         // 0F 77 (no 66/F2/F3/LOCK).
+  MOVNTI_OP,       // 0F C3 (mem only, no 66/F2/F3/LOCK).
+  GRP12,           // 0F 71 (PSRLW/PSRAW/PSLLW imm8, reg only, 00/66).
+  GRP13,           // 0F 72 (PSRLD/PSRAD/PSLLD imm8, reg only, 00/66).
+  GRP14,           // 0F 73 (PSRLQ/PSRLDQ/PSLLQ/PSLLDQ imm8, reg only, 00/66).
+  SIMD_MMX_OR_66,  // 00 (MMX, 8B) or 66 (XMM, 16B); rejects F2/F3/LOCK (`aux` flags).
+  SIMD_66_ONLY,    // 66 mandatory (SSE4.1/4.2 & PUNPCK*QDQ); rejects 00/F2/F3/LOCK.
+  SIMD_QUAD,       // Dispatches via `kSimdQuadTable[aux]` on mandatory prefix.
+  SIMD_12,         // 0F 12: MOVLPS/MOVHLPS/MOVLPD/MOVSLDUP/MOVDDUP.
+  SIMD_16,         // 0F 16: MOVHPS/MOVLHPS/MOVHPD/MOVSHDUP.
+  SIMD_CVT_SI,     // 0F 2A/2C/2D: CVT*PI*/CVT*SI* (`REX.W` governs GPR side on F2/F3).
+  SIMD_MOVD_LOAD,  // 0F 6E: MOVD/MOVQ mm/xmm, r/m32/64 (00/66).
+  SIMD_MOVD_STORE,  // 0F 7E: MOVD/MOVQ r/m32/64, mm/xmm (00/66) or MOVQ xmm, xmm/m64 (F3).
+  SIMD_D6,          // 0F D6: 66 MOVQ store, F3 MOVQ2DQ (reg), F2 MOVDQ2Q (reg).
+  SIMD_PEXTR_DQ,    // 66 [REX.W] 0F 3A 16: PEXTRD/PEXTRQ r/m32/64, xmm, imm8.
+  SIMD_PINSR_DQ,    // 66 [REX.W] 0F 3A 22: PINSRD/PINSRQ xmm, r/m32/64, imm8.
 };
+
+// `aux` flag bits for `SIMD_MMX_OR_66` / `SIMD_66_ONLY` table entries.
+enum SimdEntryFlag : uint8_t {
+  kSimdFlagNone = 0U,
+  kSimdMmxSrc4 = 1U << 0,       // MMX form reads `m32` (PUNPCKL{BW,WD,DQ}).
+  kSimdMemOnly = 1U << 1,       // Reject `mod == 3` with INVALID_UD.
+  kSimdDstIsMem = 1U << 2,      // `dst_is_mem = out.is_mem` (RM_REG stores).
+  kSimdSrc1 = 1U << 3,          // Fixed `src_size = 1`.
+  kSimdSrc2 = 1U << 4,          // Fixed `src_size = 2`.
+  kSimdSrc4 = 1U << 5,          // Fixed `src_size = 4`.
+  kSimdSrc8 = 1U << 6,          // Fixed `src_size = 8`.
+  kSimdOpMatchesSrc = 1U << 7,  // For PEXTRB/PEXTRW/EXTRACTPS: `op_size = src_size, src_size = 16`.
+};
+
+struct SimdQuadEntry {
+  X86OpKind op_none;
+  X86OpKind op_66;
+  X86OpKind op_f3;
+  X86OpKind op_f2;
+  uint8_t op_sz_none;
+  uint8_t op_sz_66;
+  uint8_t op_sz_f3;
+  uint8_t op_sz_f2;
+  uint8_t src_sz_none;
+  uint8_t src_sz_66;
+  uint8_t src_sz_f3;
+  uint8_t src_sz_f2;
+  X86OperandForm form;
+  uint8_t flags;  // `kSimdQuadRegOnly` / `kSimdQuadMemOnly` / `kSimdQuadDstIsMem`.
+};
+
+enum SimdQuadFlag : uint8_t {
+  kSimdQuadNone = 0U,
+  kSimdQuadRegOnly = 1U << 0,
+  kSimdQuadMemOnly = 1U << 1,
+  kSimdQuadDstIsMem = 1U << 2,
+};
+
+constexpr std::array<SimdQuadEntry, 42> kSimdQuadTable = {{
+    // 0: 0F 10 (load)
+    {X86OpKind::MOVUPS, X86OpKind::MOVUPD, X86OpKind::MOVSS, X86OpKind::MOVSD, 16, 16, 4, 8, 16, 16,
+     4, 8, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 1: 0F 11 (store)
+    {X86OpKind::MOVUPS, X86OpKind::MOVUPD, X86OpKind::MOVSS, X86OpKind::MOVSD, 16, 16, 4, 8, 16, 16,
+     4, 8, X86OperandForm::RM_REG, kSimdQuadDstIsMem},
+    // 2: 0F 13 (MOVLPS/MOVLPD store, mem-only)
+    {X86OpKind::MOVLPS, X86OpKind::MOVLPD, X86OpKind::INVALID, X86OpKind::INVALID, 8, 8, 0, 0, 8, 8,
+     0, 0, X86OperandForm::RM_REG, kSimdQuadMemOnly | kSimdQuadDstIsMem},
+    // 3: 0F 14 (UNPCKLPS/PD)
+    {X86OpKind::UNPCKLPS, X86OpKind::UNPCKLPD, X86OpKind::INVALID, X86OpKind::INVALID, 16, 16, 0, 0,
+     16, 16, 0, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 4: 0F 15 (UNPCKHPS/PD)
+    {X86OpKind::UNPCKHPS, X86OpKind::UNPCKHPD, X86OpKind::INVALID, X86OpKind::INVALID, 16, 16, 0, 0,
+     16, 16, 0, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 5: 0F 17 (MOVHPS/MOVHPD store, mem-only)
+    {X86OpKind::MOVHPS, X86OpKind::MOVHPD, X86OpKind::INVALID, X86OpKind::INVALID, 8, 8, 0, 0, 8, 8,
+     0, 0, X86OperandForm::RM_REG, kSimdQuadMemOnly | kSimdQuadDstIsMem},
+    // 6: 0F 28 (MOVAPS/APD load)
+    {X86OpKind::MOVAPS, X86OpKind::MOVAPD, X86OpKind::INVALID, X86OpKind::INVALID, 16, 16, 0, 0, 16,
+     16, 0, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 7: 0F 29 (MOVAPS/APD store)
+    {X86OpKind::MOVAPS, X86OpKind::MOVAPD, X86OpKind::INVALID, X86OpKind::INVALID, 16, 16, 0, 0, 16,
+     16, 0, 0, X86OperandForm::RM_REG, kSimdQuadDstIsMem},
+    // 8: 0F 2B (MOVNTPS/PD, mem-only)
+    {X86OpKind::MOVNTPS, X86OpKind::MOVNTPD, X86OpKind::INVALID, X86OpKind::INVALID, 16, 16, 0, 0,
+     16, 16, 0, 0, X86OperandForm::RM_REG, kSimdQuadMemOnly | kSimdQuadDstIsMem},
+    // 9: 0F 2E (UCOMISS/SD)
+    {X86OpKind::UCOMISS, X86OpKind::UCOMISD, X86OpKind::INVALID, X86OpKind::INVALID, 4, 8, 0, 0, 4,
+     8, 0, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 10: 0F 2F (COMISS/SD)
+    {X86OpKind::COMISS, X86OpKind::COMISD, X86OpKind::INVALID, X86OpKind::INVALID, 4, 8, 0, 0, 4, 8,
+     0, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 11: 0F 50 (MOVMSKPS/PD, reg-only)
+    {X86OpKind::MOVMSKPS, X86OpKind::MOVMSKPD, X86OpKind::INVALID, X86OpKind::INVALID, 4, 4, 0, 0,
+     16, 16, 0, 0, X86OperandForm::REG_RM, kSimdQuadRegOnly},
+    // 12: 0F 51 (SQRT*)
+    {X86OpKind::SQRTPS, X86OpKind::SQRTPD, X86OpKind::SQRTSS, X86OpKind::SQRTSD, 16, 16, 4, 8, 16,
+     16, 4, 8, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 13: 0F 52 (RSQRT*)
+    {X86OpKind::RSQRTPS, X86OpKind::INVALID, X86OpKind::RSQRTSS, X86OpKind::INVALID, 16, 0, 4, 0,
+     16, 0, 4, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 14: 0F 53 (RCP*)
+    {X86OpKind::RCPPS, X86OpKind::INVALID, X86OpKind::RCPSS, X86OpKind::INVALID, 16, 0, 4, 0, 16, 0,
+     4, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 15: 0F 54 (ANDP*)
+    {X86OpKind::ANDPS, X86OpKind::ANDPD, X86OpKind::INVALID, X86OpKind::INVALID, 16, 16, 0, 0, 16,
+     16, 0, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 16: 0F 55 (ANDNP*)
+    {X86OpKind::ANDNPS, X86OpKind::ANDNPD, X86OpKind::INVALID, X86OpKind::INVALID, 16, 16, 0, 0, 16,
+     16, 0, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 17: 0F 56 (ORP*)
+    {X86OpKind::ORPS, X86OpKind::ORPD, X86OpKind::INVALID, X86OpKind::INVALID, 16, 16, 0, 0, 16, 16,
+     0, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 18: 0F 57 (XORP*)
+    {X86OpKind::XORPS, X86OpKind::XORPD, X86OpKind::INVALID, X86OpKind::INVALID, 16, 16, 0, 0, 16,
+     16, 0, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 19: 0F 58 (ADD*)
+    {X86OpKind::ADDPS, X86OpKind::ADDPD, X86OpKind::ADDSS, X86OpKind::ADDSD, 16, 16, 4, 8, 16, 16,
+     4, 8, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 20: 0F 59 (MUL*)
+    {X86OpKind::MULPS, X86OpKind::MULPD, X86OpKind::MULSS, X86OpKind::MULSD, 16, 16, 4, 8, 16, 16,
+     4, 8, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 21: 0F 5A (CVTPS2PD/PD2PS/SS2SD/SD2SS)
+    {X86OpKind::CVTPS2PD, X86OpKind::CVTPD2PS, X86OpKind::CVTSS2SD, X86OpKind::CVTSD2SS, 16, 16, 8,
+     4, 8, 16, 4, 8, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 22: 0F 5B (CVTDQ2PS/PS2DQ/TTPS2DQ)
+    {X86OpKind::CVTDQ2PS, X86OpKind::CVTPS2DQ, X86OpKind::CVTTPS2DQ, X86OpKind::INVALID, 16, 16, 16,
+     0, 16, 16, 16, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 23: 0F 5C (SUB*)
+    {X86OpKind::SUBPS, X86OpKind::SUBPD, X86OpKind::SUBSS, X86OpKind::SUBSD, 16, 16, 4, 8, 16, 16,
+     4, 8, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 24: 0F 5D (MIN*)
+    {X86OpKind::MINPS, X86OpKind::MINPD, X86OpKind::MINSS, X86OpKind::MINSD, 16, 16, 4, 8, 16, 16,
+     4, 8, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 25: 0F 5E (DIV*)
+    {X86OpKind::DIVPS, X86OpKind::DIVPD, X86OpKind::DIVSS, X86OpKind::DIVSD, 16, 16, 4, 8, 16, 16,
+     4, 8, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 26: 0F 5F (MAX*)
+    {X86OpKind::MAXPS, X86OpKind::MAXPD, X86OpKind::MAXSS, X86OpKind::MAXSD, 16, 16, 4, 8, 16, 16,
+     4, 8, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 27: 0F 6F (MOVQ/MOVDQA/MOVDQU load)
+    {X86OpKind::MOVQ, X86OpKind::MOVDQA, X86OpKind::MOVDQU, X86OpKind::INVALID, 8, 16, 16, 0, 8, 16,
+     16, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 28: 0F 70 (PSHUF{W,D,HW,LW}, imm8)
+    {X86OpKind::PSHUFW, X86OpKind::PSHUFD, X86OpKind::PSHUFHW, X86OpKind::PSHUFLW, 8, 16, 16, 16, 8,
+     16, 16, 16, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 29: 0F 7C (HADDPD/HADDPS)
+    {X86OpKind::INVALID, X86OpKind::HADDPD, X86OpKind::INVALID, X86OpKind::HADDPS, 0, 16, 0, 16, 0,
+     16, 0, 16, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 30: 0F 7D (HSUBPD/HSUBPS)
+    {X86OpKind::INVALID, X86OpKind::HSUBPD, X86OpKind::INVALID, X86OpKind::HSUBPS, 0, 16, 0, 16, 0,
+     16, 0, 16, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 31: 0F 7F (MOVQ/MOVDQA/MOVDQU store)
+    {X86OpKind::MOVQ, X86OpKind::MOVDQA, X86OpKind::MOVDQU, X86OpKind::INVALID, 8, 16, 16, 0, 8, 16,
+     16, 0, X86OperandForm::RM_REG, kSimdQuadDstIsMem},
+    // 32: 0F C2 (CMP{PS,PD,SS,SD}, imm8)
+    {X86OpKind::CMPPS, X86OpKind::CMPPD, X86OpKind::CMPSS, X86OpKind::CMPSD, 16, 16, 4, 8, 16, 16,
+     4, 8, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 33: 0F C4 (PINSRW, imm8)
+    {X86OpKind::PINSRW, X86OpKind::PINSRW, X86OpKind::INVALID, X86OpKind::INVALID, 8, 16, 0, 0, 2,
+     2, 0, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 34: 0F C5 (PEXTRW, reg-only, imm8)
+    {X86OpKind::PEXTRW, X86OpKind::PEXTRW, X86OpKind::INVALID, X86OpKind::INVALID, 4, 4, 0, 0, 8,
+     16, 0, 0, X86OperandForm::REG_RM, kSimdQuadRegOnly},
+    // 35: 0F C6 (SHUF{PS,PD}, imm8)
+    {X86OpKind::SHUFPS, X86OpKind::SHUFPD, X86OpKind::INVALID, X86OpKind::INVALID, 16, 16, 0, 0, 16,
+     16, 0, 0, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 36: 0F D0 (ADDSUB{PD,PS})
+    {X86OpKind::INVALID, X86OpKind::ADDSUBPD, X86OpKind::INVALID, X86OpKind::ADDSUBPS, 0, 16, 0, 16,
+     0, 16, 0, 16, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 37: 0F D7 (PMOVMSKB, reg-only)
+    {X86OpKind::PMOVMSKB, X86OpKind::PMOVMSKB, X86OpKind::INVALID, X86OpKind::INVALID, 4, 4, 0, 0,
+     8, 16, 0, 0, X86OperandForm::REG_RM, kSimdQuadRegOnly},
+    // 38: 0F E6 (CVTTPD2DQ/CVTDQ2PD/CVTPD2DQ)
+    {X86OpKind::INVALID, X86OpKind::CVTTPD2DQ, X86OpKind::CVTDQ2PD, X86OpKind::CVTPD2DQ, 0, 16, 16,
+     16, 0, 16, 8, 16, X86OperandForm::REG_RM, kSimdQuadNone},
+    // 39: 0F E7 (MOVNTQ/MOVNTDQ, mem-only)
+    {X86OpKind::MOVNTQ, X86OpKind::MOVNTDQ, X86OpKind::INVALID, X86OpKind::INVALID, 8, 16, 0, 0, 8,
+     16, 0, 0, X86OperandForm::RM_REG, kSimdQuadMemOnly | kSimdQuadDstIsMem},
+    // 40: 0F F0 (LDDQU, mem-only, F2)
+    {X86OpKind::INVALID, X86OpKind::INVALID, X86OpKind::INVALID, X86OpKind::LDDQU, 0, 0, 0, 16, 0,
+     0, 0, 16, X86OperandForm::REG_RM, kSimdQuadMemOnly},
+    // 41: 0F F7 (MASKMOVQ/MASKMOVDQU, reg-only)
+    {X86OpKind::MASKMOVQ, X86OpKind::MASKMOVDQU, X86OpKind::INVALID, X86OpKind::INVALID, 8, 16, 0,
+     0, 8, 16, 0, 0, X86OperandForm::REG_RM, kSimdQuadRegOnly},
+}};
 
 struct OpcodeEntry {
   EntryKind kind = EntryKind::INVALID;
@@ -125,6 +310,37 @@ constexpr OpcodeEntry Grp(EntryKind kind, OpSizeRule size = OpSizeRule::NONE,
                           ImmRule imm = ImmRule::NONE, uint8_t aux = 0U) noexcept {
   return OpcodeEntry{kind, X86OpKind::INVALID, X86OperandForm::NONE, size, imm, true, false, 0U,
                      aux};
+}
+
+constexpr OpcodeEntry SimdMmx66(X86OpKind op, ImmRule imm = ImmRule::NONE,
+                                uint8_t flags = kSimdFlagNone) noexcept {
+  return OpcodeEntry{EntryKind::SIMD_MMX_OR_66,
+                     op,
+                     X86OperandForm::REG_RM,
+                     OpSizeRule::NONE,
+                     imm,
+                     true,
+                     false,
+                     0U,
+                     flags};
+}
+
+constexpr OpcodeEntry Simd66(X86OpKind op, X86OperandForm form = X86OperandForm::REG_RM,
+                             ImmRule imm = ImmRule::NONE, uint8_t flags = kSimdFlagNone) noexcept {
+  return OpcodeEntry{
+      EntryKind::SIMD_66_ONLY, op, form, OpSizeRule::NONE, imm, true, false, 0U, flags};
+}
+
+constexpr OpcodeEntry SimdQuad(uint8_t table_idx, ImmRule imm = ImmRule::NONE) noexcept {
+  return OpcodeEntry{EntryKind::SIMD_QUAD,
+                     X86OpKind::INVALID,
+                     X86OperandForm::NONE,
+                     OpSizeRule::NONE,
+                     imm,
+                     true,
+                     false,
+                     0U,
+                     table_idx};
 }
 
 // -----------------------------------------------------------------------------
@@ -283,6 +499,7 @@ consteval OpcodeTable BuildMap1() {
   }
   t[0x98] = Direct(X86OpKind::CBW_CWDE_CDQE, X86OperandForm::NONE, OpSizeRule::FULL);
   t[0x99] = Direct(X86OpKind::CWD_CDQ_CQO, X86OperandForm::NONE, OpSizeRule::FULL);
+  t[0x9B] = {EntryKind::NO_LOCK_OP, X86OpKind::FWAIT, X86OperandForm::NONE, OpSizeRule::NONE};
   t[0x9C] = Direct(X86OpKind::PUSHF, X86OperandForm::NONE, OpSizeRule::DEFAULT_64_STACK);
   t[0x9D] = Direct(X86OpKind::POPF, X86OperandForm::NONE, OpSizeRule::DEFAULT_64_STACK);
   t[0x9E] = Direct(X86OpKind::SAHF, X86OperandForm::NONE, OpSizeRule::BYTE);
@@ -321,6 +538,9 @@ consteval OpcodeTable BuildMap1() {
   t[0xC1] = Grp(EntryKind::GRP2, OpSizeRule::FULL, ImmRule::IMM_8U, 0U);
   t[0xC2] = Direct(X86OpKind::RET, X86OperandForm::IMM_ONLY, OpSizeRule::NO_W_64, ImmRule::IMM_16);
   t[0xC3] = Direct(X86OpKind::RET, X86OperandForm::NONE, OpSizeRule::NO_W_64);
+  // C4/C5: VEX prefixes are explicitly unsupported (`#UD`) in LONG_64.
+  t[0xC4] = OpcodeEntry{};
+  t[0xC5] = OpcodeEntry{};
   t[0xC6] = Grp(EntryKind::GRP11, OpSizeRule::BYTE, ImmRule::IMM_8U);
   t[0xC7] = Grp(EntryKind::GRP11, OpSizeRule::FULL, ImmRule::IMM_Z);
   t[0xC9] = Direct(X86OpKind::LEAVE, X86OperandForm::NONE, OpSizeRule::DEFAULT_64_STACK);
@@ -333,6 +553,11 @@ consteval OpcodeTable BuildMap1() {
   t[0xD1] = Grp(EntryKind::GRP2, OpSizeRule::FULL, ImmRule::NONE, 1U);
   t[0xD2] = Grp(EntryKind::GRP2, OpSizeRule::BYTE, ImmRule::NONE, 2U);
   t[0xD3] = Grp(EntryKind::GRP2, OpSizeRule::FULL, ImmRule::NONE, 2U);
+
+  // D8..DF: x87 FPU escape opcodes (memory and register encodings).
+  for (size_t esc = 0xD8U; esc <= 0xDFU; ++esc) {
+    t[esc] = Grp(EntryKind::X87_ESC);
+  }
 
   // E0..EF: LOOP/JRCXZ, IN/OUT, CALL/JMP rel.
   t[0xE0] =
@@ -386,8 +611,22 @@ consteval OpcodeTable BuildMap0F() {
   t[0x03] = Direct(X86OpKind::LSL, X86OperandForm::REG_RM, OpSizeRule::FULL, ImmRule::NONE, true,
                    false, 2U);
   t[0x05] = Direct(X86OpKind::SYSCALL);
+  t[0x06] = {EntryKind::NO_LOCK_OP, X86OpKind::CLTS, X86OperandForm::NONE, OpSizeRule::NONE};
   t[0x07] = Direct(X86OpKind::SYSRET);
   t[0x0B] = Direct(X86OpKind::UD2);
+
+  // 0F 10..17: SSE/SSE2/SSE3 moves and unpacks.
+  t[0x10] = SimdQuad(0U);
+  t[0x11] = SimdQuad(1U);
+  t[0x12] = Grp(EntryKind::SIMD_12);
+  t[0x13] = SimdQuad(2U);
+  t[0x14] = SimdQuad(3U);
+  t[0x15] = SimdQuad(4U);
+  t[0x16] = Grp(EntryKind::SIMD_16);
+  t[0x17] = SimdQuad(5U);
+
+  // 0F 18 /0..7: PREFETCH hints (valid as NOP hints; LOCK -> #UD).
+  t[0x18] = Grp(EntryKind::PREFETCH_OP);
 
   // Reserved NOP / CET ENDBR64/32 (`0F 1E /r`) and multi-byte NOP (`0F 1F /r`).
   t[0x1E] = Direct(X86OpKind::NOP, X86OperandForm::NONE, OpSizeRule::NONE, ImmRule::NONE, true);
@@ -403,6 +642,16 @@ consteval OpcodeTable BuildMap0F() {
   t[0x23] = {EntryKind::MOV_DR,         X86OpKind::MOV_TO_DR, X86OperandForm::DR_REG,
              OpSizeRule::FORCE_64_LONG, ImmRule::NONE,        true};
 
+  // 0F 28..2F: Aligned/NT SSE moves, conversions, and scalar compares.
+  t[0x28] = SimdQuad(6U);
+  t[0x29] = SimdQuad(7U);
+  t[0x2A] = Grp(EntryKind::SIMD_CVT_SI);
+  t[0x2B] = SimdQuad(8U);
+  t[0x2C] = Grp(EntryKind::SIMD_CVT_SI);
+  t[0x2D] = Grp(EntryKind::SIMD_CVT_SI);
+  t[0x2E] = SimdQuad(9U);
+  t[0x2F] = SimdQuad(10U);
+
   // MSRs and TSC.
   t[0x30] = Direct(X86OpKind::WRMSR);
   t[0x31] = Direct(X86OpKind::RDTSC);
@@ -413,6 +662,41 @@ consteval OpcodeTable BuildMap0F() {
     t[0x40 + i] =
         CcEntry(X86OpKind::CMOVCC, X86OperandForm::REG_RM, OpSizeRule::FULL, ImmRule::NONE, true);
   }
+
+  // 0F 50..5F: SSE/SSE2 FP masks, sqrt/rcp/rsqrt, bitwise, arithmetic, and conversions.
+  for (size_t i = 0; i < 16; ++i) {
+    t[0x50 + i] = SimdQuad(static_cast<uint8_t>(11U + i));
+  }
+
+  // 0F 60..7F: MMX/SSE2 packed integer, MOVD/MOVQ, PSHUF*, Grp12..14, EMMS, and HADD/HSUB.
+  t[0x60] = SimdMmx66(X86OpKind::PUNPCKLBW, ImmRule::NONE, kSimdMmxSrc4);
+  t[0x61] = SimdMmx66(X86OpKind::PUNPCKLWD, ImmRule::NONE, kSimdMmxSrc4);
+  t[0x62] = SimdMmx66(X86OpKind::PUNPCKLDQ, ImmRule::NONE, kSimdMmxSrc4);
+  t[0x63] = SimdMmx66(X86OpKind::PACKSSWB);
+  t[0x64] = SimdMmx66(X86OpKind::PCMPGTB);
+  t[0x65] = SimdMmx66(X86OpKind::PCMPGTW);
+  t[0x66] = SimdMmx66(X86OpKind::PCMPGTD);
+  t[0x67] = SimdMmx66(X86OpKind::PACKUSWB);
+  t[0x68] = SimdMmx66(X86OpKind::PUNPCKHBW);
+  t[0x69] = SimdMmx66(X86OpKind::PUNPCKHWD);
+  t[0x6A] = SimdMmx66(X86OpKind::PUNPCKHDQ);
+  t[0x6B] = SimdMmx66(X86OpKind::PACKSSDW);
+  t[0x6C] = Simd66(X86OpKind::PUNPCKLQDQ);
+  t[0x6D] = Simd66(X86OpKind::PUNPCKHQDQ);
+  t[0x6E] = Grp(EntryKind::SIMD_MOVD_LOAD);
+  t[0x6F] = SimdQuad(27U);
+  t[0x70] = SimdQuad(28U, ImmRule::IMM_8U);
+  t[0x71] = Grp(EntryKind::GRP12, OpSizeRule::NONE, ImmRule::IMM_8U);
+  t[0x72] = Grp(EntryKind::GRP13, OpSizeRule::NONE, ImmRule::IMM_8U);
+  t[0x73] = Grp(EntryKind::GRP14, OpSizeRule::NONE, ImmRule::IMM_8U);
+  t[0x74] = SimdMmx66(X86OpKind::PCMPEQB);
+  t[0x75] = SimdMmx66(X86OpKind::PCMPEQW);
+  t[0x76] = SimdMmx66(X86OpKind::PCMPEQD);
+  t[0x77] = {EntryKind::EMMS_OP, X86OpKind::EMMS, X86OperandForm::NONE, OpSizeRule::NONE};
+  t[0x7C] = SimdQuad(29U);
+  t[0x7D] = SimdQuad(30U);
+  t[0x7E] = Grp(EntryKind::SIMD_MOVD_STORE);
+  t[0x7F] = SimdQuad(31U);
 
   // 0F 80..8F: Near Jcc rel32/rel16.
   for (size_t i = 0; i < 16; ++i) {
@@ -509,16 +793,122 @@ consteval OpcodeTable BuildMap0F() {
       Direct(X86OpKind::XADD, X86OperandForm::RM_REG, OpSizeRule::BYTE, ImmRule::NONE, true, true);
   t[0xC1] =
       Direct(X86OpKind::XADD, X86OperandForm::RM_REG, OpSizeRule::FULL, ImmRule::NONE, true, true);
+  t[0xC2] = SimdQuad(32U, ImmRule::IMM_8U);
+  t[0xC3] = Grp(EntryKind::MOVNTI_OP);
+  t[0xC4] = SimdQuad(33U, ImmRule::IMM_8U);
+  t[0xC5] = SimdQuad(34U, ImmRule::IMM_8U);
+  t[0xC6] = SimdQuad(35U, ImmRule::IMM_8U);
   t[0xC7] = Grp(EntryKind::GRP9);
   for (size_t i = 0; i < 8; ++i) {
     t[0xC8 + i] = OpReg(X86OpKind::BSWAP, X86OperandForm::REG_ONLY, OpSizeRule::FULL);
   }
+
+  // 0F D0..FE: SSE2/SSE3/MMX packed integer, shifts, ADDSUB*, LDDQU, NT stores, MASKMOV*.
+  t[0xD0] = SimdQuad(36U);
+  t[0xD1] = SimdMmx66(X86OpKind::PSRLW);
+  t[0xD2] = SimdMmx66(X86OpKind::PSRLD);
+  t[0xD3] = SimdMmx66(X86OpKind::PSRLQ);
+  t[0xD4] = SimdMmx66(X86OpKind::PADDQ);
+  t[0xD5] = SimdMmx66(X86OpKind::PMULLW);
+  t[0xD6] = Grp(EntryKind::SIMD_D6);
+  t[0xD7] = SimdQuad(37U);
+  t[0xD8] = SimdMmx66(X86OpKind::PSUBUSB);
+  t[0xD9] = SimdMmx66(X86OpKind::PSUBUSW);
+  t[0xDA] = SimdMmx66(X86OpKind::PMINUB);
+  t[0xDB] = SimdMmx66(X86OpKind::PAND);
+  t[0xDC] = SimdMmx66(X86OpKind::PADDUSB);
+  t[0xDD] = SimdMmx66(X86OpKind::PADDUSW);
+  t[0xDE] = SimdMmx66(X86OpKind::PMAXUB);
+  t[0xDF] = SimdMmx66(X86OpKind::PANDN);
+  t[0xE0] = SimdMmx66(X86OpKind::PAVGB);
+  t[0xE1] = SimdMmx66(X86OpKind::PSRAW);
+  t[0xE2] = SimdMmx66(X86OpKind::PSRAD);
+  t[0xE3] = SimdMmx66(X86OpKind::PAVGW);
+  t[0xE4] = SimdMmx66(X86OpKind::PMULHUW);
+  t[0xE5] = SimdMmx66(X86OpKind::PMULHW);
+  t[0xE6] = SimdQuad(38U);
+  t[0xE7] = SimdQuad(39U);
+  t[0xE8] = SimdMmx66(X86OpKind::PSUBSB);
+  t[0xE9] = SimdMmx66(X86OpKind::PSUBSW);
+  t[0xEA] = SimdMmx66(X86OpKind::PMINSW);
+  t[0xEB] = SimdMmx66(X86OpKind::POR);
+  t[0xEC] = SimdMmx66(X86OpKind::PADDSB);
+  t[0xED] = SimdMmx66(X86OpKind::PADDSW);
+  t[0xEE] = SimdMmx66(X86OpKind::PMAXSW);
+  t[0xEF] = SimdMmx66(X86OpKind::PXOR);
+  t[0xF0] = SimdQuad(40U);
+  t[0xF1] = SimdMmx66(X86OpKind::PSLLW);
+  t[0xF2] = SimdMmx66(X86OpKind::PSLLD);
+  t[0xF3] = SimdMmx66(X86OpKind::PSLLQ);
+  t[0xF4] = SimdMmx66(X86OpKind::PMULUDQ);
+  t[0xF5] = SimdMmx66(X86OpKind::PMADDWD);
+  t[0xF6] = SimdMmx66(X86OpKind::PSADBW);
+  t[0xF7] = SimdQuad(41U);
+  t[0xF8] = SimdMmx66(X86OpKind::PSUBB);
+  t[0xF9] = SimdMmx66(X86OpKind::PSUBW);
+  t[0xFA] = SimdMmx66(X86OpKind::PSUBD);
+  t[0xFB] = SimdMmx66(X86OpKind::PSUBQ);
+  t[0xFC] = SimdMmx66(X86OpKind::PADDB);
+  t[0xFD] = SimdMmx66(X86OpKind::PADDW);
+  t[0xFE] = SimdMmx66(X86OpKind::PADDD);
 
   return t;
 }
 
 consteval OpcodeTable BuildMap0F38() {
   OpcodeTable t{};
+
+  // SSSE3: both MMX (no prefix) and XMM (0x66).
+  t[0x00] = SimdMmx66(X86OpKind::PSHUFB);
+  t[0x01] = SimdMmx66(X86OpKind::PHADDW);
+  t[0x02] = SimdMmx66(X86OpKind::PHADDD);
+  t[0x03] = SimdMmx66(X86OpKind::PHADDSW);
+  t[0x04] = SimdMmx66(X86OpKind::PMADDUBSW);
+  t[0x05] = SimdMmx66(X86OpKind::PHSUBW);
+  t[0x06] = SimdMmx66(X86OpKind::PHSUBD);
+  t[0x07] = SimdMmx66(X86OpKind::PHSUBSW);
+  t[0x08] = SimdMmx66(X86OpKind::PSIGNB);
+  t[0x09] = SimdMmx66(X86OpKind::PSIGNW);
+  t[0x0A] = SimdMmx66(X86OpKind::PSIGND);
+  t[0x0B] = SimdMmx66(X86OpKind::PMULHRSW);
+  t[0x1C] = SimdMmx66(X86OpKind::PABSB);
+  t[0x1D] = SimdMmx66(X86OpKind::PABSW);
+  t[0x1E] = SimdMmx66(X86OpKind::PABSD);
+
+  // SSE4.1 (0x66 mandatory).
+  t[0x10] = Simd66(X86OpKind::PBLENDVB);
+  t[0x14] = Simd66(X86OpKind::BLENDVPS);
+  t[0x15] = Simd66(X86OpKind::BLENDVPD);
+  t[0x17] = Simd66(X86OpKind::PTEST);
+  t[0x20] = Simd66(X86OpKind::PMOVSXBW, X86OperandForm::REG_RM, ImmRule::NONE, kSimdSrc8);
+  t[0x21] = Simd66(X86OpKind::PMOVSXBD, X86OperandForm::REG_RM, ImmRule::NONE, kSimdSrc4);
+  t[0x22] = Simd66(X86OpKind::PMOVSXBQ, X86OperandForm::REG_RM, ImmRule::NONE, kSimdSrc2);
+  t[0x23] = Simd66(X86OpKind::PMOVSXWD, X86OperandForm::REG_RM, ImmRule::NONE, kSimdSrc8);
+  t[0x24] = Simd66(X86OpKind::PMOVSXWQ, X86OperandForm::REG_RM, ImmRule::NONE, kSimdSrc4);
+  t[0x25] = Simd66(X86OpKind::PMOVSXDQ, X86OperandForm::REG_RM, ImmRule::NONE, kSimdSrc8);
+  t[0x28] = Simd66(X86OpKind::PMULDQ);
+  t[0x29] = Simd66(X86OpKind::PCMPEQQ);
+  t[0x2A] = Simd66(X86OpKind::MOVNTDQA, X86OperandForm::REG_RM, ImmRule::NONE, kSimdMemOnly);
+  t[0x2B] = Simd66(X86OpKind::PACKUSDW);
+  t[0x30] = Simd66(X86OpKind::PMOVZXBW, X86OperandForm::REG_RM, ImmRule::NONE, kSimdSrc8);
+  t[0x31] = Simd66(X86OpKind::PMOVZXBD, X86OperandForm::REG_RM, ImmRule::NONE, kSimdSrc4);
+  t[0x32] = Simd66(X86OpKind::PMOVZXBQ, X86OperandForm::REG_RM, ImmRule::NONE, kSimdSrc2);
+  t[0x33] = Simd66(X86OpKind::PMOVZXWD, X86OperandForm::REG_RM, ImmRule::NONE, kSimdSrc8);
+  t[0x34] = Simd66(X86OpKind::PMOVZXWQ, X86OperandForm::REG_RM, ImmRule::NONE, kSimdSrc4);
+  t[0x35] = Simd66(X86OpKind::PMOVZXDQ, X86OperandForm::REG_RM, ImmRule::NONE, kSimdSrc8);
+  t[0x38] = Simd66(X86OpKind::PMINSB);
+  t[0x39] = Simd66(X86OpKind::PMINSD);
+  t[0x3A] = Simd66(X86OpKind::PMINUW);
+  t[0x3B] = Simd66(X86OpKind::PMINUD);
+  t[0x3C] = Simd66(X86OpKind::PMAXSB);
+  t[0x3D] = Simd66(X86OpKind::PMAXSD);
+  t[0x3E] = Simd66(X86OpKind::PMAXUW);
+  t[0x3F] = Simd66(X86OpKind::PMAXUD);
+  t[0x40] = Simd66(X86OpKind::PMULLD);
+  t[0x41] = Simd66(X86OpKind::PHMINPOSUW);
+
+  // SSE4.2: PCMPGTQ (0x66) and CRC32 (F2 [66]) coexisting with MOVBE ([66]).
+  t[0x37] = Simd66(X86OpKind::PCMPGTQ);
   t[0xF0] = {EntryKind::MOVBE_LOAD,
              X86OpKind::MOVBE,
              X86OperandForm::REG_RM,
@@ -537,8 +927,39 @@ consteval OpcodeTable BuildMap0F38() {
 }
 
 consteval OpcodeTable BuildMap0F3A() {
-  // Reserved for Phase 2 SSE4.1/4.2 3-byte `0F 3A` immediate encodings.
-  return OpcodeTable{};
+  OpcodeTable t{};
+
+  // SSSE3: PALIGNR (both MMX no-prefix and XMM 0x66, imm8).
+  t[0x0F] = SimdMmx66(X86OpKind::PALIGNR, ImmRule::IMM_8U);
+
+  // SSE4.1 (0x66 mandatory, all imm8).
+  t[0x08] = Simd66(X86OpKind::ROUNDPS, X86OperandForm::REG_RM, ImmRule::IMM_8U);
+  t[0x09] = Simd66(X86OpKind::ROUNDPD, X86OperandForm::REG_RM, ImmRule::IMM_8U);
+  t[0x0A] = Simd66(X86OpKind::ROUNDSS, X86OperandForm::REG_RM, ImmRule::IMM_8U, kSimdSrc4);
+  t[0x0B] = Simd66(X86OpKind::ROUNDSD, X86OperandForm::REG_RM, ImmRule::IMM_8U, kSimdSrc8);
+  t[0x0C] = Simd66(X86OpKind::BLENDPS, X86OperandForm::REG_RM, ImmRule::IMM_8U);
+  t[0x0D] = Simd66(X86OpKind::BLENDPD, X86OperandForm::REG_RM, ImmRule::IMM_8U);
+  t[0x0E] = Simd66(X86OpKind::PBLENDW, X86OperandForm::REG_RM, ImmRule::IMM_8U);
+  t[0x14] = Simd66(X86OpKind::PEXTRB, X86OperandForm::RM_REG, ImmRule::IMM_8U,
+                   kSimdDstIsMem | kSimdSrc1 | kSimdOpMatchesSrc);
+  t[0x15] = Simd66(X86OpKind::PEXTRW, X86OperandForm::RM_REG, ImmRule::IMM_8U,
+                   kSimdDstIsMem | kSimdSrc2 | kSimdOpMatchesSrc);
+  t[0x16] = Grp(EntryKind::SIMD_PEXTR_DQ, OpSizeRule::NONE, ImmRule::IMM_8U);
+  t[0x17] = Simd66(X86OpKind::EXTRACTPS, X86OperandForm::RM_REG, ImmRule::IMM_8U,
+                   kSimdDstIsMem | kSimdSrc4 | kSimdOpMatchesSrc);
+  t[0x20] = Simd66(X86OpKind::PINSRB, X86OperandForm::REG_RM, ImmRule::IMM_8U, kSimdSrc1);
+  t[0x21] = Simd66(X86OpKind::INSERTPS, X86OperandForm::REG_RM, ImmRule::IMM_8U, kSimdSrc4);
+  t[0x22] = Grp(EntryKind::SIMD_PINSR_DQ, OpSizeRule::NONE, ImmRule::IMM_8U);
+  t[0x40] = Simd66(X86OpKind::DPPS, X86OperandForm::REG_RM, ImmRule::IMM_8U);
+  t[0x41] = Simd66(X86OpKind::DPPD, X86OperandForm::REG_RM, ImmRule::IMM_8U);
+  t[0x42] = Simd66(X86OpKind::MPSADBW, X86OperandForm::REG_RM, ImmRule::IMM_8U);
+
+  // SSE4.2 (0x66 mandatory, all imm8).
+  t[0x60] = Simd66(X86OpKind::PCMPESTRM, X86OperandForm::REG_RM, ImmRule::IMM_8U);
+  t[0x61] = Simd66(X86OpKind::PCMPESTRI, X86OperandForm::REG_RM, ImmRule::IMM_8U);
+  t[0x62] = Simd66(X86OpKind::PCMPISTRM, X86OperandForm::REG_RM, ImmRule::IMM_8U);
+  t[0x63] = Simd66(X86OpKind::PCMPISTRI, X86OperandForm::REG_RM, ImmRule::IMM_8U);
+  return t;
 }
 
 constexpr OpcodeTable kMap1 = BuildMap1();
@@ -681,6 +1102,7 @@ X86DecodeStatus DecodeModRm(ByteReader& r, X86ExecMode mode, X86DecodedInsn& out
   raw_rm = static_cast<uint8_t>(raw_modrm & 0x07U);
 
   out.has_modrm = true;
+  out.modrm_raw = raw_modrm;
   out.modrm_mod = mod;
   out.reg = static_cast<uint8_t>(raw_reg | (out.prefixes.rex_r ? 8U : 0U));
   out.rm = static_cast<uint8_t>(raw_rm | (out.prefixes.rex_b ? 8U : 0U));
@@ -849,6 +1271,497 @@ X86DecodedInsn FinishError(X86DecodeStatus status, X86DecodedInsn& out, size_t c
   return out;
 }
 
+// -----------------------------------------------------------------------------
+// Dedicated x87 Escape Decoder (`D8..DF`, Memory & Register Forms)
+// -----------------------------------------------------------------------------
+
+bool DecodeX87Escape(uint8_t esc, uint8_t raw_modrm, uint8_t raw_reg, uint8_t raw_rm,
+                     X86DecodedInsn& out) noexcept {
+  // Record the architectural 11-bit x87 opcode (`FOP`) for FXSAVE/FNSAVE/FNSTENV.
+  out.x87_fop = static_cast<uint16_t>(((static_cast<uint16_t>(esc) - 0xD8U) << 8) | raw_modrm);
+
+  if (out.is_mem) {
+    // Memory encodings (`mod != 3`): `raw_reg` selects the operation.
+    out.operand_form = X86OperandForm::RM_ONLY;
+    out.dst_is_mem = false;
+    switch (esc) {
+      case 0xD8U: {
+        constexpr std::array<X86OpKind, 8> kD8Mem = {
+            X86OpKind::X87_FADD, X86OpKind::X87_FMUL,  X86OpKind::X87_FCOM, X86OpKind::X87_FCOMP,
+            X86OpKind::X87_FSUB, X86OpKind::X87_FSUBR, X86OpKind::X87_FDIV, X86OpKind::X87_FDIVR,
+        };
+        out.op = kD8Mem[raw_reg];
+        out.op_size = 4U;
+        break;
+      }
+      case 0xD9U:
+        switch (raw_reg) {
+          case 0U:
+            out.op = X86OpKind::X87_FLD;
+            out.op_size = 4U;
+            break;
+          case 2U:
+            out.op = X86OpKind::X87_FST;
+            out.op_size = 4U;
+            out.dst_is_mem = true;
+            break;
+          case 3U:
+            out.op = X86OpKind::X87_FSTP;
+            out.op_size = 4U;
+            out.dst_is_mem = true;
+            break;
+          case 4U:
+            out.op = X86OpKind::X87_FLDENV;
+            out.op_size = 28U;
+            break;
+          case 5U:
+            out.op = X86OpKind::X87_FLDCW;
+            out.op_size = 2U;
+            break;
+          case 6U:
+            out.op = X86OpKind::X87_FNSTENV;
+            out.op_size = 28U;
+            out.dst_is_mem = true;
+            break;
+          case 7U:
+            out.op = X86OpKind::X87_FNSTCW;
+            out.op_size = 2U;
+            out.dst_is_mem = true;
+            break;
+          default:
+            return false;
+        }
+        break;
+      case 0xDAU: {
+        constexpr std::array<X86OpKind, 8> kDaMem = {
+            X86OpKind::X87_FIADD,  X86OpKind::X87_FIMUL,  X86OpKind::X87_FICOM,
+            X86OpKind::X87_FICOMP, X86OpKind::X87_FISUB,  X86OpKind::X87_FISUBR,
+            X86OpKind::X87_FIDIV,  X86OpKind::X87_FIDIVR,
+        };
+        out.op = kDaMem[raw_reg];
+        out.op_size = 4U;
+        break;
+      }
+      case 0xDBU:
+        switch (raw_reg) {
+          case 0U:
+            out.op = X86OpKind::X87_FILD;
+            out.op_size = 4U;
+            break;
+          case 1U:
+            out.op = X86OpKind::X87_FISTTP;
+            out.op_size = 4U;
+            out.dst_is_mem = true;
+            break;
+          case 2U:
+            out.op = X86OpKind::X87_FIST;
+            out.op_size = 4U;
+            out.dst_is_mem = true;
+            break;
+          case 3U:
+            out.op = X86OpKind::X87_FISTP;
+            out.op_size = 4U;
+            out.dst_is_mem = true;
+            break;
+          case 5U:
+            out.op = X86OpKind::X87_FLD;
+            out.op_size = 10U;
+            break;
+          case 7U:
+            out.op = X86OpKind::X87_FSTP;
+            out.op_size = 10U;
+            out.dst_is_mem = true;
+            break;
+          default:
+            return false;
+        }
+        break;
+      case 0xDCU: {
+        constexpr std::array<X86OpKind, 8> kDcMem = {
+            X86OpKind::X87_FADD, X86OpKind::X87_FMUL,  X86OpKind::X87_FCOM, X86OpKind::X87_FCOMP,
+            X86OpKind::X87_FSUB, X86OpKind::X87_FSUBR, X86OpKind::X87_FDIV, X86OpKind::X87_FDIVR,
+        };
+        out.op = kDcMem[raw_reg];
+        out.op_size = 8U;
+        break;
+      }
+      case 0xDDU:
+        switch (raw_reg) {
+          case 0U:
+            out.op = X86OpKind::X87_FLD;
+            out.op_size = 8U;
+            break;
+          case 1U:
+            out.op = X86OpKind::X87_FISTTP;
+            out.op_size = 8U;
+            out.dst_is_mem = true;
+            break;
+          case 2U:
+            out.op = X86OpKind::X87_FST;
+            out.op_size = 8U;
+            out.dst_is_mem = true;
+            break;
+          case 3U:
+            out.op = X86OpKind::X87_FSTP;
+            out.op_size = 8U;
+            out.dst_is_mem = true;
+            break;
+          case 4U:
+            out.op = X86OpKind::X87_FRSTOR;
+            out.op_size = 108U;
+            break;
+          case 6U:
+            out.op = X86OpKind::X87_FNSAVE;
+            out.op_size = 108U;
+            out.dst_is_mem = true;
+            break;
+          case 7U:
+            out.op = X86OpKind::X87_FNSTSW;
+            out.op_size = 2U;
+            out.dst_is_mem = true;
+            break;
+          default:
+            return false;
+        }
+        break;
+      case 0xDEU: {
+        constexpr std::array<X86OpKind, 8> kDeMem = {
+            X86OpKind::X87_FIADD,  X86OpKind::X87_FIMUL,  X86OpKind::X87_FICOM,
+            X86OpKind::X87_FICOMP, X86OpKind::X87_FISUB,  X86OpKind::X87_FISUBR,
+            X86OpKind::X87_FIDIV,  X86OpKind::X87_FIDIVR,
+        };
+        out.op = kDeMem[raw_reg];
+        out.op_size = 2U;
+        break;
+      }
+      case 0xDFU:
+        switch (raw_reg) {
+          case 0U:
+            out.op = X86OpKind::X87_FILD;
+            out.op_size = 2U;
+            break;
+          case 1U:
+            out.op = X86OpKind::X87_FISTTP;
+            out.op_size = 2U;
+            out.dst_is_mem = true;
+            break;
+          case 2U:
+            out.op = X86OpKind::X87_FIST;
+            out.op_size = 2U;
+            out.dst_is_mem = true;
+            break;
+          case 3U:
+            out.op = X86OpKind::X87_FISTP;
+            out.op_size = 2U;
+            out.dst_is_mem = true;
+            break;
+          case 4U:
+            out.op = X86OpKind::X87_FBLD;
+            out.op_size = 10U;
+            break;
+          case 5U:
+            out.op = X86OpKind::X87_FILD;
+            out.op_size = 8U;
+            break;
+          case 6U:
+            out.op = X86OpKind::X87_FBSTP;
+            out.op_size = 10U;
+            out.dst_is_mem = true;
+            break;
+          case 7U:
+            out.op = X86OpKind::X87_FISTP;
+            out.op_size = 8U;
+            out.dst_is_mem = true;
+            break;
+          default:
+            return false;
+        }
+        break;
+      default:
+        return false;
+    }
+    out.src_size = out.op_size;
+    return true;
+  }
+
+  // Register encodings (`mod == 3`, `raw_modrm >= 0xC0`): x87 ignores REX on ST(i).
+  out.reg = 0U;
+  out.rm = raw_rm;
+  out.dst_is_mem = false;
+  out.op_size = 10U;
+  out.src_size = 10U;
+
+  switch (esc) {
+    case 0xD8U: {
+      constexpr std::array<X86OpKind, 8> kD8Reg = {
+          X86OpKind::X87_FADD, X86OpKind::X87_FMUL,  X86OpKind::X87_FCOM, X86OpKind::X87_FCOMP,
+          X86OpKind::X87_FSUB, X86OpKind::X87_FSUBR, X86OpKind::X87_FDIV, X86OpKind::X87_FDIVR,
+      };
+      out.op = kD8Reg[raw_reg];
+      out.operand_form =
+          (raw_reg == 2U || raw_reg == 3U) ? X86OperandForm::RM_ONLY : X86OperandForm::REG_RM;
+      return true;
+    }
+    case 0xD9U:
+      if (raw_reg == 0U) {
+        out.op = X86OpKind::X87_FLD;
+        out.operand_form = X86OperandForm::RM_ONLY;
+        return true;
+      }
+      if (raw_reg == 1U) {
+        out.op = X86OpKind::X87_FXCH;
+        out.operand_form = X86OperandForm::RM_ONLY;
+        return true;
+      }
+      out.operand_form = X86OperandForm::NONE;
+      out.op_size = 0U;
+      out.src_size = 0U;
+      switch (raw_modrm) {
+        case 0xD0U:
+          out.op = X86OpKind::X87_FNOP;
+          return true;
+        case 0xE0U:
+          out.op = X86OpKind::X87_FCHS;
+          return true;
+        case 0xE1U:
+          out.op = X86OpKind::X87_FABS;
+          return true;
+        case 0xE4U:
+          out.op = X86OpKind::X87_FTST;
+          return true;
+        case 0xE5U:
+          out.op = X86OpKind::X87_FXAM;
+          return true;
+        case 0xE8U:
+          out.op = X86OpKind::X87_FLD1;
+          return true;
+        case 0xE9U:
+          out.op = X86OpKind::X87_FLDL2T;
+          return true;
+        case 0xEAU:
+          out.op = X86OpKind::X87_FLDL2E;
+          return true;
+        case 0xEBU:
+          out.op = X86OpKind::X87_FLDPI;
+          return true;
+        case 0xECU:
+          out.op = X86OpKind::X87_FLDLG2;
+          return true;
+        case 0xEDU:
+          out.op = X86OpKind::X87_FLDLN2;
+          return true;
+        case 0xEEU:
+          out.op = X86OpKind::X87_FLDZ;
+          return true;
+        case 0xF0U:
+          out.op = X86OpKind::X87_F2XM1;
+          return true;
+        case 0xF1U:
+          out.op = X86OpKind::X87_FYL2X;
+          return true;
+        case 0xF2U:
+          out.op = X86OpKind::X87_FPTAN;
+          return true;
+        case 0xF3U:
+          out.op = X86OpKind::X87_FPATAN;
+          return true;
+        case 0xF4U:
+          out.op = X86OpKind::X87_FXTRACT;
+          return true;
+        case 0xF5U:
+          out.op = X86OpKind::X87_FPREM1;
+          return true;
+        case 0xF6U:
+          out.op = X86OpKind::X87_FDECSTP;
+          return true;
+        case 0xF7U:
+          out.op = X86OpKind::X87_FINCSTP;
+          return true;
+        case 0xF8U:
+          out.op = X86OpKind::X87_FPREM;
+          return true;
+        case 0xF9U:
+          out.op = X86OpKind::X87_FYL2XP1;
+          return true;
+        case 0xFAU:
+          out.op = X86OpKind::X87_FSQRT;
+          return true;
+        case 0xFBU:
+          out.op = X86OpKind::X87_FSINCOS;
+          return true;
+        case 0xFCU:
+          out.op = X86OpKind::X87_FRNDINT;
+          return true;
+        case 0xFDU:
+          out.op = X86OpKind::X87_FSCALE;
+          return true;
+        case 0xFEU:
+          out.op = X86OpKind::X87_FSIN;
+          return true;
+        case 0xFFU:
+          out.op = X86OpKind::X87_FCOS;
+          return true;
+        default:
+          return false;
+      }
+    case 0xDAU:
+      if (raw_reg < 4U) {
+        out.op = X86OpKind::X87_FCMOV;
+        out.cc = raw_reg;  // 0=B, 1=E, 2=BE, 3=U.
+        out.operand_form = X86OperandForm::REG_RM;
+        return true;
+      }
+      if (raw_modrm == 0xE9U) {
+        out.op = X86OpKind::X87_FUCOMPP;
+        out.operand_form = X86OperandForm::NONE;
+        out.op_size = 0U;
+        out.src_size = 0U;
+        return true;
+      }
+      return false;
+    case 0xDBU:
+      if (raw_reg < 4U) {
+        out.op = X86OpKind::X87_FCMOV;
+        out.cc = static_cast<uint8_t>(4U + raw_reg);  // 4=NB, 5=NE, 6=NBE, 7=NU.
+        out.operand_form = X86OperandForm::REG_RM;
+        return true;
+      }
+      if (raw_modrm == 0xE2U) {
+        out.op = X86OpKind::X87_FNCLEX;
+        out.operand_form = X86OperandForm::NONE;
+        out.op_size = 0U;
+        out.src_size = 0U;
+        return true;
+      }
+      if (raw_modrm == 0xE3U) {
+        out.op = X86OpKind::X87_FNINIT;
+        out.operand_form = X86OperandForm::NONE;
+        out.op_size = 0U;
+        out.src_size = 0U;
+        return true;
+      }
+      if (raw_reg == 5U) {
+        out.op = X86OpKind::X87_FUCOMI;
+        out.operand_form = X86OperandForm::REG_RM;
+        return true;
+      }
+      if (raw_reg == 6U) {
+        out.op = X86OpKind::X87_FCOMI;
+        out.operand_form = X86OperandForm::REG_RM;
+        return true;
+      }
+      return false;
+    case 0xDCU:
+      // Note: Intel swaps SUB/SUBR and DIV/DIVR order on DC/DE vs D8.
+      switch (raw_reg) {
+        case 0U:
+          out.op = X86OpKind::X87_FADD;
+          break;
+        case 1U:
+          out.op = X86OpKind::X87_FMUL;
+          break;
+        case 4U:
+          out.op = X86OpKind::X87_FSUBR;
+          break;
+        case 5U:
+          out.op = X86OpKind::X87_FSUB;
+          break;
+        case 6U:
+          out.op = X86OpKind::X87_FDIVR;
+          break;
+        case 7U:
+          out.op = X86OpKind::X87_FDIV;
+          break;
+        default:
+          return false;
+      }
+      out.operand_form = X86OperandForm::RM_REG;  // dst = ST(i), src = ST(0).
+      return true;
+    case 0xDDU:
+      switch (raw_reg) {
+        case 0U:
+          out.op = X86OpKind::X87_FFREE;
+          break;
+        case 2U:
+          out.op = X86OpKind::X87_FST;
+          break;
+        case 3U:
+          out.op = X86OpKind::X87_FSTP;
+          break;
+        case 4U:
+          out.op = X86OpKind::X87_FUCOM;
+          break;
+        case 5U:
+          out.op = X86OpKind::X87_FUCOMP;
+          break;
+        default:
+          return false;
+      }
+      out.operand_form = X86OperandForm::RM_ONLY;
+      return true;
+    case 0xDEU:
+      if (raw_modrm == 0xD9U) {
+        out.op = X86OpKind::X87_FCOMPP;
+        out.operand_form = X86OperandForm::NONE;
+        out.op_size = 0U;
+        out.src_size = 0U;
+        return true;
+      }
+      switch (raw_reg) {
+        case 0U:
+          out.op = X86OpKind::X87_FADDP;
+          break;
+        case 1U:
+          out.op = X86OpKind::X87_FMULP;
+          break;
+        case 4U:
+          out.op = X86OpKind::X87_FSUBRP;
+          break;
+        case 5U:
+          out.op = X86OpKind::X87_FSUBP;
+          break;
+        case 6U:
+          out.op = X86OpKind::X87_FDIVRP;
+          break;
+        case 7U:
+          out.op = X86OpKind::X87_FDIVP;
+          break;
+        default:
+          return false;
+      }
+      out.operand_form = X86OperandForm::RM_REG;  // dst = ST(i), src = ST(0), then pop.
+      return true;
+    case 0xDFU:
+      if (raw_reg == 0U) {
+        out.op = X86OpKind::X87_FFREEP;
+        out.operand_form = X86OperandForm::RM_ONLY;
+        return true;
+      }
+      if (raw_modrm == 0xE0U) {
+        out.op = X86OpKind::X87_FNSTSW;
+        out.operand_form = X86OperandForm::REG_ONLY;
+        out.reg = static_cast<uint8_t>(X86Gpr::RAX);
+        out.rm = static_cast<uint8_t>(X86Gpr::RAX);
+        out.op_size = 2U;
+        out.src_size = 2U;
+        return true;
+      }
+      if (raw_reg == 5U) {
+        out.op = X86OpKind::X87_FUCOMIP;
+        out.operand_form = X86OperandForm::REG_RM;
+        return true;
+      }
+      if (raw_reg == 6U) {
+        out.op = X86OpKind::X87_FCOMIP;
+        out.operand_form = X86OperandForm::REG_RM;
+        return true;
+      }
+      return false;
+    default:
+      return false;
+  }
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -878,11 +1791,13 @@ X86DecodedInsn DecodeX86Insn(const uint8_t* bytes, size_t max_len, X86ExecMode m
       case 0xF2U:
         out.prefixes.repne = true;
         last_f2f3 = 0xF2U;
+        out.prefixes.last_rep_prefix = 0xF2U;
         ClearRex(out.prefixes);
         continue;
       case 0xF3U:
         out.prefixes.rep = true;
         last_f2f3 = 0xF3U;
+        out.prefixes.last_rep_prefix = 0xF3U;
         ClearRex(out.prefixes);
         continue;
       case 0x66U:
@@ -934,6 +1849,7 @@ X86DecodedInsn DecodeX86Insn(const uint8_t* bytes, size_t max_len, X86ExecMode m
   }
 
   out.addr_size = ComputeAddrSize(mode, out.prefixes.p67);
+  out.mandatory_prefix = (last_f2f3 != 0U) ? last_f2f3 : (out.prefixes.p66 ? 0x66U : 0U);
 
   // Phase 2: Opcode map selection (1-byte, 0F, 0F 38, 0F 3A).
   const OpcodeTable* table = &kMap1;
@@ -1082,8 +1998,21 @@ X86DecodedInsn DecodeX86Insn(const uint8_t* bytes, size_t max_len, X86ExecMode m
 
     case EntryKind::MOVBE_LOAD:
     case EntryKind::MOVBE_STORE:
-      // `F2 0F 38 F0/F1` is CRC32, `F3` is #UD, and register forms are #UD.
-      if (last_f2f3 != 0U || !out.is_mem) {
+      // `F2 [66] 0F 38 F0/F1` is CRC32; `[66] 0F 38 F0/F1` is MOVBE (mem only); `F3` is #UD.
+      if (out.prefixes.lock || last_f2f3 == 0xF3U) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      if (last_f2f3 == 0xF2U) {
+        out.op = X86OpKind::CRC32;
+        out.operand_form = X86OperandForm::REG_RM;
+        out.dst_is_mem = false;
+        out.op_size = out.prefixes.rex_w ? 8U : 4U;
+        if (entry.kind == EntryKind::MOVBE_LOAD) {
+          out.src_size = 1U;
+        } else {
+          out.src_size = out.prefixes.rex_w ? 8U : (out.prefixes.p66 ? 2U : 4U);
+        }
+      } else if (!out.is_mem) {
         return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
       }
       break;
@@ -1401,13 +2330,415 @@ X86DecodedInsn DecodeX86Insn(const uint8_t* bytes, size_t max_len, X86ExecMode m
           return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
         }
       } else {
-        if (raw_reg == 7U && last_f2f3 == 0U) {
+        if (out.prefixes.lock) {
+          return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+        }
+        if (raw_reg < 4U && out.mandatory_prefix == 0U) {
+          constexpr std::array<X86OpKind, 4> kFxState = {
+              X86OpKind::FXSAVE,
+              X86OpKind::FXRSTOR,
+              X86OpKind::LDMXCSR,
+              X86OpKind::STMXCSR,
+          };
+          out.op = kFxState[raw_reg];
+          out.operand_form = X86OperandForm::RM_ONLY;
+          out.dst_is_mem = (raw_reg == 0U || raw_reg == 3U);
+          out.op_size = (raw_reg < 2U) ? (out.prefixes.rex_w ? 8U : 4U) : 4U;
+          out.src_size = out.op_size;
+        } else if (raw_reg == 7U && last_f2f3 == 0U) {
           out.op = out.prefixes.p66 ? X86OpKind::CLFLUSHOPT : X86OpKind::CLFLUSH;
           out.operand_form = X86OperandForm::RM_ONLY;
         } else {
           return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
         }
       }
+      break;
+
+    case EntryKind::NO_LOCK_OP:
+      if (out.prefixes.lock) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      break;
+
+    case EntryKind::X87_ESC:
+      if (out.prefixes.lock || !DecodeX87Escape(byte, raw_modrm, raw_reg, raw_rm, out)) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      break;
+
+    case EntryKind::PREFETCH_OP:
+      if (out.prefixes.lock) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      out.op = X86OpKind::PREFETCH;
+      out.operand_form = X86OperandForm::RM_ONLY;
+      out.dst_is_mem = false;
+      break;
+
+    case EntryKind::EMMS_OP:
+      if (out.prefixes.lock || out.mandatory_prefix != 0U) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      out.op = X86OpKind::EMMS;
+      out.operand_form = X86OperandForm::NONE;
+      break;
+
+    case EntryKind::MOVNTI_OP:
+      if (out.prefixes.lock || out.mandatory_prefix != 0U || !out.is_mem) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      out.op = X86OpKind::MOVNTI;
+      out.operand_form = X86OperandForm::RM_REG;
+      out.dst_is_mem = true;
+      out.op_size = out.prefixes.rex_w ? 8U : 4U;
+      out.src_size = out.op_size;
+      break;
+
+    case EntryKind::GRP12:
+    case EntryKind::GRP13:
+    case EntryKind::GRP14: {
+      if (out.prefixes.lock || out.is_mem ||
+          (out.mandatory_prefix != 0U && out.mandatory_prefix != 0x66U)) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      const bool is_xmm = (out.mandatory_prefix == 0x66U);
+      X86OpKind shift_op = X86OpKind::INVALID;
+      if (entry.kind == EntryKind::GRP12) {
+        if (raw_reg == 2U) {
+          shift_op = X86OpKind::PSRLW;
+        } else if (raw_reg == 4U) {
+          shift_op = X86OpKind::PSRAW;
+        } else if (raw_reg == 6U) {
+          shift_op = X86OpKind::PSLLW;
+        }
+      } else if (entry.kind == EntryKind::GRP13) {
+        if (raw_reg == 2U) {
+          shift_op = X86OpKind::PSRLD;
+        } else if (raw_reg == 4U) {
+          shift_op = X86OpKind::PSRAD;
+        } else if (raw_reg == 6U) {
+          shift_op = X86OpKind::PSLLD;
+        }
+      } else {
+        if (raw_reg == 2U) {
+          shift_op = X86OpKind::PSRLQ;
+        } else if (raw_reg == 3U && is_xmm) {
+          shift_op = X86OpKind::PSRLDQ;
+        } else if (raw_reg == 6U) {
+          shift_op = X86OpKind::PSLLQ;
+        } else if (raw_reg == 7U && is_xmm) {
+          shift_op = X86OpKind::PSLLDQ;
+        }
+      }
+      if (shift_op == X86OpKind::INVALID) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      out.op = shift_op;
+      out.operand_form = X86OperandForm::RM_IMM;
+      out.dst_is_mem = false;
+      out.op_size = is_xmm ? 16U : 8U;
+      out.src_size = out.op_size;
+      break;
+    }
+
+    case EntryKind::SIMD_MMX_OR_66: {
+      if (out.prefixes.lock || (out.mandatory_prefix != 0U && out.mandatory_prefix != 0x66U)) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      const bool is_xmm = (out.mandatory_prefix == 0x66U);
+      out.op_size = is_xmm ? 16U : 8U;
+      out.src_size = (!is_xmm && (entry.aux & kSimdMmxSrc4) != 0U) ? 4U : out.op_size;
+      out.dst_is_mem = false;
+      break;
+    }
+
+    case EntryKind::SIMD_66_ONLY: {
+      if (out.prefixes.lock || out.mandatory_prefix != 0x66U) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      if ((entry.aux & kSimdMemOnly) != 0U && !out.is_mem) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      uint8_t src_sz = 16U;
+      if ((entry.aux & kSimdSrc1) != 0U) {
+        src_sz = 1U;
+      } else if ((entry.aux & kSimdSrc2) != 0U) {
+        src_sz = 2U;
+      } else if ((entry.aux & kSimdSrc4) != 0U) {
+        src_sz = 4U;
+      } else if ((entry.aux & kSimdSrc8) != 0U) {
+        src_sz = 8U;
+      }
+      if ((entry.aux & kSimdOpMatchesSrc) != 0U) {
+        out.op_size = src_sz;
+        out.src_size = 16U;
+      } else {
+        out.op_size = 16U;
+        out.src_size = src_sz;
+      }
+      out.dst_is_mem = ((entry.aux & kSimdDstIsMem) != 0U) && out.is_mem;
+      break;
+    }
+
+    case EntryKind::SIMD_QUAD: {
+      if (out.prefixes.lock) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      const SimdQuadEntry& q = kSimdQuadTable[entry.aux];
+      X86OpKind qop = X86OpKind::INVALID;
+      uint8_t qsz = 0U;
+      uint8_t qsrc = 0U;
+      switch (out.mandatory_prefix) {
+        case 0x00U:
+          qop = q.op_none;
+          qsz = q.op_sz_none;
+          qsrc = q.src_sz_none;
+          break;
+        case 0x66U:
+          qop = q.op_66;
+          qsz = q.op_sz_66;
+          qsrc = q.src_sz_66;
+          break;
+        case 0xF3U:
+          qop = q.op_f3;
+          qsz = q.op_sz_f3;
+          qsrc = q.src_sz_f3;
+          break;
+        case 0xF2U:
+          qop = q.op_f2;
+          qsz = q.op_sz_f2;
+          qsrc = q.src_sz_f2;
+          break;
+        default:
+          break;
+      }
+      if (qop == X86OpKind::INVALID) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      if (((q.flags & kSimdQuadRegOnly) != 0U && out.is_mem) ||
+          ((q.flags & kSimdQuadMemOnly) != 0U && !out.is_mem)) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      out.op = qop;
+      out.operand_form = q.form;
+      out.op_size = qsz;
+      out.src_size = qsrc;
+      out.dst_is_mem = ((q.flags & kSimdQuadDstIsMem) != 0U) && out.is_mem;
+      break;
+    }
+
+    case EntryKind::SIMD_12:
+      if (out.prefixes.lock) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      out.operand_form = X86OperandForm::REG_RM;
+      out.dst_is_mem = false;
+      switch (out.mandatory_prefix) {
+        case 0x00U:
+          out.op = out.is_mem ? X86OpKind::MOVLPS : X86OpKind::MOVHLPS;
+          out.op_size = out.is_mem ? 8U : 16U;
+          out.src_size = out.op_size;
+          break;
+        case 0x66U:
+          if (!out.is_mem) {
+            return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+          }
+          out.op = X86OpKind::MOVLPD;
+          out.op_size = 8U;
+          out.src_size = 8U;
+          break;
+        case 0xF3U:
+          out.op = X86OpKind::MOVSLDUP;
+          out.op_size = 16U;
+          out.src_size = 16U;
+          break;
+        case 0xF2U:
+          out.op = X86OpKind::MOVDDUP;
+          out.op_size = 16U;
+          out.src_size = 8U;
+          break;
+        default:
+          return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      break;
+
+    case EntryKind::SIMD_16:
+      if (out.prefixes.lock) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      out.operand_form = X86OperandForm::REG_RM;
+      out.dst_is_mem = false;
+      switch (out.mandatory_prefix) {
+        case 0x00U:
+          out.op = out.is_mem ? X86OpKind::MOVHPS : X86OpKind::MOVLHPS;
+          out.op_size = out.is_mem ? 8U : 16U;
+          out.src_size = out.op_size;
+          break;
+        case 0x66U:
+          if (!out.is_mem) {
+            return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+          }
+          out.op = X86OpKind::MOVHPD;
+          out.op_size = 8U;
+          out.src_size = 8U;
+          break;
+        case 0xF3U:
+          out.op = X86OpKind::MOVSHDUP;
+          out.op_size = 16U;
+          out.src_size = 16U;
+          break;
+        default:
+          return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      break;
+
+    case EntryKind::SIMD_CVT_SI: {
+      if (out.prefixes.lock) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      const uint8_t gpr_sz = out.prefixes.rex_w ? 8U : 4U;
+      out.operand_form = X86OperandForm::REG_RM;
+      out.dst_is_mem = false;
+      if (byte == 0x2AU) {
+        switch (out.mandatory_prefix) {
+          case 0x00U:
+            out.op = X86OpKind::CVTPI2PS;
+            out.op_size = 16U;
+            out.src_size = 8U;
+            break;
+          case 0x66U:
+            out.op = X86OpKind::CVTPI2PD;
+            out.op_size = 16U;
+            out.src_size = 8U;
+            break;
+          case 0xF3U:
+            out.op = X86OpKind::CVTSI2SS;
+            out.op_size = 4U;
+            out.src_size = gpr_sz;
+            break;
+          case 0xF2U:
+            out.op = X86OpKind::CVTSI2SD;
+            out.op_size = 8U;
+            out.src_size = gpr_sz;
+            break;
+          default:
+            return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+        }
+      } else {
+        const bool trunc = (byte == 0x2CU);
+        switch (out.mandatory_prefix) {
+          case 0x00U:
+            out.op = trunc ? X86OpKind::CVTTPS2PI : X86OpKind::CVTPS2PI;
+            out.op_size = 8U;
+            out.src_size = 8U;
+            break;
+          case 0x66U:
+            out.op = trunc ? X86OpKind::CVTTPD2PI : X86OpKind::CVTPD2PI;
+            out.op_size = 8U;
+            out.src_size = 16U;
+            break;
+          case 0xF3U:
+            out.op = trunc ? X86OpKind::CVTTSS2SI : X86OpKind::CVTSS2SI;
+            out.op_size = gpr_sz;
+            out.src_size = 4U;
+            break;
+          case 0xF2U:
+            out.op = trunc ? X86OpKind::CVTTSD2SI : X86OpKind::CVTSD2SI;
+            out.op_size = gpr_sz;
+            out.src_size = 8U;
+            break;
+          default:
+            return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+        }
+      }
+      break;
+    }
+
+    case EntryKind::SIMD_MOVD_LOAD:
+      if (out.prefixes.lock || (out.mandatory_prefix != 0U && out.mandatory_prefix != 0x66U)) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      out.op = out.prefixes.rex_w ? X86OpKind::MOVQ : X86OpKind::MOVD;
+      out.operand_form = X86OperandForm::REG_RM;
+      out.op_size = out.prefixes.rex_w ? 8U : 4U;
+      out.src_size = out.op_size;
+      out.dst_is_mem = false;
+      break;
+
+    case EntryKind::SIMD_MOVD_STORE:
+      if (out.prefixes.lock) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      if (out.mandatory_prefix == 0xF3U) {
+        out.op = X86OpKind::MOVQ;
+        out.operand_form = X86OperandForm::REG_RM;
+        out.op_size = 8U;
+        out.src_size = 8U;
+        out.dst_is_mem = false;
+      } else if (out.mandatory_prefix == 0U || out.mandatory_prefix == 0x66U) {
+        out.op = out.prefixes.rex_w ? X86OpKind::MOVQ : X86OpKind::MOVD;
+        out.operand_form = X86OperandForm::RM_REG;
+        out.op_size = out.prefixes.rex_w ? 8U : 4U;
+        out.src_size = out.op_size;
+        out.dst_is_mem = out.is_mem;
+      } else {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      break;
+
+    case EntryKind::SIMD_D6:
+      if (out.prefixes.lock) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      if (out.mandatory_prefix == 0x66U) {
+        out.op = X86OpKind::MOVQ;
+        out.operand_form = X86OperandForm::RM_REG;
+        out.op_size = 8U;
+        out.src_size = 8U;
+        out.dst_is_mem = out.is_mem;
+      } else if (out.mandatory_prefix == 0xF3U) {
+        if (out.is_mem) {
+          return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+        }
+        out.op = X86OpKind::MOVQ2DQ;
+        out.operand_form = X86OperandForm::REG_RM;
+        out.op_size = 16U;
+        out.src_size = 8U;
+        out.dst_is_mem = false;
+      } else if (out.mandatory_prefix == 0xF2U) {
+        if (out.is_mem) {
+          return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+        }
+        out.op = X86OpKind::MOVDQ2Q;
+        out.operand_form = X86OperandForm::REG_RM;
+        out.op_size = 8U;
+        out.src_size = 16U;
+        out.dst_is_mem = false;
+      } else {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      break;
+
+    case EntryKind::SIMD_PEXTR_DQ:
+      if (out.prefixes.lock || out.mandatory_prefix != 0x66U) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      out.op = out.prefixes.rex_w ? X86OpKind::PEXTRQ : X86OpKind::PEXTRD;
+      out.operand_form = X86OperandForm::RM_REG;
+      out.op_size = out.prefixes.rex_w ? 8U : 4U;
+      out.src_size = 16U;
+      out.dst_is_mem = out.is_mem;
+      break;
+
+    case EntryKind::SIMD_PINSR_DQ:
+      if (out.prefixes.lock || out.mandatory_prefix != 0x66U) {
+        return FinishError(X86DecodeStatus::INVALID_UD, out, r.pos);
+      }
+      out.op = out.prefixes.rex_w ? X86OpKind::PINSRQ : X86OpKind::PINSRD;
+      out.operand_form = X86OperandForm::REG_RM;
+      out.op_size = 16U;
+      out.src_size = out.prefixes.rex_w ? 8U : 4U;
+      out.dst_is_mem = false;
       break;
   }
 

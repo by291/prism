@@ -413,9 +413,12 @@ TEST(X86DecoderTest, PrefixesRexModRmSibRipRelLimitsAndOpcodeMaps) {
     EXPECT_TRUE(d.dst_is_mem);
     EXPECT_EQ(d.op_size, 2U);
     EXPECT_EQ(d.length, 5U);
-    // Register form of MOVBE is #UD, and F2 0F 38 F0 (CRC32) is not MOVBE.
+    // Register form of MOVBE is #UD, and F2 0F 38 F0 decodes as CRC32 (not MOVBE); F3 is #UD.
     EXPECT_EQ(Decode({0x0F, 0x38, 0xF0, 0xC0}).status, X86DecodeStatus::INVALID_UD);
-    EXPECT_EQ(Decode({0xF2, 0x0F, 0x38, 0xF0, 0x00}).status, X86DecodeStatus::INVALID_UD);
+    const auto d_crc = Decode({0xF2, 0x0F, 0x38, 0xF0, 0x00});
+    EXPECT_EQ(d_crc.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d_crc.op, X86OpKind::CRC32);
+    EXPECT_EQ(Decode({0xF3, 0x0F, 0x38, 0xF0, 0x00}).status, X86DecodeStatus::INVALID_UD);
   }
   {
     // 0F 3A map is wired cleanly and reports THREE_BYTE_0F3A.
@@ -841,6 +844,483 @@ TEST(X86DecoderTest, X86AsmRoundTripsCommonSequences) {
   d = DecodeVec(a.Bytes());
   EXPECT_EQ(d.op, X86OpKind::IRET);
   EXPECT_EQ(d.op_size, 8U);
+}
+
+TEST(X86DecoderTest, X87EscapesFwaitAndInvalidEncodings) {
+  // Standalone FWAIT (0x9B).
+  {
+    const auto d = Decode({0x9B});
+    EXPECT_EQ(d.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d.op, X86OpKind::FWAIT);
+    EXPECT_EQ(d.length, 1U);
+    EXPECT_EQ(Decode({0xF0, 0x9B}).status, X86DecodeStatus::INVALID_UD);
+  }
+
+  // Memory forms across D8..DF including SSE3 FISTTP, env/save sizes, and 11-bit x87_fop.
+  struct X87MemCase {
+    std::vector<uint8_t> bytes;
+    X86OpKind op;
+    uint8_t size;
+    bool dst_is_mem;
+    uint16_t fop;
+  };
+  const std::vector<X87MemCase> kMemCases = {
+      {{0xD8, 0x00}, X86OpKind::X87_FADD, 4U, false, 0x0000U},
+      {{0xD8, 0x38}, X86OpKind::X87_FDIVR, 4U, false, 0x0038U},
+      {{0xD9, 0x00}, X86OpKind::X87_FLD, 4U, false, 0x0100U},
+      {{0xD9, 0x10}, X86OpKind::X87_FST, 4U, true, 0x0110U},
+      {{0xD9, 0x18}, X86OpKind::X87_FSTP, 4U, true, 0x0118U},
+      {{0xD9, 0x20}, X86OpKind::X87_FLDENV, 28U, false, 0x0120U},
+      {{0xD9, 0x28}, X86OpKind::X87_FLDCW, 2U, false, 0x0128U},
+      {{0xD9, 0x30}, X86OpKind::X87_FNSTENV, 28U, true, 0x0130U},
+      {{0xD9, 0x38}, X86OpKind::X87_FNSTCW, 2U, true, 0x0138U},
+      {{0xDA, 0x08}, X86OpKind::X87_FIMUL, 4U, false, 0x0208U},
+      {{0xDA, 0x18}, X86OpKind::X87_FICOMP, 4U, false, 0x0218U},
+      {{0xDB, 0x00}, X86OpKind::X87_FILD, 4U, false, 0x0300U},
+      {{0xDB, 0x08}, X86OpKind::X87_FISTTP, 4U, true, 0x0308U},
+      {{0xDB, 0x10}, X86OpKind::X87_FIST, 4U, true, 0x0310U},
+      {{0xDB, 0x18}, X86OpKind::X87_FISTP, 4U, true, 0x0318U},
+      {{0xDB, 0x28}, X86OpKind::X87_FLD, 10U, false, 0x0328U},
+      {{0xDB, 0x38}, X86OpKind::X87_FSTP, 10U, true, 0x0338U},
+      {{0xDC, 0x20}, X86OpKind::X87_FSUB, 8U, false, 0x0420U},
+      {{0xDC, 0x30}, X86OpKind::X87_FDIV, 8U, false, 0x0430U},
+      {{0xDD, 0x00}, X86OpKind::X87_FLD, 8U, false, 0x0500U},
+      {{0xDD, 0x08}, X86OpKind::X87_FISTTP, 8U, true, 0x0508U},
+      {{0xDD, 0x10}, X86OpKind::X87_FST, 8U, true, 0x0510U},
+      {{0xDD, 0x18}, X86OpKind::X87_FSTP, 8U, true, 0x0518U},
+      {{0xDD, 0x20}, X86OpKind::X87_FRSTOR, 108U, false, 0x0520U},
+      {{0xDD, 0x30}, X86OpKind::X87_FNSAVE, 108U, true, 0x0530U},
+      {{0xDD, 0x38}, X86OpKind::X87_FNSTSW, 2U, true, 0x0538U},
+      {{0xDE, 0x00}, X86OpKind::X87_FIADD, 2U, false, 0x0600U},
+      {{0xDE, 0x28}, X86OpKind::X87_FISUBR, 2U, false, 0x0628U},
+      {{0xDF, 0x00}, X86OpKind::X87_FILD, 2U, false, 0x0700U},
+      {{0xDF, 0x08}, X86OpKind::X87_FISTTP, 2U, true, 0x0708U},
+      {{0xDF, 0x10}, X86OpKind::X87_FIST, 2U, true, 0x0710U},
+      {{0xDF, 0x18}, X86OpKind::X87_FISTP, 2U, true, 0x0718U},
+      {{0xDF, 0x20}, X86OpKind::X87_FBLD, 10U, false, 0x0720U},
+      {{0xDF, 0x28}, X86OpKind::X87_FILD, 8U, false, 0x0728U},
+      {{0xDF, 0x30}, X86OpKind::X87_FBSTP, 10U, true, 0x0730U},
+      {{0xDF, 0x38}, X86OpKind::X87_FISTP, 8U, true, 0x0738U},
+  };
+  for (const auto& c : kMemCases) {
+    const auto d = DecodeVec(c.bytes);
+    EXPECT_EQ(d.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d.op, c.op);
+    EXPECT_TRUE(d.is_mem);
+    EXPECT_EQ(d.dst_is_mem, c.dst_is_mem);
+    EXPECT_EQ(d.op_size, c.size);
+    EXPECT_EQ(d.x87_fop, c.fop);
+  }
+
+  // Register forms: swapped DC/DE SUB/SUBR/DIV/DIVR, FCMOV, FCOMI/FUCOMI, transcendentals, AX.
+  EXPECT_EQ(Decode({0xD8, 0xE1}).op, X86OpKind::X87_FSUB);
+  EXPECT_EQ(Decode({0xD8, 0xE1}).operand_form, X86OperandForm::REG_RM);
+  EXPECT_EQ(Decode({0xDC, 0xE1}).op, X86OpKind::X87_FSUBR);
+  EXPECT_EQ(Decode({0xDC, 0xE1}).operand_form, X86OperandForm::RM_REG);
+  EXPECT_EQ(Decode({0xDC, 0xE9}).op, X86OpKind::X87_FSUB);
+  EXPECT_EQ(Decode({0xDC, 0xF1}).op, X86OpKind::X87_FDIVR);
+  EXPECT_EQ(Decode({0xDC, 0xF9}).op, X86OpKind::X87_FDIV);
+  EXPECT_EQ(Decode({0xDE, 0xC1}).op, X86OpKind::X87_FADDP);
+  EXPECT_EQ(Decode({0xDE, 0xE1}).op, X86OpKind::X87_FSUBRP);
+  EXPECT_EQ(Decode({0xDE, 0xE9}).op, X86OpKind::X87_FSUBP);
+  EXPECT_EQ(Decode({0xDE, 0xF1}).op, X86OpKind::X87_FDIVRP);
+  EXPECT_EQ(Decode({0xDE, 0xF9}).op, X86OpKind::X87_FDIVP);
+  EXPECT_EQ(Decode({0xDE, 0xD9}).op, X86OpKind::X87_FCOMPP);
+  EXPECT_EQ(Decode({0xDA, 0xE9}).op, X86OpKind::X87_FUCOMPP);
+
+  EXPECT_EQ(Decode({0xD9, 0xC2}).op, X86OpKind::X87_FLD);
+  EXPECT_EQ(Decode({0xD9, 0xC9}).op, X86OpKind::X87_FXCH);
+  EXPECT_EQ(Decode({0xD9, 0xD0}).op, X86OpKind::X87_FNOP);
+  EXPECT_EQ(Decode({0xD9, 0xE0}).op, X86OpKind::X87_FCHS);
+  EXPECT_EQ(Decode({0xD9, 0xE1}).op, X86OpKind::X87_FABS);
+  EXPECT_EQ(Decode({0xD9, 0xE4}).op, X86OpKind::X87_FTST);
+  EXPECT_EQ(Decode({0xD9, 0xE5}).op, X86OpKind::X87_FXAM);
+  EXPECT_EQ(Decode({0xD9, 0xE8}).op, X86OpKind::X87_FLD1);
+  EXPECT_EQ(Decode({0xD9, 0xE9}).op, X86OpKind::X87_FLDL2T);
+  EXPECT_EQ(Decode({0xD9, 0xEA}).op, X86OpKind::X87_FLDL2E);
+  EXPECT_EQ(Decode({0xD9, 0xEB}).op, X86OpKind::X87_FLDPI);
+  EXPECT_EQ(Decode({0xD9, 0xEC}).op, X86OpKind::X87_FLDLG2);
+  EXPECT_EQ(Decode({0xD9, 0xED}).op, X86OpKind::X87_FLDLN2);
+  EXPECT_EQ(Decode({0xD9, 0xEE}).op, X86OpKind::X87_FLDZ);
+  EXPECT_EQ(Decode({0xD9, 0xF0}).op, X86OpKind::X87_F2XM1);
+  EXPECT_EQ(Decode({0xD9, 0xF1}).op, X86OpKind::X87_FYL2X);
+  EXPECT_EQ(Decode({0xD9, 0xF2}).op, X86OpKind::X87_FPTAN);
+  EXPECT_EQ(Decode({0xD9, 0xF3}).op, X86OpKind::X87_FPATAN);
+  EXPECT_EQ(Decode({0xD9, 0xF4}).op, X86OpKind::X87_FXTRACT);
+  EXPECT_EQ(Decode({0xD9, 0xF5}).op, X86OpKind::X87_FPREM1);
+  EXPECT_EQ(Decode({0xD9, 0xF6}).op, X86OpKind::X87_FDECSTP);
+  EXPECT_EQ(Decode({0xD9, 0xF7}).op, X86OpKind::X87_FINCSTP);
+  EXPECT_EQ(Decode({0xD9, 0xF8}).op, X86OpKind::X87_FPREM);
+  EXPECT_EQ(Decode({0xD9, 0xF9}).op, X86OpKind::X87_FYL2XP1);
+  EXPECT_EQ(Decode({0xD9, 0xFA}).op, X86OpKind::X87_FSQRT);
+  EXPECT_EQ(Decode({0xD9, 0xFB}).op, X86OpKind::X87_FSINCOS);
+  EXPECT_EQ(Decode({0xD9, 0xFC}).op, X86OpKind::X87_FRNDINT);
+  EXPECT_EQ(Decode({0xD9, 0xFD}).op, X86OpKind::X87_FSCALE);
+  EXPECT_EQ(Decode({0xD9, 0xFE}).op, X86OpKind::X87_FSIN);
+  EXPECT_EQ(Decode({0xD9, 0xFF}).op, X86OpKind::X87_FCOS);
+
+  EXPECT_EQ(Decode({0xDB, 0xE2}).op, X86OpKind::X87_FNCLEX);
+  EXPECT_EQ(Decode({0xDB, 0xE3}).op, X86OpKind::X87_FNINIT);
+  EXPECT_EQ(Decode({0xDB, 0xEA}).op, X86OpKind::X87_FUCOMI);
+  EXPECT_EQ(Decode({0xDB, 0xF3}).op, X86OpKind::X87_FCOMI);
+  EXPECT_EQ(Decode({0xDF, 0xEC}).op, X86OpKind::X87_FUCOMIP);
+  EXPECT_EQ(Decode({0xDF, 0xF5}).op, X86OpKind::X87_FCOMIP);
+  EXPECT_EQ(Decode({0xDD, 0xC1}).op, X86OpKind::X87_FFREE);
+  EXPECT_EQ(Decode({0xDF, 0xC2}).op, X86OpKind::X87_FFREEP);
+
+  for (uint8_t cc = 0U; cc < 8U; ++cc) {
+    const uint8_t esc = (cc < 4U) ? 0xDAU : 0xDBU;
+    const uint8_t modrm = static_cast<uint8_t>(0xC0U | ((cc & 3U) << 3) | 3U);
+    const auto d = Decode({esc, modrm});
+    EXPECT_EQ(d.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d.op, X86OpKind::X87_FCMOV);
+    EXPECT_EQ(d.cc, cc);
+    EXPECT_EQ(d.rm, 3U);
+  }
+
+  {
+    const auto d_sw = Decode({0xDF, 0xE0});
+    EXPECT_EQ(d_sw.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d_sw.op, X86OpKind::X87_FNSTSW);
+    EXPECT_FALSE(d_sw.is_mem);
+    EXPECT_EQ(d_sw.op_size, 2U);
+    EXPECT_EQ(d_sw.x87_fop, 0x07E0U);
+  }
+  {
+    // REX.B must not extend ST(i) register index beyond 0..7.
+    const auto d = Decode({0x41, 0xD9, 0xC3});
+    EXPECT_EQ(d.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d.op, X86OpKind::X87_FLD);
+    EXPECT_EQ(d.rm, 3U);
+  }
+
+  // Invalid D8..DF encodings and LOCK prefix.
+  const std::vector<std::vector<uint8_t>> kInvalidX87 = {
+      {0xD9, 0x08},       {0xDB, 0x20},       {0xDB, 0x30}, {0xDD, 0x28}, {0xD9, 0xD1},
+      {0xD9, 0xE2},       {0xD9, 0xE6},       {0xD9, 0xEF}, {0xDA, 0xE0}, {0xDA, 0xE8},
+      {0xDB, 0xE0},       {0xDB, 0xF8},       {0xDC, 0xD0}, {0xDD, 0xC8}, {0xDD, 0xF0},
+      {0xDE, 0xD0},       {0xDE, 0xD8},       {0xDF, 0xC8}, {0xDF, 0xE1}, {0xDF, 0xF8},
+      {0xF0, 0xD8, 0xC0}, {0xF0, 0xDD, 0x00},
+  };
+  for (const auto& bytes : kInvalidX87) {
+    EXPECT_EQ(DecodeVec(bytes).status, X86DecodeStatus::INVALID_UD);
+  }
+}
+
+TEST(X86DecoderTest, Map0FSseSse2Sse3MmxAndGrp12To15) {
+  // CLTS and PREFETCH hints.
+  EXPECT_EQ(Decode({0x0F, 0x06}).op, X86OpKind::CLTS);
+  EXPECT_EQ(Decode({0x0F, 0x18, 0x00}).op, X86OpKind::PREFETCH);
+  EXPECT_EQ(Decode({0x0F, 0x18, 0x38}).op, X86OpKind::PREFETCH);
+
+  // 0F 10..17: SSE moves and unpacks.
+  EXPECT_EQ(Decode({0x0F, 0x10, 0xC1}).op, X86OpKind::MOVUPS);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0x10, 0xC1}).op, X86OpKind::MOVSS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x10, 0xC1}).op, X86OpKind::MOVUPD);
+  EXPECT_EQ(Decode({0xF2, 0x0F, 0x10, 0xC1}).op, X86OpKind::MOVSD);
+  EXPECT_TRUE(Decode({0x0F, 0x11, 0x00}).dst_is_mem);
+  EXPECT_EQ(Decode({0x0F, 0x12, 0x00}).op, X86OpKind::MOVLPS);
+  EXPECT_EQ(Decode({0x0F, 0x12, 0xC1}).op, X86OpKind::MOVHLPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x12, 0x00}).op, X86OpKind::MOVLPD);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0x12, 0xC1}).op, X86OpKind::MOVSLDUP);
+  EXPECT_EQ(Decode({0xF2, 0x0F, 0x12, 0x00}).op, X86OpKind::MOVDDUP);
+  EXPECT_EQ(Decode({0x0F, 0x13, 0x00}).op, X86OpKind::MOVLPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x13, 0x00}).op, X86OpKind::MOVLPD);
+  EXPECT_EQ(Decode({0x0F, 0x14, 0xC1}).op, X86OpKind::UNPCKLPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x15, 0xC1}).op, X86OpKind::UNPCKHPD);
+  EXPECT_EQ(Decode({0x0F, 0x16, 0x00}).op, X86OpKind::MOVHPS);
+  EXPECT_EQ(Decode({0x0F, 0x16, 0xC1}).op, X86OpKind::MOVLHPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x16, 0x00}).op, X86OpKind::MOVHPD);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0x16, 0xC1}).op, X86OpKind::MOVSHDUP);
+  EXPECT_EQ(Decode({0x0F, 0x17, 0x00}).op, X86OpKind::MOVHPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x17, 0x00}).op, X86OpKind::MOVHPD);
+
+  // 0F 28..2F: aligned/NT moves, conversions, compares.
+  EXPECT_EQ(Decode({0x0F, 0x28, 0xC1}).op, X86OpKind::MOVAPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x29, 0x00}).op, X86OpKind::MOVAPD);
+  EXPECT_EQ(Decode({0x0F, 0x2A, 0xC1}).op, X86OpKind::CVTPI2PS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x2A, 0xC1}).op, X86OpKind::CVTPI2PD);
+  EXPECT_EQ(Decode({0xF3, 0x48, 0x0F, 0x2A, 0xC1}).op, X86OpKind::CVTSI2SS);
+  EXPECT_EQ(Decode({0xF3, 0x48, 0x0F, 0x2A, 0xC1}).src_size, 8U);
+  EXPECT_EQ(Decode({0xF2, 0x48, 0x0F, 0x2A, 0xC1}).op, X86OpKind::CVTSI2SD);
+  EXPECT_EQ(Decode({0x0F, 0x2B, 0x00}).op, X86OpKind::MOVNTPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x2B, 0x00}).op, X86OpKind::MOVNTPD);
+  EXPECT_EQ(Decode({0xF2, 0x48, 0x0F, 0x2C, 0xC1}).op, X86OpKind::CVTTSD2SI);
+  EXPECT_EQ(Decode({0xF2, 0x48, 0x0F, 0x2C, 0xC1}).op_size, 8U);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0x2D, 0xC1}).op, X86OpKind::CVTSS2SI);
+  EXPECT_EQ(Decode({0x0F, 0x2E, 0xC1}).op, X86OpKind::UCOMISS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x2F, 0xC1}).op, X86OpKind::COMISD);
+
+  // 0F 50..5F: masks, sqrt/rcp/rsqrt, bitwise, arithmetic, CVTs.
+  EXPECT_EQ(Decode({0x0F, 0x50, 0xC1}).op, X86OpKind::MOVMSKPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x50, 0xC1}).op, X86OpKind::MOVMSKPD);
+  EXPECT_EQ(Decode({0xF2, 0x0F, 0x51, 0xC1}).op, X86OpKind::SQRTSD);
+  EXPECT_EQ(Decode({0x0F, 0x52, 0xC1}).op, X86OpKind::RSQRTPS);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0x53, 0xC1}).op, X86OpKind::RCPSS);
+  EXPECT_EQ(Decode({0x0F, 0x54, 0xC1}).op, X86OpKind::ANDPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x55, 0xC1}).op, X86OpKind::ANDNPD);
+  EXPECT_EQ(Decode({0x0F, 0x56, 0xC1}).op, X86OpKind::ORPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x57, 0xC1}).op, X86OpKind::XORPD);
+  EXPECT_EQ(Decode({0x0F, 0x58, 0xC1}).op, X86OpKind::ADDPS);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0x59, 0xC1}).op, X86OpKind::MULSS);
+  EXPECT_EQ(Decode({0x0F, 0x5A, 0xC1}).op, X86OpKind::CVTPS2PD);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x5A, 0xC1}).op, X86OpKind::CVTPD2PS);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0x5A, 0xC1}).op, X86OpKind::CVTSS2SD);
+  EXPECT_EQ(Decode({0xF2, 0x0F, 0x5A, 0xC1}).op, X86OpKind::CVTSD2SS);
+  EXPECT_EQ(Decode({0x0F, 0x5B, 0xC1}).op, X86OpKind::CVTDQ2PS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x5B, 0xC1}).op, X86OpKind::CVTPS2DQ);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0x5B, 0xC1}).op, X86OpKind::CVTTPS2DQ);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x5C, 0xC1}).op, X86OpKind::SUBPD);
+  EXPECT_EQ(Decode({0xF2, 0x0F, 0x5D, 0xC1}).op, X86OpKind::MINSD);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0x5E, 0xC1}).op, X86OpKind::DIVSS);
+  EXPECT_EQ(Decode({0x0F, 0x5F, 0xC1}).op, X86OpKind::MAXPS);
+
+  // 0F 60..7F: MMX/SSE2 packed int, MOVD/MOVQ, PSHUF*, Grp12..14, EMMS, HADD/HSUB.
+  EXPECT_EQ(Decode({0x0F, 0x60, 0x00}).src_size, 4U);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x6C, 0xC1}).op, X86OpKind::PUNPCKLQDQ);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x6E, 0xC1}).op, X86OpKind::MOVD);
+  EXPECT_EQ(Decode({0x66, 0x48, 0x0F, 0x6E, 0xC1}).op, X86OpKind::MOVQ);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0x7E, 0xC1}).op, X86OpKind::MOVQ);
+  EXPECT_EQ(Decode({0x0F, 0x6F, 0xC1}).op, X86OpKind::MOVQ);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x6F, 0xC1}).op, X86OpKind::MOVDQA);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0x7F, 0x00}).op, X86OpKind::MOVDQU);
+  EXPECT_EQ(Decode({0x0F, 0x70, 0xC1, 0x1B}).op, X86OpKind::PSHUFW);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x70, 0xC1, 0x1B}).op, X86OpKind::PSHUFD);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0x70, 0xC1, 0x1B}).op, X86OpKind::PSHUFHW);
+  EXPECT_EQ(Decode({0xF2, 0x0F, 0x70, 0xC1, 0x1B}).op, X86OpKind::PSHUFLW);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x71, 0xD0, 0x04}).op, X86OpKind::PSRLW);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x72, 0xE0, 0x04}).op, X86OpKind::PSRAD);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x73, 0xD8, 0x02}).op, X86OpKind::PSRLDQ);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x73, 0xF8, 0x02}).op, X86OpKind::PSLLDQ);
+  EXPECT_EQ(Decode({0x0F, 0x77}).op, X86OpKind::EMMS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x7C, 0xC1}).op, X86OpKind::HADDPD);
+  EXPECT_EQ(Decode({0xF2, 0x0F, 0x7D, 0xC1}).op, X86OpKind::HSUBPS);
+
+  // Grp15 extended: FXSAVE/FXRSTOR/LDMXCSR/STMXCSR coexisting with FS/GSBASE and fences.
+  EXPECT_EQ(Decode({0x0F, 0xAE, 0x00}).op, X86OpKind::FXSAVE);
+  EXPECT_EQ(Decode({0x48, 0x0F, 0xAE, 0x00}).op_size, 8U);
+  EXPECT_EQ(Decode({0x0F, 0xAE, 0x08}).op, X86OpKind::FXRSTOR);
+  EXPECT_EQ(Decode({0x0F, 0xAE, 0x10}).op, X86OpKind::LDMXCSR);
+  EXPECT_EQ(Decode({0x0F, 0xAE, 0x18}).op, X86OpKind::STMXCSR);
+  EXPECT_TRUE(Decode({0x0F, 0xAE, 0x18}).dst_is_mem);
+  EXPECT_EQ(Decode({0xF3, 0x48, 0x0F, 0xAE, 0xC0}).op, X86OpKind::RDFSBASE);
+
+  // 0F C2..C6 & 0F D0..FE.
+  EXPECT_EQ(Decode({0xF2, 0x0F, 0xC2, 0xC1, 0x01}).op, X86OpKind::CMPSD);
+  EXPECT_EQ(Decode({0x48, 0x0F, 0xC3, 0x00}).op, X86OpKind::MOVNTI);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0xC4, 0xC0, 0x03}).op, X86OpKind::PINSRW);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0xC5, 0xC1, 0x03}).op, X86OpKind::PEXTRW);
+  EXPECT_EQ(Decode({0x0F, 0xC6, 0xC1, 0x4E}).op, X86OpKind::SHUFPS);
+  EXPECT_EQ(Decode({0xF2, 0x0F, 0xD0, 0xC1}).op, X86OpKind::ADDSUBPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0xD6, 0x00}).op, X86OpKind::MOVQ);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0xD6, 0xC1}).op, X86OpKind::MOVQ2DQ);
+  EXPECT_EQ(Decode({0xF2, 0x0F, 0xD6, 0xC1}).op, X86OpKind::MOVDQ2Q);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0xD7, 0xC1}).op, X86OpKind::PMOVMSKB);
+  EXPECT_EQ(Decode({0xF2, 0x0F, 0xE6, 0xC1}).op, X86OpKind::CVTPD2DQ);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0xE6, 0xC1}).op, X86OpKind::CVTTPD2DQ);
+  EXPECT_EQ(Decode({0xF3, 0x0F, 0xE6, 0xC1}).op, X86OpKind::CVTDQ2PD);
+  EXPECT_EQ(Decode({0x0F, 0xE7, 0x00}).op, X86OpKind::MOVNTQ);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0xE7, 0x00}).op, X86OpKind::MOVNTDQ);
+  EXPECT_EQ(Decode({0xF2, 0x0F, 0xF0, 0x00}).op, X86OpKind::LDDQU);
+  EXPECT_EQ(Decode({0x0F, 0xF7, 0xC1}).op, X86OpKind::MASKMOVQ);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0xF7, 0xC1}).op, X86OpKind::MASKMOVDQU);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0xEF, 0xC1}).op, X86OpKind::PXOR);
+  EXPECT_EQ(Decode({0x0F, 0xFC, 0xC1}).op, X86OpKind::PADDB);
+  EXPECT_EQ(Decode({0x0F, 0xFC, 0xC1}).op_size, 8U);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0xFE, 0xC1}).op, X86OpKind::PADDD);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0xFE, 0xC1}).op_size, 16U);
+}
+
+TEST(X86DecoderTest, Maps0F38And0F3ASsse3Sse41Sse42AndCrc32VsMovbe) {
+  // SSSE3: both MMX (no prefix) and XMM (0x66).
+  EXPECT_EQ(Decode({0x0F, 0x38, 0x00, 0xC1}).op, X86OpKind::PSHUFB);
+  EXPECT_EQ(Decode({0x0F, 0x38, 0x00, 0xC1}).op_size, 8U);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x00, 0xC1}).op, X86OpKind::PSHUFB);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x00, 0xC1}).op_size, 16U);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x01, 0xC1}).op, X86OpKind::PHADDW);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x04, 0xC1}).op, X86OpKind::PMADDUBSW);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x07, 0xC1}).op, X86OpKind::PHSUBSW);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x0A, 0xC1}).op, X86OpKind::PSIGND);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x0B, 0xC1}).op, X86OpKind::PMULHRSW);
+  EXPECT_EQ(Decode({0x0F, 0x38, 0x1E, 0xC1}).op, X86OpKind::PABSD);
+  EXPECT_EQ(Decode({0x0F, 0x3A, 0x0F, 0xC1, 0x04}).op, X86OpKind::PALIGNR);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x0F, 0xC1, 0x04}).op_size, 16U);
+
+  // SSE4.1 (0F 38 & 0F 3A).
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x10, 0xC1}).op, X86OpKind::PBLENDVB);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x14, 0xC1}).op, X86OpKind::BLENDVPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x15, 0xC1}).op, X86OpKind::BLENDVPD);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x17, 0xC1}).op, X86OpKind::PTEST);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x20, 0x00}).op, X86OpKind::PMOVSXBW);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x22, 0x00}).src_size, 2U);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x28, 0xC1}).op, X86OpKind::PMULDQ);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x29, 0xC1}).op, X86OpKind::PCMPEQQ);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x2A, 0x00}).op, X86OpKind::MOVNTDQA);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x2B, 0xC1}).op, X86OpKind::PACKUSDW);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x31, 0x00}).op, X86OpKind::PMOVZXBD);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x38, 0xC1}).op, X86OpKind::PMINSB);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x3B, 0xC1}).op, X86OpKind::PMINUD);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x3C, 0xC1}).op, X86OpKind::PMAXSB);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x3F, 0xC1}).op, X86OpKind::PMAXUD);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x40, 0xC1}).op, X86OpKind::PMULLD);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x41, 0xC1}).op, X86OpKind::PHMINPOSUW);
+
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x08, 0xC1, 0x01}).op, X86OpKind::ROUNDPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x0B, 0xC1, 0x01}).op, X86OpKind::ROUNDSD);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x0C, 0xC1, 0x05}).op, X86OpKind::BLENDPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x0E, 0xC1, 0xAA}).op, X86OpKind::PBLENDW);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x14, 0xC1, 0x02}).op, X86OpKind::PEXTRB);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x15, 0xC1, 0x02}).op, X86OpKind::PEXTRW);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x16, 0xC1, 0x02}).op, X86OpKind::PEXTRD);
+  EXPECT_EQ(Decode({0x66, 0x48, 0x0F, 0x3A, 0x16, 0xC1, 0x01}).op, X86OpKind::PEXTRQ);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x17, 0xC1, 0x02}).op, X86OpKind::EXTRACTPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x20, 0xC1, 0x02}).op, X86OpKind::PINSRB);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x21, 0xC1, 0x10}).op, X86OpKind::INSERTPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x22, 0xC1, 0x02}).op, X86OpKind::PINSRD);
+  EXPECT_EQ(Decode({0x66, 0x48, 0x0F, 0x3A, 0x22, 0xC1, 0x01}).op, X86OpKind::PINSRQ);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x40, 0xC1, 0xF1}).op, X86OpKind::DPPS);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x41, 0xC1, 0x31}).op, X86OpKind::DPPD);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x42, 0xC1, 0x00}).op, X86OpKind::MPSADBW);
+
+  // SSE4.2: PCMPGTQ, PCMP*STR*, and CRC32 vs MOVBE coexistence.
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x38, 0x37, 0xC1}).op, X86OpKind::PCMPGTQ);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x60, 0xC1, 0x08}).op, X86OpKind::PCMPESTRM);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x61, 0xC1, 0x08}).op, X86OpKind::PCMPESTRI);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x62, 0xC1, 0x08}).op, X86OpKind::PCMPISTRM);
+  EXPECT_EQ(Decode({0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x08}).op, X86OpKind::PCMPISTRI);
+
+  {
+    const auto crc16 = Decode({0xF2, 0x66, 0x0F, 0x38, 0xF1, 0xC1});
+    EXPECT_EQ(crc16.status, X86DecodeStatus::OK);
+    EXPECT_EQ(crc16.op, X86OpKind::CRC32);
+    EXPECT_EQ(crc16.op_size, 4U);
+    EXPECT_EQ(crc16.src_size, 2U);
+
+    const auto crc64 = Decode({0xF2, 0x48, 0x0F, 0x38, 0xF1, 0x00});
+    EXPECT_EQ(crc64.status, X86DecodeStatus::OK);
+    EXPECT_EQ(crc64.op, X86OpKind::CRC32);
+    EXPECT_EQ(crc64.op_size, 8U);
+    EXPECT_EQ(crc64.src_size, 8U);
+
+    const auto movbe16 = Decode({0x66, 0x0F, 0x38, 0xF1, 0x00});
+    EXPECT_EQ(movbe16.status, X86DecodeStatus::OK);
+    EXPECT_EQ(movbe16.op, X86OpKind::MOVBE);
+    EXPECT_EQ(movbe16.op_size, 2U);
+    EXPECT_TRUE(movbe16.dst_is_mem);
+  }
+}
+
+TEST(X86DecoderTest, PrefixPrecedenceRexXmm8To15UdRejectionsAndAsmRoundTrip) {
+  // Mandatory prefix precedence: F2/F3 override 66, and last F2/F3 wins.
+  {
+    const auto d1 = Decode({0x66, 0xF3, 0x0F, 0x10, 0xC1});
+    EXPECT_EQ(d1.op, X86OpKind::MOVSS);
+    EXPECT_EQ(d1.prefixes.last_rep_prefix, 0xF3U);
+    EXPECT_EQ(d1.mandatory_prefix, 0xF3U);
+
+    const auto d2 = Decode({0xF3, 0x66, 0x0F, 0x10, 0xC1});
+    EXPECT_EQ(d2.op, X86OpKind::MOVSS);
+    EXPECT_EQ(d2.mandatory_prefix, 0xF3U);
+
+    const auto d3 = Decode({0xF2, 0xF3, 0x0F, 0x10, 0xC1});
+    EXPECT_EQ(d3.op, X86OpKind::MOVSS);
+    EXPECT_EQ(d3.prefixes.last_rep_prefix, 0xF3U);
+
+    const auto d4 = Decode({0xF3, 0xF2, 0x0F, 0x10, 0xC1});
+    EXPECT_EQ(d4.op, X86OpKind::MOVSD);
+    EXPECT_EQ(d4.prefixes.last_rep_prefix, 0xF2U);
+    EXPECT_EQ(d4.mandatory_prefix, 0xF2U);
+  }
+
+  // REX.R / REX.B / REX.W with XMM8..15 and X86Asm round trips.
+  {
+    X86Asm a;
+    a.Addps(14U, 15U);
+    const auto d = DecodeVec(a.Bytes());
+    EXPECT_EQ(d.status, X86DecodeStatus::OK);
+    EXPECT_EQ(d.op, X86OpKind::ADDPS);
+    EXPECT_EQ(d.reg, 14U);
+    EXPECT_EQ(d.rm, 15U);
+
+    a.Clear();
+    a.Pinsrq(11U, X86Gpr::R15, 1U);
+    const auto dp = DecodeVec(a.Bytes());
+    EXPECT_EQ(dp.status, X86DecodeStatus::OK);
+    EXPECT_EQ(dp.op, X86OpKind::PINSRQ);
+    EXPECT_EQ(dp.reg, 11U);
+    EXPECT_EQ(dp.rm, 15U);
+    EXPECT_EQ(dp.imm, 1ULL);
+
+    a.Clear();
+    a.Pextrq(X86Gpr::R12, 13U, 1U);
+    const auto de = DecodeVec(a.Bytes());
+    EXPECT_EQ(de.status, X86DecodeStatus::OK);
+    EXPECT_EQ(de.op, X86OpKind::PEXTRQ);
+    EXPECT_EQ(de.reg, 13U);
+    EXPECT_EQ(de.rm, 12U);
+
+    a.Clear();
+    a.Fxsave(X86Gpr::R12, 0, true);
+    const auto df = DecodeVec(a.Bytes());
+    EXPECT_EQ(df.status, X86DecodeStatus::OK);
+    EXPECT_EQ(df.op, X86OpKind::FXSAVE);
+    EXPECT_EQ(df.op_size, 8U);
+    EXPECT_EQ(df.mem_base, 12U);
+
+    a.Clear();
+    a.FisttpMem64(X86Gpr::R13, 16);
+    const auto dx = DecodeVec(a.Bytes());
+    EXPECT_EQ(dx.status, X86DecodeStatus::OK);
+    EXPECT_EQ(dx.op, X86OpKind::X87_FISTTP);
+    EXPECT_EQ(dx.op_size, 8U);
+    EXPECT_EQ(dx.mem_base, 13U);
+    EXPECT_EQ(dx.disp, 16);
+  }
+
+  // Strict #UD rejections: VEX, LOCK, reg/mem violations, and invalid mandatory prefixes.
+  const std::vector<std::vector<uint8_t>> kInvalidEncodings = {
+      {0xC4, 0xE2, 0x7D, 0x18, 0xC0},        // VEX 3-byte
+      {0xC5, 0xFC, 0x28, 0xC0},              // VEX 2-byte
+      {0xF0, 0x0F, 0x28, 0xC1},              // LOCK MOVAPS
+      {0xF0, 0x0F, 0x06},                    // LOCK CLTS
+      {0xF0, 0x0F, 0xAE, 0x00},              // LOCK FXSAVE
+      {0xF0, 0x0F, 0xAE, 0x10},              // LOCK LDMXCSR
+      {0xF0, 0x0F, 0xC3, 0x00},              // LOCK MOVNTI
+      {0xF0, 0x0F, 0x18, 0x00},              // LOCK PREFETCH
+      {0xF0, 0xF2, 0x0F, 0x38, 0xF0, 0x00},  // LOCK CRC32
+      {0xF0, 0x0F, 0x77},                    // LOCK EMMS
+      {0x0F, 0x13, 0xC1},                    // MOVLPS store reg
+      {0x66, 0x0F, 0x12, 0xC1},              // MOVLPD load reg
+      {0x66, 0x0F, 0x16, 0xC1},              // MOVHPD load reg
+      {0x0F, 0x17, 0xC1},                    // MOVHPS store reg
+      {0x0F, 0x2B, 0xC1},                    // MOVNTPS reg
+      {0x66, 0x0F, 0xE7, 0xC1},              // MOVNTDQ reg
+      {0x66, 0x0F, 0x38, 0x2A, 0xC1},        // MOVNTDQA reg
+      {0x0F, 0xC3, 0xC1},                    // MOVNTI reg
+      {0xF2, 0x0F, 0xF0, 0xC1},              // LDDQU reg
+      {0x0F, 0xAE, 0xC0},                    // FXSAVE reg (no F3)
+      {0x0F, 0xAE, 0xD0},                    // LDMXCSR reg (no F3)
+      {0x0F, 0x50, 0x00},                    // MOVMSKPS mem
+      {0x66, 0x0F, 0xD7, 0x00},              // PMOVMSKB mem
+      {0x66, 0x0F, 0xC5, 0x00, 0x00},        // PEXTRW 0F C5 mem
+      {0xF3, 0x0F, 0xD6, 0x00},              // MOVQ2DQ mem
+      {0xF2, 0x0F, 0xD6, 0x00},              // MOVDQ2Q mem
+      {0x66, 0x0F, 0xF7, 0x00},              // MASKMOVDQU mem
+      {0x66, 0x0F, 0x73, 0x18, 0x04},        // PSRLDQ mem
+      {0x0F, 0x73, 0xD8, 0x04},              // PSRLDQ without 66
+      {0x66, 0x0F, 0x77},                    // 66 EMMS
+      {0xF2, 0x0F, 0x38, 0x00, 0xC1},        // F2 PSHUFB
+      {0x0F, 0x38, 0x17, 0xC1},              // PTEST without 66
+      {0xF3, 0x0F, 0x38, 0x17, 0xC1},        // F3 PTEST
+      {0x66, 0x0F, 0xAE, 0x00},              // 66 FXSAVE
+      {0xF2, 0x0F, 0xAE, 0x10},              // F2 LDMXCSR
+      {0xF2, 0xF3, 0x0F, 0x38, 0xF0, 0x00},  // F2+F3 -> F3 wins -> #UD
+      {0x0F, 0x3A, 0x08, 0xC1, 0x00},        // ROUNDPS without 66
+      {0x0F, 0x3A, 0x63, 0xC1, 0x00},        // PCMPISTRI without 66
+  };
+  for (const auto& bytes : kInvalidEncodings) {
+    EXPECT_EQ(DecodeVec(bytes).status, X86DecodeStatus::INVALID_UD);
+  }
 }
 
 // -----------------------------------------------------------------------------

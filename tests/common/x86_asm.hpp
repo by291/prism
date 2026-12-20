@@ -368,6 +368,313 @@ class X86Asm {
   X86Asm& InDx(uint8_t size) { return IoOp(0xECU, size); }
   X86Asm& OutDx(uint8_t size) { return IoOp(0xEEU, size); }
 
+  // ---------------------------------------------------------------------------
+  // System FP/state, MOVBE, CRC32, and cache hints
+  // ---------------------------------------------------------------------------
+
+  X86Asm& Clts() { return EmitByte(0x0FU).EmitByte(0x06U); }
+  X86Asm& Emms() { return EmitByte(0x0FU).EmitByte(0x77U); }
+  X86Asm& Fwait() { return EmitByte(0x9BU); }
+
+  X86Asm& Fxsave(X86Gpr base, int32_t disp = 0, bool is_64 = false) {
+    if (is_64 || RegIdx(base) >= 8U) {
+      Rex(is_64, false, false, RegIdx(base) >= 8U);
+    }
+    return EmitByte(0x0FU).EmitByte(0xAEU).EmitMemBaseDisp(0U, RegIdx(base), disp);
+  }
+
+  X86Asm& Fxrstor(X86Gpr base, int32_t disp = 0, bool is_64 = false) {
+    if (is_64 || RegIdx(base) >= 8U) {
+      Rex(is_64, false, false, RegIdx(base) >= 8U);
+    }
+    return EmitByte(0x0FU).EmitByte(0xAEU).EmitMemBaseDisp(1U, RegIdx(base), disp);
+  }
+
+  X86Asm& Ldmxcsr(X86Gpr base, int32_t disp = 0) {
+    if (RegIdx(base) >= 8U) {
+      Rex(false, false, false, true);
+    }
+    return EmitByte(0x0FU).EmitByte(0xAEU).EmitMemBaseDisp(2U, RegIdx(base), disp);
+  }
+
+  X86Asm& Stmxcsr(X86Gpr base, int32_t disp = 0) {
+    if (RegIdx(base) >= 8U) {
+      Rex(false, false, false, true);
+    }
+    return EmitByte(0x0FU).EmitByte(0xAEU).EmitMemBaseDisp(3U, RegIdx(base), disp);
+  }
+
+  X86Asm& Prefetch(uint8_t hint, X86Gpr base, int32_t disp = 0) {
+    if (RegIdx(base) >= 8U) {
+      Rex(false, false, false, true);
+    }
+    return EmitByte(0x0FU).EmitByte(0x18U).EmitMemBaseDisp(hint & 7U, RegIdx(base), disp);
+  }
+
+  X86Asm& Movnti(uint8_t size, X86Gpr base, int32_t disp, X86Gpr src) {
+    EmitOpPrefix(size == 8U ? 8U : 4U, RegIdx(src), 0U, RegIdx(base), false);
+    return EmitByte(0x0FU).EmitByte(0xC3U).EmitMemBaseDisp(RegIdx(src), RegIdx(base), disp);
+  }
+
+  X86Asm& MovbeLoad(uint8_t size, X86Gpr dst, X86Gpr base, int32_t disp = 0) {
+    EmitOpPrefix(size, RegIdx(dst), 0U, RegIdx(base), false);
+    return EmitByte(0x0FU).EmitByte(0x38U).EmitByte(0xF0U).EmitMemBaseDisp(RegIdx(dst),
+                                                                           RegIdx(base), disp);
+  }
+
+  X86Asm& MovbeStore(uint8_t size, X86Gpr base, int32_t disp, X86Gpr src) {
+    EmitOpPrefix(size, RegIdx(src), 0U, RegIdx(base), false);
+    return EmitByte(0x0FU).EmitByte(0x38U).EmitByte(0xF1U).EmitMemBaseDisp(RegIdx(src),
+                                                                           RegIdx(base), disp);
+  }
+
+  X86Asm& Crc32Reg(uint8_t dst_size, uint8_t src_size, X86Gpr dst, X86Gpr src) {
+    Repne();
+    if (src_size == 2U && dst_size != 8U) {
+      P66();
+    }
+    const bool w = (dst_size == 8U);
+    const bool force = (src_size == 1U && RegIdx(src) >= 4U);
+    if (w || RegIdx(dst) >= 8U || RegIdx(src) >= 8U || force) {
+      Rex(w, RegIdx(dst) >= 8U, false, RegIdx(src) >= 8U);
+    }
+    EmitByte(0x0FU).EmitByte(0x38U).EmitByte(src_size == 1U ? 0xF0U : 0xF1U);
+    return EmitModRm(3U, RegIdx(dst), RegIdx(src));
+  }
+
+  X86Asm& Crc32Mem(uint8_t dst_size, uint8_t src_size, X86Gpr dst, X86Gpr base, int32_t disp = 0) {
+    Repne();
+    if (src_size == 2U && dst_size != 8U) {
+      P66();
+    }
+    const bool w = (dst_size == 8U);
+    if (w || RegIdx(dst) >= 8U || RegIdx(base) >= 8U) {
+      Rex(w, RegIdx(dst) >= 8U, false, RegIdx(base) >= 8U);
+    }
+    EmitByte(0x0FU).EmitByte(0x38U).EmitByte(src_size == 1U ? 0xF0U : 0xF1U);
+    return EmitMemBaseDisp(RegIdx(dst), RegIdx(base), disp);
+  }
+
+  // ---------------------------------------------------------------------------
+  // SSE / SSE2 / SSE3 / SSSE3 / SSE4.1 / SSE4.2 & MMX helpers
+  // ---------------------------------------------------------------------------
+
+  // Generic 2-byte `0F op` SIMD emitter (reg-reg).
+  X86Asm& Simd0F(uint8_t pref, uint8_t op, uint8_t dst, uint8_t src, bool rex_w = false) {
+    EmitSimdPrefix(pref, rex_w, dst, src);
+    return EmitByte(0x0FU).EmitByte(op).EmitModRm(3U, dst, src);
+  }
+
+  // Generic 2-byte `0F op` SIMD emitter (reg-mem / mem-reg).
+  X86Asm& Simd0FMem(uint8_t pref, uint8_t op, uint8_t reg, X86Gpr base, int32_t disp = 0,
+                    bool rex_w = false) {
+    EmitSimdPrefix(pref, rex_w, reg, RegIdx(base));
+    return EmitByte(0x0FU).EmitByte(op).EmitMemBaseDisp(reg, RegIdx(base), disp);
+  }
+
+  // Generic 3-byte `0F 38 op` SIMD emitter (reg-reg and mem).
+  X86Asm& Simd0F38(uint8_t pref, uint8_t op, uint8_t dst, uint8_t src, bool rex_w = false) {
+    EmitSimdPrefix(pref, rex_w, dst, src);
+    return EmitByte(0x0FU).EmitByte(0x38U).EmitByte(op).EmitModRm(3U, dst, src);
+  }
+
+  X86Asm& Simd0F38Mem(uint8_t pref, uint8_t op, uint8_t reg, X86Gpr base, int32_t disp = 0,
+                      bool rex_w = false) {
+    EmitSimdPrefix(pref, rex_w, reg, RegIdx(base));
+    return EmitByte(0x0FU).EmitByte(0x38U).EmitByte(op).EmitMemBaseDisp(reg, RegIdx(base), disp);
+  }
+
+  // Generic 3-byte `0F 3A op` SIMD emitter with `imm8`.
+  X86Asm& Simd0F3A(uint8_t pref, uint8_t op, uint8_t reg, uint8_t rm, uint8_t imm8,
+                   bool rex_w = false) {
+    EmitSimdPrefix(pref, rex_w, reg, rm);
+    return EmitByte(0x0FU).EmitByte(0x3AU).EmitByte(op).EmitModRm(3U, reg, rm).EmitByte(imm8);
+  }
+
+  X86Asm& Simd0F3AMem(uint8_t pref, uint8_t op, uint8_t reg, X86Gpr base, int32_t disp,
+                      uint8_t imm8, bool rex_w = false) {
+    EmitSimdPrefix(pref, rex_w, reg, RegIdx(base));
+    return EmitByte(0x0FU)
+        .EmitByte(0x3AU)
+        .EmitByte(op)
+        .EmitMemBaseDisp(reg, RegIdx(base), disp)
+        .EmitByte(imm8);
+  }
+
+  // Common named SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2 & MMX conveniences.
+  X86Asm& Movaps(uint8_t dst, uint8_t src) { return Simd0F(0U, 0x28U, dst, src); }
+  X86Asm& MovapsLoad(uint8_t dst, X86Gpr base, int32_t disp = 0) {
+    return Simd0FMem(0U, 0x28U, dst, base, disp);
+  }
+  X86Asm& MovapsStore(X86Gpr base, int32_t disp, uint8_t src) {
+    return Simd0FMem(0U, 0x29U, src, base, disp);
+  }
+  X86Asm& Movapd(uint8_t dst, uint8_t src) { return Simd0F(0x66U, 0x28U, dst, src); }
+  X86Asm& MovupsLoad(uint8_t dst, X86Gpr base, int32_t disp = 0) {
+    return Simd0FMem(0U, 0x10U, dst, base, disp);
+  }
+  X86Asm& MovupsStore(X86Gpr base, int32_t disp, uint8_t src) {
+    return Simd0FMem(0U, 0x11U, src, base, disp);
+  }
+  X86Asm& Movdqa(uint8_t dst, uint8_t src) { return Simd0F(0x66U, 0x6FU, dst, src); }
+  X86Asm& MovdqaLoad(uint8_t dst, X86Gpr base, int32_t disp = 0) {
+    return Simd0FMem(0x66U, 0x6FU, dst, base, disp);
+  }
+  X86Asm& MovdqaStore(X86Gpr base, int32_t disp, uint8_t src) {
+    return Simd0FMem(0x66U, 0x7FU, src, base, disp);
+  }
+  X86Asm& MovdquLoad(uint8_t dst, X86Gpr base, int32_t disp = 0) {
+    return Simd0FMem(0xF3U, 0x6FU, dst, base, disp);
+  }
+  X86Asm& MovdquStore(X86Gpr base, int32_t disp, uint8_t src) {
+    return Simd0FMem(0xF3U, 0x7FU, src, base, disp);
+  }
+  X86Asm& Movss(uint8_t dst, uint8_t src) { return Simd0F(0xF3U, 0x10U, dst, src); }
+  X86Asm& Movsd(uint8_t dst, uint8_t src) { return Simd0F(0xF2U, 0x10U, dst, src); }
+  X86Asm& MovdXmmFromGpr(uint8_t xmm, X86Gpr gpr, bool is_64 = false) {
+    return Simd0F(0x66U, 0x6EU, xmm, RegIdx(gpr), is_64);
+  }
+  X86Asm& MovdGprFromXmm(X86Gpr gpr, uint8_t xmm, bool is_64 = false) {
+    return Simd0F(0x66U, 0x7EU, xmm, RegIdx(gpr), is_64);
+  }
+  X86Asm& MovqXmmLoad(uint8_t dst, uint8_t src) { return Simd0F(0xF3U, 0x7EU, dst, src); }
+  X86Asm& MovqMmFromGpr(uint8_t mm, X86Gpr gpr) { return Simd0F(0U, 0x6EU, mm, RegIdx(gpr), true); }
+  X86Asm& MovqMmLoad(uint8_t dst, X86Gpr base, int32_t disp = 0) {
+    return Simd0FMem(0U, 0x6FU, dst, base, disp);
+  }
+  X86Asm& MovqMmStore(X86Gpr base, int32_t disp, uint8_t src) {
+    return Simd0FMem(0U, 0x7FU, src, base, disp);
+  }
+
+  X86Asm& Addps(uint8_t dst, uint8_t src) { return Simd0F(0U, 0x58U, dst, src); }
+  X86Asm& Addpd(uint8_t dst, uint8_t src) { return Simd0F(0x66U, 0x58U, dst, src); }
+  X86Asm& Addss(uint8_t dst, uint8_t src) { return Simd0F(0xF3U, 0x58U, dst, src); }
+  X86Asm& Addsd(uint8_t dst, uint8_t src) { return Simd0F(0xF2U, 0x58U, dst, src); }
+  X86Asm& Subss(uint8_t dst, uint8_t src) { return Simd0F(0xF3U, 0x5CU, dst, src); }
+  X86Asm& Subsd(uint8_t dst, uint8_t src) { return Simd0F(0xF2U, 0x5CU, dst, src); }
+  X86Asm& Mulss(uint8_t dst, uint8_t src) { return Simd0F(0xF3U, 0x59U, dst, src); }
+  X86Asm& Mulsd(uint8_t dst, uint8_t src) { return Simd0F(0xF2U, 0x59U, dst, src); }
+  X86Asm& Divss(uint8_t dst, uint8_t src) { return Simd0F(0xF3U, 0x5EU, dst, src); }
+  X86Asm& Divsd(uint8_t dst, uint8_t src) { return Simd0F(0xF2U, 0x5EU, dst, src); }
+  X86Asm& Sqrtss(uint8_t dst, uint8_t src) { return Simd0F(0xF3U, 0x51U, dst, src); }
+  X86Asm& Sqrtsd(uint8_t dst, uint8_t src) { return Simd0F(0xF2U, 0x51U, dst, src); }
+  X86Asm& Comiss(uint8_t dst, uint8_t src) { return Simd0F(0U, 0x2FU, dst, src); }
+  X86Asm& Comisd(uint8_t dst, uint8_t src) { return Simd0F(0x66U, 0x2FU, dst, src); }
+  X86Asm& Ucomiss(uint8_t dst, uint8_t src) { return Simd0F(0U, 0x2EU, dst, src); }
+  X86Asm& Ucomisd(uint8_t dst, uint8_t src) { return Simd0F(0x66U, 0x2EU, dst, src); }
+  X86Asm& Xorps(uint8_t dst, uint8_t src) { return Simd0F(0U, 0x57U, dst, src); }
+  X86Asm& Pxor(uint8_t dst, uint8_t src) { return Simd0F(0x66U, 0xEFU, dst, src); }
+  X86Asm& Por(uint8_t dst, uint8_t src) { return Simd0F(0x66U, 0xEBU, dst, src); }
+  X86Asm& Pand(uint8_t dst, uint8_t src) { return Simd0F(0x66U, 0xDBU, dst, src); }
+  X86Asm& Pandn(uint8_t dst, uint8_t src) { return Simd0F(0x66U, 0xDFU, dst, src); }
+  X86Asm& Paddd(uint8_t dst, uint8_t src) { return Simd0F(0x66U, 0xFEU, dst, src); }
+  X86Asm& PadddMm(uint8_t dst, uint8_t src) { return Simd0F(0U, 0xFEU, dst, src); }
+  X86Asm& Paddq(uint8_t dst, uint8_t src) { return Simd0F(0x66U, 0xD4U, dst, src); }
+  X86Asm& Psubd(uint8_t dst, uint8_t src) { return Simd0F(0x66U, 0xFAU, dst, src); }
+  X86Asm& Pshufd(uint8_t dst, uint8_t src, uint8_t imm8) {
+    return Simd0F(0x66U, 0x70U, dst, src).EmitByte(imm8);
+  }
+  X86Asm& Psrldq(uint8_t dst, uint8_t imm8) { return Simd0F(0x66U, 0x73U, 3U, dst).EmitByte(imm8); }
+  X86Asm& Pslldq(uint8_t dst, uint8_t imm8) { return Simd0F(0x66U, 0x73U, 7U, dst).EmitByte(imm8); }
+  X86Asm& Pshufb(uint8_t dst, uint8_t src) { return Simd0F38(0x66U, 0x00U, dst, src); }
+  X86Asm& Ptest(uint8_t dst, uint8_t src) { return Simd0F38(0x66U, 0x17U, dst, src); }
+  X86Asm& Pmulld(uint8_t dst, uint8_t src) { return Simd0F38(0x66U, 0x40U, dst, src); }
+  X86Asm& Pcmpgtq(uint8_t dst, uint8_t src) { return Simd0F38(0x66U, 0x37U, dst, src); }
+  X86Asm& Palignr(uint8_t dst, uint8_t src, uint8_t imm8) {
+    return Simd0F3A(0x66U, 0x0FU, dst, src, imm8);
+  }
+  X86Asm& Roundss(uint8_t dst, uint8_t src, uint8_t imm8) {
+    return Simd0F3A(0x66U, 0x0AU, dst, src, imm8);
+  }
+  X86Asm& Pinsrq(uint8_t dst, X86Gpr src, uint8_t imm8) {
+    return Simd0F3A(0x66U, 0x22U, dst, RegIdx(src), imm8, true);
+  }
+  X86Asm& Pextrq(X86Gpr dst, uint8_t src, uint8_t imm8) {
+    return Simd0F3A(0x66U, 0x16U, src, RegIdx(dst), imm8, true);
+  }
+  X86Asm& Pcmpistri(uint8_t dst, uint8_t src, uint8_t imm8) {
+    return Simd0F3A(0x66U, 0x63U, dst, src, imm8);
+  }
+  X86Asm& Pcmpestri(uint8_t dst, uint8_t src, uint8_t imm8) {
+    return Simd0F3A(0x66U, 0x61U, dst, src, imm8);
+  }
+  X86Asm& Cvtsi2sd(uint8_t dst, X86Gpr src, bool is_64 = true) {
+    return Simd0F(0xF2U, 0x2AU, dst, RegIdx(src), is_64);
+  }
+  X86Asm& Cvttsd2si(X86Gpr dst, uint8_t src, bool is_64 = true) {
+    return Simd0F(0xF2U, 0x2CU, RegIdx(dst), src, is_64);
+  }
+
+  // ---------------------------------------------------------------------------
+  // x87 FPU (`D8..DF`) helpers
+  // ---------------------------------------------------------------------------
+
+  X86Asm& X87Mem(uint8_t esc, uint8_t reg_ext, X86Gpr base, int32_t disp = 0) {
+    if (RegIdx(base) >= 8U) {
+      Rex(false, false, false, true);
+    }
+    return EmitByte(esc).EmitMemBaseDisp(reg_ext, RegIdx(base), disp);
+  }
+
+  X86Asm& X87Reg(uint8_t esc, uint8_t modrm) { return EmitByte(esc).EmitByte(modrm); }
+
+  X86Asm& FldMem32(X86Gpr base, int32_t disp = 0) { return X87Mem(0xD9U, 0U, base, disp); }
+  X86Asm& FldMem64(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDDU, 0U, base, disp); }
+  X86Asm& FldMem80(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDBU, 5U, base, disp); }
+  X86Asm& FldSt(uint8_t st) { return X87Reg(0xD9U, static_cast<uint8_t>(0xC0U + (st & 7U))); }
+  X86Asm& FstMem32(X86Gpr base, int32_t disp = 0) { return X87Mem(0xD9U, 2U, base, disp); }
+  X86Asm& FstMem64(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDDU, 2U, base, disp); }
+  X86Asm& FstpMem32(X86Gpr base, int32_t disp = 0) { return X87Mem(0xD9U, 3U, base, disp); }
+  X86Asm& FstpMem64(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDDU, 3U, base, disp); }
+  X86Asm& FstpMem80(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDBU, 7U, base, disp); }
+  X86Asm& FstpSt(uint8_t st) { return X87Reg(0xDDU, static_cast<uint8_t>(0xD8U + (st & 7U))); }
+  X86Asm& FildMem16(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDFU, 0U, base, disp); }
+  X86Asm& FildMem32(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDBU, 0U, base, disp); }
+  X86Asm& FildMem64(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDFU, 5U, base, disp); }
+  X86Asm& FistpMem16(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDFU, 3U, base, disp); }
+  X86Asm& FistpMem32(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDBU, 3U, base, disp); }
+  X86Asm& FistpMem64(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDFU, 7U, base, disp); }
+  X86Asm& FisttpMem16(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDFU, 1U, base, disp); }
+  X86Asm& FisttpMem32(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDBU, 1U, base, disp); }
+  X86Asm& FisttpMem64(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDDU, 1U, base, disp); }
+  X86Asm& FaddMem64(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDCU, 0U, base, disp); }
+  X86Asm& FaddSt0(uint8_t st) { return X87Reg(0xD8U, static_cast<uint8_t>(0xC0U + (st & 7U))); }
+  X86Asm& Faddp(uint8_t st = 1U) { return X87Reg(0xDEU, static_cast<uint8_t>(0xC0U + (st & 7U))); }
+  X86Asm& FmulMem64(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDCU, 1U, base, disp); }
+  X86Asm& FmulSt0(uint8_t st) { return X87Reg(0xD8U, static_cast<uint8_t>(0xC8U + (st & 7U))); }
+  X86Asm& Fmulp(uint8_t st = 1U) { return X87Reg(0xDEU, static_cast<uint8_t>(0xC8U + (st & 7U))); }
+  X86Asm& Fxch(uint8_t st = 1U) { return X87Reg(0xD9U, static_cast<uint8_t>(0xC8U + (st & 7U))); }
+  X86Asm& Fcomi(uint8_t st) { return X87Reg(0xDBU, static_cast<uint8_t>(0xF0U + (st & 7U))); }
+  X86Asm& Fcomip(uint8_t st) { return X87Reg(0xDFU, static_cast<uint8_t>(0xF0U + (st & 7U))); }
+  X86Asm& Fucomi(uint8_t st) { return X87Reg(0xDBU, static_cast<uint8_t>(0xE8U + (st & 7U))); }
+  X86Asm& Fucomip(uint8_t st) { return X87Reg(0xDFU, static_cast<uint8_t>(0xE8U + (st & 7U))); }
+  X86Asm& Fcmov(uint8_t cc, uint8_t st) {
+    const uint8_t esc = (cc < 4U) ? 0xDAU : 0xDBU;
+    return X87Reg(esc, static_cast<uint8_t>(0xC0U | ((cc & 3U) << 3) | (st & 7U)));
+  }
+  X86Asm& Fsqrt() { return X87Reg(0xD9U, 0xFAU); }
+  X86Asm& Fchs() { return X87Reg(0xD9U, 0xE0U); }
+  X86Asm& Fabs() { return X87Reg(0xD9U, 0xE1U); }
+  X86Asm& Frndint() { return X87Reg(0xD9U, 0xFCU); }
+  X86Asm& Fprem() { return X87Reg(0xD9U, 0xF8U); }
+  X86Asm& Fprem1() { return X87Reg(0xD9U, 0xF5U); }
+  X86Asm& Fsin() { return X87Reg(0xD9U, 0xFEU); }
+  X86Asm& Fcos() { return X87Reg(0xD9U, 0xFFU); }
+  X86Asm& Fsincos() { return X87Reg(0xD9U, 0xFBU); }
+  X86Asm& Fyl2x() { return X87Reg(0xD9U, 0xF1U); }
+  X86Asm& Fld1() { return X87Reg(0xD9U, 0xE8U); }
+  X86Asm& Fldpi() { return X87Reg(0xD9U, 0xEBU); }
+  X86Asm& Fldz() { return X87Reg(0xD9U, 0xEEU); }
+  X86Asm& Fninit() { return X87Reg(0xDBU, 0xE3U); }
+  X86Asm& Fnclex() { return X87Reg(0xDBU, 0xE2U); }
+  X86Asm& Fnop() { return X87Reg(0xD9U, 0xD0U); }
+  X86Asm& Fldcw(X86Gpr base, int32_t disp = 0) { return X87Mem(0xD9U, 5U, base, disp); }
+  X86Asm& Fnstcw(X86Gpr base, int32_t disp = 0) { return X87Mem(0xD9U, 7U, base, disp); }
+  X86Asm& FnstswMem(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDDU, 7U, base, disp); }
+  X86Asm& FnstswAx() { return X87Reg(0xDFU, 0xE0U); }
+  X86Asm& Fnsave(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDDU, 6U, base, disp); }
+  X86Asm& Frstor(X86Gpr base, int32_t disp = 0) { return X87Mem(0xDDU, 4U, base, disp); }
+
  private:
   static constexpr uint8_t RegIdx(X86Gpr r) noexcept { return static_cast<uint8_t>(r); }
 
@@ -385,6 +692,17 @@ class X86Asm {
       s = 3U;
     }
     return EmitByte(static_cast<uint8_t>((s << 6) | ((index & 7U) << 3) | (base & 7U)));
+  }
+
+  void EmitSimdPrefix(uint8_t pref, bool rex_w, uint8_t reg, uint8_t rm) {
+    if (pref != 0U) {
+      EmitByte(pref);
+    }
+    const bool r = reg >= 8U;
+    const bool b = rm >= 8U;
+    if (rex_w || r || b) {
+      Rex(rex_w, r, false, b);
+    }
   }
 
   void EmitOpPrefix(uint8_t size, uint8_t reg, uint8_t index, uint8_t base, bool force_rex) {
