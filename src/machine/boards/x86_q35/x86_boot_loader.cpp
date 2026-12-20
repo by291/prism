@@ -347,6 +347,11 @@ Result<X86BootLoadResult> LoadBzImage(const X86BootLoadRequest& req, AddressSpac
                           req.kernel_path, payload_offset, file_size);
   }
   const uint64_t payload_size = static_cast<uint64_t>(file_size) - payload_offset;
+  if (payload_size <= kStartup64Offset) {
+    return Status::Errorf(ErrorCode::ELF_ERROR,
+                          "LoadX86BootImages: '{}' payload size 0x{:x} <= startup_64 offset 0x{:x}",
+                          req.kernel_path, payload_size, kStartup64Offset);
+  }
 
   const uint32_t kernel_alignment = ReadLe32(hdr.data() + kOffKernelAlignment);
   const uint8_t relocatable = hdr[kOffRelocatableKernel];
@@ -387,22 +392,31 @@ Result<X86BootLoadResult> LoadBzImage(const X86BootLoadRequest& req, AddressSpac
   if (kernel_load_addr > low_ram_size || reserved_kernel_size > low_ram_size - kernel_load_addr) {
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
                           "LoadX86BootImages: kernel [0x{:x}, +0x{:x}) exceeds low DRAM size "
-                          "0x{:x}",
+                          "0x{:x}; increase --ram-mb",
                           kernel_load_addr, reserved_kernel_size, low_ram_size);
   }
   const uint64_t kernel_reserved_end = kernel_load_addr + reserved_kernel_size;
 
-  // 6. Measure and place optional initrd below `min(low_ram_size, initrd_addr_max + 1)`
-  //    without overlapping `[kernel_load_addr, kernel_reserved_end)`.
+  // 6. Open, measure, and place optional initrd below `min(low_ram_size, initrd_addr_max + 1)`
+  //    without overlapping `[kernel_load_addr, kernel_reserved_end)`. Keep the stream open so
+  //    step 9 reads from the same file descriptor without a second stat/open TOCTOU.
+  std::ifstream initrd_file;
   uint64_t initrd_addr = 0ULL;
   uint64_t initrd_size = 0ULL;
   std::optional<std::pair<Addr, Addr>> initrd_range;
   if (!req.initrd_path.empty()) {
-    auto initrd_size_res = GetFileSizeBytes(req.initrd_path);
-    if (!initrd_size_res.IsOk()) {
-      return initrd_size_res.GetStatus();
+    initrd_file.open(req.initrd_path, std::ios::binary | std::ios::ate);
+    if (!initrd_file.is_open()) {
+      return Status::Errorf(ErrorCode::IO_ERROR, "LoadX86BootImages: failed to open initrd '{}'",
+                            req.initrd_path);
     }
-    initrd_size = static_cast<uint64_t>(initrd_size_res.Value());
+    const std::streampos end_pos = initrd_file.tellg();
+    if (end_pos < 0) {
+      return Status::Errorf(ErrorCode::IO_ERROR,
+                            "LoadX86BootImages: failed to query size of initrd '{}'",
+                            req.initrd_path);
+    }
+    initrd_size = static_cast<uint64_t>(end_pos);
     if (initrd_size == 0ULL) {
       return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "LoadX86BootImages: initrd '{}' is empty",
                             req.initrd_path);
@@ -478,11 +492,23 @@ Result<X86BootLoadResult> LoadBzImage(const X86BootLoadRequest& req, AddressSpac
                 static_cast<size_t>(reserved_kernel_size - payload_size));
   }
 
-  // 9. Load optional initrd image.
+  // 9. Load optional initrd image directly from the already-opened stream.
   if (initrd_size > 0ULL) {
-    auto initrd_res = LoadRawBinary(req.initrd_path, bus, initrd_addr);
-    if (!initrd_res.IsOk()) {
-      return initrd_res.GetStatus();
+    uint8_t* const initrd_dst = bus.DramHostPtr(initrd_addr, static_cast<size_t>(initrd_size));
+    if (initrd_dst == nullptr) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "LoadX86BootImages: initrd destination is not backed by DRAM");
+    }
+    initrd_file.seekg(0, std::ios::beg);
+    if (!initrd_file.good()) {
+      return Status::Errorf(ErrorCode::IO_ERROR, "LoadX86BootImages: failed to seek initrd '{}'",
+                            req.initrd_path);
+    }
+    initrd_file.read(reinterpret_cast<char*>(initrd_dst),
+                     static_cast<std::streamsize>(initrd_size));
+    if (!initrd_file.good() || static_cast<uint64_t>(initrd_file.gcount()) != initrd_size) {
+      return Status::Errorf(ErrorCode::IO_ERROR, "LoadX86BootImages: short read from initrd '{}'",
+                            req.initrd_path);
     }
   }
 
@@ -537,9 +563,24 @@ Result<X86BootLoadResult> LoadBzImage(const X86BootLoadRequest& req, AddressSpac
     AppendE820Entry(boot_params, e820_count, kLowRamHighStart, low_ram_size - kLowRamHighStart,
                     kE820TypeRam);
   }
+  struct HighDramRange {
+    uint64_t base = 0ULL;
+    uint64_t size = 0ULL;
+  };
+  std::array<HighDramRange, AddressSpace::kMaxDramSegments> high_ranges{};
+  size_t high_range_count = 0U;
   for (size_t s = 1U; s < bus.DramSegmentCount(); ++s) {
     const auto seg = bus.DramSegmentAt(s);
-    AppendE820Entry(boot_params, e820_count, seg.base, static_cast<uint64_t>(seg.size),
+    if (seg.size == 0U) {
+      continue;
+    }
+    high_ranges[high_range_count++] = HighDramRange{seg.base, static_cast<uint64_t>(seg.size)};
+  }
+  std::sort(high_ranges.begin(),
+            high_ranges.begin() + static_cast<std::ptrdiff_t>(high_range_count),
+            [](const HighDramRange& a, const HighDramRange& b) { return a.base < b.base; });
+  for (size_t i = 0U; i < high_range_count; ++i) {
+    AppendE820Entry(boot_params, e820_count, high_ranges[i].base, high_ranges[i].size,
                     kE820TypeRam);
   }
   boot_params[kOffBootParamsE820Entries] = e820_count;

@@ -1211,7 +1211,10 @@ TEST(X86BootLoaderTest, LoadsSyntheticBzImageWithInitrdCmdlineAcpiGdtAndPageTabl
   const std::string initrd_path = dir.WriteFile("initrd.img", initrd);
 
   AddressSpace bus(q35_map::kLowDramBase, kLowRamSize);
-  // Poison kernel tail & cmdline slot so zero-filling is proven explicitly.
+  // Poison boot PTs, boot_params, kernel tail & cmdline slot so warm-reload zeroing is proven.
+  std::memset(bus.DramHostPtr(q35_map::kBootPtBase, q35_map::kBootPtSize), 0xAA,
+              q35_map::kBootPtSize);
+  std::memset(bus.DramHostPtr(q35_map::kBootParamsAddr, 0x1000U), 0xBB, 0x1000U);
   std::memset(bus.DramHostPtr(q35_map::kKernelLoadBase, 0x0040'0000U), 0xCC, 0x0040'0000U);
   std::memset(bus.DramHostPtr(q35_map::kCmdlineAddr, q35_map::kCmdlineMaxSize), 0xEE,
               q35_map::kCmdlineMaxSize);
@@ -1244,6 +1247,10 @@ TEST(X86BootLoaderTest, LoadsSyntheticBzImageWithInitrdCmdlineAcpiGdtAndPageTabl
   // 1. Verify boot_params offsets, header copy, and E820 table.
   const uint8_t* bp = bus.DramHostPtr(q35_map::kBootParamsAddr, 0x1000U);
   ASSERT_NE(bp, nullptr);
+  EXPECT_EQ(bp[0x000U], 0U);
+  EXPECT_EQ(bp[0x290U], 0U);
+  EXPECT_EQ(bp[0x2CFU], 0U);
+  EXPECT_EQ(bp[0xFFFU], 0U);
   EXPECT_EQ(ReadLe64(bp + 0x070U), q35_map::kAcpiBaseAddr);
   EXPECT_EQ(ReadLe32(bp + 0x0C0U), 0U);  // ext_ramdisk_image
   EXPECT_EQ(ReadLe32(bp + 0x0C4U), 0U);  // ext_ramdisk_size
@@ -1342,9 +1349,10 @@ TEST(X86BootLoaderTest, SplitHighDramPopulatesE820AndOneGiBPdptLeaves) {
   constexpr uint64_t kHighSeg2Base = 0x1'8000'0000ULL;  // 6 GiB (leaves 5 GiB gap unmapped)
   constexpr size_t kHighSeg2Size = 4ULL * 1024ULL * 1024ULL;
 
+  // Register secondary DRAM segments out of order to verify E820 sorting.
   AddressSpace bus(q35_map::kLowDramBase, kLowRamSize);
-  ASSERT_TRUE(bus.AddDramSegment(q35_map::kHighDramBase, kHighSeg1Size).IsOk());
   ASSERT_TRUE(bus.AddDramSegment(kHighSeg2Base, kHighSeg2Size).IsOk());
+  ASSERT_TRUE(bus.AddDramSegment(q35_map::kHighDramBase, kHighSeg1Size).IsOk());
 
   X86BootLoadRequest req{
       .kernel_path = kernel_path,
@@ -1366,6 +1374,7 @@ TEST(X86BootLoaderTest, SplitHighDramPopulatesE820AndOneGiBPdptLeaves) {
   EXPECT_EQ(high2.addr, kHighSeg2Base);
   EXPECT_EQ(high2.size, kHighSeg2Size);
   EXPECT_EQ(high2.type, 1U);
+  EXPECT_LT(high1.addr, high2.addr);
 
   X86SysRegBank sysregs(0U, X86CpuFeatures::X86_64V2());
   prism::CpuState cpu{};
@@ -1487,12 +1496,33 @@ TEST(X86BootLoaderTest, RejectsInvalidBzImageAndInitrdOverlap) {
     EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
   }
 
-  // Payload offset >= file size.
+  // Payload offset >= file size, and payload_size <= startup_64 offset (0x200).
   {
     SyntheticBzImageOptions opt;
     opt.setup_sects = 4U;
     opt.payload.clear();
     const std::string p = dir.WriteFile("no_payload", MakeSyntheticBzImage(opt));
+    EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+  }
+  {
+    SyntheticBzImageOptions opt;
+    opt.payload.assign(0x200U, 0x90U);
+    const std::string p = dir.WriteFile("exact_200_payload", MakeSyntheticBzImage(opt));
+    EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+  }
+  {
+    SyntheticBzImageOptions opt;
+    opt.payload.assign(0x201U, 0x90U);
+    const std::string p = dir.WriteFile("min_ok_payload", MakeSyntheticBzImage(opt));
+    EXPECT_TRUE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+  }
+
+  // Malformed setup_header end offset < 0x235 must be rejected.
+  {
+    SyntheticBzImageOptions opt;
+    opt.jump_rel = 0x32U;  // Ends at 0x234 (< 0x235)
+    opt.payload.assign(0x300U, 0U);
+    const std::string p = dir.WriteFile("hdr_too_short", MakeSyntheticBzImage(opt));
     EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
   }
 
@@ -1547,13 +1577,75 @@ TEST(X86BootLoaderTest, RejectsInvalidBzImageAndInitrdOverlap) {
     huge_k.init_size = 0x0200'0000U;  // 16 MiB + 32 MiB > 32 MiB
     huge_k.payload.assign(0x300U, 0U);
     const std::string p = dir.WriteFile("huge_init", MakeSyntheticBzImage(huge_k));
-    EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus).IsOk());
+    const auto res = LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus);
+    EXPECT_FALSE(res.IsOk());
+    EXPECT_NE(res.GetStatus().Message().find("--ram-mb"), std::string::npos);
+  }
+
+  // initrd_addr_max alone triggering overlap even though low DRAM has plenty of free space.
+  {
+    SyntheticBzImageOptions capped_k;
+    capped_k.init_size = 0x0040'0000U;        // [16 MiB, 20 MiB)
+    capped_k.initrd_addr_max = 0x014F'FFFFU;  // Ceiling = 21 MiB (only 1 MiB above kernel)
+    capped_k.payload.assign(0x300U, 0x90U);
+    const std::string p = dir.WriteFile("capped_initrd", MakeSyntheticBzImage(capped_k));
+    const std::string rd = dir.WriteFile("rd_2m", std::vector<uint8_t>(0x0020'0000U, 0x33U));
+    EXPECT_FALSE(
+        LoadX86BootImages(X86BootLoadRequest{.kernel_path = p, .initrd_path = rd}, bus).IsOk());
   }
 
   // Secondary DRAM segment below 4 GiB must be rejected.
   AddressSpace bad_split(q35_map::kLowDramBase, 2ULL * 1024ULL * 1024ULL);
   ASSERT_TRUE(bad_split.AddDramSegment(0x8000'0000ULL, 1ULL * 1024ULL * 1024ULL).IsOk());
   EXPECT_FALSE(LoadX86BootImages(X86BootLoadRequest{.kernel_path = valid_path}, bad_split).IsOk());
+}
+
+TEST(X86BootLoaderTest, ClampsLongSetupHeaderAndHandlesRelocatableAlignment) {
+  TempDir dir("bzimage_align_clamp");
+  AddressSpace bus(q35_map::kLowDramBase, 64ULL * 1024ULL * 1024ULL);  // 64 MiB
+
+  // Oversized setup_header (`0x202 + 0xFE = 0x300 > 0x290`) must clamp at 0x290 so
+  // `0x290..0x2CF` remain zero and `e820_table` at `0x2D0` is never overwritten.
+  {
+    SyntheticBzImageOptions opt;
+    opt.jump_rel = 0xFEU;                 // Ends at 0x300
+    opt.pref_address = 0x0110'0000ULL;
+    opt.kernel_alignment = 0x0040'0000U;  // 4 MiB power-of-two -> rounds to 0x0140'0000
+    opt.relocatable_kernel = 1U;
+    opt.payload.assign(0x300U, 0x90U);
+    std::vector<uint8_t> img = MakeSyntheticBzImage(opt);
+    for (size_t off = 0x290U; off < 0x300U; ++off) {
+      img[off] = 0xEEU;
+    }
+    const std::string p = dir.WriteFile("long_hdr", img);
+    const auto loaded = LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus);
+    ASSERT_TRUE(loaded.IsOk()) << loaded.GetStatus().Message();
+    EXPECT_EQ(loaded.Value().kernel_load_addr, 0x0140'0000ULL);
+    EXPECT_EQ(loaded.Value().entry_pc, 0x0140'0200ULL);
+
+    const uint8_t* bp = bus.DramHostPtr(q35_map::kBootParamsAddr, 0x1000U);
+    ASSERT_NE(bp, nullptr);
+    for (size_t off = 0x290U; off < 0x2D0U; ++off) {
+      EXPECT_EQ(bp[off], 0U) << "off=0x" << std::hex << off;
+    }
+    EXPECT_EQ(bp[0x1E8U], 5U);
+    EXPECT_EQ(ReadE820Entry(bp, 0U).type, 1U);
+    EXPECT_EQ(ReadE820Entry(bp, 4U).size, (64ULL * 1024ULL * 1024ULL) - 0x0010'0000ULL);
+  }
+
+  // Non-power-of-two `kernel_alignment` falls back to default 2 MiB alignment.
+  {
+    SyntheticBzImageOptions opt;
+    opt.pref_address = 0x0110'0000ULL;
+    opt.kernel_alignment = 0x0030'0000U;  // Not a power of two -> fallback to 2 MiB
+    opt.relocatable_kernel = 1U;
+    opt.payload.assign(0x300U, 0x90U);
+    const std::string p = dir.WriteFile("non_pow2_align", MakeSyntheticBzImage(opt));
+    const auto loaded = LoadX86BootImages(X86BootLoadRequest{.kernel_path = p}, bus);
+    ASSERT_TRUE(loaded.IsOk()) << loaded.GetStatus().Message();
+    EXPECT_EQ(loaded.Value().kernel_load_addr, 0x0120'0000ULL);
+    EXPECT_EQ(loaded.Value().entry_pc, 0x0120'0200ULL);
+  }
 }
 
 TEST(X86BootLoaderTest, AutoDetectsValidX86Elf64AndRejectsWrongMachineOrInitrd) {
