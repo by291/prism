@@ -345,6 +345,7 @@ inline constexpr uint64_t kX86EferNxe = uint64_t{1} << 11;  // No-Execute Enable
 // Model-Specific Register (MSR) Addresses (Intel SDM Vol. 4)
 // -----------------------------------------------------------------------------
 
+inline constexpr uint32_t kX86MsrPlatformId = 0x0000'0017U;    // IA32_PLATFORM_ID (RO).
 inline constexpr uint32_t kX86MsrApicBase = 0x0000'001BU;      // IA32_APIC_BASE.
 inline constexpr uint32_t kX86MsrTscAdjust = 0x0000'003BU;     // IA32_TSC_ADJUST.
 inline constexpr uint32_t kX86MsrBiosSignId = 0x0000'008BU;    // IA32_BIOS_SIGN_ID (ucode rev).

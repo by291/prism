@@ -377,6 +377,10 @@ uint64_t X86SysRegBank::ApicBase() const noexcept {
 
 bool X86SysRegBank::ReadMsr(uint32_t msr, const CpuState& cpu, uint64_t& val_out) const noexcept {
   switch (msr) {
+    case kX86MsrPlatformId:
+      // Synthetic virtual platform ID 0 (read-only).
+      val_out = 0ULL;
+      return true;
     case kX86MsrApicBase:
       val_out = ApicBase();
       return true;
@@ -453,6 +457,10 @@ bool X86SysRegBank::WriteMsr(uint32_t msr, uint64_t val, CpuState& cpu,
   change_out = x86_sysreg_change::kNone;
 
   switch (msr) {
+    case kX86MsrPlatformId:
+      // `IA32_PLATFORM_ID` is read-only.
+      return false;
+
     case kX86MsrApicBase: {
       // Bits [63:40], [10:9] (x2APIC disabled), and [7:0] are reserved.
       constexpr uint64_t kApicBaseReserved = ~kMaxPhysAddrMask | (uint64_t{3} << 9) | 0xFFULL;
@@ -668,6 +676,9 @@ X86CpuidResult X86SysRegBank::ExecuteCpuid(uint32_t leaf, uint32_t subleaf) cons
       if (features_.tsc_deadline) {
         res.ecx |= uint32_t{1} << 24;
       }
+      // Advertise hypervisor presence (`CPUID.01H:ECX[31]`) so guest kernels
+      // skip bare-metal model-specific uncore/PMU MSR probing.
+      res.ecx |= uint32_t{1} << 31;
 
       if (features_.x87) {
         res.edx |= uint32_t{1} << 0;
@@ -740,6 +751,14 @@ X86CpuidResult X86SysRegBank::ExecuteCpuid(uint32_t leaf, uint32_t subleaf) cons
       res.eax = 1000U;  // Base frequency (MHz).
       res.ebx = 1000U;  // Max frequency (MHz).
       res.ecx = 1000U;  // Bus frequency (MHz, matches crystal clock).
+      res.edx = 0U;
+      return res;
+
+    case 0x4000'0000U:
+      // Standard hypervisor identification leaf (`"PrismVMM\0\0\0\0"`).
+      res.eax = 0x4000'0000U;
+      res.ebx = PackAscii4('P', 'r', 'i', 's');
+      res.ecx = PackAscii4('m', 'V', 'M', 'M');
       res.edx = 0U;
       return res;
 

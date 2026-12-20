@@ -365,7 +365,14 @@ TEST(X86SysRegsTest, ControlRegsMsrsSwapGsCpuidAndSpecFlags) {
   EXPECT_NE(l1.ecx & (1U << 20), 0U);     // SSE4.2
   EXPECT_NE(l1.ecx & (1U << 23), 0U);     // POPCNT
   EXPECT_NE(l1.ecx & (1U << 24), 0U);     // TSC-Deadline
+  EXPECT_NE(l1.ecx & (1U << 31), 0U);     // Hypervisor present
   EXPECT_NE(l1.edx & (1U << 26), 0U);     // SSE2
+
+  const auto lhyp = sys.ExecuteCpuid(0x4000'0000U, 0x00U);
+  EXPECT_EQ(lhyp.eax, 0x4000'0000U);
+  EXPECT_EQ(lhyp.ebx, 0x73697250U);  // "Pris"
+  EXPECT_EQ(lhyp.ecx, 0x4D4D566DU);  // "mVMM"
+  EXPECT_EQ(lhyp.edx, 0U);
 
   const auto l7 = sys.ExecuteCpuid(0x07U, 0x00U);
   EXPECT_NE(l7.ebx & (1U << 0), 0U);   // FSGSBASE
@@ -381,13 +388,18 @@ TEST(X86SysRegsTest, ControlRegsMsrsSwapGsCpuidAndSpecFlags) {
   EXPECT_EQ(l16.eax, 1000U);
   EXPECT_EQ(l16.ecx, 1000U);
 
-  // `IA32_BIOS_SIGN_ID` (`0x8B`): write is a no-op; read returns microcode rev `>= 0x52` in EDX.
+  // `IA32_BIOS_SIGN_ID` (`0x8B`) and `IA32_PLATFORM_ID` (`0x17`).
   uint32_t bios_changes = 0U;
   uint64_t bios_sig = 0ULL;
   EXPECT_TRUE(sys.WriteMsr(prism::kX86MsrBiosSignId, 0ULL, cpu, bios_changes));
   EXPECT_TRUE(sys.ReadMsr(prism::kX86MsrBiosSignId, cpu, bios_sig));
   EXPECT_GE(bios_sig >> 32, 0x52ULL);
   EXPECT_EQ(bios_sig & 0xFFFF'FFFFULL, 0ULL);
+
+  uint64_t plat_id = 123ULL;
+  EXPECT_TRUE(sys.ReadMsr(prism::kX86MsrPlatformId, cpu, plat_id));
+  EXPECT_EQ(plat_id, 0ULL);
+  EXPECT_FALSE(sys.WriteMsr(prism::kX86MsrPlatformId, 0ULL, cpu, bios_changes));
 
   const auto lext1 = sys.ExecuteCpuid(0x8000'0001U, 0x00U);
   EXPECT_NE(lext1.ecx & (1U << 0), 0U);                                  // LAHF_LM
