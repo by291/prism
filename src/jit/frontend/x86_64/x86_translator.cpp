@@ -152,7 +152,7 @@ IrBlock X86Translator::TranslateBlock(const CpuState& cpu, const X86SysRegBank& 
     } else if (decoded.op == X86OpKind::UD2) {
       ctx.EmitUd();
     } else if (!TranslateX86Alu(ctx, decoded) && !TranslateX86Ctrl(ctx, decoded) &&
-               !TranslateX86Sys(ctx, decoded)) {
+               !TranslateX86Sys(ctx, decoded) && !TranslateX86FpSimd(ctx, decoded)) {
       ctx.EmitUd();
     }
 

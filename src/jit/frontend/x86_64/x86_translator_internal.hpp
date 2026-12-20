@@ -204,9 +204,27 @@ struct X86TransCtx {
 
   void EmitUd() { EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::UD), false, 0U)); }
 
+  void ResetLazyCc() noexcept { InvalidateLazyCc(); }
+
   // ---------------------------------------------------------------------------
-  // Lazy Condition-Code Tracking, Materialization & Fusion
+  // XMM Register Helpers (`fpr[0..15]` = low 64b, `vreg_hi[0..15]` = high 64b)
   // ---------------------------------------------------------------------------
+
+  IrTemp ReadXmmLo(uint8_t xmm) const {
+    return builder.EmitReadFpr(static_cast<RegIdx>(xmm & 15U));
+  }
+
+  IrTemp ReadXmmHi(uint8_t xmm) const {
+    return builder.EmitReadVregHi(static_cast<RegIdx>(xmm & 15U));
+  }
+
+  void WriteXmmLo(uint8_t xmm, IrTemp val) const {
+    builder.EmitWriteFpr(static_cast<RegIdx>(xmm & 15U), val);
+  }
+
+  void WriteXmmHi(uint8_t xmm, IrTemp val) const {
+    builder.EmitWriteVregHi(static_cast<RegIdx>(xmm & 15U), val);
+  }
 
   void SetLazyCc(X86CcOp op, IrTemp dst, IrTemp src, IrTemp src2) noexcept {
     live_cc_op = op;
@@ -602,5 +620,6 @@ struct X86TransCtx {
 bool TranslateX86Alu(X86TransCtx& ctx, const X86DecodedInsn& insn);
 bool TranslateX86Ctrl(X86TransCtx& ctx, const X86DecodedInsn& insn);
 bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn);
+bool TranslateX86FpSimd(X86TransCtx& ctx, const X86DecodedInsn& insn);
 
 }  // namespace prism

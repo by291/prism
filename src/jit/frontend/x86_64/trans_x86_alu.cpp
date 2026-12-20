@@ -1194,6 +1194,24 @@ bool TranslateX86Alu(X86TransCtx& ctx, const X86DecodedInsn& insn) {
       return true;
     }
 
+    case X86OpKind::MOVBE: {
+      if (insn.prefixes.lock || !insn.is_mem) {
+        ctx.EmitUd();
+        return true;
+      }
+      const IrOp rev_op = (sz == 8U) ? IrOp::REV8 : ((sz == 4U) ? IrOp::REV32 : IrOp::REV16);
+      bool is_ss = false;
+      const IrTemp ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss);
+      if (insn.operand_form == X86OperandForm::REG_RM) {
+        const IrTemp raw = ctx.EmitLoadMem(ea, sz, /*sign_extend=*/false, is_ss);
+        ctx.WriteGpr(insn.reg, b.EmitAlu(rev_op, raw), sz, rex);
+      } else {
+        const IrTemp raw = ctx.ReadGpr(insn.reg, sz, rex);
+        ctx.EmitStoreMem(ea, b.EmitAlu(rev_op, raw), sz, is_ss);
+      }
+      return true;
+    }
+
     case X86OpKind::CBW_CWDE_CDQE: {
       if (insn.prefixes.lock) {
         ctx.EmitUd();

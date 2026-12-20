@@ -254,6 +254,21 @@ bool TranslateX86Sys(X86TransCtx& ctx, const X86DecodedInsn& insn) {
       }
       return true;
 
+    case X86OpKind::CLTS:
+      if (!reject_lock()) {
+        if (ctx.spec.cpl != 0U) {
+          ctx.EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::GP), true, 0U), 0ULL);
+          return true;
+        }
+        ctx.FlushLazyCc();
+        const IrTemp args[2] = {ctx.EmitPcAddr(0), b.EmitConst(ctx.insns_so_far)};
+        b.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.clts), args, 2U, /*has_ret=*/false,
+                         CallHelperEffect::CLOBBER_ALL);
+        b.EmitExitDirect(/*exit_slot=*/0U, ctx.next_rip, next_insns);
+        ctx.block_ended = true;
+      }
+      return true;
+
     case X86OpKind::CLI:
     case X86OpKind::STI:
       if (!reject_lock()) {
