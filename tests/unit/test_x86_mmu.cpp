@@ -925,10 +925,11 @@ TEST(X86MmuTest, WatchpointBoundsDoNotWrapAtUint64Max) {
   cpu.debug_exit_pending = false;
   hit = WatchpointHit{};
 
-  // 1-byte read at `UINT64_MAX` must hit `[UINT64_MAX - 7, UINT64_MAX]`.
+  // 1-byte read at `UINT64_MAX` must hit `[UINT64_MAX - 7, UINT64_MAX]` at the
+  // first overlapped byte (`max(vaddr, wp.addr) == UINT64_MAX`).
   EXPECT_FALSE(mmu.Load(cpu, sysregs, kMax, MemWidth::U8, val, false, &hit));
   EXPECT_TRUE(cpu.debug_exit_pending);
-  EXPECT_EQ(hit.addr, kMax - 7ULL);
+  EXPECT_EQ(hit.addr, kMax);
   EXPECT_EQ(hit.type, WatchpointType::READ);
   cpu.debug_exit_pending = false;
 
@@ -943,6 +944,106 @@ TEST(X86MmuTest, WatchpointBoundsDoNotWrapAtUint64Max) {
   EXPECT_FALSE(cpu.debug_exit_pending);
   EXPECT_TRUE(cpu.trap_pending);
   cpu.trap_pending = false;
+}
+
+TEST(X86MmuTest, WatchpointReportsFirstOverlappedAddressAndMatchesRmwReads) {
+  AddressSpace bus(kLowDramBase, kLowDramSize);
+  SoftTlb tlb;
+  X86Mmu mmu(bus, tlb);
+  X86SysRegBank sysregs(0U);
+  CpuState cpu{};
+  std::mutex amo_mu;
+
+  constexpr Addr kVa = 0x0000'0000'0000'2000ULL;
+  constexpr Addr kPa = 0x0000'0000'0001'0000ULL;
+  WriteEntry(bus, kPml4Pa, kVa, 39U, kPdptPa | kPteP | kPteW);
+  WriteEntry(bus, kPdptPa, kVa, 30U, kPdPa | kPteP | kPteW);
+  WriteEntry(bus, kPdPa, kVa, 21U, kPtPa | kPteP | kPteW);
+  WriteEntry(bus, kPtPa, kVa, 12U, kPa | kPteP | kPteW);
+
+  sysregs.ResetToLongMode(cpu, 0x1000ULL, kPml4Pa, kGdtPa);
+  mmu.SyncActiveTlb(cpu, sysregs);
+
+  constexpr uint64_t kInitLo = 0x1122'3344'5566'7788ULL;
+  constexpr uint64_t kInitHi = 0x99AA'BBCC'DDEE'FF00ULL;
+  ASSERT_TRUE(bus.WritePhys(kPa + 0x10ULL, 8U, kInitLo));
+  ASSERT_TRUE(bus.WritePhys(kPa + 0x18ULL, 8U, kInitHi));
+
+  const std::vector<Watchpoint> wps{
+      Watchpoint{kVa + 0x10ULL, 8U, WatchpointType::READ},
+      Watchpoint{kVa + 0x24ULL, 4U, WatchpointType::WRITE},
+  };
+  mmu.SetWatchpoints(&wps);
+
+  WatchpointHit hit{};
+  uint64_t val = 0ULL;
+
+  // Case A (`vaddr > wp.addr`): 1-byte load at `va + 0x14` reports `max(va + 0x14, va + 0x10)`.
+  EXPECT_FALSE(mmu.Load(cpu, sysregs, kVa + 0x14ULL, MemWidth::U8, val, false, &hit));
+  EXPECT_TRUE(cpu.debug_exit_pending);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(hit.addr, kVa + 0x14ULL);
+  EXPECT_EQ(hit.type, WatchpointType::READ);
+  cpu.debug_exit_pending = false;
+  hit = WatchpointHit{};
+
+  // Case B (`vaddr < wp.addr`): 8-byte store at `va + 0x20` reports `max(va + 0x20, va + 0x24)`.
+  EXPECT_FALSE(mmu.Store(cpu, sysregs, kVa + 0x20ULL, MemWidth::U64, 0xCAFE'BABEULL, false, &hit));
+  EXPECT_TRUE(cpu.debug_exit_pending);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(hit.addr, kVa + 0x24ULL);
+  EXPECT_EQ(hit.type, WatchpointType::WRITE);
+  cpu.debug_exit_pending = false;
+  hit = WatchpointHit{};
+
+  // Case C (RMW `Z3` read watchpoint): `AtomicRmw`, `AtomicCmpxchg`, and `AtomicCmpxchg16b`
+  // perform both read and write accesses, so targeting `va + 0x10` must trigger the
+  // `WatchpointType::READ` watchpoint before mutating guest memory.
+  uint64_t old_val = 0ULL;
+  uint64_t new_val = 0ULL;
+  EXPECT_FALSE(mmu.AtomicRmw(cpu, sysregs, kVa + 0x10ULL, 8U, X86AtomicOp::ADD, 1ULL, false,
+                             old_val, new_val, &amo_mu, false, &hit));
+  EXPECT_TRUE(cpu.debug_exit_pending);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(hit.type, WatchpointType::READ);
+  EXPECT_EQ(hit.addr, kVa + 0x10ULL);
+  cpu.debug_exit_pending = false;
+  hit = WatchpointHit{};
+
+  uint64_t mem_lo = 0ULL;
+  uint64_t mem_hi = 0ULL;
+  ASSERT_TRUE(bus.PeekPhys(kPa + 0x10ULL, 8U, mem_lo));
+  ASSERT_TRUE(bus.PeekPhys(kPa + 0x18ULL, 8U, mem_hi));
+  EXPECT_EQ(mem_lo, kInitLo);
+  EXPECT_EQ(mem_hi, kInitHi);
+
+  bool matched = false;
+  EXPECT_FALSE(mmu.AtomicCmpxchg(cpu, sysregs, kVa + 0x10ULL, 8U, kInitLo, 0xDEAD'BEEFULL, old_val,
+                                 matched, &amo_mu, false, &hit));
+  EXPECT_TRUE(cpu.debug_exit_pending);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(hit.type, WatchpointType::READ);
+  EXPECT_EQ(hit.addr, kVa + 0x10ULL);
+  cpu.debug_exit_pending = false;
+  hit = WatchpointHit{};
+
+  ASSERT_TRUE(bus.PeekPhys(kPa + 0x10ULL, 8U, mem_lo));
+  EXPECT_EQ(mem_lo, kInitLo);
+
+  uint64_t old_lo = 0ULL;
+  uint64_t old_hi = 0ULL;
+  EXPECT_FALSE(mmu.AtomicCmpxchg16b(cpu, sysregs, kVa + 0x10ULL, kInitLo, kInitHi, 0xAAAAULL,
+                                    0xBBBBULL, old_lo, old_hi, matched, &amo_mu, false, &hit));
+  EXPECT_TRUE(cpu.debug_exit_pending);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(hit.type, WatchpointType::READ);
+  EXPECT_EQ(hit.addr, kVa + 0x10ULL);
+  cpu.debug_exit_pending = false;
+
+  ASSERT_TRUE(bus.PeekPhys(kPa + 0x10ULL, 8U, mem_lo));
+  ASSERT_TRUE(bus.PeekPhys(kPa + 0x18ULL, 8U, mem_hi));
+  EXPECT_EQ(mem_lo, kInitLo);
+  EXPECT_EQ(mem_hi, kInitHi);
 }
 
 TEST(X86MmuTest, UnalignedAtomicsAndCmpxchg16bReleaseMutexBeforeSmcCallback) {

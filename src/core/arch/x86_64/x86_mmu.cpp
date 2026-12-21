@@ -390,47 +390,34 @@ bool X86Mmu::ValidateFetchAccess(const CpuState& cpu, const X86SysRegBank& sysre
   return walk.ok && bus_.IsPhysMapped(walk.paddr, 1U);
 }
 
-bool X86Mmu::CheckWatchpoint(Addr vaddr, uint64_t len, bool is_write,
+bool X86Mmu::CheckWatchpoint(Addr vaddr, uint64_t len, bool is_read, bool is_write,
                              WatchpointHit* wp_out) noexcept {
   if (len == 0U || watchpoints_ == nullptr || watchpoints_->empty() || suppress_watchpoints_once_) {
     return false;
   }
 
-  // Compare inclusive endpoints to avoid unsigned wraparound at `UINT64_MAX`.
-  const Addr raw_last = vaddr + (len - 1U);
-  const Addr last = (raw_last < vaddr) ? ~Addr{0} : raw_last;
-  for (const Watchpoint& wp : *watchpoints_) {
-    if (wp.len == 0U) {
-      continue;
-    }
-    const bool type_matches =
-        (wp.type == WatchpointType::ACCESS) ||
-        (is_write ? (wp.type == WatchpointType::WRITE) : (wp.type == WatchpointType::READ));
-    if (!type_matches) {
-      continue;
-    }
-    const Addr wp_raw_last = wp.addr + (wp.len - 1U);
-    const Addr wp_last = (wp_raw_last < wp.addr) ? ~Addr{0} : wp_raw_last;
-    if (vaddr <= wp_last && wp.addr <= last) {
-      if (wp_out != nullptr) {
-        wp_out->addr = wp.addr;
-        wp_out->type = wp.type;
-      }
-      return true;
-    }
+  WatchpointHit hit{};
+  if (!MatchWatchpoint(std::span<const Watchpoint>(*watchpoints_), vaddr, len, is_read, is_write,
+                       hit)) {
+    return false;
   }
-  return false;
+  if (wp_out != nullptr) {
+    *wp_out = hit;
+  }
+  return true;
 }
 
 bool X86Mmu::CheckWatchpointValidated(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
-                                      size_t len, bool is_write, bool is_ss_seg,
+                                      size_t len, bool is_read, bool is_write, bool is_ss_seg,
                                       WatchpointHit* wp_out) noexcept {
   if (len == 0U || suppress_watchpoints_once_) {
     return false;
   }
 
   WatchpointHit host_hit{};
-  const bool host_matched = CheckWatchpoint(vaddr, len, is_write, &host_hit);
+  const bool host_matched = CheckWatchpoint(vaddr, len, is_read, is_write, &host_hit);
+  // Per Intel SDM Vol. 3B DR7, RMW writes satisfy both `RW=01` (write-only) and
+  // `RW=11` (read/write) data breakpoints, so `is_write` matches RMW accesses.
   const uint8_t guest_mask =
       suppress_guest_data_db_ ? 0U : sysregs.DebugUnit().MatchData(vaddr, len, is_write);
   if (!host_matched && guest_mask == 0U) {
@@ -749,8 +736,8 @@ bool X86Mmu::Load(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, MemWi
   }
   const bool crosses_page = ((vaddr & kPageMask) + bytes) > kPageSize;
   if (!crosses_page) {
-    if (CheckWatchpointValidated(cpu, sysregs, vaddr, bytes, /*is_write=*/false, is_ss_seg,
-                                 wp_out)) {
+    if (CheckWatchpointValidated(cpu, sysregs, vaddr, bytes, /*is_read=*/true, /*is_write=*/false,
+                                 is_ss_seg, wp_out)) {
       return false;
     }
 
@@ -812,8 +799,8 @@ bool X86Mmu::Store(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, MemW
   }
   const bool crosses_page = ((vaddr & kPageMask) + bytes) > kPageSize;
   if (!crosses_page) {
-    if (CheckWatchpointValidated(cpu, sysregs, vaddr, bytes, /*is_write=*/true, is_ss_seg,
-                                 wp_out)) {
+    if (CheckWatchpointValidated(cpu, sysregs, vaddr, bytes, /*is_read=*/false, /*is_write=*/true,
+                                 is_ss_seg, wp_out)) {
       return false;
     }
 
@@ -869,7 +856,8 @@ bool X86Mmu::LoadBytes(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
     RaiseTrap(cpu, fault);
     return false;
   }
-  if (CheckWatchpointValidated(cpu, sysregs, vaddr, len, /*is_write=*/false, is_ss_seg, wp_out)) {
+  if (CheckWatchpointValidated(cpu, sysregs, vaddr, len, /*is_read=*/true, /*is_write=*/false,
+                               is_ss_seg, wp_out)) {
     return false;
   }
 
@@ -978,7 +966,8 @@ bool X86Mmu::StoreBytes(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr,
     RaiseTrap(cpu, fault);
     return false;
   }
-  if (CheckWatchpointValidated(cpu, sysregs, vaddr, len, /*is_write=*/true, is_ss_seg, wp_out)) {
+  if (CheckWatchpointValidated(cpu, sysregs, vaddr, len, /*is_read=*/false, /*is_write=*/true,
+                               is_ss_seg, wp_out)) {
     return false;
   }
 
@@ -1154,7 +1143,8 @@ bool X86Mmu::AtomicRmw(CpuState& cpu, const X86SysRegBank& sysregs, Addr vaddr, 
     RaiseTrap(cpu, fault);
     return false;
   }
-  if (CheckWatchpointValidated(cpu, sysregs, vaddr, size, /*is_write=*/true, is_ss_seg, wp_out)) {
+  if (CheckWatchpointValidated(cpu, sysregs, vaddr, size, /*is_read=*/true, /*is_write=*/true,
+                               is_ss_seg, wp_out)) {
     return false;
   }
 
@@ -1346,7 +1336,8 @@ bool X86Mmu::AtomicCmpxchg(CpuState& cpu, const X86SysRegBank& sysregs, Addr vad
     RaiseTrap(cpu, fault);
     return false;
   }
-  if (CheckWatchpointValidated(cpu, sysregs, vaddr, size, /*is_write=*/true, is_ss_seg, wp_out)) {
+  if (CheckWatchpointValidated(cpu, sysregs, vaddr, size, /*is_read=*/true, /*is_write=*/true,
+                               is_ss_seg, wp_out)) {
     return false;
   }
 
@@ -1550,7 +1541,8 @@ bool X86Mmu::AtomicCmpxchg16b(CpuState& cpu, const X86SysRegBank& sysregs, Addr 
     RaiseTrap(cpu, MakeX86Exception(X86Exception::GP, true, 0U, 0ULL));
     return false;
   }
-  if (CheckWatchpointValidated(cpu, sysregs, vaddr, 16U, /*is_write=*/true, is_ss_seg, wp_out)) {
+  if (CheckWatchpointValidated(cpu, sysregs, vaddr, 16U, /*is_read=*/true, /*is_write=*/true,
+                               is_ss_seg, wp_out)) {
     return false;
   }
 
