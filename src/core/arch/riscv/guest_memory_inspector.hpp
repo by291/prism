@@ -45,7 +45,7 @@ class GuestMemoryInspector {
   GuestMemoryInspector(AddressSpace&, PageTableWalker&&,
                        const std::function<void(uint64_t paddr)>&) = delete;
 
-  // Side-effect-free paged debugger translation: inspects `cpu.priv` directly
+  // Side-effect-free paged debugger translation: inspects `csrs.Priv()` directly
   // (ignoring `mstatus.MPRV`), bypasses `R/W/X/U/SUM/MXR` and PMP traps, never
   // mutates PTE `A`/`D` bits, never populates `SoftTlb`, and never sets
   // `cpu.trap_pending`.

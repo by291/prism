@@ -61,7 +61,8 @@ bool DeliverA64Exception(CpuState& cpu, A64SysRegBank& sysregs, const TrapCause&
 
   // Save return address and packed `SPSR_EL1` (`pstate` + hot `nzcv`).
   sysregs.SetElrEl1(cpu.pc);
-  uint64_t packed_spsr = (old_pstate & ~a64::kPstateNzcvMask) | (cpu.nzcv & a64::kPstateNzcvMask);
+  uint64_t packed_spsr =
+      (old_pstate & ~a64::kPstateNzcvMask) | (A64Nzcv(cpu) & a64::kPstateNzcvMask);
 
   // ARMv8-A §D2.12.3: An `SVC` executed while Software Step is active and
   // enabled (`Active-not-pending`, `PSTATE.SS == 1`) completes the stepped
@@ -123,7 +124,7 @@ bool ExecuteA64Eret(CpuState& cpu, A64SysRegBank& sysregs) noexcept {
 
   sysregs.SwapSpForTransition(cpu, old_el, old_spsel, new_el, new_spsel);
 
-  cpu.nzcv = spsr & a64::kPstateNzcvMask;
+  A64Nzcv(cpu) = spsr & a64::kPstateNzcvMask;
   const uint64_t kept_bits = a64::kPstatePan | a64::kPstateDaifMask | a64::kPstateSs;
   pstate = (spsr & kept_bits) | (static_cast<uint64_t>(new_el) << 2) |
            (new_spsel ? a64::kPstateSpSel : 0ULL) | (illegal ? a64::kPstateIl : 0ULL);

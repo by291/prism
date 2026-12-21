@@ -86,9 +86,9 @@ bool CheckDataWatchOrTrigger(CpuState* cpu, RuntimeEnv* env, Addr vaddr, uint64_
     }
   }
 
-  const PrivMode eff_priv = EffectiveDataPriv(*cpu, *env->csrs);
+  const PrivMode eff_priv = EffectiveDataPriv(*env->csrs);
   Addr matched_tval = 0;
-  if (env->csrs->MatchDataTrigger(vaddr, len, cpu->priv, eff_priv, is_read, is_write,
+  if (env->csrs->MatchDataTrigger(vaddr, len, env->csrs->Priv(), eff_priv, is_read, is_write,
                                   matched_tval)) {
     (void)RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::BREAKPOINT, matched_tval), pc, insns);
     return true;
@@ -779,7 +779,10 @@ uint64_t HelperTrap(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
     return 0;
   }
 
-  const uint64_t cause = (a0 == kTrapCauseEcall) ? (8ULL + static_cast<uint64_t>(cpu->priv)) : a0;
+  RuntimeEnv* env = GetEnv(cpu);
+  const PrivMode priv =
+      (env != nullptr && env->csrs != nullptr) ? env->csrs->Priv() : PrivMode::MACHINE;
+  const uint64_t cause = (a0 == kTrapCauseEcall) ? (8ULL + static_cast<uint64_t>(priv)) : a0;
   const uint16_t insns = static_cast<uint16_t>(a3);
   return RaiseTrap(cpu, TrapCause{false, cause, a1}, a2, insns);
 }
@@ -795,7 +798,7 @@ uint64_t HelperMret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
-  const PrivMode old_priv = cpu->priv;
+  const PrivMode old_priv = env->csrs->Priv();
   if (!ExecMret(*cpu, *env->csrs)) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
@@ -805,9 +808,10 @@ uint64_t HelperMret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
   if (env->mmu != nullptr) {
     env->mmu->SyncActiveTlb(*cpu, *env->csrs);
   }
-  if (cpu->priv != old_priv) {
+  const PrivMode new_priv = env->csrs->Priv();
+  if (new_priv != old_priv) {
     if (env->on_priv_change) {
-      env->on_priv_change(cpu->priv);
+      env->on_priv_change(new_priv);
     } else if (env->on_flush_vaddr_cache) {
       env->on_flush_vaddr_cache();
     }
@@ -827,20 +831,21 @@ uint64_t HelperSret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
-  const PrivMode old_priv = cpu->priv;
+  const PrivMode old_priv = env->csrs->Priv();
   const uint64_t old_trans = env->csrs->Mstatus() & csr::kMstatusTranslationMask;
   if (!ExecSret(*cpu, *env->csrs)) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
+  const PrivMode new_priv = env->csrs->Priv();
   const uint64_t new_trans = env->csrs->Mstatus() & csr::kMstatusTranslationMask;
-  if (cpu->priv != old_priv || new_trans != old_trans) {
+  if (new_priv != old_priv || new_trans != old_trans) {
     if (env->mmu != nullptr) {
       env->mmu->SyncActiveTlb(*cpu, *env->csrs);
     }
-    if (cpu->priv != old_priv) {
+    if (new_priv != old_priv) {
       if (env->on_priv_change) {
-        env->on_priv_change(cpu->priv);
+        env->on_priv_change(new_priv);
       } else if (env->on_flush_vaddr_cache) {
         env->on_flush_vaddr_cache();
       }
@@ -867,11 +872,12 @@ uint64_t HelperSfenceVma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
-  if (!env->csrs->Isa().HasSupervisor() || cpu->priv == PrivMode::USER) {
+  const PrivMode priv = env->csrs->Priv();
+  if (!env->csrs->Isa().HasSupervisor() || priv == PrivMode::USER) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
-  if (cpu->priv == PrivMode::SUPERVISOR && (env->csrs->Mstatus() & csr::kMstatusTvm) != 0ULL) {
+  if (priv == PrivMode::SUPERVISOR && (env->csrs->Mstatus() & csr::kMstatusTvm) != 0ULL) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
@@ -954,7 +960,7 @@ uint64_t HelperWfi(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
-  if (cpu->priv != PrivMode::MACHINE && (env->csrs->Mstatus() & csr::kMstatusTw) != 0ULL) {
+  if (env->csrs->Priv() != PrivMode::MACHINE && (env->csrs->Mstatus() & csr::kMstatusTw) != 0ULL) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
@@ -977,7 +983,7 @@ uint64_t HelperCboZero(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uin
 
   // Defensive privilege check for direct helper or interpreter callers;
   // normal translated TBs already gate `cbo.zero` via `TbSpecFlags::cboz_enabled`.
-  if (!env->csrs->CanExecuteCboZero(cpu->priv)) {
+  if (!env->csrs->CanExecuteCboZero(env->csrs->Priv())) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw_tval), pc,
                      insns);
   }
@@ -1015,14 +1021,14 @@ uint64_t HelperCboM(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
 
   bool require_write = false;
   if (op == CboMOp::INVAL) {
-    const uint8_t inval_mode = env->csrs->EffectiveCboInvalMode(cpu->priv);
+    const uint8_t inval_mode = env->csrs->EffectiveCboInvalMode(env->csrs->Priv());
     if (inval_mode == 0U) {
       return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                        insns);
     }
     require_write = (inval_mode == csr::kEnvcfgCbieInval);
   } else {
-    if (!env->csrs->CanExecuteCboCleanFlush(cpu->priv)) {
+    if (!env->csrs->CanExecuteCboCleanFlush(env->csrs->Priv())) {
       return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                        insns);
     }

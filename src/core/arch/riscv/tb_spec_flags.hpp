@@ -27,6 +27,7 @@
 #include <cstdint>
 
 #include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/rv_defs.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/types.hpp"
 
@@ -62,9 +63,9 @@ struct TbSpecFlags {
         .satp_active = (csrs.Satp() >> csr::kSatpModeShift) != 0ULL,
         .straddle = is_straddle,
         .fs_state = csrs.FsState(),
-        .frm_invalid = IsFrmInvalid(cpu.fcsr),
+        .frm_invalid = IsFrmInvalid(RvFcsr(cpu)),
         .pcrel = allow_pcrel && !is_straddle,
-        .cboz_enabled = csrs.CanExecuteCboZero(cpu.priv),
+        .cboz_enabled = csrs.CanExecuteCboZero(csrs.Priv()),
         .isa_profile = isa_profile,
     };
   }

@@ -2412,7 +2412,6 @@ TEST(GdbWatchpointTest, WatchpointSetsDebugExitPendingWithoutTouchingTrapOrReser
 
   auto reset_cpu = [&]() {
     prism::CpuState cpu{};
-    cpu.priv = prism::PrivMode::MACHINE;
     cpu.pc = kTestPc;
     cpu.instret = 100ULL;
     cpu.machine_ptr = &env;
@@ -2582,7 +2581,6 @@ TEST(GdbWatchpointTest, WatchpointSetsDebugExitPendingWithoutTouchingTrapOrReser
 
     auto init_hart = [&]() {
       hart.cpu.pc = kTestPc;
-      hart.cpu.priv = prism::PrivMode::MACHINE;
       hart.cpu.gpr[10] = 0x5555ULL;
       hart.cpu.gpr[11] = kWatchedAddr;
       hart.cpu.tlb_ptr = hart.tlb.Data();
@@ -3081,7 +3079,7 @@ TEST(GdbX86MachineTest, TargetXmlCanonicalGprOrderAllRegBanksAndAtomicRollback) 
     EXPECT_EQ(reply, "OK");
     ASSERT_TRUE(client.Exchange(fmt::format("p{:x}", prism::kX86GdbRegXmmBase + 7U), reply));
     EXPECT_EQ(reply, xmm7_hex);
-    EXPECT_EQ(machine->Cpu(0U).fpr[7], 0x0123'4567'89AB'CDEFULL);
+    EXPECT_EQ(machine->Cpu(0U).vreg_lo[7], 0x0123'4567'89AB'CDEFULL);
     EXPECT_EQ(machine->Cpu(0U).vreg_hi[7], 0xFEDC'BA98'7654'3210ULL);
 
     ASSERT_TRUE(client.Exchange(

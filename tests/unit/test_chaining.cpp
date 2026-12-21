@@ -155,7 +155,6 @@ struct JitHarness {
     cpu.machine_ptr = &env;
     cpu.tlb_ptr = tlb.Data();
     cpu.jump_cache_ptr = tb_cache.JumpCacheData();
-    cpu.priv = PrivMode::MACHINE;
   }
 
   void WriteBytes(Addr paddr, const std::vector<uint8_t>& bytes) {
@@ -183,10 +182,10 @@ struct JitHarness {
       }
     }
 
-    const bool allow_pcrel = enable_pcrel && (cpu.priv == PrivMode::USER) &&
+    const bool allow_pcrel = enable_pcrel && (csrs.Priv() == PrivMode::USER) &&
                              ((csrs.Satp() >> prism::csr::kSatpModeShift) != 0ULL);
     const prism::TbSpecFlags spec = prism::TbSpecFlags::Capture(csrs, cpu, pc, allow_pcrel);
-    const TbKey key{phys_pc, prism::GuestArch::RISCV64, prism::PrivBankIndex(cpu.priv),
+    const TbKey key{phys_pc, prism::GuestArch::RISCV64, prism::PrivBankIndex(csrs.Priv()),
                     spec.ToRaw(), phys_page1};
     if (CachedTb* phys_hit = tb_cache.LookupPhys(key)) {
       if (spec.pcrel || phys_hit->code.start_pc == pc) {
@@ -623,7 +622,7 @@ TEST(ChainingTest, CrossPageDirectChainsUnchainedOnFlushVaddrCache) {
   h.WriteBytes(pa_next_2, code_next_2);
 
   bool changed = false;
-  h.cpu.priv = PrivMode::SUPERVISOR;
+  h.csrs.SetPriv(PrivMode::SUPERVISOR);
   ASSERT_TRUE(h.csrs.Write(prism::csr::kSatp, h.cpu, MakeSv39Satp(l2_1), changed));
 
   // Execute AS1 with x11 = 1 -> resolves & cross-page-chains `0x10004 -> 0x11000` (`PA_NEXT_1`).
@@ -1426,9 +1425,9 @@ TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddres
   h.WriteBytes(pa_p1 + 0x00ULL, p1_code);
 
   bool changed = false;
-  h.cpu.priv = PrivMode::SUPERVISOR;
+  h.csrs.SetPriv(PrivMode::SUPERVISOR);
   ASSERT_TRUE(h.csrs.Write(prism::csr::kSatp, h.cpu, MakeSv39Satp(l2_1), changed));
-  h.cpu.priv = PrivMode::USER;
+  h.csrs.SetPriv(PrivMode::USER);
   h.tb_cache.SetActivePriv(prism::PrivBankIndex(PrivMode::USER));
   h.cpu.jump_cache_ptr = h.tb_cache.JumpCacheData();
   h.mmu.SyncActiveTlb(h.cpu, h.csrs);
@@ -1472,9 +1471,9 @@ TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddres
 
   // Switch `satp` to AS2 (`VA2 = 0x20000`, different ASLR base for SAME physical pages)
   // and flush vaddr/TLB caches, exactly as Linux `switch_mm` does.
-  h.cpu.priv = PrivMode::SUPERVISOR;
+  h.csrs.SetPriv(PrivMode::SUPERVISOR);
   ASSERT_TRUE(h.csrs.Write(prism::csr::kSatp, h.cpu, MakeSv39Satp(l2_2), changed));
-  h.cpu.priv = PrivMode::USER;
+  h.csrs.SetPriv(PrivMode::USER);
   h.tlb.FlushAll();
   h.tb_cache.FlushVaddrCache();
 

@@ -159,7 +159,7 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
           ctx.WriteRegOrZero(insn.rd, b.EmitReadCpuU64(a64_slot::kTpidrroEl0), /*is_64=*/true);
           return A64TransStatus::CONTINUE;
         case sys::kNzcv:
-          ctx.WriteRegOrZero(insn.rd, b.EmitReadNzcv(), /*is_64=*/true);
+          ctx.WriteRegOrZero(insn.rd, b.EmitReadCpuU64(a64_slot::kNzcv), /*is_64=*/true);
           return A64TransStatus::CONTINUE;
         case sys::kTpidrEl1:
           if (ctx.spec.el >= 1U) {
@@ -242,7 +242,8 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
           b.EmitWriteCpuU64(a64_slot::kTpidrEl0, val);
           return A64TransStatus::CONTINUE;
         case sys::kNzcv:
-          b.EmitWriteNzcv(b.EmitAlu(IrOp::AND, val, b.EmitConst(a64::kPstateNzcvMask)));
+          b.EmitWriteCpuU64(a64_slot::kNzcv,
+                            b.EmitAlu(IrOp::AND, val, b.EmitConst(a64::kPstateNzcvMask)));
           return A64TransStatus::CONTINUE;
         case sys::kTpidrEl1:
           if (ctx.spec.el >= 1U) {

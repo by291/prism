@@ -13,12 +13,10 @@
 // - `MOV`:          `dst`, `src1`
 // - `READ_GPR`:     `dst`, `subop = RegIdx (0..31)`
 // - `WRITE_GPR`:    `src1 = value`, `subop = RegIdx (0..31)`
-// - `READ_FPR`:     `dst`, `subop = RegIdx (0..31)` (`f0` is normal R/W)
-// - `WRITE_FPR`:    `src1 = value`, `subop = RegIdx (0..31)`
-// - `READ_VREG_HI`: `dst`, `subop = RegIdx (0..31)` (AArch64 `V0..V31` hi64)
+// - `READ_VREG_LO`: `dst`, `subop = RegIdx (0..31)` (RV64 `f0..f31`; `V/XMM` lo)
+// - `WRITE_VREG_LO`:`src1 = value`, `subop = RegIdx (0..31)`
+// - `READ_VREG_HI`: `dst`, `subop = RegIdx (0..31)` (AArch64 `V` / x86 `XMM` hi64)
 // - `WRITE_VREG_HI`:`src1 = value`, `subop = RegIdx (0..31)`
-// - `READ_NZCV`:    `dst`, `subop = 0` (loads `cpu.nzcv` bits `[31:28]`)
-// - `WRITE_NZCV`:   `src1 = value`, `subop = 0` (stores `cpu.nzcv`)
 // - `READ_CPU_U64`: `dst`, `subop = arch_u64 slot (0..kNumArchHotU64-1)`
 // - `WRITE_CPU_U64`:`src1 = value`, `subop = arch_u64 slot (0..kNumArchHotU64-1)`
 // - `READ_PC_PAGE_BASE`: `dst` (loads `cpu.pc_page_base`, invariant within a TB)

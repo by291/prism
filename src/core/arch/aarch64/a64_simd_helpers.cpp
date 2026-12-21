@@ -20,19 +20,19 @@
 namespace prism {
 namespace {
 
-// 128-bit little-endian vector register view (`lo` = `fpr[r]`, `hi` = `vreg_hi[r]`).
+// 128-bit little-endian vector register view (`lo` = `vreg_lo[r]`, `hi` = `vreg_hi[r]`).
 struct VReg {
   std::array<uint8_t, 16> b{};
 
   static VReg Load(const CpuState* cpu, uint8_t reg) noexcept {
     VReg v{};
-    std::memcpy(v.b.data(), &cpu->fpr[reg], 8U);
+    std::memcpy(v.b.data(), &cpu->vreg_lo[reg], 8U);
     std::memcpy(v.b.data() + 8U, &cpu->vreg_hi[reg], 8U);
     return v;
   }
 
   void Store(CpuState* cpu, uint8_t reg) const noexcept {
-    std::memcpy(&cpu->fpr[reg], b.data(), 8U);
+    std::memcpy(&cpu->vreg_lo[reg], b.data(), 8U);
     std::memcpy(&cpu->vreg_hi[reg], b.data() + 8U, 8U);
   }
 
@@ -206,17 +206,17 @@ uint64_t ExpandSimdModImm(uint8_t op, uint8_t cmode, uint8_t imm8) noexcept {
 }
 
 void WriteScalarF32(CpuState* cpu, uint8_t rd, uint32_t val) noexcept {
-  cpu->fpr[rd] = static_cast<uint64_t>(val);
+  cpu->vreg_lo[rd] = static_cast<uint64_t>(val);
   cpu->vreg_hi[rd] = 0ULL;
 }
 
 void WriteScalarF64(CpuState* cpu, uint8_t rd, uint64_t val) noexcept {
-  cpu->fpr[rd] = val;
+  cpu->vreg_lo[rd] = val;
   cpu->vreg_hi[rd] = 0ULL;
 }
 
 void WriteScalarF16(CpuState* cpu, uint8_t rd, uint16_t val) noexcept {
-  cpu->fpr[rd] = static_cast<uint64_t>(val);
+  cpu->vreg_lo[rd] = static_cast<uint64_t>(val);
   cpu->vreg_hi[rd] = 0ULL;
 }
 
@@ -234,7 +234,7 @@ void TrapUnknownFpSimd(CpuState* cpu, uint64_t pc, uint64_t insns) noexcept {
 
 void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
                   uint64_t insns) noexcept {
-  A64FpState st{cpu->fpcr, cpu->fpsr};
+  A64FpState st{A64Fpcr(*cpu), A64Fpsr(*cpu)};
   const uint8_t rd = static_cast<uint8_t>(insn & 0x1FU);
   const uint8_t rn = static_cast<uint8_t>((insn >> 5) & 0x1FU);
   const uint8_t rm = static_cast<uint8_t>((insn >> 16) & 0x1FU);
@@ -244,7 +244,7 @@ void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
     case A64FpGroup::DATA_PROC_1: {
       const uint8_t opc = static_cast<uint8_t>((insn >> 15) & 0x3FU);
       if (ftype == 0U) {
-        const uint32_t a = static_cast<uint32_t>(cpu->fpr[rn]);
+        const uint32_t a = static_cast<uint32_t>(cpu->vreg_lo[rn]);
         switch (opc) {
           case 0x00U:  // FMOV S
             WriteScalarF32(cpu, rd, a);
@@ -290,7 +290,7 @@ void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
             return;
         }
       } else if (ftype == 1U) {
-        const uint64_t a = cpu->fpr[rn];
+        const uint64_t a = cpu->vreg_lo[rn];
         switch (opc) {
           case 0x00U:  // FMOV D
             WriteScalarF64(cpu, rd, a);
@@ -336,7 +336,7 @@ void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
             return;
         }
       } else if (ftype == 3U) {
-        const uint16_t a = static_cast<uint16_t>(cpu->fpr[rn]);
+        const uint16_t a = static_cast<uint16_t>(cpu->vreg_lo[rn]);
         if (opc == 0x04U) {
           WriteScalarF32(cpu, rd, A64F16ToF32(a, st));
         } else if (opc == 0x05U) {
@@ -355,8 +355,8 @@ void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
     case A64FpGroup::DATA_PROC_2: {
       const uint8_t opc = static_cast<uint8_t>((insn >> 12) & 0xFU);
       if (ftype == 0U) {
-        const uint32_t a = static_cast<uint32_t>(cpu->fpr[rn]);
-        const uint32_t b = static_cast<uint32_t>(cpu->fpr[rm]);
+        const uint32_t a = static_cast<uint32_t>(cpu->vreg_lo[rn]);
+        const uint32_t b = static_cast<uint32_t>(cpu->vreg_lo[rm]);
         uint32_t res = 0U;
         switch (opc) {
           case 0U:
@@ -392,8 +392,8 @@ void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
         }
         WriteScalarF32(cpu, rd, res);
       } else if (ftype == 1U) {
-        const uint64_t a = cpu->fpr[rn];
-        const uint64_t b = cpu->fpr[rm];
+        const uint64_t a = cpu->vreg_lo[rn];
+        const uint64_t b = cpu->vreg_lo[rm];
         uint64_t res = 0ULL;
         switch (opc) {
           case 0U:
@@ -440,9 +440,9 @@ void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
       const bool o1 = ((insn >> 21) & 1U) != 0U;
       const bool o0 = ((insn >> 15) & 1U) != 0U;
       if (ftype == 0U) {
-        uint32_t a = static_cast<uint32_t>(cpu->fpr[rn]);
-        const uint32_t b = static_cast<uint32_t>(cpu->fpr[rm]);
-        uint32_t c = static_cast<uint32_t>(cpu->fpr[ra]);
+        uint32_t a = static_cast<uint32_t>(cpu->vreg_lo[rn]);
+        const uint32_t b = static_cast<uint32_t>(cpu->vreg_lo[rm]);
+        uint32_t c = static_cast<uint32_t>(cpu->vreg_lo[ra]);
         if (o1) {
           c ^= 0x8000'0000U;
         }
@@ -451,9 +451,9 @@ void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
         }
         WriteScalarF32(cpu, rd, A64F32Fma(a, b, c, st));
       } else if (ftype == 1U) {
-        uint64_t a = cpu->fpr[rn];
-        const uint64_t b = cpu->fpr[rm];
-        uint64_t c = cpu->fpr[ra];
+        uint64_t a = cpu->vreg_lo[rn];
+        const uint64_t b = cpu->vreg_lo[rm];
+        uint64_t c = cpu->vreg_lo[ra];
         if (o1) {
           c ^= 0x8000'0000'0000'0000ULL;
         }
@@ -476,24 +476,24 @@ void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
         const auto cond = static_cast<A64Cond>((insn >> 12) & 0xFU);
         const bool sig = ((insn >> 4) & 1U) != 0U;
         const uint64_t nzcv_imm = static_cast<uint64_t>(insn & 0xFU) << 28;
-        if (EvalA64Cond(cond, cpu->nzcv)) {
-          cpu->nzcv = (ftype == 0U)
-                          ? A64F32CompareNzcv(static_cast<uint32_t>(cpu->fpr[rn]),
-                                              static_cast<uint32_t>(cpu->fpr[rm]), sig, st)
-                          : A64F64CompareNzcv(cpu->fpr[rn], cpu->fpr[rm], sig, st);
+        if (EvalA64Cond(cond, A64Nzcv(*cpu))) {
+          A64Nzcv(*cpu) = (ftype == 0U)
+                              ? A64F32CompareNzcv(static_cast<uint32_t>(cpu->vreg_lo[rn]),
+                                                  static_cast<uint32_t>(cpu->vreg_lo[rm]), sig, st)
+                              : A64F64CompareNzcv(cpu->vreg_lo[rn], cpu->vreg_lo[rm], sig, st);
         } else {
-          cpu->nzcv = nzcv_imm;
+          A64Nzcv(*cpu) = nzcv_imm;
         }
       } else {
         const uint8_t op2 = static_cast<uint8_t>(insn & 0x1FU);
         const bool zero_rhs = (op2 & 0x8U) != 0U;
         const bool sig = (op2 & 0x10U) != 0U;
         if (ftype == 0U) {
-          const uint32_t rhs = zero_rhs ? 0U : static_cast<uint32_t>(cpu->fpr[rm]);
-          cpu->nzcv = A64F32CompareNzcv(static_cast<uint32_t>(cpu->fpr[rn]), rhs, sig, st);
+          const uint32_t rhs = zero_rhs ? 0U : static_cast<uint32_t>(cpu->vreg_lo[rm]);
+          A64Nzcv(*cpu) = A64F32CompareNzcv(static_cast<uint32_t>(cpu->vreg_lo[rn]), rhs, sig, st);
         } else {
-          const uint64_t rhs = zero_rhs ? 0ULL : cpu->fpr[rm];
-          cpu->nzcv = A64F64CompareNzcv(cpu->fpr[rn], rhs, sig, st);
+          const uint64_t rhs = zero_rhs ? 0ULL : cpu->vreg_lo[rm];
+          A64Nzcv(*cpu) = A64F64CompareNzcv(cpu->vreg_lo[rn], rhs, sig, st);
         }
       }
       break;
@@ -501,11 +501,11 @@ void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
 
     case A64FpGroup::COND_SEL: {
       const auto cond = static_cast<A64Cond>((insn >> 12) & 0xFU);
-      const uint8_t src = EvalA64Cond(cond, cpu->nzcv) ? rn : rm;
+      const uint8_t src = EvalA64Cond(cond, A64Nzcv(*cpu)) ? rn : rm;
       if (ftype == 0U) {
-        WriteScalarF32(cpu, rd, static_cast<uint32_t>(cpu->fpr[src]));
+        WriteScalarF32(cpu, rd, static_cast<uint32_t>(cpu->vreg_lo[src]));
       } else {
-        WriteScalarF64(cpu, rd, cpu->fpr[src]);
+        WriteScalarF64(cpu, rd, cpu->vreg_lo[src]);
       }
       break;
     }
@@ -536,9 +536,9 @@ void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
           if (ftype == 2U && rmode == 1U) {
             val = cpu->vreg_hi[rn];
           } else if (sf) {
-            val = cpu->fpr[rn];
+            val = cpu->vreg_lo[rn];
           } else {
-            val = static_cast<uint32_t>(cpu->fpr[rn]);
+            val = static_cast<uint32_t>(cpu->vreg_lo[rn]);
           }
           if (rd < 31U) {
             cpu->gpr[rd] = val;
@@ -575,9 +575,9 @@ void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
         const A64FpRoundMode rm_mode =
             (opcode >= 4U) ? A64FpRoundMode::TIE_AWAY : static_cast<A64FpRoundMode>(rmode);
         const uint64_t res = (ftype == 0U)
-                                 ? A64F32ToInt(static_cast<uint32_t>(cpu->fpr[rn]), is_signed, sf,
-                                               fbits, rm_mode, st)
-                                 : A64F64ToInt(cpu->fpr[rn], is_signed, sf, fbits, rm_mode, st);
+                                 ? A64F32ToInt(static_cast<uint32_t>(cpu->vreg_lo[rn]), is_signed,
+                                               sf, fbits, rm_mode, st)
+                                 : A64F64ToInt(cpu->vreg_lo[rn], is_signed, sf, fbits, rm_mode, st);
         if (rd < 31U) {
           cpu->gpr[rd] = res;
         }
@@ -589,7 +589,7 @@ void ExecScalarFp(CpuState* cpu, A64FpGroup group, uint32_t insn, uint64_t pc,
     }
   }
 
-  cpu->fpsr = st.fpsr;
+  SetA64Fpsr(*cpu, st.fpsr);
 }
 
 // -----------------------------------------------------------------------------
@@ -799,7 +799,7 @@ void ExecSimdModImm(CpuState* cpu, uint32_t insn) noexcept {
   const bool is_orr = ((cmode & 1U) == 1U) && ((cmode < 8U) || (cmode == 9U) || (cmode == 11U));
   const bool is_mvni_or_bic = (op == 1U) && (cmode < 14U);
 
-  uint64_t lo = cpu->fpr[rd];
+  uint64_t lo = cpu->vreg_lo[rd];
   uint64_t hi = cpu->vreg_hi[rd];
   if (is_orr) {
     if (is_mvni_or_bic) {
@@ -815,7 +815,7 @@ void ExecSimdModImm(CpuState* cpu, uint32_t insn) noexcept {
     hi = val;
   }
 
-  cpu->fpr[rd] = lo;
+  cpu->vreg_lo[rd] = lo;
   cpu->vreg_hi[rd] = q ? hi : 0ULL;
 }
 
@@ -833,7 +833,7 @@ void ExecSimdThreeSame(CpuState* cpu, uint32_t insn, bool is_scalar, uint64_t pc
   const VReg vm = VReg::Load(cpu, rm);
   VReg vd = VReg::Load(cpu, rd);
   VReg out{};
-  A64FpState st{cpu->fpcr, cpu->fpsr};
+  A64FpState st{A64Fpcr(*cpu), A64Fpsr(*cpu)};
   bool sat = false;
 
   // Bitwise 128-bit ops (`opcode == 0x03`, vector only).
@@ -992,7 +992,7 @@ void ExecSimdThreeSame(CpuState* cpu, uint32_t insn, bool is_scalar, uint64_t pc
       }
     }
     out.Store(cpu, rd);
-    cpu->fpsr = st.fpsr;
+    SetA64Fpsr(*cpu, st.fpsr);
     return;
   }
 
@@ -1103,7 +1103,7 @@ void ExecSimdThreeSame(CpuState* cpu, uint32_t insn, bool is_scalar, uint64_t pc
 
   out.Store(cpu, rd);
   if (sat) {
-    cpu->fpsr |= a64::kFpsrQc;
+    SetA64Fpsr(*cpu, A64Fpsr(*cpu) | a64::kFpsrQc);
   }
 }
 
@@ -1118,7 +1118,7 @@ void ExecSimdTwoRegMisc(CpuState* cpu, uint32_t insn, bool is_scalar, uint64_t p
 
   const VReg vn = VReg::Load(cpu, rn);
   VReg out{};
-  A64FpState st{cpu->fpcr, cpu->fpsr};
+  A64FpState st{A64Fpcr(*cpu), A64Fpsr(*cpu)};
 
   // Byte/lane reverse (`REV64`, `REV32`, `REV16`) and `CNT`/`NOT`/`RBIT`.
   if (!is_scalar && opcode <= 0x05U) {
@@ -1341,7 +1341,7 @@ void ExecSimdTwoRegMisc(CpuState* cpu, uint32_t insn, bool is_scalar, uint64_t p
     out.SetU(esize, i, r);
   }
   out.Store(cpu, rd);
-  cpu->fpsr = st.fpsr;
+  SetA64Fpsr(*cpu, st.fpsr);
 }
 
 void ExecSimdAcrossLanes(CpuState* cpu, uint32_t insn, uint64_t pc, uint64_t insns) noexcept {
@@ -1398,7 +1398,7 @@ void ExecSimdAcrossLanes(CpuState* cpu, uint32_t insn, uint64_t pc, uint64_t ins
 
   // FMAXV / FMINV / FMAXNMV / FMINNMV (`f32` lanes).
   if (opcode == 0x0CU || opcode == 0x0FU || opcode == 0x1CU || opcode == 0x1FU) {
-    A64FpState st{cpu->fpcr, cpu->fpsr};
+    A64FpState st{A64Fpcr(*cpu), A64Fpsr(*cpu)};
     const bool is_min = (opcode >= 0x1CU);
     const bool is_nm = (opcode == 0x0CU || opcode == 0x1CU);
     uint32_t acc = static_cast<uint32_t>(vn.GetU(4U, 0U));
@@ -1411,7 +1411,7 @@ void ExecSimdAcrossLanes(CpuState* cpu, uint32_t insn, uint64_t pc, uint64_t ins
       }
     }
     WriteScalarF32(cpu, rd, acc);
-    cpu->fpsr = st.fpsr;
+    SetA64Fpsr(*cpu, st.fpsr);
     return;
   }
 
@@ -1514,7 +1514,7 @@ void ExecSimdShiftImm(CpuState* cpu, uint32_t insn, bool is_scalar, uint64_t pc,
       case 0x1CU:  // SCVTF / UCVTF fixed-point
       case 0x1FU:  // FCVTZS / FCVTZU fixed-point
       {
-        A64FpState st{cpu->fpcr, cpu->fpsr};
+        A64FpState st{A64Fpcr(*cpu), A64Fpsr(*cpu)};
         const uint8_t fbits = static_cast<uint8_t>(shift_r);
         if (opcode == 0x1CU) {
           r = (esize == 8U) ? A64IntToF64(ua, !u, true, fbits, st)
@@ -1524,7 +1524,7 @@ void ExecSimdShiftImm(CpuState* cpu, uint32_t insn, bool is_scalar, uint64_t pc,
                             : A64F32ToInt(static_cast<uint32_t>(ua), !u, false, fbits,
                                           A64FpRoundMode::ZERO, st);
         }
-        cpu->fpsr = st.fpsr;
+        SetA64Fpsr(*cpu, st.fpsr);
         break;
       }
       default:
@@ -1629,7 +1629,7 @@ void ExecSimdIndexedElem(CpuState* cpu, uint32_t insn, bool is_scalar, uint64_t 
   VReg out{};
 
   if (is_fp) {
-    A64FpState st{cpu->fpcr, cpu->fpsr};
+    A64FpState st{A64Fpcr(*cpu), A64Fpsr(*cpu)};
     const bool is_f64 = (esize == 8U);
     const unsigned lanes = is_scalar ? 1U : ((q ? 16U : 8U) / esize);
     const uint64_t elem = vm.GetU(esize, idx);
@@ -1654,7 +1654,7 @@ void ExecSimdIndexedElem(CpuState* cpu, uint32_t insn, bool is_scalar, uint64_t 
       out.SetU(esize, i, r);
     }
     out.Store(cpu, rd);
-    cpu->fpsr = st.fpsr;
+    SetA64Fpsr(*cpu, st.fpsr);
     return;
   }
 

@@ -57,20 +57,20 @@ enum class InterruptCode : uint64_t {
 // `mtval`/`stval`, `mstatus`/`sstatus`, `pc`, `priv`, and clearing LR/SC).
 void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);
 
-// Executes `MRET`: returns `false` if `cpu.priv != PrivMode::Machine`; otherwise
+// Executes `MRET`: returns `false` if `csrs.Priv() != PrivMode::MACHINE`; otherwise
 // restores `pc = mepc`, `priv = MPP`, `MIE = MPIE`, sets `MPIE = 1`, resets
 // `MPP` to the lowest supported mode, clears `MPRV` when `next_priv != M`,
 // and invalidates any LR/SC reservation.
 bool ExecMret(CpuState& cpu, CsrBank& csrs);
 
-// Executes `SRET`: returns `false` if `cpu.priv == PrivMode::User`, S-mode is
-// unsupported, or `cpu.priv == PrivMode::Supervisor && mstatus.TSR == 1`;
+// Executes `SRET`: returns `false` if `csrs.Priv() == PrivMode::USER`, S-mode is
+// unsupported, or `csrs.Priv() == PrivMode::SUPERVISOR && mstatus.TSR == 1`;
 // otherwise restores `pc = sepc`, `priv = SPP`, `SIE = SPIE`, sets `SPIE = 1`,
 // `SPP = 0`, clears `MPRV = 0`, and invalidates any LR/SC reservation.
 bool ExecSret(CpuState& cpu, CsrBank& csrs);
 
 // Checks `effective_mip() & mie()` against `mideleg` and global `MIE`/`SIE`
-// enable rules for `cpu.priv`, returning the highest-priority deliverable
+// enable rules for `csrs.Priv()`, returning the highest-priority deliverable
 // interrupt (`MEI > MSI > MTI > SEI > SSI > STI`) or `std::nullopt`.
 std::optional<TrapCause> CheckPendingInterrupt(const CpuState& cpu, const CsrBank& csrs);
 

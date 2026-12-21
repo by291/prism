@@ -78,7 +78,7 @@ struct RuntimeEnv {
 };
 
 // Sentinel `cause` passed by `ECALL` to `RuntimeHelperTable::trap` so the
-// runtime helper resolves `EnvironmentCallFrom{U,S,M}` (`8 + uint64(cpu->priv)`)
+// runtime helper resolves `EnvironmentCallFrom{U,S,M}` (`8 + uint64(csrs.Priv())`)
 // dynamically at execution time.
 inline constexpr uint64_t kTrapCauseEcall = ~uint64_t{0};
 

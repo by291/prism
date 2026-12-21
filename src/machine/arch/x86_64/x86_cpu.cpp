@@ -573,7 +573,7 @@ void X86Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*is_w
   ResetTransientDebugState();
 
   std::memset(ctx.cpu.gpr, 0, sizeof(ctx.cpu.gpr));
-  std::memset(ctx.cpu.fpr, 0, sizeof(ctx.cpu.fpr));
+  std::memset(ctx.cpu.vreg_lo, 0, sizeof(ctx.cpu.vreg_lo));
   std::memset(ctx.cpu.vreg_hi, 0, sizeof(ctx.cpu.vreg_hi));
 
   if (start_powered_off) {
@@ -633,7 +633,7 @@ void X86Cpu::ResetToRealModeLocal(CpuContext& ctx, uint16_t cs_selector) {
   ResetTransientDebugState();
 
   std::memset(ctx.cpu.gpr, 0, sizeof(ctx.cpu.gpr));
-  std::memset(ctx.cpu.fpr, 0, sizeof(ctx.cpu.fpr));
+  std::memset(ctx.cpu.vreg_lo, 0, sizeof(ctx.cpu.vreg_lo));
   std::memset(ctx.cpu.vreg_hi, 0, sizeof(ctx.cpu.vreg_hi));
 
   sysregs_.ResetToRealMode(ctx.cpu, cs_selector);

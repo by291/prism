@@ -389,9 +389,9 @@ void Aarch64Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*
   ctx.cpu.pc = boot.entry_pc;
   ctx.cpu.next_pc = boot.entry_pc;
   A64Pstate(ctx.cpu) = a64::kPstateEl1 | a64::kPstateSpSel | a64::kPstateDaifMask;
-  ctx.cpu.nzcv = 0ULL;
-  ctx.cpu.fpcr = 0U;
-  ctx.cpu.fpsr = 0U;
+  A64Nzcv(ctx.cpu) = 0ULL;
+  SetA64Fpcr(ctx.cpu, 0U);
+  SetA64Fpsr(ctx.cpu, 0U);
   std::memset(ctx.cpu.gpr, 0, sizeof(ctx.cpu.gpr));
   ctx.cpu.gpr[0] = boot.dtb_addr;
   ctx.cpu.tlb_ptr = ctx.tlb.Data();
@@ -545,23 +545,23 @@ bool Aarch64Cpu::ReadGdbReg(const CpuContext& ctx, uint32_t regnum,
   }
   if (regnum == kGdbRegCpsr) {
     const uint32_t cpsr = static_cast<uint32_t>((A64Pstate(ctx.cpu) & ~a64::kPstateNzcvMask) |
-                                                (ctx.cpu.nzcv & a64::kPstateNzcvMask));
+                                                (A64Nzcv(ctx.cpu) & a64::kPstateNzcvMask));
     StoreLe32(cpsr, out);
     return true;
   }
   if (regnum >= kGdbRegV0 && regnum < kGdbRegV0 + 32U) {
     const uint32_t v = regnum - kGdbRegV0;
     out.resize(16U);
-    std::memcpy(out.data(), &ctx.cpu.fpr[v], 8U);
+    std::memcpy(out.data(), &ctx.cpu.vreg_lo[v], 8U);
     std::memcpy(out.data() + 8U, &ctx.cpu.vreg_hi[v], 8U);
     return true;
   }
   if (regnum == kGdbRegFpsr) {
-    StoreLe32(ctx.cpu.fpsr, out);
+    StoreLe32(A64Fpsr(ctx.cpu), out);
     return true;
   }
   if (regnum == kGdbRegFpcr) {
-    StoreLe32(ctx.cpu.fpcr, out);
+    StoreLe32(A64Fpcr(ctx.cpu), out);
     return true;
   }
   if (regnum >= kGdbRegSysBase && regnum < kGdbRegSysBase + kGdbRegSysCount) {
@@ -666,7 +666,7 @@ bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const u
     sysregs_.SwapSpForTransition(ctx.cpu, a64::CurrentEl(old_pstate), a64::UsesSpElx(old_pstate),
                                  a64::CurrentEl(new_pstate), a64::UsesSpElx(new_pstate));
     pstate = new_pstate;
-    ctx.cpu.nzcv = raw & a64::kPstateNzcvMask;
+    A64Nzcv(ctx.cpu) = raw & a64::kPstateNzcvMask;
     if (((old_pstate ^ new_pstate) & (a64::kPstateSs | a64::kPstateD)) != 0ULL) {
       ctx.cpu.exec_budget = 0;
     }
@@ -681,7 +681,7 @@ bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const u
       return false;
     }
     const uint32_t v = regnum - kGdbRegV0;
-    std::memcpy(&ctx.cpu.fpr[v], data.data(), 8U);
+    std::memcpy(&ctx.cpu.vreg_lo[v], data.data(), 8U);
     std::memcpy(&ctx.cpu.vreg_hi[v], data.data() + 8U, 8U);
     return true;
   }
@@ -689,14 +689,14 @@ bool Aarch64Cpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const u
     if (data.size() != 4U) {
       return false;
     }
-    ctx.cpu.fpsr = LoadLe32(data);
+    SetA64Fpsr(ctx.cpu, LoadLe32(data));
     return true;
   }
   if (regnum == kGdbRegFpcr) {
     if (data.size() != 4U) {
       return false;
     }
-    ctx.cpu.fpcr = LoadLe32(data);
+    SetA64Fpcr(ctx.cpu, LoadLe32(data));
     return true;
   }
   if (regnum >= kGdbRegSysBase && regnum < kGdbRegSysBase + kGdbRegSysCount) {

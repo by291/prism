@@ -459,7 +459,7 @@ TEST(MachineElfTest, SupervisorSstcTimerInterruptViaWfiInIrInterpAndJit) {
     ASSERT_TRUE(exit_res.IsOk()) << exit_res.GetStatus().Message();
     EXPECT_EQ(exit_res.Value(), 0);
     EXPECT_EQ(uart_out, "TD");
-    EXPECT_EQ(machine.Cpu().priv, PrivMode::SUPERVISOR);
+    EXPECT_EQ(machine.Csrs().Priv(), PrivMode::SUPERVISOR);
     EXPECT_GT(machine.Stats().guest_insns, 0ULL);
   }
 }
@@ -1859,7 +1859,7 @@ TEST(MachineElfTest, CpuContextResetToBootWarmRebootFlushesMmuBankAndNapotState)
 
   const uint64_t sv39_satp =
       (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) | (kL2Pt >> 12);
-  hart.cpu.priv = PrivMode::SUPERVISOR;
+  rv.Csrs().SetPriv(PrivMode::SUPERVISOR);
   ASSERT_TRUE(rv.Csrs().WriteWithChanges(prism::csr::kSatp, hart.cpu, sv39_satp).ok);
 
   uint64_t loaded = 0ULL;
@@ -1892,7 +1892,7 @@ TEST(MachineElfTest, CpuContextResetToBootWarmRebootFlushesMmuBankAndNapotState)
   hart.ResetToBoot(boot_params, /*is_warm_reboot=*/true);
 
   EXPECT_EQ(hart.cpu.pc, boot_params.entry_pc);
-  EXPECT_EQ(hart.cpu.priv, PrivMode::MACHINE);
+  EXPECT_EQ(rv.Csrs().Priv(), PrivMode::MACHINE);
   EXPECT_EQ(hart.cpu.cpu_id, kHartId);
   EXPECT_EQ(hart.cpu.gpr[10], kHartId);
   EXPECT_EQ(hart.cpu.gpr[11], boot_params.dtb_addr);
@@ -1924,7 +1924,7 @@ TEST(MachineElfTest, CpuContextResetToBootWarmRebootFlushesMmuBankAndNapotState)
   write_u64(kL0Pt + (vpn0_page0 * 8ULL), ((kNewPhysBase >> 12) << 10) | kRwAd);
   write_u64(kL0Pt + (vpn0_page1 * 8ULL), (((kNewPhysBase + prism::kPageSize) >> 12) << 10) | kRwAd);
 
-  hart.cpu.priv = PrivMode::SUPERVISOR;
+  rv.Csrs().SetPriv(PrivMode::SUPERVISOR);
   ASSERT_TRUE(rv.Csrs().WriteWithChanges(prism::csr::kSatp, hart.cpu, sv39_satp).ok);
 
   loaded = 0ULL;

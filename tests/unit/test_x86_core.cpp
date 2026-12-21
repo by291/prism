@@ -636,7 +636,6 @@ struct X86TestRig {
 
   void EnterRing3(uint64_t rip, uint64_t rsp, uint64_t rflags) {
     sysregs.SetCpl(3U);
-    cpu.priv = prism::PrivMode::USER;
     sysregs.SetSeg(X86Seg::CS, X86SegDesc{0x23U, 0ULL, 0xFFFF'FFFFU,
                                           segf::kP | segf::kS | segf::kG | segf::kL |
                                               (3U << segf::kDplShift) | segf::kTypeCodeReadExec});
@@ -669,7 +668,6 @@ TEST(X86TrapTest, Idt64Ring3To0IstIretqSyscallSysretAndNonCanonicalSysret) {
   ASSERT_TRUE(prism::DeliverX86Trap(rig.cpu, rig.sysregs, rig.mmu, pf_trap));
 
   EXPECT_EQ(rig.sysregs.Cpl(), 0U);
-  EXPECT_EQ(rig.cpu.priv, prism::PrivMode::SUPERVISOR);
   EXPECT_EQ(rig.sysregs.Seg(X86Seg::CS).selector, 0x08U);
   EXPECT_EQ(rig.cpu.pc, X86TestRig::kPfHandler);
   EXPECT_EQ(rig.sysregs.Cr2(), kFaultVa);
@@ -694,7 +692,6 @@ TEST(X86TrapTest, Idt64Ring3To0IstIretqSyscallSysretAndNonCanonicalSysret) {
   rig.cpu.gpr[kRsp] += 8ULL;
   ASSERT_TRUE(prism::ExecuteX86Iretq(rig.cpu, rig.sysregs, rig.mmu));
   EXPECT_EQ(rig.sysregs.Cpl(), 3U);
-  EXPECT_EQ(rig.cpu.priv, prism::PrivMode::USER);
   EXPECT_EQ(rig.sysregs.Seg(X86Seg::CS).selector, 0x23U);
   EXPECT_EQ(rig.sysregs.Seg(X86Seg::SS).selector, 0x1BU);
   EXPECT_EQ(rig.cpu.pc, X86TestRig::kUserRip);
@@ -718,7 +715,6 @@ TEST(X86TrapTest, Idt64Ring3To0IstIretqSyscallSysretAndNonCanonicalSysret) {
 
   // `IRETQ` rejects a non-canonical target `RIP` with `#GP(0)` without changing CPL.
   rig.sysregs.SetCpl(0U);
-  rig.cpu.priv = prism::PrivMode::SUPERVISOR;
   rig.mmu.SyncActiveTlb(rig.cpu, rig.sysregs);
   ASSERT_TRUE(rig.bus.WritePhys(kUserIretFrame + 0U, 8U, 0x0000'8000'0000'0000ULL));
   rig.cpu.gpr[kRsp] = kUserIretFrame;
@@ -731,7 +727,6 @@ TEST(X86TrapTest, Idt64Ring3To0IstIretqSyscallSysretAndNonCanonicalSysret) {
 
   // 2. IST vector (`NMI`, IST1) switches to `TSS.IST[1]` even when already in Ring 0.
   rig.sysregs.SetCpl(0U);
-  rig.cpu.priv = prism::PrivMode::SUPERVISOR;
   rig.sysregs.SetSeg(
       X86Seg::CS, X86SegDesc{0x08U, 0ULL, 0xFFFF'FFFFU,
                              segf::kP | segf::kS | segf::kG | segf::kL | segf::kTypeCodeReadExec});
@@ -834,7 +829,6 @@ TEST(X86TrapTest, Idt64Ring3To0IstIretqSyscallSysretAndNonCanonicalSysret) {
   EXPECT_TRUE(prism::UnpackX86TrapHasErrorCode(rig.cpu.pending_trap.code));
   EXPECT_EQ(prism::UnpackX86TrapErrorCode(rig.cpu.pending_trap.code), 0U);
   EXPECT_EQ(rig.sysregs.Cpl(), 0U);
-  EXPECT_EQ(rig.cpu.priv, prism::PrivMode::SUPERVISOR);
   EXPECT_EQ(rig.sysregs.Seg(X86Seg::CS).selector, 0x08U);
   rig.cpu.trap_pending = false;
 
@@ -843,7 +837,6 @@ TEST(X86TrapTest, Idt64Ring3To0IstIretqSyscallSysretAndNonCanonicalSysret) {
   rig.cpu.gpr[kR11] |= prism::kX86RflagsRf | prism::kX86RflagsVm;
   ASSERT_TRUE(prism::ExecuteX86Sysret(rig.cpu, rig.sysregs, rig.mmu, /*is_64bit=*/true));
   EXPECT_EQ(rig.sysregs.Cpl(), 3U);
-  EXPECT_EQ(rig.cpu.priv, prism::PrivMode::USER);
   EXPECT_EQ(rig.sysregs.Seg(X86Seg::CS).selector, 0x23U);
   EXPECT_EQ(rig.sysregs.Seg(X86Seg::SS).selector, 0x1BU);
   EXPECT_EQ(rig.cpu.pc, saved_rcx);

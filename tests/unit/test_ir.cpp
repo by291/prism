@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "core/arch/aarch64/a64_defs.hpp"
 #include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
@@ -784,7 +785,7 @@ TEST(IrTest, ReadWriteFprVerifierPrinterInterpreterAndOptimizerIncludingF0) {
   // 1. Verifier rejects out-of-range FPR indices (>= 32).
   {
     prism::IrBuilder b(0x80000000ULL);
-    (void)b.EmitReadFpr(32);
+    (void)b.EmitReadVregLo(32);
     b.EmitExitDirect(0, 0x80000004ULL, 1);
     std::string err;
     EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
@@ -792,53 +793,53 @@ TEST(IrTest, ReadWriteFprVerifierPrinterInterpreterAndOptimizerIncludingF0) {
   {
     prism::IrBuilder b(0x80000000ULL);
     const prism::IrTemp v = b.EmitConst(0x1234ULL);
-    b.EmitWriteFpr(32, v);
+    b.EmitWriteVregLo(32, v);
     b.EmitExitDirect(0, 0x80000004ULL, 1);
     std::string err;
     EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
   }
 
-  // 2. Printer, interpreter, and optimizer preserve `f0` as a full read-write register
-  //    (unlike `x0`), coalesce `write_fpr f0 -> read_fpr f0`, and flush dirty FPRs before
+  // 2. Printer, interpreter, and optimizer preserve `v0`/`f0` as a full read-write register
+  //    (unlike `x0`), coalesce `write_vreg_lo v0 -> read_vreg_lo v0`, and flush dirty lanes before
   //    trapping ops (`GUEST_LOAD`, `CALL_HELPER`) while invalidating read cache across calls.
   static auto mutate_f0_helper =
       +[](prism::CpuState* cpu, uint64_t, uint64_t, uint64_t, uint64_t) -> uint64_t {
-    // Confirm `f0` was flushed before the helper ran, then mutate `f0` inside the helper.
-    EXPECT_EQ(cpu->fpr[0], 0xFFFF'FFFF'3F80'0000ULL);
-    cpu->fpr[0] = 0xFFFF'FFFF'4000'0000ULL;
+    // Confirm `v0` was flushed before the helper ran, then mutate `v0` inside the helper.
+    EXPECT_EQ(cpu->vreg_lo[0], 0xFFFF'FFFF'3F80'0000ULL);
+    cpu->vreg_lo[0] = 0xFFFF'FFFF'4000'0000ULL;
     return 0ULL;
   };
 
   prism::IrBuilder b(0x80000000ULL);
   const prism::IrTemp c1 = b.EmitConst(0xFFFF'FFFF'3F80'0000ULL);
-  b.EmitWriteFpr(0, c1);
-  const prism::IrTemp r0_cached = b.EmitReadFpr(0);
-  b.EmitWriteFpr(31, r0_cached);
+  b.EmitWriteVregLo(0, c1);
+  const prism::IrTemp r0_cached = b.EmitReadVregLo(0);
+  b.EmitWriteVregLo(31, r0_cached);
   (void)b.EmitCallHelper(reinterpret_cast<void*>(mutate_f0_helper), {}, false);
-  const prism::IrTemp r0_reloaded = b.EmitReadFpr(0);
-  b.EmitWriteFpr(1, r0_reloaded);
+  const prism::IrTemp r0_reloaded = b.EmitReadVregLo(0);
+  b.EmitWriteVregLo(1, r0_reloaded);
   b.EmitExitDirect(0, 0x80000010ULL, 4);
 
   std::string err;
   ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
   const std::string printed = prism::PrintIr(b.Block());
-  EXPECT_NE(printed.find("write_fpr f0"), std::string::npos);
-  EXPECT_NE(printed.find("read_fpr f0"), std::string::npos);
-  EXPECT_NE(printed.find("write_fpr f31"), std::string::npos);
+  EXPECT_NE(printed.find("write_vreg_lo v0"), std::string::npos);
+  EXPECT_NE(printed.find("read_vreg_lo v0"), std::string::npos);
+  EXPECT_NE(printed.find("write_vreg_lo v31"), std::string::npos);
 
   prism::IrBlock opt = b.Block();
   prism::OptimizeIr(opt);
   ASSERT_TRUE(prism::VerifyIr(opt, &err)) << err;
 
-  // `r0_cached` before `CallHelper` should be coalesced away, leaving only 1 `READ_FPR` (after
-  // call).
-  size_t read_fpr_count = 0;
+  // `r0_cached` before `CallHelper` should be coalesced away, leaving only 1 `READ_VREG_LO`
+  // (after call).
+  size_t read_vreg_lo_count = 0;
   for (const prism::IrInst& inst : opt.insts) {
-    if (inst.op == prism::IrOp::READ_FPR) {
-      ++read_fpr_count;
+    if (inst.op == prism::IrOp::READ_VREG_LO) {
+      ++read_vreg_lo_count;
     }
   }
-  EXPECT_EQ(read_fpr_count, 1U);
+  EXPECT_EQ(read_vreg_lo_count, 1U);
 
   prism::CpuState cpu_unopt{};
   prism::CpuState cpu_opt{};
@@ -846,19 +847,19 @@ TEST(IrTest, ReadWriteFprVerifierPrinterInterpreterAndOptimizerIncludingF0) {
   prism::RunIrBlock(b.Block(), cpu_unopt, hooks);
   prism::RunIrBlock(opt, cpu_opt, hooks);
 
-  EXPECT_EQ(cpu_unopt.fpr[0], 0xFFFF'FFFF'4000'0000ULL);
-  EXPECT_EQ(cpu_unopt.fpr[1], 0xFFFF'FFFF'4000'0000ULL);
-  EXPECT_EQ(cpu_unopt.fpr[31], 0xFFFF'FFFF'3F80'0000ULL);
-  EXPECT_EQ(cpu_opt.fpr[0], cpu_unopt.fpr[0]);
-  EXPECT_EQ(cpu_opt.fpr[1], cpu_unopt.fpr[1]);
-  EXPECT_EQ(cpu_opt.fpr[31], cpu_unopt.fpr[31]);
+  EXPECT_EQ(cpu_unopt.vreg_lo[0], 0xFFFF'FFFF'4000'0000ULL);
+  EXPECT_EQ(cpu_unopt.vreg_lo[1], 0xFFFF'FFFF'4000'0000ULL);
+  EXPECT_EQ(cpu_unopt.vreg_lo[31], 0xFFFF'FFFF'3F80'0000ULL);
+  EXPECT_EQ(cpu_opt.vreg_lo[0], cpu_unopt.vreg_lo[0]);
+  EXPECT_EQ(cpu_opt.vreg_lo[1], cpu_unopt.vreg_lo[1]);
+  EXPECT_EQ(cpu_opt.vreg_lo[31], cpu_unopt.vreg_lo[31]);
 
-  // 3. Dirty `f0` must flush before trapping `GUEST_LOAD` / `GUEST_STORE` barriers
-  //    so a mid-TB memory fault preserves the updated `cpu.fpr[0]` value.
+  // 3. Dirty `v0` must flush before trapping `GUEST_LOAD` / `GUEST_STORE` barriers
+  //    so a mid-TB memory fault preserves the updated `cpu.vreg_lo[0]` value.
   {
     prism::IrBuilder mb(0x80000000ULL);
     const prism::IrTemp v = mb.EmitConst(0x4009'21FB'5444'2D18ULL);
-    mb.EmitWriteFpr(0, v);
+    mb.EmitWriteVregLo(0, v);
     const prism::IrTemp bad_addr = mb.EmitConst(0xDEAD'BEEFULL);
     (void)mb.EmitGuestLoad(prism::MemWidth::U64, bad_addr);
     mb.EmitExitDirect(0, 0x80000008ULL, 2);
@@ -870,7 +871,7 @@ TEST(IrTest, ReadWriteFprVerifierPrinterInterpreterAndOptimizerIncludingF0) {
     prism::CpuState cpu_fault{};
     prism::RunIrBlock(mopt, cpu_fault, prism::IrRuntimeHooks{});
     EXPECT_TRUE(cpu_fault.trap_pending);
-    EXPECT_EQ(cpu_fault.fpr[0], 0x4009'21FB'5444'2D18ULL);
+    EXPECT_EQ(cpu_fault.vreg_lo[0], 0x4009'21FB'5444'2D18ULL);
   }
 }
 
@@ -1153,14 +1154,14 @@ TEST(IrTest, OptimizerPreservesGprCacheAcrossPreservesGprHelperAndTracksLoadSetC
   {
     prism::IrBuilder b(0x8000'1000ULL);
     const prism::IrTemp g5_a = b.EmitReadGpr(5);
-    const prism::IrTemp f1_a = b.EmitReadFpr(1);
+    const prism::IrTemp f1_a = b.EmitReadVregLo(1);
     b.EmitWriteGpr(7, g5_a);  // Dirty GPR before call -> must flush before helper.
     (void)b.EmitCallHelper(reinterpret_cast<void*>(dummy_helper), {f1_a}, false,
                            prism::CallHelperEffect::PRESERVES_GPR);
     const prism::IrTemp g5_b = b.EmitReadGpr(5);
-    const prism::IrTemp f1_b = b.EmitReadFpr(1);
+    const prism::IrTemp f1_b = b.EmitReadVregLo(1);
     b.EmitWriteGpr(6, g5_b);
-    b.EmitWriteFpr(2, f1_b);
+    b.EmitWriteVregLo(2, f1_b);
     b.EmitExitDirect(0, 0x8000'1004ULL, 1);
 
     prism::IrBlock blk = b.TakeBlock();
@@ -1168,8 +1169,8 @@ TEST(IrTest, OptimizerPreservesGprCacheAcrossPreservesGprHelperAndTracksLoadSetC
     std::string err;
     ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
 
-    EXPECT_EQ(count_op(blk, prism::IrOp::READ_GPR), 1U);  // `x5` survived!
-    EXPECT_EQ(count_op(blk, prism::IrOp::READ_FPR), 2U);  // `f1` invalidated!
+    EXPECT_EQ(count_op(blk, prism::IrOp::READ_GPR), 1U);      // `x5` survived!
+    EXPECT_EQ(count_op(blk, prism::IrOp::READ_VREG_LO), 2U);  // `v1` invalidated!
     EXPECT_EQ(count_op(blk, prism::IrOp::WRITE_GPR), 2U);
 
     // Dirty `x7` must be flushed strictly before `CALL_HELPER`.
@@ -1405,7 +1406,7 @@ TEST(IrTest, OpTableSemanticFlagCountsAndExtensionPredicates) {
   using prism::IrOp;
 
   constexpr size_t kOpCount = static_cast<size_t>(IrOp::COUNT);
-  EXPECT_EQ(kOpCount, 86U);
+  EXPECT_EQ(kOpCount, 84U);
 
   size_t shift_count = 0;
   size_t zext32_count = 0;
@@ -1555,8 +1556,9 @@ TEST(IrTest, WritableGpr0VregHiNzcvAndBitReverseSemanticsAndCaching) {
 
   // 1. With `gpr0_is_zero == false` (AArch64 `X0`), `READ_GPR(0)` and
   //    `WRITE_GPR(0)` operate on `cpu.gpr[0]` as a normal writable register,
-  //    while `READ_VREG_HI`/`WRITE_VREG_HI` and `READ_NZCV`/`WRITE_NZCV`
-  //    participate in intra-TB register forwarding and dead-store elimination.
+  //    while `READ_VREG_HI`/`WRITE_VREG_HI` and `READ_CPU_U64`/`WRITE_CPU_U64`
+  //    (slot `a64_slot::kNzcv`) participate in intra-TB register forwarding and
+  //    dead-store elimination.
   prism::IrBuilder b(0x4000'0000ULL);
   b.SetGpr0IsZero(false);
 
@@ -1565,13 +1567,13 @@ TEST(IrTest, WritableGpr0VregHiNzcvAndBitReverseSemanticsAndCaching) {
   const prism::IrTemp x0_plus_x1 = b.EmitAlu(IrOp::ADD, x0, x1);
   b.EmitWriteGpr(0, x0_plus_x1);
 
-  // Dead first `WRITE_NZCV` must be eliminated by the optimizer while the
-  // second `WRITE_NZCV` forwards directly into `READ_NZCV` without loading.
+  // Dead first `WRITE_CPU_U64(kNzcv)` must be eliminated by the optimizer while
+  // the second forwards directly into `READ_CPU_U64(kNzcv)` without loading.
   const prism::IrTemp dead_flags = b.EmitAlu(IrOp::NZCV_ADD, x0, x1);
-  b.EmitWriteNzcv(dead_flags);
+  b.EmitWriteCpuU64(prism::a64_slot::kNzcv, dead_flags);
   const prism::IrTemp live_flags = b.EmitAlu(IrOp::NZCV_SUB, x0, x1);
-  b.EmitWriteNzcv(live_flags);
-  const prism::IrTemp read_back_flags = b.EmitReadNzcv();
+  b.EmitWriteCpuU64(prism::a64_slot::kNzcv, live_flags);
+  const prism::IrTemp read_back_flags = b.EmitReadCpuU64(prism::a64_slot::kNzcv);
   b.EmitWriteGpr(2, read_back_flags);
 
   // `VREG_HI` read/write and `REV16`/`REV32`/`RBIT`/`RBIT_W` semantics.
@@ -1590,10 +1592,10 @@ TEST(IrTest, WritableGpr0VregHiNzcvAndBitReverseSemanticsAndCaching) {
   ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
   EXPECT_FALSE(prism::PrintIr(blk).empty());
 
-  // Optimizer must forward `live_flags` (0 `READ_NZCV`) and drop `dead_flags`
-  // (only 1 `WRITE_NZCV` flushed at the exit barrier).
-  EXPECT_EQ(count_op(blk, IrOp::READ_NZCV), 0U);
-  EXPECT_EQ(count_op(blk, IrOp::WRITE_NZCV), 1U);
+  // Optimizer must forward `live_flags` (0 `READ_CPU_U64`) and drop `dead_flags`
+  // (only 1 `WRITE_CPU_U64` flushed at the exit barrier).
+  EXPECT_EQ(count_op(blk, IrOp::READ_CPU_U64), 0U);
+  EXPECT_EQ(count_op(blk, IrOp::WRITE_CPU_U64), 1U);
   EXPECT_EQ(count_op(blk, IrOp::NZCV_ADD), 0U);
 
   prism::CpuState cpu{};
@@ -1603,8 +1605,8 @@ TEST(IrTest, WritableGpr0VregHiNzcvAndBitReverseSemanticsAndCaching) {
   prism::RunIrBlock(blk, cpu, prism::IrRuntimeHooks{});
 
   EXPECT_EQ(cpu.gpr[0], 0x8000'0000'8000'0000ULL);
-  EXPECT_EQ(cpu.nzcv, prism::NzcvSub64(0x8000'0000'7FFF'FFFFULL, 1ULL));
-  EXPECT_EQ(cpu.gpr[2], cpu.nzcv);
+  EXPECT_EQ(prism::A64Nzcv(cpu), prism::NzcvSub64(0x8000'0000'7FFF'FFFFULL, 1ULL));
+  EXPECT_EQ(cpu.gpr[2], prism::A64Nzcv(cpu));
   EXPECT_EQ(cpu.vreg_hi[1], 0x0201'0403'0605'0807ULL);
   EXPECT_EQ(cpu.vreg_hi[2], 0x0403'0201'0807'0605ULL);
   EXPECT_EQ(cpu.gpr[3], prism::BitReverse64(0x0102'0304'0506'0708ULL));

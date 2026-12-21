@@ -19,7 +19,7 @@
 //    behavior: once all PTE and final physical PMP checks pass, `A` (and `D`
 //    on `Store`) are committed atomically to guest DRAM PTEs.
 // 2. Effective privilege honors `mstatus.MPRV == 1` (`MPP`) for `Load`/`Store`,
-//    while `Fetch` ALWAYS uses `cpu.priv` (`MPRV` never applies to fetches).
+//    while `Fetch` ALWAYS uses `csrs.Priv()` (`MPRV` never applies to fetches).
 // 3. Cross-page accesses (`(vaddr & 0xFFF) + size > 0x1000`) split cleanly
 //    across both virtual pages; both translations, physical bounds, and both
 //    PTE PMP write permissions are verified before committing either `A`/`D`
@@ -77,7 +77,7 @@ class Mmu {
   const PageTableWalker& Walker() const noexcept { return walker_; }
   const GuestMemoryInspector& Inspector() const noexcept { return inspector_; }
 
-  // Translates `vaddr` under current architectural state (`cpu.priv`, `satp`,
+  // Translates `vaddr` under current architectural state (`csrs.Priv()`, `satp`,
   // `mstatus.MPRV`/`MPP`, `sstatus.SUM`/`MXR`, `menvcfg.PBMTE`, and active PMP
   // rules), performing hardware `A`/`D` PTE updates only after both page-table
   // and final `[paddr, paddr + access_len)` PMP checks succeed. Does not
@@ -134,7 +134,7 @@ class Mmu {
     gdb_watchpoints_ = watchpoints;
   }
 
-  // Selects the active `SoftTlb` bank for `(cpu.priv, satp, mstatus.MPRV/MPP,
+  // Selects the active `SoftTlb` bank for `(csrs.Priv(), satp, mstatus.MPRV/MPP,
   // sstatus.SUM/MXR)`, flushes that bank only if its cached `(satp, MXR)`
   // drifted, and updates `cpu.tlb_ptr` (when non-null) without flushing other banks.
   void SyncActiveTlb(CpuState& cpu, const CsrBank& csrs) noexcept;
@@ -199,7 +199,7 @@ class Mmu {
     bool operator==(const BankContext&) const = default;
   };
 
-  // Selects the `TlbBank` matching `(cpu.priv, satp, mstatus.MPRV/MPP,
+  // Selects the `TlbBank` matching `(csrs.Priv(), satp, mstatus.MPRV/MPP,
   // sstatus.SUM/MXR)` and flushes that bank if its cached `(satp, MXR)` drifted.
   TlbBank PrepareTlbBank(const CpuState& cpu, const CsrBank& csrs) noexcept;
 

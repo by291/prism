@@ -174,7 +174,7 @@ struct TestHarness {
     env.on_drain_smc = [this]() { ++smc_drains; };
     cpu.machine_ptr = &env;
     cpu.tlb_ptr = tlb.Data();
-    cpu.priv = PrivMode::MACHINE;
+    csrs.SetPriv(PrivMode::MACHINE);
   }
 
   void StepOneTb() {
@@ -282,7 +282,7 @@ TEST(TranslatorTbTest, CrossPageInstructionFetchBoundaryReviewFocus1) {
   bool ctx_changed = false;
   ASSERT_TRUE(h.csrs.Write(prism::csr::kSatp, h.cpu, MakeSv39Satp(l2_pt), ctx_changed));
   ASSERT_TRUE(h.csrs.Write(prism::csr::kStvec, h.cpu, 0x8000'0200ULL, ctx_changed));
-  h.cpu.priv = PrivMode::SUPERVISOR;
+  h.csrs.SetPriv(PrivMode::SUPERVISOR);
 
   // Place 16-bit `c.nop` at `0x8000_0ffc` and 32-bit `addi x10, x10, 7` at `0x8000_0ffe`
   // (straddling the 4 KiB boundary into `0x8000_1000`).
@@ -339,7 +339,7 @@ TEST(TranslatorTbTest, CrossPageInstructionFetchBoundaryReviewFocus1) {
   //    stops immediately after the straddling instruction at `0x8000_1002`.
   {
     MapSv394k(h.bus, l2_pt, l1_pt, l0_pt, page2_va, page2_pa, kPteV | kPteR | kPteX);
-    h.cpu.priv = PrivMode::SUPERVISOR;
+    h.csrs.SetPriv(PrivMode::SUPERVISOR);
     h.cpu.pc = 0x8000'0FFEULL;
     h.cpu.gpr[10] = 35ULL;
     h.tlb.FlushAll();
@@ -604,7 +604,7 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
   const int flushes_before_mret = h.vaddr_cache_flushes;
   h.cpu.exec_budget = 100;
   h.StepOneTb();
-  EXPECT_EQ(h.cpu.priv, PrivMode::SUPERVISOR);
+  EXPECT_EQ(h.csrs.Priv(), PrivMode::SUPERVISOR);
   EXPECT_EQ(h.cpu.pc, kDramBase + 0x14ULL);
   EXPECT_EQ(h.vaddr_cache_flushes, flushes_before_mret + 1);
   EXPECT_EQ(h.cpu.exec_budget, 0ULL);
@@ -636,7 +636,7 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
   h.StepOneTb();
   h.cpu.exec_budget = 100;
   h.StepOneTb();
-  EXPECT_EQ(h.cpu.priv, PrivMode::USER);
+  EXPECT_EQ(h.csrs.Priv(), PrivMode::USER);
   EXPECT_EQ(h.cpu.pc, u_code_va);
   EXPECT_EQ(h.cpu.exec_budget, 0ULL);
 
@@ -649,12 +649,12 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
 
   // Additional privilege-trap checks in S-mode (`TVM`, `TSR`, `TW`) & RO CSR write fault.
   h.cpu.trap_pending = false;
-  h.cpu.priv = PrivMode::MACHINE;
+  h.csrs.SetPriv(PrivMode::MACHINE);
   bool ctx_changed = false;
   const uint64_t trap_bits =
       prism::csr::kMstatusTvm | prism::csr::kMstatusTsr | prism::csr::kMstatusTw;
   ASSERT_TRUE(h.csrs.Write(prism::csr::kMstatus, h.cpu, h.csrs.Mstatus() | trap_bits, ctx_changed));
-  h.cpu.priv = PrivMode::SUPERVISOR;
+  h.csrs.SetPriv(PrivMode::SUPERVISOR);
 
   // TVM traps SFENCE.VMA in S-mode.
   ASSERT_TRUE(h.bus.WritePhys(kDramBase + 0x100ULL, 4, sfence_all));
@@ -687,7 +687,7 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
   // Writing read-only CSR (`mhartid` from M-mode) traps with IllegalInstruction and `tval ==
   // raw`.
   h.cpu.trap_pending = false;
-  h.cpu.priv = PrivMode::MACHINE;
+  h.csrs.SetPriv(PrivMode::MACHINE);
   const uint32_t ro_csr_write = Csrrw(10, prism::csr::kMhartid, 11);
   ASSERT_TRUE(h.bus.WritePhys(kDramBase + 0x10CULL, 4, ro_csr_write));
   h.cpu.pc = kDramBase + 0x10CULL;
@@ -829,7 +829,7 @@ TEST(TranslatorTbTest, MaxTbInsnsLimitNonFirstFetchFaultAndReadOnlyAmoTrap) {
     code.Emit32(0x30200073U);                                     // mret (illegal in S-mode)
     code.Emit32(Csrrs(0, prism::csr::kMie, 13));                  // mie write (IRQ recheck)
 
-    h.cpu.priv = PrivMode::SUPERVISOR;
+    h.csrs.SetPriv(PrivMode::SUPERVISOR);
     h.cpu.pc = code_va;
     h.cpu.gpr[10] = 0x9999ULL;
     h.cpu.gpr[11] = ro_va;
@@ -858,7 +858,7 @@ TEST(TranslatorTbTest, MaxTbInsnsLimitNonFirstFetchFaultAndReadOnlyAmoTrap) {
 
     // MIE write in M-mode zeroes exec_budget for dispatcher interrupt re-check.
     h.cpu.trap_pending = false;
-    h.cpu.priv = PrivMode::MACHINE;
+    h.csrs.SetPriv(PrivMode::MACHINE);
     h.cpu.pc = code_va + 8ULL;
     h.cpu.gpr[13] = prism::csr::kIrqMtip;
     h.cpu.exec_budget = 50ULL;
@@ -888,7 +888,7 @@ TEST(TranslatorTbTest, SstatusSieToggleAndSamePrivSretPreserveTlbAndVaddrCache) 
   code.Emit32(0x10200073U);                                                           // sret
 
   bool changed = false;
-  h.cpu.priv = PrivMode::SUPERVISOR;
+  h.csrs.SetPriv(PrivMode::SUPERVISOR);
   h.cpu.pc = kDramBase;
   h.cpu.gpr[10] = prism::csr::kSstatusSum;
   ASSERT_TRUE(h.csrs.Write(prism::csr::kSstatus, h.cpu,
@@ -928,7 +928,7 @@ TEST(TranslatorTbTest, SstatusSieToggleAndSamePrivSretPreserveTlbAndVaddrCache) 
   const int flushes_before_sret = h.vaddr_cache_flushes;
   h.cpu.exec_budget = 100;
   h.StepOneTb();
-  EXPECT_EQ(h.cpu.priv, PrivMode::SUPERVISOR);
+  EXPECT_EQ(h.csrs.Priv(), PrivMode::SUPERVISOR);
   EXPECT_EQ(h.cpu.pc, kDramBase + 0x100ULL);
   EXPECT_EQ(h.tlb.EntryFor(kDataPage).read_tag, kDataPage);
   EXPECT_EQ(h.vaddr_cache_flushes, flushes_before_sret);
@@ -1027,7 +1027,7 @@ TEST(TranslatorTbTest, LrScCasDetectsExternalMemoryModificationAndAmoUsesHostAto
         Mmu mmu(bus, tlb, {}, /*smp_mode=*/true);
         CsrBank csrs(MakePhase1Isa());
         CpuState cpu{};
-        cpu.priv = PrivMode::MACHINE;
+        csrs.SetPriv(PrivMode::MACHINE);
         RuntimeEnv env{};
         env.csrs = &csrs;
         env.mmu = &mmu;
@@ -1072,7 +1072,7 @@ TEST(TranslatorTbTest, NonPageAlignedDramBoundaryFallbackForRvcAndRv32Fetch) {
   Mmu mmu(bus, tlb, {});
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   Translator translator(MakePhase1Isa(), prism::MakeDefaultRuntimeHelpers(), /*max_tb_insns=*/8);
 
   const uint64_t tail_pc = kDramBase + 62ULL;

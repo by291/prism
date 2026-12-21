@@ -87,12 +87,10 @@ constexpr bool IrOpPreservesX86_64Flags(IrOp op) noexcept {
     case IrOp::MOV:
     case IrOp::READ_GPR:
     case IrOp::WRITE_GPR:
-    case IrOp::READ_FPR:
-    case IrOp::WRITE_FPR:
+    case IrOp::READ_VREG_LO:
+    case IrOp::WRITE_VREG_LO:
     case IrOp::READ_VREG_HI:
     case IrOp::WRITE_VREG_HI:
-    case IrOp::READ_NZCV:
-    case IrOp::WRITE_NZCV:
     case IrOp::READ_CPU_U64:
     case IrOp::WRITE_CPU_U64:
     case IrOp::READ_PC_PAGE_BASE:
@@ -491,8 +489,8 @@ void EmitCmpImm64(EmitCtx& ctx, const x86::Gpq& reg, uint64_t imm_val) {
 }
 
 // Lowers constants, temp moves, and architectural `CpuState` register/page-base
-// transfers (`CONST_I64`, `MOV`, `READ_GPR`, `WRITE_GPR`, `READ_FPR`,
-// `WRITE_FPR`, `READ_PC_PAGE_BASE`). Every op here except `CONST_I64` preserves
+// transfers (`CONST_I64`, `MOV`, `READ_GPR`, `WRITE_GPR`, `READ_VREG_LO`,
+// `WRITE_VREG_LO`, `READ_PC_PAGE_BASE`). Every op here except `CONST_I64` preserves
 // live x86_64 EFLAGS (`READ_GPR x0` uses `mov r32, 0`, never `xor`).
 void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
   x86::Assembler& a = ctx.a;
@@ -546,22 +544,22 @@ void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
       return;
     }
 
-    case IrOp::READ_FPR: {
+    case IrOp::READ_VREG_LO: {
       const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
       ctx.Check(
-          a.mov(d, x86::qword_ptr(x86::r12, kFprOffset + static_cast<int32_t>(inst.subop) * 8)),
-          "mov read_fpr");
+          a.mov(d, x86::qword_ptr(x86::r12, kVregLoOffset + static_cast<int32_t>(inst.subop) * 8)),
+          "mov read_vreg_lo");
       ctx.CommitDst(inst.dst, d);
       return;
     }
 
-    case IrOp::WRITE_FPR: {
-      // Unlike RV64 `WRITE_GPR`, `f0` is a normal read-write FP register; `mov`
-      // preserves live x86_64 EFLAGS just like `WRITE_GPR`.
+    case IrOp::WRITE_VREG_LO: {
+      // Unlike RV64 `WRITE_GPR`, `v0`/`f0` is a normal read-write register;
+      // `mov` preserves live x86_64 EFLAGS just like `WRITE_GPR`.
       const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
       ctx.Check(
-          a.mov(x86::qword_ptr(x86::r12, kFprOffset + static_cast<int32_t>(inst.subop) * 8), s),
-          "mov write_fpr");
+          a.mov(x86::qword_ptr(x86::r12, kVregLoOffset + static_cast<int32_t>(inst.subop) * 8), s),
+          "mov write_vreg_lo");
       return;
     }
 
@@ -579,19 +577,6 @@ void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
       ctx.Check(
           a.mov(x86::qword_ptr(x86::r12, kVregHiOffset + static_cast<int32_t>(inst.subop) * 8), s),
           "mov write_vreg_hi");
-      return;
-    }
-
-    case IrOp::READ_NZCV: {
-      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
-      ctx.Check(a.mov(d, x86::qword_ptr(x86::r12, kNzcvOffset)), "mov read_nzcv");
-      ctx.CommitDst(inst.dst, d);
-      return;
-    }
-
-    case IrOp::WRITE_NZCV: {
-      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
-      ctx.Check(a.mov(x86::qword_ptr(x86::r12, kNzcvOffset), s), "mov write_nzcv");
       return;
     }
 
@@ -1617,12 +1602,10 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::MOV:
     case IrOp::READ_GPR:
     case IrOp::WRITE_GPR:
-    case IrOp::READ_FPR:
-    case IrOp::WRITE_FPR:
+    case IrOp::READ_VREG_LO:
+    case IrOp::WRITE_VREG_LO:
     case IrOp::READ_VREG_HI:
     case IrOp::WRITE_VREG_HI:
-    case IrOp::READ_NZCV:
-    case IrOp::WRITE_NZCV:
     case IrOp::READ_CPU_U64:
     case IrOp::WRITE_CPU_U64:
     case IrOp::READ_PC_PAGE_BASE:

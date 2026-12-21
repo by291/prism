@@ -190,7 +190,7 @@ TEST(MmuTlbTest, Sv39FourKibMegapageAndGigapageWithHardwareAdBits) {
   Mmu mmu(bus, tlb, {});
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   bool ctx_changed = false;
 
   const uint64_t l2_pt = kDramBase + 0x1000;
@@ -205,7 +205,7 @@ TEST(MmuTlbTest, Sv39FourKibMegapageAndGigapageWithHardwareAdBits) {
   MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_4k, data_paddr, kPteV | kPteR | kPteW);
   WriteU64Dram(bus, data_paddr + 0x108, 0xDEAD'BEEF'0123'4567ULL);
 
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   uint64_t loaded = 0;
   ASSERT_TRUE(mmu.Load(cpu, csrs, va_4k, 8, loaded));
   EXPECT_EQ(loaded, 0xDEAD'BEEF'0123'4567ULL);
@@ -302,7 +302,7 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
   Mmu mmu(bus, tlb, {});
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   bool ctx_changed = false;
 
   const uint64_t l2_pt = kDramBase + 0x1000;
@@ -329,7 +329,7 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
   uint64_t val = 0;
 
   // U-page accessed from S-mode fails when `sstatus.SUM == 0`.
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   EXPECT_FALSE(mmu.Load(cpu, csrs, va_u, 8, val));
   EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
 
@@ -369,7 +369,7 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
   EXPECT_FALSE(mmu.Load(cpu, csrs, va_x, 8, val));
 
   // U-mode can read U-page, cannot read S-page.
-  cpu.priv = PrivMode::USER;
+  csrs.SetPriv(PrivMode::USER);
   cpu.trap_pending = false;
   ASSERT_TRUE(mmu.Load(cpu, csrs, va_u, 8, val));
   EXPECT_EQ(val, 0xAAAA'BBBB'CCCC'DDDDULL);
@@ -379,7 +379,7 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
   // - Load/store translate as Supervisor (so `va_s` translates to `s_paddr`, while `va_u`
   // faults!).
   // - Instruction fetch ALWAYS uses M-mode Bare (`paddr == vaddr`), ignoring `MPRV`.
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   const uint64_t mprv_s = prism::csr::kMstatusMprv | (static_cast<uint64_t>(PrivMode::SUPERVISOR)
                                                       << prism::csr::kMstatusMppShift);
   ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, mprv_s, ctx_changed));
@@ -404,7 +404,7 @@ TEST(MmuTlbTest, MmioRoutesToDeviceWithoutInstallingSoftTlbTag) {
   Mmu mmu(bus, tlb, {});
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   bool ctx_changed = false;
 
   MockMmioDevice uart;
@@ -426,7 +426,7 @@ TEST(MmuTlbTest, MmioRoutesToDeviceWithoutInstallingSoftTlbTag) {
   ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
   MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_mmio, kUartBase, kPteV | kPteR | kPteW | kPteA | kPteD);
 
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   ASSERT_TRUE(mmu.Store(cpu, csrs, va_mmio + 0x05, 1, 0x41ULL));
   ASSERT_EQ(uart.history.size(), 1U);
   EXPECT_TRUE(uart.history[0].is_write);
@@ -490,7 +490,7 @@ TEST(MmuTlbTest, CrossPageUnalignedLoadStoreAndSecondPageFaultTval) {
   Mmu mmu(bus, tlb, {});
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   bool ctx_changed = false;
 
   const uint64_t l2_pt = kDramBase + 0x1000;
@@ -509,7 +509,7 @@ TEST(MmuTlbTest, CrossPageUnalignedLoadStoreAndSecondPageFaultTval) {
   MapSv394k(bus, l2_pt, l1_pt, l0_pt, 0x2000ULL, phys_page2,
             kPteV | kPteR | kPteW | kPteX | kPteA | kPteD);
 
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
 
   // 8-byte store at 0x1ffc splits into 4 bytes at 0x8000_2ffc and 4 bytes at 0x8000_5000.
   const uint64_t pattern = 0x1122'3344'5566'7788ULL;
@@ -577,7 +577,7 @@ TEST(MmuTlbTest, CodePageWriteTrackingNeverInstallsWriteTagAndFiresCallback) {
   Mmu mmu(bus, tlb, [&invalidated_pages](uint64_t paddr) { invalidated_pages.push_back(paddr); });
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   bool ctx_changed = false;
 
   const uint64_t l2_pt = kDramBase + 0x7000;
@@ -590,7 +590,7 @@ TEST(MmuTlbTest, CodePageWriteTrackingNeverInstallsWriteTagAndFiresCallback) {
   MapSv394k(bus, l2_pt, l1_pt, l0_pt, code_vaddr, code_paddr,
             kPteV | kPteR | kPteW | kPteX | kPteA | kPteD);
 
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
 
   // Mark physical page `0x8000_1000` as a code page.
   bus.MarkCodePage(code_paddr);
@@ -654,7 +654,7 @@ TEST(MmuTlbTest, UnmarkCodePageClearsSinglePageAndRestoresWriteFastPath) {
   Mmu mmu(bus, tlb, [&invalidated_pages](uint64_t paddr) { invalidated_pages.push_back(paddr); });
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
 
   const uint64_t page_a = kDramBase + 0x1000ULL;
   const uint64_t page_b = kDramBase + 0x2000ULL;
@@ -688,7 +688,7 @@ TEST(MmuTlbTest, DebugReadWriteIsSideEffectFreeAndAtomicAcrossPages) {
   Mmu mmu(bus, tlb, [&invalidated_pages](uint64_t paddr) { invalidated_pages.push_back(paddr); });
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   bool ctx_changed = false;
 
   const uint64_t l2_pt = kDramBase + 0x1000;
@@ -712,7 +712,8 @@ TEST(MmuTlbTest, DebugReadWriteIsSideEffectFreeAndAtomicAcrossPages) {
   ASSERT_TRUE(bus.WritePhys(phys_p1 + 0x000ULL, 4, 0x6655'4433ULL));
 
   bus.MarkCodePage(phys_p0);
-  cpu.priv = PrivMode::SUPERVISOR;  // `sstatus.SUM == 0`: normal load/store to `va_p0` would fault.
+  csrs.SetPriv(
+      PrivMode::SUPERVISOR);  // `sstatus.SUM == 0`: normal load/store to `va_p0` would fault.
 
   // 1. `DebugRead` spans both pages without flipping `A`/`D`, populating `SoftTlb`, or trapping.
   uint8_t read_buf[6]{};
@@ -838,13 +839,13 @@ TEST(MmuTlbTest, ConcurrentMultiThreadTranslateAtomicAdUpdatesNeverLoseBits) {
       Mmu mmu(bus, tlb, {}, /*smp_mode=*/true);
       CsrBank csrs(MakePhase1Isa());
       CpuState cpu{};
-      cpu.priv = PrivMode::MACHINE;
+      csrs.SetPriv(PrivMode::MACHINE);
       bool ctx_changed = false;
       if (!csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed)) {
         any_failed.store(true);
         return;
       }
-      cpu.priv = PrivMode::SUPERVISOR;
+      csrs.SetPriv(PrivMode::SUPERVISOR);
 
       while (!start.load(std::memory_order_acquire)) {
       }
@@ -901,7 +902,7 @@ TEST(MmuTlbTest, FourBankSoftTlbPreservesEntriesAcrossPrivAndSumAndShootsDownWri
   ASSERT_TRUE(bus.WritePhys(u_pa, 8, 0x5555'6666'7777'8888ULL));
   ASSERT_TRUE(bus.WritePhys(m_pa, 8, 0x9999'AAAA'BBBB'CCCCULL));
 
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
   MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_s, s_pa, kPteV | kPteR | kPteW | kPteA | kPteD);
   MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_u, u_pa, kPteV | kPteR | kPteW | kPteU | kPteA | kPteD);
@@ -913,12 +914,12 @@ TEST(MmuTlbTest, FourBankSoftTlbPreservesEntriesAcrossPrivAndSumAndShootsDownWri
   EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::BARE);
   EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::BARE));
 
-  cpu.priv = PrivMode::USER;
+  csrs.SetPriv(PrivMode::USER);
   ASSERT_TRUE(mmu.Store(cpu, csrs, va_u, 8, 0x5555'6666'7777'8888ULL));
   EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::USER);
   EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::USER));
 
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   ASSERT_TRUE(mmu.Store(cpu, csrs, va_s, 8, 0x1111'2222'3333'4444ULL));
   EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::KERNEL);
   EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::KERNEL));
@@ -952,7 +953,7 @@ TEST(MmuTlbTest, FourBankSoftTlbPreservesEntriesAcrossPrivAndSumAndShootsDownWri
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL_USER_ACCESS, va_u).read_tag, va_u);
 
   // 5. `FlushSv39Tlb` clears all 3 Sv39 banks while preserving the bare `MACHINE` bank.
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   ASSERT_TRUE(mmu.Load(cpu, csrs, m_pa, 8, val));
   mmu.FlushSv39Tlb();
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, va_u).read_tag, prism::kInvalidTlbTag);
@@ -967,7 +968,7 @@ TEST(MmuTlbTest, DebugReadMmioUsesSideEffectFreePeek) {
   Mmu mmu(bus, tlb, {});
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
 
   prism::Plic plic(/*num_harts=*/1U);
   prism::Uart16550 uart(plic, prism::Uart16550::kDefaultIrq);
@@ -1008,7 +1009,7 @@ TEST(MmuTlbTest, FetchNoTrapReturnsFaultWithoutMutatingCpuState) {
   Mmu mmu(bus, tlb, {});
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
 
   // Store a known 32-bit word in DRAM and verify 2-byte and 4-byte `FetchNoTrap`.
   const uint64_t code_pa = kDramBase + 0x1000ULL;
@@ -1044,7 +1045,7 @@ TEST(MmuTlbTest, FetchNoTrapReturnsFaultWithoutMutatingCpuState) {
 
   bool ctx_changed = false;
   ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
 
   const prism::FetchResult page_fail = mmu.FetchNoTrap(cpu, csrs, no_exec_va, 4);
   EXPECT_FALSE(page_fail.ok);
@@ -1061,7 +1062,7 @@ TEST(MmuTlbTest, TranslateDebugMatchesWalkSv39GeometryAndBypassesPermissionsAndA
   Mmu mmu(bus, tlb, {});
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
 
   const uint64_t l2_pt = kDramBase + 0x4000ULL;
   const uint64_t l1_pt = kDramBase + 0x5000ULL;
@@ -1112,8 +1113,8 @@ TEST(MmuTlbTest, TranslateDebugMatchesWalkSv39GeometryAndBypassesPermissionsAndA
   EXPECT_EQ(mmu.TranslateDebug(cpu, csrs, 0x0000'0040'0000'0000ULL), std::nullopt);
 
   // In M-mode even with `mstatus.MPRV == 1` (`MPP = S`), `TranslateDebug`
-  // uses `cpu.priv == MACHINE` (1:1 bare identity).
-  cpu.priv = PrivMode::MACHINE;
+  // uses `csrs.Priv() == MACHINE` (1:1 bare identity).
+  csrs.SetPriv(PrivMode::MACHINE);
   const uint64_t mprv_s = prism::csr::kMstatusMprv | (uint64_t{1} << prism::csr::kMstatusMppShift);
   ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, mprv_s, ctx_changed));
   EXPECT_EQ(mmu.TranslateDebug(cpu, csrs, va_4k), va_4k);
@@ -1126,7 +1127,7 @@ TEST(MmuTlbTest, StoreReportsTranslatedPhysicalSlicesAndTranslatedPhysHelpersHan
   Mmu mmu(bus, tlb, [&](uint64_t page) { smc_pages.push_back(page); });
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
 
   MockMmioDevice mmio;
   const uint64_t mmio_base = 0x1000'0000ULL;
@@ -1258,7 +1259,7 @@ TEST(MmuTlbTest, Sv48AndSv57MultiLevelWalkSuperpagesCanonicalAndMprv) {
   Mmu mmu(bus, tlb);
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   bool ctx_changed = false;
 
   // Allocate 5 distinct page-table pages for Sv48 (L3..L0) and Sv57 (L4..L0).
@@ -1321,7 +1322,7 @@ TEST(MmuTlbTest, Sv48AndSv57MultiLevelWalkSuperpagesCanonicalAndMprv) {
   // while instruction fetches remain Bare (not polluted by `SoftTlb`'s Sv48 bank).
   const uint64_t bare_code_pa = kDramBase + 0x1C000ULL;
   WriteU64Dram(bus, bare_code_pa, 0x0000'0013'0000'0013ULL);
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu,
                          prism::csr::kMstatusMprv | (static_cast<uint64_t>(PrivMode::SUPERVISOR)
                                                      << prism::csr::kMstatusMppShift),
@@ -1335,7 +1336,7 @@ TEST(MmuTlbTest, Sv48AndSv57MultiLevelWalkSuperpagesCanonicalAndMprv) {
 
   // 2. Sv57 (5-level walk): negative canonical VA (bits [63:57] == 0x7F, bit 56 == 1).
   ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, 0ULL, ctx_changed));
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   const uint64_t va_sv57 = 0xFF00'8001'0020'3040ULL;  // bit 56 == 1, bits [63:57] == 0x7F
   const uint64_t vpn4_57 = (va_sv57 >> 48) & 0x1FFULL;
   WriteU64Dram(bus, l4_pt + vpn4_57 * 8, MakePte(l3_pt, kPteV));
@@ -1381,7 +1382,7 @@ TEST(MmuTlbTest, CboZeroAndCheckCboMPermissionsSmcAndMmioFaults) {
   Mmu mmu(bus, tlb, [&](uint64_t page) { smc_pages.push_back(page); });
   CsrBank csrs(MakePhase1Isa());
   CpuState cpu{};
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   bool ctx_changed = false;
 
   MockMmioDevice mmio;
@@ -1472,7 +1473,7 @@ TEST(MmuTlbTest, CboZeroAndCheckCboMPermissionsSmcAndMmioFaults) {
 
   // Mapped MMIO passes `CheckCboM`, while unmapped Bare PA raises `STORE_AMO_ACCESS_FAULT`.
   EXPECT_TRUE(mmu.CheckCboM(cpu, csrs, va_mmio + 0x04ULL, /*require_write=*/true));
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   cpu.trap_pending = false;
   EXPECT_FALSE(mmu.CheckCboM(cpu, csrs, 0x5000'0024ULL, /*require_write=*/false));
   EXPECT_EQ(cpu.pending_trap.code,
@@ -1509,7 +1510,7 @@ TEST(MmuTlbTest, PmpEnforcementAndSubPageSoftTlbGating) {
   // 1. M-mode populates `TlbBank::BARE` for `page0_pa`, then configures PMP
   //    that does NOT permit `page0_pa` in S-mode (`satp == Bare`). S-mode MUST
   //    use `TlbBank::KERNEL` (not `MACHINE`) and fault on `page0_pa`.
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   uint64_t val = 0;
   ASSERT_TRUE(mmu.Load(cpu, csrs, page0_pa, 8, val));
   EXPECT_EQ(val, 0x1111'2222'3333'4444ULL);
@@ -1537,7 +1538,7 @@ TEST(MmuTlbTest, PmpEnforcementAndSubPageSoftTlbGating) {
 
   // Drop to S-mode Bare WITHOUT flushing `TlbBank::BARE` manually: bank
   // isolation alone must prevent S-mode from hitting M-mode's cached `page0_pa`.
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   cpu.trap_pending = false;
   EXPECT_FALSE(mmu.Load(cpu, csrs, page0_pa, 8, val));
   EXPECT_TRUE(cpu.trap_pending);
@@ -1619,27 +1620,27 @@ TEST(MmuTlbTest, PmpEnforcementAndSubPageSoftTlbGating) {
   //    Downgrade Entry 3 (`l2_pt..l0_pt`) from `R|W` to `R` only -> PTE read
   //    succeeds, final `page1_pa` PMP succeeds, but `CommitAdUpdate` write to
   //    `l0_pt` fails PMP with `STORE_AMO_ACCESS_FAULT` (not Page Fault!).
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   const uint64_t pmpcfg0_pt_ro =
       (pmpcfg0 & ~(0xFFULL << 24)) |
       (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR) << 24);
   ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpcfg0, cpu, pmpcfg0_pt_ro).ok);
   mmu.FlushAllTlb();
 
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   cpu.trap_pending = false;
   EXPECT_FALSE(mmu.Store(cpu, csrs, va_ok, 8, 0x7777ULL));
   EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT));
 
   // Revoke even `R` on Entry 3 (`l2_pt..l0_pt`) -> implicit PTE read fails PMP
   // with `LOAD_ACCESS_FAULT` (not `LOAD_PAGE_FAULT`!).
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   const uint64_t pmpcfg0_pt_none =
       (pmpcfg0 & ~(0xFFULL << 24)) | (static_cast<uint64_t>(prism::csr::kPmpModeNapot) << 24);
   ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpcfg0, cpu, pmpcfg0_pt_none).ok);
   mmu.FlushAllTlb();
 
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   cpu.trap_pending = false;
   EXPECT_FALSE(mmu.Load(cpu, csrs, va_ok, 8, val));
   EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT));
@@ -1712,7 +1713,7 @@ TEST(MmuTlbTest, SvpbmtAndSvnapotTranslationValidationAndSfence) {
   // Invalid `Svnapot`: `N=1` with `PPN[3:0] == 0b0000` (must be `0b1000`).
   MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_napot_bad_ppn, napot_pa_base, rw_ad | kPteNapot);
 
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   bool ctx_changed = false;
   ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
 
@@ -1726,10 +1727,10 @@ TEST(MmuTlbTest, SvpbmtAndSvnapotTranslationValidationAndSfence) {
   EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT));
 
   // Enable `menvcfg.PBMTE = 1`: `PBMT=NC` and `PBMT=IO` succeed; `PBMT=3` still faults!
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kMenvcfg, cpu, prism::csr::kMenvcfgPbmte).ok);
   mmu.FlushSv39Tlb();
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
 
   ASSERT_TRUE(mmu.Load(cpu, csrs, va_nc, 8, val));
   EXPECT_EQ(val, 0xAAAA'1111'2222'3333ULL);
@@ -1800,6 +1801,7 @@ TEST(MmuTlbTest, SvpbmtAndSvnapotTranslationValidationAndSfence) {
   // Restore L1 PTE and verify `Svnapot` faults when `IsaExt::SVNAPOT` is disabled.
   WriteU64Dram(bus, l1_pt + (l1_vpn1 * 8ULL), orig_l1_pte);
   CsrBank no_napot_csrs(MakePhase1Isa());
+  no_napot_csrs.SetPriv(csrs.Priv());
   ASSERT_TRUE(no_napot_csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
   mmu.FlushSv39Tlb();
   cpu.trap_pending = false;
@@ -1917,7 +1919,7 @@ TEST(MmuTlbTest, CrossPageStorePrechecksSecondPtePmpAndDeduplicatesSuperpageSmc)
     Mmu mmu(bus, tlb, {});
     CsrBank csrs(MakePhase1Isa());
     CpuState cpu{};
-    cpu.priv = PrivMode::MACHINE;
+    csrs.SetPriv(PrivMode::MACHINE);
     bool ctx_changed = false;
 
     const uint64_t l2_pt = kDramBase + 0x1000ULL;
@@ -1948,7 +1950,7 @@ TEST(MmuTlbTest, CrossPageStorePrechecksSecondPtePmpAndDeduplicatesSuperpageSmc)
          << 8);
     ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpcfg0, cpu, pmpcfg0).ok);
 
-    cpu.priv = PrivMode::SUPERVISOR;
+    csrs.SetPriv(PrivMode::SUPERVISOR);
     cpu.trap_pending = false;
     EXPECT_FALSE(mmu.Store(cpu, csrs, va1 + 0xFFCULL, 8U, 0x1122'3344'5566'7788ULL));
     EXPECT_TRUE(cpu.trap_pending);
@@ -1970,7 +1972,7 @@ TEST(MmuTlbTest, CrossPageStorePrechecksSecondPtePmpAndDeduplicatesSuperpageSmc)
     Mmu mmu(bus, tlb, [&](uint64_t page) { smc_pages.push_back(page); }, /*smp_mode=*/true);
     CsrBank csrs(MakePhase1Isa());
     CpuState cpu{};
-    cpu.priv = PrivMode::SUPERVISOR;
+    csrs.SetPriv(PrivMode::SUPERVISOR);
     bool ctx_changed = false;
 
     const uint64_t l2_pt = kDramBase + 0x1000ULL;
@@ -1998,7 +2000,7 @@ TEST(MmuTlbTest, StoreTranslatedPhysPropagatesSvnapotFlagForVaddrFlush) {
   const IsaConfig isa = IsaConfig::Parse("rv64gc_svnapot").Value();
   CsrBank csrs(isa);
   CpuState cpu{};
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
 
   const uint64_t l2_pt = kDramBase + 0x0000ULL;
   const uint64_t l1_pt = kDramBase + 0x1000ULL;
@@ -2093,7 +2095,7 @@ TEST(MmuTlbTest, PageTableWalkerCheckCboMPoliciesAndPmpPermissions) {
   //   - Entry 0: `ro_pmp_pa` is `R`-only (`kPmpR`).
   //   - Entry 1: `xo_pmp_pa` is `X`-only (`kPmpX`).
   //   - Entry 2: rest of DRAM (`[kDramBase, kDramBase + 128 KiB)`) is `R|W|X`.
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   constexpr uint16_t kPmpaddr1 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 1U);
   constexpr uint16_t kPmpaddr2 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 2U);
   ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpaddr0, cpu, (ro_pmp_pa >> 2) | 0x1FFULL).ok);
@@ -2112,7 +2114,7 @@ TEST(MmuTlbTest, PageTableWalkerCheckCboMPoliciesAndPmpPermissions) {
   //    - `X`-only PMP region faults both `!require_write` and `require_write`.
   //    - `R|W|X` PMP region (`rw_pa`) passes both.
   //    - Unmapped PA faults with `STORE_AMO_ACCESS_FAULT` and exact `tval`.
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   EXPECT_FALSE(
       walker.CheckCboM(cpu, csrs, ro_pmp_pa + 0x2BULL, /*require_write=*/false).has_value());
   const auto bare_ro_write =
@@ -2207,7 +2209,7 @@ TEST(MmuTlbTest, GuestMemoryInspectorIsSideEffectFreeAndNotifiesCodePageWrites) 
   const uint64_t pte_code_before = ReadU64Dram(bus, pte_code_addr);
   const uint64_t pte_data_before = ReadU64Dram(bus, pte_data_addr);
 
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   bool ctx_changed = false;
   ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
 
@@ -2277,7 +2279,7 @@ TEST(MmuTlbTest, GlobalPreservationMultiTagInstallAndFastTranslatePaths) {
   WriteU64Dram(bus, local_pa, 0x99AA'BBCC'DDEE'FF00ULL);
   WriteU64Dram(bus, code_pa, 0x0000'0013'0000'0013ULL);
 
-  cpu.priv = PrivMode::SUPERVISOR;
+  csrs.SetPriv(PrivMode::SUPERVISOR);
   bool ctx_changed = false;
   ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
 
@@ -2384,7 +2386,7 @@ TEST(MmuTlbTest, CboZeroOptInDeviceZeroBlockVsRegisterMmioFault) {
   const IsaConfig isa = IsaConfig::Parse("rv64gc_zicboz").Value();
   CsrBank csrs(isa);
   CpuState cpu{};
-  cpu.priv = PrivMode::MACHINE;
+  csrs.SetPriv(PrivMode::MACHINE);
   cpu.tlb_ptr = tlb.Data();
 
   // Memory-like opt-in device succeeds on `CboZero` and zeroes the 64-byte block.

@@ -75,7 +75,7 @@ struct X86_64BitmanipCaps {
 
 // Tracks whether x86_64 EFLAGS currently reflect the comparison of a prior
 // `SET_COND` instruction, allowing a subsequent `BRANCH_COND(EQ/NE, dst, 0)`
-// across flag-preserving `WRITE_GPR`/`WRITE_FPR`/`MOV` to branch directly on
+// across flag-preserving `WRITE_GPR`/`WRITE_VREG_LO`/`MOV` to branch directly on
 // live EFLAGS without an extra `test`/`cmp`.
 struct LiveFlags {
   IrTemp temp = kInvalidTemp;                            // `SET_COND` dst holding 0/1.

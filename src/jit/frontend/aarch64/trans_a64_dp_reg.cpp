@@ -165,7 +165,7 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       if (set_flags) {
         const IrOp nzcv_op = is_sub ? (is64 ? IrOp::NZCV_SUB : IrOp::NZCV_SUB_W)
                                     : (is64 ? IrOp::NZCV_ADD : IrOp::NZCV_ADD_W);
-        b.EmitWriteNzcv(b.EmitAlu(nzcv_op, lhs, rhs));
+        b.EmitWriteCpuU64(a64_slot::kNzcv, b.EmitAlu(nzcv_op, lhs, rhs));
       }
 
       const IrOp alu_op =
@@ -197,7 +197,7 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       if (set_flags) {
         const IrOp nzcv_op = is_sub ? (is64 ? IrOp::NZCV_SUB : IrOp::NZCV_SUB_W)
                                     : (is64 ? IrOp::NZCV_ADD : IrOp::NZCV_ADD_W);
-        b.EmitWriteNzcv(b.EmitAlu(nzcv_op, lhs, rhs));
+        b.EmitWriteCpuU64(a64_slot::kNzcv, b.EmitAlu(nzcv_op, lhs, rhs));
       }
 
       const IrOp alu_op =
@@ -228,9 +228,9 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
         rhs = b.EmitAlu(IrOp::XOR, rhs, b.EmitConst(is64 ? ~0ULL : 0xFFFF'FFFFULL));
       }
 
-      const IrTemp c_in =
-          b.EmitAlu(IrOp::AND, b.EmitAlu(IrOp::SHR_U, b.EmitReadNzcv(), b.EmitConst(29ULL)),
-                    b.EmitConst(1ULL));
+      const IrTemp c_in = b.EmitAlu(
+          IrOp::AND, b.EmitAlu(IrOp::SHR_U, b.EmitReadCpuU64(a64_slot::kNzcv), b.EmitConst(29ULL)),
+          b.EmitConst(1ULL));
 
       const IrOp add_op = is64 ? IrOp::ADD : IrOp::ADD_W;
       const IrTemp sum1 = b.EmitAlu(add_op, lhs, rhs);
@@ -248,7 +248,8 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
             b.EmitAlu(IrOp::AND, b.EmitAlu(IrOp::OR, nzcv1, nzcv2), b.EmitConst(a64::kPstateC));
         const IrTemp v_out =
             b.EmitAlu(IrOp::AND, b.EmitAlu(IrOp::XOR, nzcv1, nzcv2), b.EmitConst(a64::kPstateV));
-        b.EmitWriteNzcv(b.EmitAlu(IrOp::OR, nz, b.EmitAlu(IrOp::OR, c_out, v_out)));
+        b.EmitWriteCpuU64(a64_slot::kNzcv,
+                          b.EmitAlu(IrOp::OR, nz, b.EmitAlu(IrOp::OR, c_out, v_out)));
       }
 
       ctx.WriteRegOrZero(insn.rd, sum2, is64);
@@ -279,7 +280,7 @@ A64TransStatus TranslateA64DpReg(A64TransCtx& ctx, const DecodedA64Insn& insn) {
 
       const IrTemp t_part = b.EmitAlu(IrOp::CZERO_EQZ, cmp_flags, cond_ok);
       const IrTemp f_part = b.EmitAlu(IrOp::CZERO_NEZ, b.EmitConst(imm_nzcv), cond_ok);
-      b.EmitWriteNzcv(b.EmitAlu(IrOp::OR, t_part, f_part));
+      b.EmitWriteCpuU64(a64_slot::kNzcv, b.EmitAlu(IrOp::OR, t_part, f_part));
       return A64TransStatus::CONTINUE;
     }
 

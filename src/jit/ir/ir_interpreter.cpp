@@ -64,12 +64,12 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         }
         break;
 
-      case IrOp::READ_FPR:
-        temps[inst.dst] = cpu.fpr[inst.subop];
+      case IrOp::READ_VREG_LO:
+        temps[inst.dst] = cpu.vreg_lo[inst.subop];
         break;
 
-      case IrOp::WRITE_FPR:
-        cpu.fpr[inst.subop] = temps[inst.src1];
+      case IrOp::WRITE_VREG_LO:
+        cpu.vreg_lo[inst.subop] = temps[inst.src1];
         break;
 
       case IrOp::READ_VREG_HI:
@@ -78,14 +78,6 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
 
       case IrOp::WRITE_VREG_HI:
         cpu.vreg_hi[inst.subop] = temps[inst.src1];
-        break;
-
-      case IrOp::READ_NZCV:
-        temps[inst.dst] = cpu.nzcv;
-        break;
-
-      case IrOp::WRITE_NZCV:
-        cpu.nzcv = temps[inst.src1];
         break;
 
       case IrOp::READ_CPU_U64:

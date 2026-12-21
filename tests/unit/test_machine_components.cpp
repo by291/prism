@@ -570,7 +570,6 @@ TEST(MachineComponentsTest, VirtBoardRegistersVirtMapDevicesAndSyncsIrqLines) {
   env.bus = &board.Bus();
   env.stop_requested = &stop_flag;
   cpu.machine_ptr = &env;
-  cpu.priv = prism::PrivMode::MACHINE;
   cpu.exec_budget = 100;
 
   (void)prism::HelperStoreSlow(&cpu, prism::virt_map::kSifiveTestBase,
@@ -662,7 +661,6 @@ TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
   harts.push_back(MakeTestCpuContext(board, 0U, /*smp_mode=*/false));
   prism::CpuContext& hart = *harts[0];
   hart.cpu.pc = prism::virt_map::kDramBase;
-  hart.cpu.priv = prism::PrivMode::MACHINE;
 
   prism::ExecutionOptions opts{};
   opts.code_cache_bytes = 2ULL * 1024ULL * 1024ULL;
@@ -740,7 +738,6 @@ TEST(MachineComponentsTest, IrInterpRunSliceHonorsSliceBudget) {
   prism::CpuContext& hart = *hart_ptr;
   auto& rv = static_cast<prism::RiscvCpu&>(*hart.arch);
   hart.cpu.pc = prism::virt_map::kDramBase;
-  hart.cpu.priv = prism::PrivMode::MACHINE;
 
   prism::ExecutionOptions opts{};
   hart.engine = prism::CreateIrInterpExecutionEngine(opts);
@@ -763,7 +760,7 @@ TEST(MachineComponentsTest, IrInterpRunSliceHonorsSliceBudget) {
       rv.Csrs()
           .WriteWithChanges(prism::csr::kTdata2, hart.cpu, prism::virt_map::kDramBase + 0x100ULL)
           .ok);
-  ASSERT_TRUE(rv.Csrs().HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv));
+  ASSERT_TRUE(rv.Csrs().HasExecTriggerOnPage(hart.cpu.pc, rv.Csrs().Priv()));
 
   auto slice2 = hart.engine->RunSlice(hart, /*slice_budget=*/4ULL, nullptr);
   ASSERT_TRUE(slice2.IsOk()) << slice2.GetStatus().Message();
@@ -775,7 +772,7 @@ TEST(MachineComponentsTest, IrInterpRunSliceHonorsSliceBudget) {
   // Disarm the execute trigger and retire the remaining 7 instructions cleanly
   // with `slice_budget = 0` (unlimited, up to `MaxTbInsns()`).
   ASSERT_TRUE(rv.Csrs().WriteWithChanges(prism::csr::kTdata1, hart.cpu, 0ULL).ok);
-  ASSERT_FALSE(rv.Csrs().HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv));
+  ASSERT_FALSE(rv.Csrs().HasExecTriggerOnPage(hart.cpu.pc, rv.Csrs().Priv()));
 
   auto slice3 = hart.engine->RunSlice(hart, /*slice_budget=*/0ULL, nullptr);
   ASSERT_TRUE(slice3.IsOk()) << slice3.GetStatus().Message();

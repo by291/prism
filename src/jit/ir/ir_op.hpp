@@ -120,7 +120,7 @@ consteval bool ValidateIrOpTable() noexcept {
   if (kIrOpTable.size() != static_cast<size_t>(IrOp::COUNT)) {
     return false;
   }
-  if (static_cast<size_t>(IrOp::COUNT) != 86U) {
+  if (static_cast<size_t>(IrOp::COUNT) != 84U) {
     return false;
   }
 

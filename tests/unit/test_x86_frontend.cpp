@@ -2876,11 +2876,11 @@ TEST(X86TranslatorFpSimdTest, InlineXmmFastPathsBitwiseMovntiAndPrefetch) {
   {
     X86FrontendHarness h;
     EnableSseAndX87(h);
-    h.cpu.fpr[1] = 0x1122'3344'5566'7788ULL;
+    h.cpu.vreg_lo[1] = 0x1122'3344'5566'7788ULL;
     h.cpu.vreg_hi[1] = 0x99AA'BBCC'DDEE'FF00ULL;
-    h.cpu.fpr[2] = 0x0F0F'0F0F'0F0F'0F0FULL;
+    h.cpu.vreg_lo[2] = 0x0F0F'0F0F'0F0F'0F0FULL;
     h.cpu.vreg_hi[2] = 0xF0F0'F0F0'F0F0'F0F0ULL;
-    h.cpu.fpr[3] = 0x00FF'00FF'00FF'00FFULL;
+    h.cpu.vreg_lo[3] = 0x00FF'00FF'00FF'00FFULL;
     h.cpu.vreg_hi[3] = 0x00FF'00FF'00FF'00FFULL;
 
     X86Asm a;
@@ -2900,15 +2900,15 @@ TEST(X86TranslatorFpSimdTest, InlineXmmFastPathsBitwiseMovntiAndPrefetch) {
     const prism::IrBlock blk = h.RunAt(kX86CodeBase, 12U);
     EXPECT_TRUE(blk.uses_fp);
     EXPECT_EQ(CountCallHelpers(blk), 0U);
-    EXPECT_EQ(h.cpu.fpr[4], 0x1122'3344'5566'7788ULL);
+    EXPECT_EQ(h.cpu.vreg_lo[4], 0x1122'3344'5566'7788ULL);
     EXPECT_EQ(h.cpu.vreg_hi[4], 0x99AA'BBCC'DDEE'FF00ULL);
-    EXPECT_EQ(h.cpu.fpr[8], 0x1122'3344'5566'7788ULL);
+    EXPECT_EQ(h.cpu.vreg_lo[8], 0x1122'3344'5566'7788ULL);
     EXPECT_EQ(h.cpu.vreg_hi[8], 0x99AA'BBCC'DDEE'FF00ULL);
-    EXPECT_EQ(h.cpu.fpr[10], 0x00F0'00F0'00F0'00F0ULL);
+    EXPECT_EQ(h.cpu.vreg_lo[10], 0x00F0'00F0'00F0'00F0ULL);
     EXPECT_EQ(h.cpu.vreg_hi[10], 0x000F'000F'000F'000FULL);
-    EXPECT_EQ(h.cpu.fpr[9], 0x000F'000F'000F'000FULL);
+    EXPECT_EQ(h.cpu.vreg_lo[9], 0x000F'000F'000F'000FULL);
     EXPECT_EQ(h.cpu.vreg_hi[9], 0x00F0'00F0'00F0'00F0ULL);
-    EXPECT_EQ(h.cpu.fpr[11], 0x1122'3344'5566'7788ULL);
+    EXPECT_EQ(h.cpu.vreg_lo[11], 0x1122'3344'5566'7788ULL);
     EXPECT_EQ(h.cpu.vreg_hi[11], 0x1122'3344'5566'7788ULL);
   }
 
@@ -2919,13 +2919,13 @@ TEST(X86TranslatorFpSimdTest, InlineXmmFastPathsBitwiseMovntiAndPrefetch) {
     EnableSseAndX87(h);
     h.WriteU64(kX86DataBase, 0xAAAA'BBBB'1234'5678ULL);
     h.WriteU64(kX86DataBase + 8ULL, 0x0102'0304'0506'0708ULL);
-    h.cpu.fpr[0] = 0xDEAD'BEEF'0000'0000ULL;
+    h.cpu.vreg_lo[0] = 0xDEAD'BEEF'0000'0000ULL;
     h.cpu.vreg_hi[0] = 0xCAFE'BABE'1111'2222ULL;
-    h.cpu.fpr[1] = 0x1111'2222'3333'4444ULL;
+    h.cpu.vreg_lo[1] = 0x1111'2222'3333'4444ULL;
     h.cpu.vreg_hi[1] = 0x5555'6666'7777'8888ULL;
-    h.cpu.fpr[2] = 0xFFFF'FFFF'FFFF'FFFFULL;
+    h.cpu.vreg_lo[2] = 0xFFFF'FFFF'FFFF'FFFFULL;
     h.cpu.vreg_hi[2] = 0xFFFF'FFFF'FFFF'FFFFULL;
-    h.cpu.fpr[3] = 0xFFFF'FFFF'FFFF'FFFFULL;
+    h.cpu.vreg_lo[3] = 0xFFFF'FFFF'FFFF'FFFFULL;
     h.cpu.vreg_hi[3] = 0xFFFF'FFFF'FFFF'FFFFULL;
     h.SetGpr(X86Gpr::RSI, kX86DataBase);
     h.SetGpr(X86Gpr::RAX, 0xAABB'CCDD'1122'3344ULL);
@@ -2944,27 +2944,27 @@ TEST(X86TranslatorFpSimdTest, InlineXmmFastPathsBitwiseMovntiAndPrefetch) {
         .MovdGprFromXmm(X86Gpr::RBX, 4U, false)
         .MovdGprFromXmm(X86Gpr::RCX, 6U, true);
     h.WriteBytes(kX86CodeBase, a.Bytes());
-    h.cpu.fpr[7] = 0x0F1E'2D3C'4B5A'6978ULL;
+    h.cpu.vreg_lo[7] = 0x0F1E'2D3C'4B5A'6978ULL;
     h.cpu.vreg_hi[7] = 0xAAAA'AAAA'AAAA'AAAAULL;
     h.SetGpr(X86Gpr::RBX, 0xFFFF'FFFF'FFFF'FFFFULL);
 
     const prism::IrBlock blk = h.RunAt(kX86CodeBase, 12U);
     EXPECT_EQ(CountCallHelpers(blk), 0U);
-    EXPECT_EQ(h.cpu.fpr[0], 0xDEAD'BEEF'3333'4444ULL);
+    EXPECT_EQ(h.cpu.vreg_lo[0], 0xDEAD'BEEF'3333'4444ULL);
     EXPECT_EQ(h.cpu.vreg_hi[0], 0xCAFE'BABE'1111'2222ULL);
-    EXPECT_EQ(h.cpu.fpr[1], 0xDEAD'BEEF'3333'4444ULL);
+    EXPECT_EQ(h.cpu.vreg_lo[1], 0xDEAD'BEEF'3333'4444ULL);
     EXPECT_EQ(h.cpu.vreg_hi[1], 0x5555'6666'7777'8888ULL);
-    EXPECT_EQ(h.cpu.fpr[2], 0x0000'0000'1234'5678ULL);
+    EXPECT_EQ(h.cpu.vreg_lo[2], 0x0000'0000'1234'5678ULL);
     EXPECT_EQ(h.cpu.vreg_hi[2], 0ULL);
-    EXPECT_EQ(h.cpu.fpr[3], 0x0102'0304'0506'0708ULL);
+    EXPECT_EQ(h.cpu.vreg_lo[3], 0x0102'0304'0506'0708ULL);
     EXPECT_EQ(h.cpu.vreg_hi[3], 0ULL);
     EXPECT_EQ(h.ReadU32(kX86DataBase + 16ULL), 0x1234'5678U);
     EXPECT_EQ(h.ReadU64(kX86DataBase + 24ULL), 0x0102'0304'0506'0708ULL);
-    EXPECT_EQ(h.cpu.fpr[4], 0x0000'0000'1122'3344ULL);
+    EXPECT_EQ(h.cpu.vreg_lo[4], 0x0000'0000'1122'3344ULL);
     EXPECT_EQ(h.cpu.vreg_hi[4], 0ULL);
-    EXPECT_EQ(h.cpu.fpr[5], 0x0F1E'2D3C'4B5A'6978ULL);
+    EXPECT_EQ(h.cpu.vreg_lo[5], 0x0F1E'2D3C'4B5A'6978ULL);
     EXPECT_EQ(h.cpu.vreg_hi[5], 0ULL);
-    EXPECT_EQ(h.cpu.fpr[6], 0xAABB'CCDD'1122'3344ULL);
+    EXPECT_EQ(h.cpu.vreg_lo[6], 0xAABB'CCDD'1122'3344ULL);
     EXPECT_EQ(h.cpu.vreg_hi[6], 0ULL);
     EXPECT_EQ(h.Gpr(X86Gpr::RBX), 0x0000'0000'1122'3344ULL);
     EXPECT_EQ(h.Gpr(X86Gpr::RCX), 0xAABB'CCDD'1122'3344ULL);
@@ -3105,9 +3105,9 @@ TEST(X86TranslatorFpSimdTest, LazyCcResetPtestPcmpistriAlignmentAndFaults) {
     X86FrontendHarness h;
     EnableSseAndX87(h);
     h.SetGpr(X86Gpr::RAX, 100ULL);
-    h.SetGpr(X86Gpr::RBX, 1ULL);    // Integer CMP sets CF=0, ZF=0.
-    h.cpu.fpr[0] = F64ToBits(1.5);
-    h.cpu.fpr[1] = F64ToBits(3.5);  // COMISD sets CF=1 (below).
+    h.SetGpr(X86Gpr::RBX, 1ULL);        // Integer CMP sets CF=0, ZF=0.
+    h.cpu.vreg_lo[0] = F64ToBits(1.5);
+    h.cpu.vreg_lo[1] = F64ToBits(3.5);  // COMISD sets CF=1 (below).
     h.SetGpr(X86Gpr::RCX, 0ULL);
 
     X86Asm a;
@@ -3138,9 +3138,9 @@ TEST(X86TranslatorFpSimdTest, LazyCcResetPtestPcmpistriAlignmentAndFaults) {
     EnableSseAndX87(h);
     h.SetGpr(X86Gpr::RAX, 1ULL);
     h.SetGpr(X86Gpr::RBX, 1ULL);  // CMP sets ZF=1, CF=0.
-    h.cpu.fpr[0] = 0x0FULL;
+    h.cpu.vreg_lo[0] = 0x0FULL;
     h.cpu.vreg_hi[0] = 0ULL;
-    h.cpu.fpr[1] = 0x03ULL;  // (src & dst) != 0 -> ZF=0; (src & ~dst) == 0 -> CF=1.
+    h.cpu.vreg_lo[1] = 0x03ULL;  // (src & dst) != 0 -> ZF=0; (src & ~dst) == 0 -> CF=1.
     h.cpu.vreg_hi[1] = 0ULL;
     X86Asm a;
     a.Cmp(8U, X86Gpr::RAX, X86Gpr::RBX).Ptest(0U, 1U);
@@ -3156,9 +3156,9 @@ TEST(X86TranslatorFpSimdTest, LazyCcResetPtestPcmpistriAlignmentAndFaults) {
     EnableSseAndX87(h);
     const char s1[16] = "hello";
     const char s2[16] = "hello!";
-    std::memcpy(&h.cpu.fpr[0], s1, 8U);
+    std::memcpy(&h.cpu.vreg_lo[0], s1, 8U);
     std::memcpy(&h.cpu.vreg_hi[0], s1 + 8, 8U);
-    std::memcpy(&h.cpu.fpr[1], s2, 8U);
+    std::memcpy(&h.cpu.vreg_lo[1], s2, 8U);
     std::memcpy(&h.cpu.vreg_hi[1], s2 + 8, 8U);
     h.SetGpr(X86Gpr::RAX, 5ULL);
     h.SetGpr(X86Gpr::RBX, 5ULL);
@@ -3198,14 +3198,14 @@ TEST(X86TranslatorFpSimdTest, LazyCcResetPtestPcmpistriAlignmentAndFaults) {
     X86FrontendHarness h;
     EnableSseAndX87(h);
     prism::X86Mxcsr(h.cpu) = prism::kX86DefaultMxcsr & ~prism::kX86MxcsrZm;
-    h.cpu.fpr[0] = F32ToBits(1.0f);
-    h.cpu.fpr[1] = F32ToBits(0.0f);
+    h.cpu.vreg_lo[0] = F32ToBits(1.0f);
+    h.cpu.vreg_lo[1] = F32ToBits(0.0f);
     h.WriteBytes(kX86CodeBase, X86Asm().Divss(0U, 1U).Bytes());
     h.RunAt(kX86CodeBase, 1U);
     EXPECT_TRUE(h.cpu.trap_pending);
     EXPECT_EQ(prism::UnpackX86TrapVector(h.cpu.pending_trap.code),
               static_cast<uint8_t>(prism::X86Exception::XM));
-    EXPECT_EQ(BitsToF32(static_cast<uint32_t>(h.cpu.fpr[0])), 1.0f);
+    EXPECT_EQ(BitsToF32(static_cast<uint32_t>(h.cpu.vreg_lo[0])), 1.0f);
 
     ASSERT_TRUE(h.sysregs.WriteCr4(h.sysregs.Cr4() & ~prism::kX86Cr4Osxmmexcpt).ok);
     prism::X86Mxcsr(h.cpu) = prism::kX86DefaultMxcsr & ~prism::kX86MxcsrZm;
@@ -3322,7 +3322,7 @@ TEST(X86TranslatorFpSimdTest, MovbeCrc32MmxEmmsAndX87Sequences) {
     EXPECT_EQ(h.sysregs.Fpu().ftw_abridged, 0x00U);
 
     // SSE4.1 `66 0F 3A 15` PEXTRW (RM_REG: mem16 destination).
-    h.cpu.fpr[0] = 0x1122'3344'5566'7788ULL;
+    h.cpu.vreg_lo[0] = 0x1122'3344'5566'7788ULL;
     h.WriteBytes(kX86CodeBase, X86Asm().Simd0F3AMem(0x66U, 0x15U, 0U, X86Gpr::RDI, 16, 2U).Bytes());
     h.RunAt(kX86CodeBase, 1U);
     EXPECT_EQ(h.ReadU64(kX86DataBase + 16ULL) & 0xFFFFULL, 0x3344ULL);
@@ -3331,7 +3331,7 @@ TEST(X86TranslatorFpSimdTest, MovbeCrc32MmxEmmsAndX87Sequences) {
     // XMM byte shifts `PSLLDQ` / `PSRLDQ`.
     h.sysregs.Fpu().WriteMmx(1U, 0x1122'3344'5566'7788ULL);
     h.SetGpr(X86Gpr::R9, 0xFFFF'FFFF'FFFF'FFFFULL);
-    h.cpu.fpr[2] = 0x0807'0605'0403'0201ULL;
+    h.cpu.vreg_lo[2] = 0x0807'0605'0403'0201ULL;
     h.cpu.vreg_hi[2] = 0x100F'0E0D'0C0B'0A09ULL;
     a.Clear();
     a.Simd0F(0U, 0x6FU, 3U, 1U, false)                                   // MOVQ mm3, mm1
@@ -3345,7 +3345,7 @@ TEST(X86TranslatorFpSimdTest, MovbeCrc32MmxEmmsAndX87Sequences) {
     EXPECT_EQ(h.sysregs.Fpu().ReadMmx(3U), 0x1122'3344'5566'7788ULL);
     EXPECT_EQ(h.Gpr(X86Gpr::R9), 0x0000'0000'5566'7788ULL);
     EXPECT_EQ(h.sysregs.Fpu().ReadMmx(4U), 0x7788'5566'3344'1122ULL);
-    EXPECT_EQ(h.cpu.fpr[2], 0x0706'0504'0302'0100ULL);
+    EXPECT_EQ(h.cpu.vreg_lo[2], 0x0706'0504'0302'0100ULL);
     EXPECT_EQ(h.cpu.vreg_hi[2], 0x000E'0D0C'0B0A'0908ULL);
   }
 

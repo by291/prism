@@ -103,10 +103,9 @@ void X86SysRegBank::ResetCommonState(CpuState& cpu) noexcept {
   X86Mxcsr(cpu) = kX86DefaultMxcsr;
   fpu_.Reset();
   for (size_t i = 0U; i < 16U; ++i) {
-    cpu.fpr[i] = 0ULL;
+    cpu.vreg_lo[i] = 0ULL;
     cpu.vreg_hi[i] = 0ULL;
   }
-  cpu.priv = PrivMode::SUPERVISOR;
   cpu.reservation_valid = false;
 }
 

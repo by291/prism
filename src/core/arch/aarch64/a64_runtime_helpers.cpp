@@ -258,7 +258,7 @@ uint64_t HelperA64LoadVec(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64
   uint64_t hi = 0ULL;
   std::memcpy(&lo, buf.data(), 8U);
   std::memcpy(&hi, buf.data() + 8U, 8U);
-  cpu->fpr[rt] = lo;
+  cpu->vreg_lo[rt] = lo;
   cpu->vreg_hi[rt] = hi;
   return 0ULL;
 }
@@ -276,7 +276,7 @@ uint64_t HelperA64StoreVec(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint6
   const bool require_aligned = (flags & 2ULL) != 0ULL;
 
   std::array<uint8_t, 16> buf{};
-  std::memcpy(buf.data(), &cpu->fpr[rt], 8U);
+  std::memcpy(buf.data(), &cpu->vreg_lo[rt], 8U);
   std::memcpy(buf.data() + 8U, &cpu->vreg_hi[rt], 8U);
   if (!env->mmu->StoreBytes(*cpu, *env->sysregs, vaddr, buf.data(), bytes, require_aligned,
                             &env->gdb_watch_info)) {

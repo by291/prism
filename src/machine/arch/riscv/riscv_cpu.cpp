@@ -97,12 +97,12 @@ RiscvCpu::RiscvCpu(const IsaConfig& isa, AddressSpace& bus, SoftTlb& tlb,
   RebuildGdbCsrList(csrs_);
 }
 
-uint8_t RiscvCpu::ActivePrivBank(const CpuState& cpu) const noexcept {
-  return PrivBankIndex(cpu.priv);
+uint8_t RiscvCpu::ActivePrivBank(const CpuState&) const noexcept {
+  return PrivBankIndex(csrs_.Priv());
 }
 
-std::string_view RiscvCpu::PrivModeLabel(const CpuState& cpu) const noexcept {
-  return PrivModeName(cpu.priv);
+std::string_view RiscvCpu::PrivModeLabel(const CpuState&) const noexcept {
+  return PrivModeName(csrs_.Priv());
 }
 
 const IrRuntimeHooks& RiscvCpu::IrHooks() const noexcept {
@@ -131,14 +131,14 @@ void RiscvCpu::BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks) {
   ctx.cpu.machine_ptr = &env_;
 }
 
-bool RiscvCpu::HasExecTriggerOnPage(const CpuState& cpu, Addr pc) const noexcept {
-  return csrs_.HasExecTriggerOnPage(pc, cpu.priv);
+bool RiscvCpu::HasExecTriggerOnPage(const CpuState&, Addr pc) const noexcept {
+  return csrs_.HasExecTriggerOnPage(pc, csrs_.Priv());
 }
 
 bool RiscvCpu::CheckAndDeliverExecTrigger(CpuContext& ctx, bool trace_trap,
                                           spdlog::logger* logger) {
   Addr trigger_tval = 0;
-  if (!csrs_.MatchExecTrigger(ctx.cpu.pc, ctx.cpu.priv, trigger_tval)) {
+  if (!csrs_.MatchExecTrigger(ctx.cpu.pc, csrs_.Priv(), trigger_tval)) {
     return false;
   }
 
@@ -189,7 +189,7 @@ TbFetchResult RiscvCpu::PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakp
     is_superpage1 = tr1.is_superpage;
     superpage_shift1 = tr1.superpage_shift;
     dram_backed1 = (bus_.DramHostPtr(paddr1, 2) != nullptr);
-    pmp_uniform1 = csrs_.CheckPmpPageUniform(paddr1, ctx.cpu.priv, csr::kPmpX);
+    pmp_uniform1 = csrs_.CheckPmpPageUniform(paddr1, csrs_.Priv(), csr::kPmpX);
     if (pmp_uniform1 && dram_backed1) {
       mmu_.InstallExecTlb(ctx.cpu, csrs_, pc, tr1);
     }
@@ -250,7 +250,7 @@ TbFetchResult RiscvCpu::PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakp
         is_superpage2 = tr2.is_superpage;
         superpage_shift2 = tr2.superpage_shift;
         dram_backed2 = (bus_.DramHostPtr(paddr2, 2) != nullptr);
-        pmp_uniform2 = csrs_.CheckPmpPageUniform(paddr2, ctx.cpu.priv, csr::kPmpX);
+        pmp_uniform2 = csrs_.CheckPmpPageUniform(paddr2, csrs_.Priv(), csr::kPmpX);
         if (pmp_uniform2 && dram_backed2) {
           mmu_.InstallExecTlb(ctx.cpu, csrs_, pc + 2ULL, tr2);
         }
@@ -273,7 +273,7 @@ TbFetchResult RiscvCpu::PrepareTbFetch(CpuContext& ctx, Addr pc, bool has_breakp
   // Enable VA-page-independent `pcrel` TBs only in paged user mode with no
   // active breakpoints so kernel/supervisor/machine and bare-metal code retain
   // full cross-page direct chaining.
-  const bool allow_pcrel = !has_breakpoints && (ctx.cpu.priv == PrivMode::USER) &&
+  const bool allow_pcrel = !has_breakpoints && (csrs_.Priv() == PrivMode::USER) &&
                            ((csrs_.Satp() >> csr::kSatpModeShift) != 0ULL);
   const TbSpecFlags spec = TbSpecFlags::Capture(csrs_, ctx.cpu, pc, allow_pcrel, isa_profile);
 
@@ -312,18 +312,19 @@ void RiscvCpu::DeliverPendingTrap(CpuContext& ctx, const TrapCause& trap, bool t
                                   spdlog::logger* logger) {
   if (trace_trap && logger != nullptr && !trap.is_interrupt) {
     logger->info("[trap] hart={} is_irq={} code={} tval=0x{:x} pc=0x{:x} priv={}", ctx.cpu_id,
-                 trap.is_interrupt, trap.code, trap.tval, ctx.cpu.pc, PrivModeName(ctx.cpu.priv));
+                 trap.is_interrupt, trap.code, trap.tval, ctx.cpu.pc, PrivModeName(csrs_.Priv()));
   }
 
-  const PrivMode old_priv = ctx.cpu.priv;
+  const PrivMode old_priv = csrs_.Priv();
   const uint64_t old_trans = csrs_.Mstatus() & csr::kMstatusTranslationMask;
   TakeTrap(ctx.cpu, csrs_, trap);
+  const PrivMode new_priv = csrs_.Priv();
   const uint64_t new_trans = csrs_.Mstatus() & csr::kMstatusTranslationMask;
 
-  if (ctx.cpu.priv != old_priv || new_trans != old_trans) {
+  if (new_priv != old_priv || new_trans != old_trans) {
     mmu_.SyncActiveTlb(ctx.cpu, csrs_);
-    if (ctx.cpu.priv != old_priv && ctx.engine != nullptr) {
-      ctx.engine->SyncPriv(ctx, PrivBankIndex(ctx.cpu.priv));
+    if (new_priv != old_priv && ctx.engine != nullptr) {
+      ctx.engine->SyncPriv(ctx, PrivBankIndex(new_priv));
     }
   }
 }
@@ -337,7 +338,7 @@ bool RiscvCpu::DeliverPendingIrq(CpuContext& ctx, bool trace_irq, spdlog::logger
   env_.wfi_requested = false;
   if (trace_irq && logger != nullptr) {
     logger->info("[irq] hart={} deliver code={} priv={} pc=0x{:x}", ctx.cpu_id, irq->code,
-                 PrivModeName(ctx.cpu.priv), ctx.cpu.pc);
+                 PrivModeName(csrs_.Priv()), ctx.cpu.pc);
   }
 
   DeliverPendingTrap(ctx, *irq, /*trace_trap=*/false, logger);
@@ -425,7 +426,6 @@ void RiscvCpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool is_w
   // Standard RISC-V M-mode boot ABI: `a0 = hartid`, `a1 = dtb_paddr`,
   // `a2 = fw_dynamic_info`.
   ctx.cpu.pc = boot.entry_pc;
-  ctx.cpu.priv = PrivMode::MACHINE;
   ctx.cpu.cpu_id = ctx.cpu_id;
   ctx.cpu.gpr[10] = ctx.cpu_id;
   ctx.cpu.gpr[11] = boot.dtb_addr;
@@ -502,7 +502,8 @@ bool RiscvCpu::ReadGdbReg(const CpuContext& ctx, uint32_t regnum, std::vector<ui
     }
     // On heterogeneous boards (e.g., FU540 E51 Hart 0 without F/D), return 0
     // for Target-XML-advertised FPRs so `info all-registers` never fails.
-    const uint64_t raw = csrs_.Isa().Has(IsaExt::F) ? ctx.cpu.fpr[regnum - kGdbRegFprBase] : 0ULL;
+    const uint64_t raw =
+        csrs_.Isa().Has(IsaExt::F) ? ctx.cpu.vreg_lo[regnum - kGdbRegFprBase] : 0ULL;
     if (gdb_schema_isa_.Has(IsaExt::D)) {
       StoreLe64(raw, out);
     } else {
@@ -512,7 +513,7 @@ bool RiscvCpu::ReadGdbReg(const CpuContext& ctx, uint32_t regnum, std::vector<ui
   }
 
   if (regnum == kGdbRegPriv) {
-    StoreLe64(static_cast<uint64_t>(ctx.cpu.priv), out);
+    StoreLe64(static_cast<uint64_t>(csrs_.Priv()), out);
     return true;
   }
 
@@ -567,13 +568,13 @@ bool RiscvCpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const uin
       if (data.size() != 8U) {
         return false;
       }
-      ctx.cpu.fpr[idx] = LoadLe64(data);
+      ctx.cpu.vreg_lo[idx] = LoadLe64(data);
     } else {
       if (data.size() != 4U) {
         return false;
       }
       // NaN-box single-precision writes into 64-bit FPR storage.
-      ctx.cpu.fpr[idx] = 0xFFFF'FFFF'0000'0000ULL | static_cast<uint64_t>(LoadLe32(data));
+      ctx.cpu.vreg_lo[idx] = 0xFFFF'FFFF'0000'0000ULL | static_cast<uint64_t>(LoadLe32(data));
     }
 
     if (csrs_.MarkFsDirty() && ctx.engine != nullptr) {
@@ -600,10 +601,10 @@ bool RiscvCpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const uin
       return false;
     }
 
-    ctx.cpu.priv = static_cast<PrivMode>(val);
+    csrs_.SetPriv(static_cast<PrivMode>(val));
     mmu_.SyncActiveTlb(ctx.cpu, csrs_);
     if (ctx.engine != nullptr) {
-      ctx.engine->SyncPriv(ctx, PrivBankIndex(ctx.cpu.priv));
+      ctx.engine->SyncPriv(ctx, PrivBankIndex(csrs_.Priv()));
     }
     return true;
   }
@@ -647,7 +648,7 @@ bool RiscvCpu::DebugWriteMemory(const CpuContext& ctx, Addr vaddr, std::span<con
 }
 
 std::string RiscvCpu::FormatThreadExtraInfo(const CpuContext& ctx) const {
-  return fmt::format("Hart {} ({}{})", ctx.cpu_id, PrivModeName(ctx.cpu.priv),
+  return fmt::format("Hart {} ({}{})", ctx.cpu_id, PrivModeName(csrs_.Priv()),
                      env_.wfi_requested ? ", WFI" : "");
 }
 

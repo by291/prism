@@ -367,7 +367,7 @@ bool A64SysRegBank::Read(uint16_t key, const CpuState& cpu, uint64_t& val_out) c
       val_out = A64Pstate(cpu) & a64::kPstatePan;
       return true;
     case a64_sysreg::kNzcv:
-      val_out = cpu.nzcv & a64::kPstateNzcvMask;
+      val_out = A64Nzcv(cpu) & a64::kPstateNzcvMask;
       return true;
     case a64_sysreg::kDaif:
       if (el == 0U) {
@@ -376,10 +376,10 @@ bool A64SysRegBank::Read(uint16_t key, const CpuState& cpu, uint64_t& val_out) c
       val_out = A64Pstate(cpu) & a64::kPstateDaifMask;
       return true;
     case a64_sysreg::kFpcr:
-      val_out = static_cast<uint64_t>(cpu.fpcr);
+      val_out = static_cast<uint64_t>(A64Fpcr(cpu));
       return true;
     case a64_sysreg::kFpsr:
-      val_out = static_cast<uint64_t>(cpu.fpsr);
+      val_out = static_cast<uint64_t>(A64Fpsr(cpu));
       return true;
 
     // -------------------------------------------------------------------------
@@ -748,7 +748,7 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
     }
 
     case a64_sysreg::kNzcv:
-      cpu.nzcv = val & a64::kPstateNzcvMask;
+      A64Nzcv(cpu) = val & a64::kPstateNzcvMask;
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     case a64_sysreg::kDaif: {
@@ -761,11 +761,11 @@ A64SysRegWriteResult A64SysRegBank::Write(uint16_t key, CpuState& cpu, uint64_t 
     }
 
     case a64_sysreg::kFpcr:
-      cpu.fpcr = static_cast<uint32_t>(val & 0x07C0'0000ULL);
+      SetA64Fpcr(cpu, static_cast<uint32_t>(val & 0x07C0'0000ULL));
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     case a64_sysreg::kFpsr:
-      cpu.fpsr = static_cast<uint32_t>(val & 0x0800'009FULL);
+      SetA64Fpsr(cpu, static_cast<uint32_t>(val & 0x0800'009FULL));
       return A64SysRegWriteResult{true, a64_sysreg_change::kNone};
 
     // Debug / OS lock / PMU writes.

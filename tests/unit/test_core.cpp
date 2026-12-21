@@ -9,7 +9,10 @@
 #include <vector>
 
 #include "common/wait_helpers.hpp"
+#include "core/arch/aarch64/a64_defs.hpp"
+#include "core/arch/riscv/csr.hpp"
 #include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/rv_defs.hpp"
 #include "core/arch/riscv/tb_spec_flags.hpp"
 #include "core/arch/riscv/trap.hpp"
 #include "core/arch/x86_64/x86_defs.hpp"
@@ -246,24 +249,68 @@ TEST(CpuStateTest, StandardLayoutForJitOffsets) {
   EXPECT_EQ(offsetof(prism::CpuState, next_pc) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, tlb_hits) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, indirect_cache_hits) % 8, 0U);
-  EXPECT_EQ(offsetof(prism::CpuState, fpr) % 8, 0U);
-  EXPECT_EQ(offsetof(prism::CpuState, fcsr) % 4, 0U);
+  EXPECT_EQ(offsetof(prism::CpuState, vreg_lo) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, vreg_hi) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, arch_u64) % 8, 0U);
-  EXPECT_EQ(offsetof(prism::CpuState, fpcr) % 4, 0U);
-  EXPECT_EQ(offsetof(prism::CpuState, fpsr) % 4, 0U);
   EXPECT_LT(sizeof(prism::CpuState), 4096U);
 
   prism::CpuState cpu{};
-  EXPECT_EQ(cpu.fcsr, 0U);
-  EXPECT_EQ(cpu.fpr[0], 0ULL);
-  EXPECT_EQ(cpu.fpr[prism::kNumFprs - 1], 0ULL);
-  EXPECT_EQ(cpu.priv, prism::PrivMode::MACHINE);
+  EXPECT_EQ(prism::RvFcsr(cpu), 0U);
+  EXPECT_EQ(cpu.vreg_lo[0], 0ULL);
+  EXPECT_EQ(cpu.vreg_lo[prism::kNumFprs - 1], 0ULL);
   EXPECT_FALSE(cpu.trap_pending);
   EXPECT_FALSE(cpu.reservation_valid);
   EXPECT_EQ(cpu.tlb_ptr, nullptr);
   EXPECT_EQ(cpu.jump_cache_ptr, nullptr);
   EXPECT_EQ(cpu.machine_ptr, nullptr);
+}
+
+TEST(CoreTest, CpuStateIsStrictlyArchNeutralAndZeroInitSafe) {
+  prism::CpuState cpu{};
+  EXPECT_EQ(prism::RvFcsr(cpu), 0U);
+  EXPECT_EQ(prism::A64Nzcv(cpu), 0ULL);
+  EXPECT_EQ(prism::A64Fpcr(cpu), 0U);
+  EXPECT_EQ(prism::A64Fpsr(cpu), 0U);
+  EXPECT_EQ(cpu.vreg_lo[0], 0ULL);
+  EXPECT_EQ(cpu.vreg_lo[prism::kNumFprs - 1], 0ULL);
+
+  // Seed existing AArch64 slots `0..4` with distinct sentinels and confirm
+  // `kNzcv` (5), `kFpcr` (6), and `kFpsr` (7) never overlap them.
+  prism::A64Pstate(cpu) = 0x1111'1111'1111'1111ULL;
+  prism::A64TpidrEl0(cpu) = 0x2222'2222'2222'2222ULL;
+  prism::A64TpidrEl1(cpu) = 0x3333'3333'3333'3333ULL;
+  prism::A64TpidrroEl0(cpu) = 0x4444'4444'4444'4444ULL;
+  prism::A64SpEl0(cpu) = 0x5555'5555'5555'5555ULL;
+
+  prism::A64Nzcv(cpu) = 0xA000'0000ULL;
+  prism::SetA64Fpcr(cpu, 0x0340'0000U);
+  prism::SetA64Fpsr(cpu, 0x0800'001FU);
+
+  EXPECT_EQ(prism::A64Pstate(cpu), 0x1111'1111'1111'1111ULL);
+  EXPECT_EQ(prism::A64TpidrEl0(cpu), 0x2222'2222'2222'2222ULL);
+  EXPECT_EQ(prism::A64TpidrEl1(cpu), 0x3333'3333'3333'3333ULL);
+  EXPECT_EQ(prism::A64TpidrroEl0(cpu), 0x4444'4444'4444'4444ULL);
+  EXPECT_EQ(prism::A64SpEl0(cpu), 0x5555'5555'5555'5555ULL);
+  EXPECT_EQ(prism::A64Nzcv(cpu), 0xA000'0000ULL);
+  EXPECT_EQ(cpu.arch_u64[prism::a64_slot::kNzcv], 0xA000'0000ULL);
+  EXPECT_EQ(prism::A64Fpcr(cpu), 0x0340'0000U);
+  EXPECT_EQ(cpu.arch_u64[prism::a64_slot::kFpcr], 0x0340'0000ULL);
+  EXPECT_EQ(prism::A64Fpsr(cpu), 0x0800'001FU);
+  EXPECT_EQ(cpu.arch_u64[prism::a64_slot::kFpsr], 0x0800'001FULL);
+
+  prism::CpuState rv_cpu{};
+  prism::SetRvFcsr(rv_cpu, 0x7FU);
+  EXPECT_EQ(prism::RvFcsr(rv_cpu), 0x7FU);
+  EXPECT_EQ(rv_cpu.arch_u64[prism::rv_slot::kFcsr], 0x7FULL);
+
+  const auto isa_res = prism::IsaConfig::Parse("rv64gc");
+  ASSERT_TRUE(isa_res.IsOk()) << isa_res.GetStatus().Message();
+  prism::CsrBank csrs(isa_res.Value());
+  EXPECT_EQ(csrs.Priv(), prism::PrivMode::MACHINE);
+  csrs.SetPriv(prism::PrivMode::USER);
+  EXPECT_EQ(csrs.Priv(), prism::PrivMode::USER);
+  csrs.Reset();
+  EXPECT_EQ(csrs.Priv(), prism::PrivMode::MACHINE);
 }
 
 TEST(TrapCauseTest, RiscvSpecCodesAndEncoding) {

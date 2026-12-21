@@ -49,12 +49,10 @@ class IrBuilder {
   IrTemp EmitMov(IrTemp src);
   IrTemp EmitReadGpr(RegIdx reg);
   void EmitWriteGpr(RegIdx reg, IrTemp val);
-  IrTemp EmitReadFpr(RegIdx reg);
-  void EmitWriteFpr(RegIdx reg, IrTemp val);
+  IrTemp EmitReadVregLo(RegIdx reg);
+  void EmitWriteVregLo(RegIdx reg, IrTemp val);
   IrTemp EmitReadVregHi(RegIdx reg);
   void EmitWriteVregHi(RegIdx reg, IrTemp val);
-  IrTemp EmitReadNzcv();
-  void EmitWriteNzcv(IrTemp val);
   IrTemp EmitReadCpuU64(uint8_t slot);
   void EmitWriteCpuU64(uint8_t slot, IrTemp val);
   IrTemp EmitReadPcPageBase();

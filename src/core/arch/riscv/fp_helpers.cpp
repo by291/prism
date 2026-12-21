@@ -32,6 +32,7 @@
 #include <cstdint>
 
 #include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/rv_defs.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/cpu/softfp.hpp"
 #include "core/types.hpp"
@@ -202,18 +203,21 @@ constexpr bool IsNotNan(typename FpTraits<T>::Bits bits) noexcept {
 
 // QEMU-style hardfloat precondition:
 //   1. Effective rounding mode is `RNE` (0), matching the host default FPCR.
-//   2. `fflags.NX` (bit 0) is already sticky-set in `cpu->fcsr`, so we never
+//   2. `fflags.NX` (bit 0) is already sticky-set in `RvFcsr(*cpu)`, so we never
 //      need to touch host `FPSR` to track inexactness.
 // Combined with per-op normal/finite input & result guards (which exclude `NV`,
 // `DZ`, `OF`, `UF`, and RISC-V after-rounding tininess), host hardware FPU ops
 // are 100% IEEE 754-2008 bit-identical to `prism::softfp`.
 constexpr bool CanUseHardFloat(uint8_t inst_rm, const CpuState* cpu) noexcept {
-  if (cpu == nullptr || (cpu->fcsr & 0x01U) == 0U) {
+  if (cpu == nullptr) {
     return false;
   }
-  const uint8_t eff_rm = (inst_rm == 7U)
-                             ? static_cast<uint8_t>((cpu->fcsr >> csr::kFrmShift) & csr::kFrmMask)
-                             : inst_rm;
+  const uint32_t fcsr = RvFcsr(*cpu);
+  if ((fcsr & 0x01U) == 0U) {
+    return false;
+  }
+  const uint8_t eff_rm =
+      (inst_rm == 7U) ? static_cast<uint8_t>((fcsr >> csr::kFrmShift) & csr::kFrmMask) : inst_rm;
   return eff_rm == 0U;
 }
 
@@ -297,7 +301,7 @@ constexpr softfp::RoundMode ResolveSoftFpRm(uint8_t inst_rm, uint32_t fcsr) noex
 }
 
 constexpr softfp::Policy MakeRiscvPolicy(uint8_t inst_rm, const CpuState* cpu) noexcept {
-  const uint32_t fcsr = (cpu != nullptr) ? cpu->fcsr : 0U;
+  const uint32_t fcsr = (cpu != nullptr) ? RvFcsr(*cpu) : 0U;
   return softfp::Policy{
       .round_mode = ResolveSoftFpRm(inst_rm, fcsr),
       .tininess = softfp::TininessMode::AFTER_ROUNDING,
@@ -333,9 +337,9 @@ inline void MarkFsDirtyAndFlushVaddr(CpuState* cpu) {
   }
 }
 
-// Stickily ORs raised SoftFP exception flags into `cpu->fcsr[4:0]` and marks
+// Stickily ORs raised SoftFP exception flags into `RvFcsr(*cpu)[4:0]` and marks
 // `mstatus.FS = Dirty` whenever floating-point architectural state was mutated
-// (`fpr[rd]` written or non-zero `fflags` raised).
+// (`vreg_lo[rd]` written or non-zero `fflags` raised).
 void CommitFpEffects(CpuState* cpu, uint32_t sf_flags, bool writes_fpr) {
   if (cpu == nullptr) {
     return;
@@ -343,7 +347,7 @@ void CommitFpEffects(CpuState* cpu, uint32_t sf_flags, bool writes_fpr) {
 
   const uint32_t raised = sf_flags & 0x1FU;
   if (raised != 0U) {
-    cpu->fcsr |= raised;
+    SetRvFcsr(*cpu, RvFcsr(*cpu) | raised);
   }
 
   if (writes_fpr || raised != 0U) {

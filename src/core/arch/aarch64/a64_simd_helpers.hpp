@@ -24,7 +24,7 @@ enum class A64FpGroup : uint32_t {
   DATA_PROC_1 = 0,  // FMOV, FABS, FNEG, FSQRT, FCVT, FRINT*
   DATA_PROC_2 = 1,  // FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM, FNMUL
   DATA_PROC_3 = 2,  // FMADD, FMSUB, FNMADD, FNMSUB
-  COMPARE = 3,      // FCMP, FCMPE, FCCMP, FCCMPE (writes `cpu.nzcv`!)
+  COMPARE = 3,      // FCMP, FCMPE, FCCMP, FCCMPE (writes `A64Nzcv(cpu)`!)
   COND_SEL = 4,     // FCSEL
   IMM = 5,          // FMOV (immediate)
   INT_CVT = 6,      // FMOV (gen), SCVTF, UCVTF, FCVT{N,P,M,Z,A}{S,U} (int & fixed)

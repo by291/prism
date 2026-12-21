@@ -7,8 +7,8 @@
 // reference `IrInterpreter` (`RunIrBlock`) and the active host JIT backend
 // (`Arm64Backend` or `X86_64Backend`) + shared `JitTrampoline`, asserting
 // bit-identical:
-//   - All 32 guest GPRs (`cpu.gpr[0..31]`), FPRs (`cpu.fpr[0..31]`), `fcsr`,
-//     `cpu.pc`, `cpu.priv`, `cpu.instret`
+//   - All 32 guest GPRs (`cpu.gpr[0..31]`), FPRs (`cpu.vreg_lo[0..31]`), `RvFcsr(cpu)`,
+//     `cpu.pc`, `csrs.Priv()`, `cpu.instret`
 //   - Trap state (`cpu.trap_pending`, `cpu.pending_trap`)
 //   - Atomic reservation state (`reservation_valid`, `env.reservation.paddr`)
 //   - Entire guest DRAM contents
@@ -27,9 +27,11 @@
 #include <vector>
 
 #include "common/rv64_asm.hpp"
+#include "core/arch/aarch64/a64_defs.hpp"
 #include "core/arch/riscv/csr.hpp"
 #include "core/arch/riscv/isa_config.hpp"
 #include "core/arch/riscv/runtime_helpers.hpp"
+#include "core/arch/riscv/rv_defs.hpp"
 #include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/mmio_device.hpp"
@@ -235,7 +237,6 @@ struct ExecEnv {
     env.on_flush_vaddr_cache = [this]() { ++vaddr_flushes; };
     cpu.machine_ptr = &env;
     cpu.tlb_ptr = tlb.Data();
-    cpu.priv = PrivMode::MACHINE;
   }
 
   void WriteBytes(Addr paddr, const std::vector<uint8_t>& bytes) {
@@ -273,12 +274,12 @@ void AssertStatesIdentical(const ExecEnv& ir_env, const ExecEnv& jit_env, const 
     EXPECT_EQ(jit_env.cpu.gpr[r], ir_env.cpu.gpr[r]) << context << " gpr[" << r << "]";
   }
   for (size_t r = 0; r < prism::kNumFprs; ++r) {
-    EXPECT_EQ(jit_env.cpu.fpr[r], ir_env.cpu.fpr[r]) << context << " fpr[" << r << "]";
+    EXPECT_EQ(jit_env.cpu.vreg_lo[r], ir_env.cpu.vreg_lo[r]) << context << " fpr[" << r << "]";
   }
-  EXPECT_EQ(jit_env.cpu.fcsr, ir_env.cpu.fcsr) << context << " fcsr";
+  EXPECT_EQ(prism::RvFcsr(jit_env.cpu), prism::RvFcsr(ir_env.cpu)) << context << " fcsr";
   EXPECT_EQ(jit_env.csrs.Mstatus(), ir_env.csrs.Mstatus()) << context << " mstatus";
   EXPECT_EQ(jit_env.cpu.pc, ir_env.cpu.pc) << context << " pc";
-  EXPECT_EQ(jit_env.cpu.priv, ir_env.cpu.priv) << context << " priv";
+  EXPECT_EQ(jit_env.csrs.Priv(), ir_env.csrs.Priv()) << context << " priv";
   EXPECT_EQ(jit_env.cpu.instret, ir_env.cpu.instret) << context << " instret";
   EXPECT_EQ(jit_env.cpu.trap_pending, ir_env.cpu.trap_pending) << context << " trap_pending";
   EXPECT_EQ(jit_env.cpu.pending_trap.is_interrupt, ir_env.cpu.pending_trap.is_interrupt)
@@ -686,7 +687,7 @@ TEST(IrVsJitDiffTest, InlineSoftTlbHitMissMmioAndCrossPageReviewFocus1) {
     setup_sv39(jit_env);
 
     auto init_sv39_cpu = [&](ExecEnv& e) {
-      e.cpu.priv = PrivMode::SUPERVISOR;
+      e.csrs.SetPriv(PrivMode::SUPERVISOR);
       e.cpu.pc = code_va;
       e.cpu.gpr[10] = page1_va;
       e.cpu.gpr[11] = page2_va;
@@ -786,7 +787,7 @@ TEST(IrVsJitDiffTest, MidTbTrapPrecisionReviewFocus3) {
   setup(jit_env);
 
   auto init_cpu = [&](ExecEnv& e) {
-    e.cpu.priv = PrivMode::SUPERVISOR;
+    e.csrs.SetPriv(PrivMode::SUPERVISOR);
     e.cpu.pc = code_va;
     e.cpu.gpr[10] = 0xAAAAULL;
     e.cpu.gpr[11] = 0xBBBBULL;
@@ -1037,7 +1038,7 @@ TEST(IrVsJitDiffTest, CsrAndPrivilegedHelpersCompareWithIrInterpreter) {
     }
   }
   EXPECT_TRUE(jit_env.cpu.trap_pending);
-  EXPECT_EQ(jit_env.cpu.priv, PrivMode::SUPERVISOR);
+  EXPECT_EQ(jit_env.csrs.Priv(), PrivMode::SUPERVISOR);
   EXPECT_EQ(jit_env.cpu.gpr[7], 21ULL);
   EXPECT_EQ(jit_env.cpu.instret, 27ULL);
 }
@@ -1247,7 +1248,7 @@ TEST(IrVsJitDiffTest, MidTbFaultingStoreAndHelperCallPrecision) {
   setup(jit_env);
 
   auto init_store = [&](ExecEnv& e) {
-    e.cpu.priv = PrivMode::SUPERVISOR;
+    e.csrs.SetPriv(PrivMode::SUPERVISOR);
     e.cpu.pc = code_va;
     e.cpu.gpr[10] = 1ULL;
     e.cpu.gpr[11] = 0xCAFEULL;
@@ -1268,7 +1269,7 @@ TEST(IrVsJitDiffTest, MidTbFaultingStoreAndHelperCallPrecision) {
   auto init_helper = [&](ExecEnv& e) {
     e.cpu.trap_pending = false;
     e.cpu.pending_trap = {};
-    e.cpu.priv = PrivMode::MACHINE;
+    e.csrs.SetPriv(PrivMode::MACHINE);
     e.cpu.pc = code_va + 0x100ULL;
     e.cpu.gpr[10] = 2ULL;
     e.cpu.gpr[11] = 99ULL;
@@ -1741,8 +1742,8 @@ TEST(IrVsJitDiffTest, Rv64fLoadStoreMoveSignInjectAndUnboxParity) {
   init.pc = kDramBase;
   init.gpr[10] = kDataAddr;
   init.gpr[11] = kCrossPageAddr;
-  init.gpr[12] = 0x1111'2222'BF80'0000ULL;  // low 32 = -1.0f
-  init.fpr[4] = 0x0000'0000'8000'5678ULL;   // intentionally unboxed!
+  init.gpr[12] = 0x1111'2222'BF80'0000ULL;     // low 32 = -1.0f
+  init.vreg_lo[4] = 0x0000'0000'8000'5678ULL;  // intentionally unboxed!
 
   auto setup = [](ExecEnv& e) {
     ASSERT_TRUE(e.bus.WritePhys(kDataAddr, 4, 0x4049'0FDBULL));       // ~pi (f32)
@@ -1794,11 +1795,11 @@ TEST(IrVsJitDiffTest, Rv64dAndRvcFpArithmeticFmaMinMaxCmpCvtParity) {
 
   CpuState init{};
   init.pc = kDramBase;
-  init.gpr[2] = kDataAddr;                  // sp
-  init.gpr[10] = kDataAddr;                 // a0
-  init.fpr[11] = 0x8000'0000'0000'0000ULL;  // -0.0
-  init.fpr[12] = 0x0000'0000'0000'0000ULL;  // +0.0
-  init.fpr[18] = 0x41E0'0000'0000'0000ULL;  // 2147483648.0 (tests RV64 Sext32 on FCVT.WU.D)
+  init.gpr[2] = kDataAddr;                      // sp
+  init.gpr[10] = kDataAddr;                     // a0
+  init.vreg_lo[11] = 0x8000'0000'0000'0000ULL;  // -0.0
+  init.vreg_lo[12] = 0x0000'0000'0000'0000ULL;  // +0.0
+  init.vreg_lo[18] = 0x41E0'0000'0000'0000ULL;  // 2147483648.0 (tests RV64 Sext32 on FCVT.WU.D)
 
   auto setup = [](ExecEnv& e) {
     ASSERT_TRUE(e.bus.WritePhys(kDataAddr, 8, 0x4004'0000'0000'0000ULL));      // 2.5
@@ -2177,13 +2178,13 @@ TEST(IrVsJitDiffTest, Rv64ZicondAndCmoInlineFastPathSlowPathSmcLrScAndTraps) {
       map(va_ro, ro_pa, kV | kR | u_flag | kA);
 
       bool ctx = false;
-      e.cpu.priv = PrivMode::MACHINE;
+      e.csrs.SetPriv(PrivMode::MACHINE);
       ASSERT_TRUE(e.csrs.Write(prism::csr::kMenvcfg, e.cpu, menvcfg, ctx));
       ASSERT_TRUE(e.csrs.Write(prism::csr::kSenvcfg, e.cpu, senvcfg, ctx));
       ASSERT_TRUE(e.csrs.Write(
           prism::csr::kSatp, e.cpu,
           (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) | (l2_pt >> 12), ctx));
-      e.cpu.priv = priv;
+      e.csrs.SetPriv(priv);
       e.cpu.pc = va_code;
       e.cpu.pc_page_base = va_code & ~prism::kPageMask;
       e.mmu.SyncActiveTlb(e.cpu, e.csrs);
@@ -2281,7 +2282,7 @@ TEST(IrVsJitDiffTest, Rv64PmpSubPageExecutionSvpbmtAndSvnapot) {
   const uint64_t locked_pa = kDramBase + 0x11000ULL;
 
   auto configure_pmp = [&](ExecEnv& e) {
-    e.cpu.priv = PrivMode::MACHINE;
+    e.csrs.SetPriv(PrivMode::MACHINE);
     ASSERT_TRUE(
         e.csrs.WriteWithChanges(prism::csr::kPmpaddr0, e.cpu, (code_pa >> 2) | 0x1FFULL).ok);
     ASSERT_TRUE(e.csrs
@@ -2321,7 +2322,8 @@ TEST(IrVsJitDiffTest, Rv64PmpSubPageExecutionSvpbmtAndSvnapot) {
     configure_pmp(ir);
     configure_pmp(jit);
 
-    ir.cpu.priv = jit.cpu.priv = PrivMode::SUPERVISOR;
+    ir.csrs.SetPriv(PrivMode::SUPERVISOR);
+    jit.csrs.SetPriv(PrivMode::SUPERVISOR);
     ir.cpu.pc = jit.cpu.pc = code_pa;
     ir.cpu.gpr[10] = jit.cpu.gpr[10] = data_pa + 0x100ULL;
     ir.cpu.gpr[11] = jit.cpu.gpr[11] = data_pa + 0x104ULL;
@@ -2360,7 +2362,8 @@ TEST(IrVsJitDiffTest, Rv64PmpSubPageExecutionSvpbmtAndSvnapot) {
     configure_pmp(ir);
     configure_pmp(jit);
 
-    ir.cpu.priv = jit.cpu.priv = PrivMode::MACHINE;
+    ir.csrs.SetPriv(PrivMode::MACHINE);
+    jit.csrs.SetPriv(PrivMode::MACHINE);
     ir.cpu.pc = jit.cpu.pc = code_pa;
     ir.cpu.gpr[10] = jit.cpu.gpr[10] = locked_pa + 0x10ULL;
     ir.mmu.SyncActiveTlb(ir.cpu, ir.csrs);
@@ -2423,14 +2426,14 @@ TEST(IrVsJitDiffTest, Rv64PmpSubPageExecutionSvpbmtAndSvnapot) {
         ASSERT_TRUE(e.bus.WritePhys(l0_pt + (vpn0 * 8), 8, napot_pte));
       }
 
-      e.cpu.priv = PrivMode::MACHINE;
+      e.csrs.SetPriv(PrivMode::MACHINE);
       ASSERT_TRUE(
           e.csrs.WriteWithChanges(prism::csr::kMenvcfg, e.cpu, prism::csr::kMenvcfgPbmte).ok);
       bool ctx = false;
       ASSERT_TRUE(e.csrs.Write(
           prism::csr::kSatp, e.cpu,
           (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) | (l2_pt >> 12), ctx));
-      e.cpu.priv = PrivMode::SUPERVISOR;
+      e.csrs.SetPriv(PrivMode::SUPERVISOR);
       e.cpu.pc = va_code;
       e.cpu.gpr[10] = va_napot;
       e.cpu.gpr[11] = va_napot + 0x5000ULL;
@@ -2498,8 +2501,8 @@ TEST(IrVsJitDiffTest, AArch64ReadyIrOpsGpr0WritableVregHiAndNzcvParity) {
   const prism::IrTemp rb64 = b.EmitAlu(prism::IrOp::RBIT, vhi);
   const prism::IrTemp rb32 = b.EmitAlu(prism::IrOp::RBIT_W, vhi);
 
-  b.EmitWriteNzcv(n_sub);
-  const prism::IrTemp nzcv_rt = b.EmitReadNzcv();
+  b.EmitWriteCpuU64(prism::a64_slot::kNzcv, n_sub);
+  const prism::IrTemp nzcv_rt = b.EmitReadCpuU64(prism::a64_slot::kNzcv);
   b.EmitWriteGpr(0, b.EmitAlu(prism::IrOp::ADD, a, rhs));
   b.EmitWriteGpr(2, n_add);
   b.EmitWriteGpr(3, nzcv_rt);
@@ -2550,7 +2553,7 @@ TEST(IrVsJitDiffTest, AArch64ReadyIrOpsGpr0WritableVregHiAndNzcvParity) {
     EXPECT_EQ(jit_cpu.gpr[5], ir_cpu.gpr[5]);
     EXPECT_EQ(jit_cpu.gpr[6], ir_cpu.gpr[6]);
     EXPECT_EQ(jit_cpu.gpr[7], ir_cpu.gpr[7]);
-    EXPECT_EQ(jit_cpu.nzcv, ir_cpu.nzcv);
+    EXPECT_EQ(prism::A64Nzcv(jit_cpu), prism::A64Nzcv(ir_cpu));
     EXPECT_EQ(jit_cpu.vreg_hi[1], ir_cpu.vreg_hi[1]);
     EXPECT_EQ(jit_cpu.vreg_hi[2], ir_cpu.vreg_hi[2]);
   }

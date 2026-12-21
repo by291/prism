@@ -165,11 +165,11 @@ struct Vec128 {
 };
 
 Vec128 ReadXmm(const CpuState& cpu, uint8_t reg) noexcept {
-  return Vec128{cpu.fpr[reg & 15U], cpu.vreg_hi[reg & 15U]};
+  return Vec128{cpu.vreg_lo[reg & 15U], cpu.vreg_hi[reg & 15U]};
 }
 
 void WriteXmm(CpuState& cpu, uint8_t reg, Vec128 v) noexcept {
-  cpu.fpr[reg & 15U] = v.lo;
+  cpu.vreg_lo[reg & 15U] = v.lo;
   cpu.vreg_hi[reg & 15U] = v.hi;
 }
 
@@ -735,21 +735,21 @@ uint64_t HelperX86LoadXmm(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64
 
   switch (op) {
     case X86XmmMemOp::FULL128:
-      cpu->fpr[reg] = LoadLe64(buf);
+      cpu->vreg_lo[reg] = LoadLe64(buf);
       cpu->vreg_hi[reg] = LoadLe64(buf + 8);
       break;
     case X86XmmMemOp::LO64_ZERO_HI:
-      cpu->fpr[reg] = LoadLe64(buf);
+      cpu->vreg_lo[reg] = LoadLe64(buf);
       cpu->vreg_hi[reg] = 0ULL;
       break;
     case X86XmmMemOp::LO64_PRESERVE_HI:
-      cpu->fpr[reg] = LoadLe64(buf);
+      cpu->vreg_lo[reg] = LoadLe64(buf);
       break;
     case X86XmmMemOp::HI64_PRESERVE_LO:
       cpu->vreg_hi[reg] = LoadLe64(buf);
       break;
     case X86XmmMemOp::LO32_ZERO_HI:
-      cpu->fpr[reg] = static_cast<uint64_t>(LoadLe32(buf));
+      cpu->vreg_lo[reg] = static_cast<uint64_t>(LoadLe32(buf));
       cpu->vreg_hi[reg] = 0ULL;
       break;
     case X86XmmMemOp::MM64:
@@ -760,7 +760,7 @@ uint64_t HelperX86LoadXmm(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64
       break;
     case X86XmmMemOp::MOVDDUP_64: {
       const uint64_t q = LoadLe64(buf);
-      cpu->fpr[reg] = q;
+      cpu->vreg_lo[reg] = q;
       cpu->vreg_hi[reg] = q;
       break;
     }
@@ -786,14 +786,14 @@ uint64_t HelperX86StoreXmm(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint6
   bool enter_mmx = false;
   switch (op) {
     case X86XmmMemOp::FULL128:
-      StoreLe64(buf, cpu->fpr[reg]);
+      StoreLe64(buf, cpu->vreg_lo[reg]);
       StoreLe64(buf + 8, cpu->vreg_hi[reg]);
       len = 16U;
       break;
     case X86XmmMemOp::LO64_ZERO_HI:
     case X86XmmMemOp::LO64_PRESERVE_HI:
     case X86XmmMemOp::MOVDDUP_64:
-      StoreLe64(buf, cpu->fpr[reg]);
+      StoreLe64(buf, cpu->vreg_lo[reg]);
       len = 8U;
       break;
     case X86XmmMemOp::HI64_PRESERVE_LO:
@@ -801,7 +801,7 @@ uint64_t HelperX86StoreXmm(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint6
       len = 8U;
       break;
     case X86XmmMemOp::LO32_ZERO_HI:
-      StoreLe32(buf, static_cast<uint32_t>(cpu->fpr[reg]));
+      StoreLe32(buf, static_cast<uint32_t>(cpu->vreg_lo[reg]));
       len = 4U;
       break;
     case X86XmmMemOp::MM64:
@@ -2936,7 +2936,7 @@ uint64_t HelperX86FxsaveFxrstor(CpuState* cpu, uint64_t packed, uint64_t vaddr, 
         softfp::StoreFloat80(fpu.ConstSt(i), buf + 32 + (static_cast<size_t>(i) * 16U));
       }
       for (uint8_t i = 0U; i < 16U; ++i) {
-        StoreLe64(buf + 160 + (static_cast<size_t>(i) * 16U), cpu->fpr[i]);
+        StoreLe64(buf + 160 + (static_cast<size_t>(i) * 16U), cpu->vreg_lo[i]);
         StoreLe64(buf + 168 + (static_cast<size_t>(i) * 16U), cpu->vreg_hi[i]);
       }
       StoreMemChecked(cpu, env, vaddr, buf, sizeof(buf), /*align16=*/true, is_ss_seg, pc, insns);
@@ -2974,7 +2974,7 @@ uint64_t HelperX86FxsaveFxrstor(CpuState* cpu, uint64_t packed, uint64_t vaddr, 
         fpu.St(i) = softfp::LoadFloat80(buf + 32 + (static_cast<size_t>(i) * 16U));
       }
       for (uint8_t i = 0U; i < 16U; ++i) {
-        cpu->fpr[i] = LoadLe64(buf + 160 + (static_cast<size_t>(i) * 16U));
+        cpu->vreg_lo[i] = LoadLe64(buf + 160 + (static_cast<size_t>(i) * 16U));
         cpu->vreg_hi[i] = LoadLe64(buf + 168 + (static_cast<size_t>(i) * 16U));
       }
       break;

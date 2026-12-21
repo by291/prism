@@ -177,14 +177,13 @@ constexpr ExceptionCode AccessFaultCodeFor(AccessType access) noexcept {
   return ExceptionCode::LOAD_ACCESS_FAULT;
 }
 
-PrivMode EffectivePrivForPolicy(const CpuState& cpu, const CsrBank& csrs,
-                                WalkAccessPolicy policy) noexcept {
-  // Debugger translations inspect `cpu.priv` directly without `mstatus.MPRV`,
+PrivMode EffectivePrivForPolicy(const CsrBank& csrs, WalkAccessPolicy policy) noexcept {
+  // Debugger translations inspect `csrs.Priv()` directly without `mstatus.MPRV`,
   // and instruction fetches NEVER honor `mstatus.MPRV`.
   if (policy == WalkAccessPolicy::DEBUG || policy == WalkAccessPolicy::FETCH) {
-    return cpu.priv;
+    return csrs.Priv();
   }
-  return EffectiveDataPriv(cpu, csrs);
+  return EffectiveDataPriv(csrs);
 }
 
 }  // namespace
@@ -194,11 +193,11 @@ PageTableWalker::PageTableWalker(AddressSpace& bus,
                                  bool smp_mode) noexcept
     : bus_(bus), on_code_page_write_(on_code_page_write), smp_mode_(smp_mode) {}
 
-PageWalkResult PageTableWalker::Walk(const CpuState& cpu, const CsrBank& csrs, Addr vaddr,
+PageWalkResult PageTableWalker::Walk(const CpuState&, const CsrBank& csrs, Addr vaddr,
                                      WalkAccessPolicy policy, Addr fault_tval,
                                      ExceptionCode page_fault_code,
                                      ExceptionCode access_fault_code) const {
-  const PrivMode eff_priv = EffectivePrivForPolicy(cpu, csrs, policy);
+  const PrivMode eff_priv = EffectivePrivForPolicy(csrs, policy);
   const uint64_t satp = csrs.Satp();
   const uint64_t mode = satp >> csr::kSatpModeShift;
 
@@ -465,7 +464,7 @@ bool PageTableWalker::CommitAdUpdate(const CsrBank& csrs, const PageWalkResult& 
 TranslateResult PageTableWalker::Translate(const CpuState& cpu, const CsrBank& csrs, Addr vaddr,
                                            AccessType access, uint64_t access_len) const {
   const WalkAccessPolicy policy = WalkPolicyFor(access);
-  const PrivMode eff_priv = EffectivePrivForPolicy(cpu, csrs, policy);
+  const PrivMode eff_priv = EffectivePrivForPolicy(csrs, policy);
   const uint8_t req_perm = PmpPermFor(access);
   const ExceptionCode page_fault = PageFaultCodeFor(access);
   const ExceptionCode access_fault = AccessFaultCodeFor(access);
@@ -495,7 +494,7 @@ TranslateResult PageTableWalker::Translate(const CpuState& cpu, const CsrBank& c
 std::optional<TrapCause> PageTableWalker::CheckCboM(const CpuState& cpu, const CsrBank& csrs,
                                                     Addr vaddr, bool require_write) const {
   const Addr vaddr_base = vaddr & ~csr::kCacheBlockMask;
-  const PrivMode eff_priv = EffectiveDataPriv(cpu, csrs);
+  const PrivMode eff_priv = EffectiveDataPriv(csrs);
   const WalkAccessPolicy policy =
       require_write ? WalkAccessPolicy::CBO_WRITE : WalkAccessPolicy::CBO_READ_OR_WRITE;
 

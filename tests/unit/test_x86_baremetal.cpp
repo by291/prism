@@ -1358,7 +1358,7 @@ X87FxsaveResult RunX87LongDoubleAndFxsave64(bool use_jit) {
 
   X86TestHarness h(bus, /*io=*/nullptr, use_jit);
   // Dirty FP/SIMD state prior to `ResetToBoot` to verify full reset hygiene.
-  h.ctx.cpu.fpr[0] = 0xDEAD'BEEF'1234'5678ULL;
+  h.ctx.cpu.vreg_lo[0] = 0xDEAD'BEEF'1234'5678ULL;
   h.ctx.cpu.vreg_hi[0] = 0xCAFE'BABE'8765'4321ULL;
   prism::X86Mxcsr(h.ctx.cpu) = 0x5FBFULL;
   h.x86->SysRegs().Fpu().fcw = 0x0C00U;
@@ -1375,7 +1375,7 @@ X87FxsaveResult RunX87LongDoubleAndFxsave64(bool use_jit) {
                          (h.x86->SysRegs().Fpu().fsw == 0U) &&
                          (h.x86->SysRegs().Fpu().ftw_abridged == 0U);
   for (size_t i = 0U; i < 16U; ++i) {
-    if (h.ctx.cpu.fpr[i] != 0ULL || h.ctx.cpu.vreg_hi[i] != 0ULL) {
+    if (h.ctx.cpu.vreg_lo[i] != 0ULL || h.ctx.cpu.vreg_hi[i] != 0ULL) {
       out.reset_hygiene_ok = false;
     }
   }
@@ -1722,7 +1722,7 @@ TEST(X86BareMetalTest, OsLazyFpuContextSwitchViaNmAndClts) {
     EXPECT_EQ(jit.cpu.gpr[r], ir.cpu.gpr[r]) << "GPR mismatch at reg " << r;
   }
   for (size_t i = 0U; i < 4U; ++i) {
-    EXPECT_EQ(jit.cpu.fpr[i], ir.cpu.fpr[i]) << "XMM lo mismatch at " << i;
+    EXPECT_EQ(jit.cpu.vreg_lo[i], ir.cpu.vreg_lo[i]) << "XMM lo mismatch at " << i;
     EXPECT_EQ(jit.cpu.vreg_hi[i], ir.cpu.vreg_hi[i]) << "XMM hi mismatch at " << i;
   }
 }

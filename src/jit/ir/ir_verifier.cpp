@@ -110,21 +110,13 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
         }
         break;
 
-      case IrOp::READ_FPR:
-      case IrOp::WRITE_FPR:
+      case IrOp::READ_VREG_LO:
+      case IrOp::WRITE_VREG_LO:
       case IrOp::READ_VREG_HI:
       case IrOp::WRITE_VREG_HI:
         if (inst.subop >= kNumFprs) {
           return Fail(
-              err, fmt::format("inst[{}]: invalid {} reg f{}", i, IrOpName(inst.op), inst.subop));
-        }
-        break;
-
-      case IrOp::READ_NZCV:
-      case IrOp::WRITE_NZCV:
-        if (inst.subop != 0U) {
-          return Fail(
-              err, fmt::format("inst[{}]: invalid {} subop {}", i, IrOpName(inst.op), inst.subop));
+              err, fmt::format("inst[{}]: invalid {} reg v{}", i, IrOpName(inst.op), inst.subop));
         }
         break;
 

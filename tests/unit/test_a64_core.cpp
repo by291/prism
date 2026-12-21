@@ -194,7 +194,7 @@ TEST(A64CoreTest, ExceptionDeliveryEretSpBankingSpanAndAsyncIrqEsrPreservation) 
   CpuState cpu{};
   cpu.pc = 0x0000'0000'0040'0100ULL;
   prism::A64Pstate(cpu) = a64::kPstateEl0;  // EL0t with PAN=0.
-  cpu.nzcv = a64::kPstateN | a64::kPstateC;
+  prism::A64Nzcv(cpu) = a64::kPstateN | a64::kPstateC;
   cpu.gpr[31] = 0x0000'7FFF'FFFF'0000ULL;   // Active SP_EL0.
   cpu.reservation_valid = true;
 
@@ -235,7 +235,7 @@ TEST(A64CoreTest, ExceptionDeliveryEretSpBankingSpanAndAsyncIrqEsrPreservation) 
   sysregs.SetSpsrEl1(a64::kPstateEl0 | a64::kPstateZ | a64::kPstateV);
   EXPECT_TRUE(prism::ExecuteA64Eret(cpu, sysregs));
   EXPECT_EQ(a64::CurrentEl(prism::A64Pstate(cpu)), 0U);
-  EXPECT_EQ(cpu.nzcv, a64::kPstateZ | a64::kPstateV);
+  EXPECT_EQ(prism::A64Nzcv(cpu), a64::kPstateZ | a64::kPstateV);
   EXPECT_EQ(cpu.gpr[31], 0x0000'7FFF'FFFF'0000ULL);
   EXPECT_EQ(cpu.pc, 0x0000'0000'0040'0200ULL);  // TBI0 stripped top tag byte!
 
@@ -442,21 +442,21 @@ TEST(A64CoreTest, AsimdNeonVectorOpsAndStructureLdSt) {
   cpu.gpr[1] = 0x0000'000AU;
   prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::COPY), 0x4E04'0C20U,
                            0x1000U, 1U);
-  EXPECT_EQ(cpu.fpr[0], 0x0000'000A'0000'000AULL);
+  EXPECT_EQ(cpu.vreg_lo[0], 0x0000'000A'0000'000AULL);
   EXPECT_EQ(cpu.vreg_hi[0], 0x0000'000A'0000'000AULL);
 
   // 2. `ADD V2.4S, V0.4S, V1.4S` (`01001110 101 00001 100001 00000 00010` = 0x4EA18402).
-  cpu.fpr[1] = 0x0000'0002'0000'0001ULL;
+  cpu.vreg_lo[1] = 0x0000'0002'0000'0001ULL;
   cpu.vreg_hi[1] = 0x0000'0004'0000'0003ULL;
   prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::THREE_SAME),
                            0x4EA1'8402U, 0x1004U, 1U);
-  EXPECT_EQ(cpu.fpr[2], 0x0000'000C'0000'000BULL);
+  EXPECT_EQ(cpu.vreg_lo[2], 0x0000'000C'0000'000BULL);
   EXPECT_EQ(cpu.vreg_hi[2], 0x0000'000E'0000'000DULL);
 
   // 3. `ADDV S3, V2.4S` (`01001110 10110001 101110 00010 00011` = 0x4EB1B843): 11+12+13+14 = 50.
   prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::ACROSS_LANES),
                            0x4EB1'B843U, 0x1008U, 1U);
-  EXPECT_EQ(cpu.fpr[3], 50ULL);
+  EXPECT_EQ(cpu.vreg_lo[3], 50ULL);
   EXPECT_EQ(cpu.vreg_hi[3], 0ULL);
 
   // 4. `FADD V4.4S, V5.4S, V6.4S` (`01001110 001 00110 110101 00101 00100` = 0x4E26D4A4).
@@ -464,13 +464,13 @@ TEST(A64CoreTest, AsimdNeonVectorOpsAndStructureLdSt) {
     return static_cast<uint64_t>(std::bit_cast<uint32_t>(a)) |
            (static_cast<uint64_t>(std::bit_cast<uint32_t>(b)) << 32);
   };
-  cpu.fpr[5] = pack2f(1.5f, 2.5f);
+  cpu.vreg_lo[5] = pack2f(1.5f, 2.5f);
   cpu.vreg_hi[5] = pack2f(3.5f, 4.5f);
-  cpu.fpr[6] = pack2f(0.5f, -0.5f);
+  cpu.vreg_lo[6] = pack2f(0.5f, -0.5f);
   cpu.vreg_hi[6] = pack2f(1.5f, 5.5f);
   prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::THREE_SAME),
                            0x4E26'D4A4U, 0x100CU, 1U);
-  EXPECT_EQ(cpu.fpr[4], pack2f(2.0f, 2.0f));
+  EXPECT_EQ(cpu.vreg_lo[4], pack2f(2.0f, 2.0f));
   EXPECT_EQ(cpu.vreg_hi[4], pack2f(5.0f, 10.0f));
 
   // 5. `ST1 {V2.4S}, [X10], #16` (`01 001100 100 11111 0111 10 01010 00010` = 0x4C9F7942)
@@ -482,26 +482,26 @@ TEST(A64CoreTest, AsimdNeonVectorOpsAndStructureLdSt) {
   EXPECT_EQ(cpu.gpr[10], kBase + 0x110U);
   prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::LDST_MULTI),
                            0x4C40'7967U, 0x1014U, 1U);
-  EXPECT_EQ(cpu.fpr[7], cpu.fpr[2]);
+  EXPECT_EQ(cpu.vreg_lo[7], cpu.vreg_lo[2]);
   EXPECT_EQ(cpu.vreg_hi[7], cpu.vreg_hi[2]);
 
   // 6. `LD1R {V8.4S}, [X11]` (`01 001101 010 00000 1100 10 01011 01000` = 0x4D40C968):
   //    Replicates lane 0 (`11`) across all four 32-bit lanes!
   prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::LDST_SINGLE),
                            0x4D40'C968U, 0x1018U, 1U);
-  EXPECT_EQ(cpu.fpr[8], 0x0000'000B'0000'000BULL);
+  EXPECT_EQ(cpu.vreg_lo[8], 0x0000'000B'0000'000BULL);
   EXPECT_EQ(cpu.vreg_hi[8], 0x0000'000B'0000'000BULL);
 
   // 7. Regression: scalar AdvSIMD shift-by-immediate `USHR D31, D31, #32`
   //    (`0x7F6007FF`, where `immh = 0b1100` sets bit 21 and must NOT collide
   //    with `simd_scalar_three_same` in `A64SimdGroup::SCALAR_OPS`).
-  cpu.fpr[31] = 0x1234'5678'9ABC'DEF0ULL;
+  cpu.vreg_lo[31] = 0x1234'5678'9ABC'DEF0ULL;
   cpu.vreg_hi[31] = 0xFFFF'FFFF'FFFF'FFFFULL;
   cpu.trap_pending = false;
   prism::HelperA64SimdExec(&cpu, static_cast<uint64_t>(prism::A64SimdGroup::SCALAR_OPS),
                            0x7F60'07FFU, 0x101CU, 1U);
   EXPECT_FALSE(cpu.trap_pending);
-  EXPECT_EQ(cpu.fpr[31], 0x0000'0000'1234'5678ULL);
+  EXPECT_EQ(cpu.vreg_lo[31], 0x0000'0000'1234'5678ULL);
   EXPECT_EQ(cpu.vreg_hi[31], 0ULL);
 }
 

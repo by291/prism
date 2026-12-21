@@ -174,8 +174,8 @@ void ClearTrap(CpuState& cpu) noexcept {
 // descriptor-table, TSS, and interrupt-frame accesses, clearing `RFLAGS.AC`
 // whenever `target_cpl < 3` so `CR4.SMAP` blocks supervisor access to `U=1`
 // pages even if the interrupted context had `AC = 1` (Intel SDM Vol. 3A §4.6).
-// Restores the caller's exact `CPL`, `CpuState::priv`, `RFLAGS.AC`, and active
-// `SoftTlb` bank on scope exit.
+// Restores the caller's exact `CPL`, `RFLAGS.AC`, and active `SoftTlb` bank on
+// scope exit.
 class ScopedCplSwitch {
  public:
   ScopedCplSwitch(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint8_t target_cpl) noexcept
@@ -183,14 +183,12 @@ class ScopedCplSwitch {
         sysregs_(sysregs),
         mmu_(mmu),
         saved_cpl_(sysregs.Cpl()),
-        saved_priv_(cpu.priv),
         saved_ac_(X86Rflags(cpu) & kX86RflagsAc) {
     const bool cpl_changed = (saved_cpl_ != target_cpl);
     const bool clear_ac = (target_cpl < 3U) && (saved_ac_ != 0ULL);
     if (cpl_changed || clear_ac) {
       if (cpl_changed) {
         sysregs_.SetCpl(target_cpl);
-        cpu_.priv = (target_cpl == 3U) ? PrivMode::USER : PrivMode::SUPERVISOR;
       }
       if (clear_ac) {
         // Safe while lazy `kCcOp` is active because `AC` is bit 18.
@@ -204,7 +202,6 @@ class ScopedCplSwitch {
   ~ScopedCplSwitch() noexcept {
     if (switched_) {
       sysregs_.SetCpl(saved_cpl_);
-      cpu_.priv = saved_priv_;
       if (saved_ac_ != 0ULL) {
         X86Rflags(cpu_) |= saved_ac_;
       }
@@ -220,7 +217,6 @@ class ScopedCplSwitch {
   X86SysRegBank& sysregs_;
   X86Mmu& mmu_;
   uint8_t saved_cpl_ = 0U;
-  PrivMode saved_priv_ = PrivMode::SUPERVISOR;
   uint64_t saved_ac_ = 0ULL;
   bool switched_ = false;
 };
@@ -611,7 +607,6 @@ bool DeliverX86Trap(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu,
       sysregs.SetSeg(X86Seg::SS, MakeFlatNullStackDesc(new_cpl));
     }
     sysregs.SetCpl(new_cpl);
-    cpu.priv = (new_cpl == 3U) ? PrivMode::USER : PrivMode::SUPERVISOR;
 
     // Clear TF, RF, NT, VM, and AC (for SMAP) on every IDT64 entry; clear IF
     // only on Interrupt Gate (0xE) and preserve IF on Trap Gate (0xF).
@@ -743,7 +738,6 @@ bool ExecuteX86Iretq(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu) noexcep
   sysregs.SetSeg(X86Seg::CS, new_cs);
   sysregs.SetSeg(X86Seg::SS, new_ss);
   sysregs.SetCpl(new_cpl);
-  cpu.priv = (new_cpl == 3U) ? PrivMode::USER : PrivMode::SUPERVISOR;
   cpu.gpr[kRspIdx] = new_rsp;
   cpu.pc = new_rip;
   cpu.next_pc = new_rip;
@@ -1022,7 +1016,6 @@ bool ExecuteX86Retf(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint8_t 
   sysregs.SetSeg(X86Seg::CS, new_cs);
   sysregs.SetSeg(X86Seg::SS, new_ss);
   sysregs.SetCpl(new_cpl);
-  cpu.priv = (new_cpl == 3U) ? PrivMode::USER : PrivMode::SUPERVISOR;
   const uint8_t outer_stack_sz =
       cs_is_64 ? 8U : (((new_ss.flags & x86_seg_flag::kDb) != 0U) ? 4U : 2U);
   WriteStackPtr(cpu.gpr[kRspIdx], outer_stack_sz, popped_rsp + static_cast<uint64_t>(imm16));
@@ -1063,7 +1056,6 @@ bool ExecuteX86Syscall(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, Addr 
                                             x86_seg_flag::kDb | x86_seg_flag::kTypeDataReadWrite});
 
   sysregs.SetCpl(0U);
-  cpu.priv = PrivMode::SUPERVISOR;
   mmu.SyncActiveTlb(cpu, sysregs);
   return true;
 }
@@ -1111,7 +1103,6 @@ bool ExecuteX86Sysret(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, bool i
   X86CcOpSlot(cpu) = static_cast<uint64_t>(X86CcOp::EFLAGS);
 
   sysregs.SetCpl(3U);
-  cpu.priv = PrivMode::USER;
   mmu.SyncActiveTlb(cpu, sysregs);
   return true;
 }

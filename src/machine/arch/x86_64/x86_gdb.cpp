@@ -355,7 +355,7 @@ bool ReadX86GdbReg(const CpuContext& ctx, const X86SysRegBank& sysregs, const X8
   }
   if (regnum >= kX86GdbRegXmmBase && regnum < kX86GdbRegXmmBase + 16U) {
     const uint32_t idx = regnum - kX86GdbRegXmmBase;
-    const uint64_t lo = ctx.cpu.fpr[idx];
+    const uint64_t lo = ctx.cpu.vreg_lo[idx];
     const uint64_t hi = ctx.cpu.vreg_hi[idx];
     out.resize(16U);
     for (size_t i = 0U; i < 8U; ++i) {
@@ -513,7 +513,6 @@ bool WriteX86GdbReg(CpuContext& ctx, X86SysRegBank& sysregs, X86Mmu& mmu, uint32
       const uint8_t new_cpl = static_cast<uint8_t>(sel & 3U);
       if (new_cpl != sysregs.Cpl()) {
         sysregs.SetCpl(new_cpl);
-        ctx.cpu.priv = (new_cpl == 3U) ? PrivMode::USER : PrivMode::SUPERVISOR;
         SyncAfterSysRegWrite(ctx, sysregs, mmu, /*flush_all_tlb=*/false,
                              /*sync_spec_and_priv=*/true);
       }
@@ -576,7 +575,7 @@ bool WriteX86GdbReg(CpuContext& ctx, X86SysRegBank& sysregs, X86Mmu& mmu, uint32
       return false;
     }
     const uint32_t idx = regnum - kX86GdbRegXmmBase;
-    ctx.cpu.fpr[idx] = LoadLe64(data.subspan(0U, 8U));
+    ctx.cpu.vreg_lo[idx] = LoadLe64(data.subspan(0U, 8U));
     ctx.cpu.vreg_hi[idx] = LoadLe64(data.subspan(8U, 8U));
     return true;
   }

@@ -57,14 +57,14 @@ void SetTrap(CpuState& cpu, const TrapCause& fault) noexcept {
   cpu.pending_trap = fault;
 }
 
-PrivMode ResolveEffectivePriv(const CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept {
+PrivMode ResolveEffectivePriv(const CsrBank& csrs, AccessType type) noexcept {
   // `mstatus.MPRV` affects explicit loads/stores from M-mode only; instruction
-  // fetches ALWAYS execute under `cpu.priv`.
+  // fetches ALWAYS execute under `csrs.Priv()`.
   if (type == AccessType::FETCH) {
-    return cpu.priv;
+    return csrs.Priv();
   }
 
-  return EffectiveDataPriv(cpu, csrs);
+  return EffectiveDataPriv(csrs);
 }
 
 }  // namespace
@@ -83,10 +83,10 @@ TranslateResult Mmu::Translate(const CpuState& cpu, const CsrBank& csrs, uint64_
   return walker_.Translate(cpu, csrs, vaddr, type, access_len);
 }
 
-TlbBank Mmu::PrepareTlbBank(const CpuState& cpu, const CsrBank& csrs) noexcept {
+TlbBank Mmu::PrepareTlbBank(const CpuState&, const CsrBank& csrs) noexcept {
   const uint64_t satp = csrs.Satp();
   const uint64_t mode = satp >> csr::kSatpModeShift;
-  const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
+  const PrivMode data_priv = ResolveEffectivePriv(csrs, AccessType::LOAD);
   const uint64_t sstatus = csrs.Sstatus();
 
   // Keep `TlbBank::BARE` strictly isolated for M-mode so S/U-mode accesses
@@ -176,15 +176,15 @@ void Mmu::FlushTlbVaddr(uint64_t vaddr) noexcept {
   }
 }
 
-bool Mmu::CanUseTlb(const CpuState& cpu, const CsrBank& csrs, AccessType type) const noexcept {
+bool Mmu::CanUseTlb(const CpuState&, const CsrBank& csrs, AccessType type) const noexcept {
   const uint64_t satp = csrs.Satp();
-  const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
+  const PrivMode data_priv = ResolveEffectivePriv(csrs, AccessType::LOAD);
 
   // Under `MPRV == 1` in M-mode with `MPP < M`, instruction fetches still
   // execute in M-mode Bare with M-mode PMP permissions while `SoftTlb` holds
   // `MPP`'s bank (`USER` or `KERNEL`); bypass `SoftTlb` on fetch whenever
   // paged translation OR active PMP could differentiate M-mode from `MPP`.
-  if (type == AccessType::FETCH && cpu.priv == PrivMode::MACHINE &&
+  if (type == AccessType::FETCH && csrs.Priv() == PrivMode::MACHINE &&
       data_priv != PrivMode::MACHINE &&
       ((satp >> csr::kSatpModeShift) != csr::kSatpModeBare || csrs.HasActivePmp())) {
     return false;
@@ -316,7 +316,7 @@ bool Mmu::ReadSinglePageSliceCore(const CpuState& cpu, const CsrBank& csrs, uint
   // Install into the 4 KiB SoftTLB only when PMP permissions are uniform
   // across the entire 4 KiB physical page AND (for loads) no active `Sdtrig`
   // data trigger or host GDB read/access watchpoint covers this virtual page.
-  const PrivMode eff_priv = ResolveEffectivePriv(cpu, csrs, type);
+  const PrivMode eff_priv = ResolveEffectivePriv(csrs, type);
   const bool data_watched =
       (type == AccessType::LOAD) && IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/false);
   if (use_tlb && !data_watched && csrs.CheckPmpPageUniform(res.paddr, eff_priv, PmpPermFor(type))) {
@@ -338,7 +338,7 @@ bool Mmu::ReadSinglePageSliceCore(const CpuState& cpu, const CsrBank& csrs, uint
         // Only piggyback `read_tag` on `FETCH` when fetch and data privilege
         // agree (guarding M-mode `MPRV == 1` with `MPP < M` so U/S `Sdtrig`
         // load triggers are never bypassed).
-        const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
+        const PrivMode data_priv = ResolveEffectivePriv(csrs, AccessType::LOAD);
         if (eff_priv == data_priv && (res.ready_perms & translate_perm::kRead) != 0U &&
             !IsPageWatchedForData(csrs, vaddr, data_priv, /*is_write=*/false) &&
             csrs.CheckPmpPageUniform(res.paddr, data_priv, csr::kPmpR)) {
@@ -494,8 +494,8 @@ void Mmu::InstallExecTlb(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
 
   SyncActiveTlb(cpu, csrs);
   uint8_t tag_mask = SoftTlb::kTagExec;
-  const PrivMode fetch_priv = ResolveEffectivePriv(cpu, csrs, AccessType::FETCH);
-  const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
+  const PrivMode fetch_priv = ResolveEffectivePriv(csrs, AccessType::FETCH);
+  const PrivMode data_priv = ResolveEffectivePriv(csrs, AccessType::LOAD);
   if (fetch_priv == data_priv && (tr.ready_perms & translate_perm::kRead) != 0U &&
       !IsPageWatchedForData(csrs, vaddr, data_priv, /*is_write=*/false) &&
       csrs.CheckPmpPageUniform(tr.paddr, data_priv, csr::kPmpR)) {
@@ -570,7 +570,7 @@ void Mmu::InstallDataTlbFromTranslate(CpuState& cpu, const CsrBank& csrs, uint64
     return;
   }
 
-  const PrivMode eff_priv = ResolveEffectivePriv(cpu, csrs, type);
+  const PrivMode eff_priv = ResolveEffectivePriv(csrs, type);
   if (is_write) {
     if (bus_.IsCodePage(tr.paddr)) {
       return;
@@ -680,7 +680,7 @@ bool Mmu::StoreTranslatedPhys(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr
   }
 
   const bool use_tlb = SyncTlbContext(cpu, csrs, AccessType::STORE);
-  const PrivMode eff_priv = ResolveEffectivePriv(cpu, csrs, AccessType::STORE);
+  const PrivMode eff_priv = ResolveEffectivePriv(csrs, AccessType::STORE);
   const bool can_install_tlb = !IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/true) &&
                                csrs.CheckPmpPageUniform(paddr, eff_priv, csr::kPmpW);
   HandleStoreTlbAndSmc(vaddr, paddr, use_tlb, can_install_tlb, is_napot);
@@ -695,7 +695,7 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
   }
 
   const bool use_tlb = SyncTlbContext(cpu, csrs, AccessType::STORE);
-  const PrivMode eff_priv = ResolveEffectivePriv(cpu, csrs, AccessType::STORE);
+  const PrivMode eff_priv = ResolveEffectivePriv(csrs, AccessType::STORE);
   const uint64_t page_offset = vaddr & kPageMask;
 
   if (page_offset + size <= kPageSize) {
@@ -857,7 +857,7 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
 bool Mmu::CboZero(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t* paddr_out) {
   const uint64_t vaddr_base = vaddr & ~csr::kCacheBlockMask;
   const bool use_tlb = SyncTlbContext(cpu, csrs, AccessType::STORE);
-  const PrivMode eff_priv = ResolveEffectivePriv(cpu, csrs, AccessType::STORE);
+  const PrivMode eff_priv = ResolveEffectivePriv(csrs, AccessType::STORE);
 
   // Fast path: SoftTLB `write_tag` hit guarantees valid writable non-code DRAM
   // with uniform page-wide PMP write permission.

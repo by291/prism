@@ -58,13 +58,13 @@ TransStatus TranslateRvd(TransContext& ctx, const DecodedInst& inst) {
     case RvOpcode::FLD: {
       const IrTemp addr = EmitFpEffectiveAddr(ir, inst);
       const IrTemp raw64 = ir.EmitGuestLoad(MemWidth::U64, addr);
-      ir.EmitWriteFpr(inst.rd, raw64);
+      ir.EmitWriteVregLo(inst.rd, raw64);
       return FinishFprWrite(ctx, inst, /*emit_mark_dirty_call=*/true);
     }
 
     case RvOpcode::FSD: {
       const IrTemp addr = EmitFpEffectiveAddr(ir, inst);
-      const IrTemp val = ir.EmitReadFpr(inst.rs2);
+      const IrTemp val = ir.EmitReadVregLo(inst.rs2);
       ir.EmitGuestStore(MemWidth::U64, addr, val);
       return TransStatus::CONTINUE;
     }
@@ -75,20 +75,20 @@ TransStatus TranslateRvd(TransContext& ctx, const DecodedInst& inst) {
       if (inst.rd == 0U) {
         return TransStatus::CONTINUE;
       }
-      ir.EmitWriteGpr(inst.rd, ir.EmitReadFpr(inst.rs1));
+      ir.EmitWriteGpr(inst.rd, ir.EmitReadVregLo(inst.rs1));
       return TransStatus::CONTINUE;
     }
 
     case RvOpcode::FMV_D_X: {
-      ir.EmitWriteFpr(inst.rd, ir.EmitReadGpr(inst.rs1));
+      ir.EmitWriteVregLo(inst.rd, ir.EmitReadGpr(inst.rs1));
       return FinishFprWrite(ctx, inst, /*emit_mark_dirty_call=*/true);
     }
 
     case RvOpcode::FSGNJ_D:
     case RvOpcode::FSGNJN_D:
     case RvOpcode::FSGNJX_D: {
-      const IrTemp a = ir.EmitReadFpr(inst.rs1);
-      const IrTemp b = (inst.rs2 == inst.rs1) ? a : ir.EmitReadFpr(inst.rs2);
+      const IrTemp a = ir.EmitReadVregLo(inst.rs1);
+      const IrTemp b = (inst.rs2 == inst.rs1) ? a : ir.EmitReadVregLo(inst.rs2);
       const IrTemp sgn_b = ir.EmitAlu(IrOp::AND, b, ir.EmitConst(kSignMaskF64));
 
       IrTemp res = kInvalidTemp;
@@ -103,7 +103,7 @@ TransStatus TranslateRvd(TransContext& ctx, const DecodedInst& inst) {
         res = ir.EmitAlu(IrOp::XOR, a, sgn_b);
       }
 
-      ir.EmitWriteFpr(inst.rd, res);
+      ir.EmitWriteVregLo(inst.rd, res);
       return FinishFprWrite(ctx, inst, /*emit_mark_dirty_call=*/true);
     }
 

@@ -442,14 +442,11 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
   FindBranchTargets(block, s.branch_targets);
 
   RegCacheBank gpr_bank{IrOp::WRITE_GPR, /*skip_reg0=*/block.gpr0_is_zero};
-  RegCacheBank fpr_bank{IrOp::WRITE_FPR, /*skip_reg0=*/false};
+  RegCacheBank vreg_lo_bank{IrOp::WRITE_VREG_LO, /*skip_reg0=*/false};
   RegCacheBank vreg_hi_bank{IrOp::WRITE_VREG_HI, /*skip_reg0=*/false};
-  // Single-slot cache bank (`subop == 0`) for hot AArch64 `CpuState::nzcv`
-  // forwarding and intra-TB dead-flag elimination.
-  RegCacheBank nzcv_bank{IrOp::WRITE_NZCV, /*skip_reg0=*/false};
   // Multi-field cache bank indexed by arch-neutral `CpuState::arch_u64` slot
-  // (`0..kNumArchHotU64 - 1`) so repeated hot control/TLS reads and writes CSE
-  // and forward within straight-line TB segments.
+  // (`0..kNumArchHotU64 - 1`) so repeated hot control/flag/TLS reads and writes
+  // CSE and forward within straight-line TB segments.
   RegCacheBank cpu_field_bank{IrOp::WRITE_CPU_U64, /*skip_reg0=*/false};
 
   // `cpu.pc_page_base` is constant across a TB; CSE repeated reads within each
@@ -464,17 +461,15 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
 
   auto flush_dirty = [&]() {
     gpr_bank.FlushDirty(s.out_insts);
-    fpr_bank.FlushDirty(s.out_insts);
+    vreg_lo_bank.FlushDirty(s.out_insts);
     vreg_hi_bank.FlushDirty(s.out_insts);
-    nzcv_bank.FlushDirty(s.out_insts);
     cpu_field_bank.FlushDirty(s.out_insts);
   };
 
   auto invalidate_all = [&]() noexcept {
     gpr_bank.Invalidate();
-    fpr_bank.Invalidate();
+    vreg_lo_bank.Invalidate();
     vreg_hi_bank.Invalidate();
-    nzcv_bank.Invalidate();
     cpu_field_bank.Invalidate();
     cached_pc_page_base = kInvalidTemp;
   };
@@ -499,12 +494,12 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
         gpr_bank.HandleWrite(inst);
         break;
 
-      case IrOp::READ_FPR:
-        fpr_bank.HandleRead(inst, s.out_insts);
+      case IrOp::READ_VREG_LO:
+        vreg_lo_bank.HandleRead(inst, s.out_insts);
         break;
 
-      case IrOp::WRITE_FPR:
-        fpr_bank.HandleWrite(inst);
+      case IrOp::WRITE_VREG_LO:
+        vreg_lo_bank.HandleWrite(inst);
         break;
 
       case IrOp::READ_VREG_HI:
@@ -513,14 +508,6 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
 
       case IrOp::WRITE_VREG_HI:
         vreg_hi_bank.HandleWrite(inst);
-        break;
-
-      case IrOp::READ_NZCV:
-        nzcv_bank.HandleRead(inst, s.out_insts);
-        break;
-
-      case IrOp::WRITE_NZCV:
-        nzcv_bank.HandleWrite(inst);
         break;
 
       case IrOp::READ_CPU_U64:
@@ -544,19 +531,19 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
       case IrOp::CALL_HELPER:
         // Always flush dirty architectural state before a C helper call so any
         // trap or helper inspection sees exact state. After the call, preserve
-        // read-only GPR and NZCV caches when the helper promises `PRESERVES_GPR`
-        // (e.g., pure FP/SIMD helpers), while invalidating both FPR and `vreg_hi`.
-        // Helpers that write `cpu.nzcv` (e.g., `FCMP`/`FCMPE`) use `CLOBBER_ALL`.
+        // read-only GPR and `arch_u64` caches when the helper promises
+        // `PRESERVES_GPR` (e.g., pure FP/SIMD helpers), while invalidating both
+        // `vreg_lo` and `vreg_hi`. Helpers that write `arch_u64` (e.g., AArch64
+        // `FCMP`/`FCMPE` writing `kNzcv`) use `CLOBBER_ALL`.
         flush_dirty();
         s.out_insts.push_back(inst);
         if (static_cast<CallHelperEffect>(inst.subop) == CallHelperEffect::PRESERVES_GPR) {
-          fpr_bank.Invalidate();
+          vreg_lo_bank.Invalidate();
           vreg_hi_bank.Invalidate();
         } else {
           gpr_bank.Invalidate();
-          fpr_bank.Invalidate();
+          vreg_lo_bank.Invalidate();
           vreg_hi_bank.Invalidate();
-          nzcv_bank.Invalidate();
           cpu_field_bank.Invalidate();
         }
         break;

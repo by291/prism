@@ -37,10 +37,14 @@ inline constexpr uint8_t kTpidrEl0 = 1;  // `TPIDR_EL0` (user TLS base)
 inline constexpr uint8_t kTpidrEl1 = 2;  // `TPIDR_EL1` (Linux per-CPU offset)
 inline constexpr uint8_t kTpidrroEl0 = 3;  // `TPIDRRO_EL0` (EL0 read-only TLS)
 inline constexpr uint8_t kSpEl0 = 4;       // Shadow `SP_EL0` (Linux `current` task pointer in EL1)
+inline constexpr uint8_t kNzcv = 5U;       // Hot condition flags (`NZCV` bits `[31:28]`)
+inline constexpr uint8_t kFpcr = 6U;       // Floating-point control register (zero-extended u32)
+inline constexpr uint8_t kFpsr = 7U;       // Floating-point status register (zero-extended u32)
 
 static_assert(kPstate < kNumArchHotU64 && kTpidrEl0 < kNumArchHotU64 &&
                   kTpidrEl1 < kNumArchHotU64 && kTpidrroEl0 < kNumArchHotU64 &&
-                  kSpEl0 < kNumArchHotU64,
+                  kSpEl0 < kNumArchHotU64 && kNzcv < kNumArchHotU64 && kFpcr < kNumArchHotU64 &&
+                  kFpsr < kNumArchHotU64,
               "AArch64 hot slots must fit within CpuState::arch_u64");
 
 }  // namespace a64_slot
@@ -75,6 +79,24 @@ inline constexpr uint64_t& A64SpEl0(CpuState& cpu) noexcept {
 }
 inline constexpr const uint64_t& A64SpEl0(const CpuState& cpu) noexcept {
   return cpu.arch_u64[a64_slot::kSpEl0];
+}
+inline constexpr uint64_t& A64Nzcv(CpuState& cpu) noexcept {
+  return cpu.arch_u64[a64_slot::kNzcv];
+}
+inline constexpr const uint64_t& A64Nzcv(const CpuState& cpu) noexcept {
+  return cpu.arch_u64[a64_slot::kNzcv];
+}
+inline constexpr uint32_t A64Fpcr(const CpuState& cpu) noexcept {
+  return static_cast<uint32_t>(cpu.arch_u64[a64_slot::kFpcr]);
+}
+inline constexpr void SetA64Fpcr(CpuState& cpu, uint32_t val) noexcept {
+  cpu.arch_u64[a64_slot::kFpcr] = static_cast<uint64_t>(val);
+}
+inline constexpr uint32_t A64Fpsr(const CpuState& cpu) noexcept {
+  return static_cast<uint32_t>(cpu.arch_u64[a64_slot::kFpsr]);
+}
+inline constexpr void SetA64Fpsr(CpuState& cpu, uint32_t val) noexcept {
+  cpu.arch_u64[a64_slot::kFpsr] = static_cast<uint64_t>(val);
 }
 
 namespace a64 {

@@ -781,9 +781,9 @@ TEST(RegAllocTest, ReadWriteFprLiveIntervalsAndCallCrossing) {
   };
 
   prism::IrBuilder b(0x80000000ULL);
-  const prism::IrTemp f0_val = b.EmitReadFpr(0);
+  const prism::IrTemp f0_val = b.EmitReadVregLo(0);
   (void)b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {}, false);
-  b.EmitWriteFpr(31, f0_val);
+  b.EmitWriteVregLo(31, f0_val);
   b.EmitExitDirect(0, 0x80000008ULL, 2);
 
   std::string err;

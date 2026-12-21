@@ -213,11 +213,11 @@ struct X86TransCtx {
   void EmitUd() { EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::UD), false, 0U)); }
 
   // ---------------------------------------------------------------------------
-  // XMM Register Helpers (`fpr[0..15]` = low 64b, `vreg_hi[0..15]` = high 64b)
+  // XMM Register Helpers (`vreg_lo[0..15]` = lo 64b, `vreg_hi[0..15]` = hi 64b)
   // ---------------------------------------------------------------------------
 
   IrTemp ReadXmmLo(uint8_t xmm) const {
-    return builder.EmitReadFpr(static_cast<RegIdx>(xmm & 15U));
+    return builder.EmitReadVregLo(static_cast<RegIdx>(xmm & 15U));
   }
 
   IrTemp ReadXmmHi(uint8_t xmm) const {
@@ -225,7 +225,7 @@ struct X86TransCtx {
   }
 
   void WriteXmmLo(uint8_t xmm, IrTemp val) const {
-    builder.EmitWriteFpr(static_cast<RegIdx>(xmm & 15U), val);
+    builder.EmitWriteVregLo(static_cast<RegIdx>(xmm & 15U), val);
   }
 
   void WriteXmmHi(uint8_t xmm, IrTemp val) const {

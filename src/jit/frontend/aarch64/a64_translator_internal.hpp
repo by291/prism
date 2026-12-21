@@ -94,18 +94,18 @@ struct A64TransCtx {
     const IrTemp sign_bit = is_64 ? builder.EmitAlu(IrOp::SHR_U, masked, builder.EmitConst(63ULL))
                                   : builder.EmitAlu(IrOp::SHR_U, masked, builder.EmitConst(31ULL));
     const IrTemp n_bit = builder.EmitAlu(IrOp::SHL, sign_bit, builder.EmitConst(31ULL));
-    builder.EmitWriteNzcv(builder.EmitAlu(IrOp::OR, n_bit, z_bit));
+    builder.EmitWriteCpuU64(a64_slot::kNzcv, builder.EmitAlu(IrOp::OR, n_bit, z_bit));
   }
 
-  // Evaluates an AArch64 4-bit condition code against `cpu.nzcv`, returning a
-  // boolean temp strictly in `{0, 1}`.
+  // Evaluates an AArch64 4-bit condition code against `A64Nzcv(cpu)`, returning
+  // a boolean temp strictly in `{0, 1}`.
   IrTemp EmitEvalCond(uint8_t cond_raw) const {
     const uint8_t cond = cond_raw & 0xFU;
     if ((cond & 0xEU) == 0xEU) {
       return builder.EmitConst(1ULL);  // AL / NV
     }
 
-    const IrTemp nzcv = builder.EmitReadNzcv();
+    const IrTemp nzcv = builder.EmitReadCpuU64(a64_slot::kNzcv);
     const IrTemp zero = builder.EmitConst(0ULL);
     IrTemp base = kInvalidTemp;
 

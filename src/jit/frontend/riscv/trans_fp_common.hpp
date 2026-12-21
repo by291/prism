@@ -68,12 +68,12 @@ inline TransStatus EmitFpArith(TransContext& ctx, const DecodedInst& inst, FpAri
 
   const uint8_t rm = has_rm ? inst.rm : 0U;
   const IrTemp t_arg = ctx.ir.EmitConst(PackFpArg(static_cast<uint8_t>(op), is_double, rm));
-  const IrTemp t_a = ctx.ir.EmitReadFpr(inst.rs1);
-  const IrTemp t_b = unary ? ctx.ir.EmitConst(0ULL) : ctx.ir.EmitReadFpr(inst.rs2);
+  const IrTemp t_a = ctx.ir.EmitReadVregLo(inst.rs1);
+  const IrTemp t_b = unary ? ctx.ir.EmitConst(0ULL) : ctx.ir.EmitReadVregLo(inst.rs2);
   const IrTemp t_res =
       ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.fp_arith), {t_arg, t_a, t_b}, true,
                             CallHelperEffect::PRESERVES_GPR);
-  ctx.ir.EmitWriteFpr(inst.rd, t_res);
+  ctx.ir.EmitWriteVregLo(inst.rd, t_res);
   return FinishFprWrite(ctx, inst, /*emit_mark_dirty_call=*/false);
 }
 
@@ -85,13 +85,13 @@ inline TransStatus EmitFpFma(TransContext& ctx, const DecodedInst& inst, FpFmaOp
   }
 
   const IrTemp t_arg = ctx.ir.EmitConst(PackFpArg(static_cast<uint8_t>(op), is_double, inst.rm));
-  const IrTemp t_a = ctx.ir.EmitReadFpr(inst.rs1);
-  const IrTemp t_b = ctx.ir.EmitReadFpr(inst.rs2);
-  const IrTemp t_c = ctx.ir.EmitReadFpr(inst.rs3);
+  const IrTemp t_a = ctx.ir.EmitReadVregLo(inst.rs1);
+  const IrTemp t_b = ctx.ir.EmitReadVregLo(inst.rs2);
+  const IrTemp t_c = ctx.ir.EmitReadVregLo(inst.rs3);
   const IrTemp t_res =
       ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.fp_fma), {t_arg, t_a, t_b, t_c},
                             true, CallHelperEffect::PRESERVES_GPR);
-  ctx.ir.EmitWriteFpr(inst.rd, t_res);
+  ctx.ir.EmitWriteVregLo(inst.rd, t_res);
   return FinishFprWrite(ctx, inst, /*emit_mark_dirty_call=*/false);
 }
 
@@ -100,8 +100,8 @@ inline TransStatus EmitFpFma(TransContext& ctx, const DecodedInst& inst, FpFmaOp
 inline TransStatus EmitFpCmp(TransContext& ctx, const DecodedInst& inst, FpCmpOp op, bool is_double,
                              bool unary) {
   const IrTemp t_arg = ctx.ir.EmitConst(PackFpArg(static_cast<uint8_t>(op), is_double, 0U));
-  const IrTemp t_a = ctx.ir.EmitReadFpr(inst.rs1);
-  const IrTemp t_b = unary ? ctx.ir.EmitConst(0ULL) : ctx.ir.EmitReadFpr(inst.rs2);
+  const IrTemp t_a = ctx.ir.EmitReadVregLo(inst.rs1);
+  const IrTemp t_b = unary ? ctx.ir.EmitConst(0ULL) : ctx.ir.EmitReadVregLo(inst.rs2);
   const bool write_gpr = (inst.rd != 0U);
   const IrTemp t_res =
       ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.fp_cmp), {t_arg, t_a, t_b},
@@ -122,14 +122,14 @@ inline TransStatus EmitFpCvt(TransContext& ctx, const DecodedInst& inst, FpCvtOp
   }
 
   const IrTemp t_arg = ctx.ir.EmitConst(PackFpArg(static_cast<uint8_t>(op), is_double, inst.rm));
-  const IrTemp t_src = src_is_fpr ? ctx.ir.EmitReadFpr(inst.rs1) : ctx.ir.EmitReadGpr(inst.rs1);
+  const IrTemp t_src = src_is_fpr ? ctx.ir.EmitReadVregLo(inst.rs1) : ctx.ir.EmitReadGpr(inst.rs1);
   const bool has_result = dst_is_fpr || (inst.rd != 0U);
   const IrTemp t_res =
       ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.fp_cvt), {t_arg, t_src}, has_result,
                             CallHelperEffect::PRESERVES_GPR);
 
   if (dst_is_fpr) {
-    ctx.ir.EmitWriteFpr(inst.rd, t_res);
+    ctx.ir.EmitWriteVregLo(inst.rd, t_res);
     return FinishFprWrite(ctx, inst, /*emit_mark_dirty_call=*/false);
   }
 

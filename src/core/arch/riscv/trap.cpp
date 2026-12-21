@@ -69,7 +69,7 @@ void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap) {
   // and `mvien[i]==1`) also traps to S-mode when no real M-mode interrupt of
   // the same ID is pending and enabled.
   bool delegated = false;
-  if (csrs.Isa().HasSupervisor() && cpu.priv != PrivMode::MACHINE && trap.code < 64ULL) {
+  if (csrs.Isa().HasSupervisor() && csrs.Priv() != PrivMode::MACHINE && trap.code < 64ULL) {
     const uint64_t bit = uint64_t{1} << trap.code;
     if (trap.is_interrupt) {
       const bool direct_deleg = (csrs.mideleg_ & bit) != 0ULL;
@@ -88,12 +88,12 @@ void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap) {
 
     // Update `sstatus` view inside `mstatus`: `SPP = prev_priv`, `SPIE = SIE`, `SIE = 0`.
     uint64_t mstatus = csrs.mstatus_;
-    SetBit(mstatus, csr::kMstatusSpp, cpu.priv == PrivMode::SUPERVISOR);
+    SetBit(mstatus, csr::kMstatusSpp, csrs.Priv() == PrivMode::SUPERVISOR);
     SetBit(mstatus, csr::kMstatusSpie, (mstatus & csr::kMstatusSie) != 0);
     mstatus &= ~csr::kMstatusSie;
     csrs.mstatus_ = mstatus;
 
-    cpu.priv = PrivMode::SUPERVISOR;
+    csrs.priv_ = PrivMode::SUPERVISOR;
     cpu.pc = ComputeTrapPc(csrs.stvec_, trap);
     return;
   }
@@ -105,17 +105,17 @@ void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap) {
   // Update `mstatus`: `MPP = prev_priv`, `MPIE = MIE`, `MIE = 0`.
   uint64_t mstatus = csrs.mstatus_;
   mstatus = (mstatus & ~csr::kMstatusMppMask) |
-            (static_cast<uint64_t>(cpu.priv) << csr::kMstatusMppShift);
+            (static_cast<uint64_t>(csrs.priv_) << csr::kMstatusMppShift);
   SetBit(mstatus, csr::kMstatusMpie, (mstatus & csr::kMstatusMie) != 0);
   mstatus &= ~csr::kMstatusMie;
   csrs.mstatus_ = mstatus;
 
-  cpu.priv = PrivMode::MACHINE;
+  csrs.priv_ = PrivMode::MACHINE;
   cpu.pc = ComputeTrapPc(csrs.mtvec_, trap);
 }
 
 bool ExecMret(CpuState& cpu, CsrBank& csrs) {
-  if (cpu.priv != PrivMode::MACHINE) {
+  if (csrs.priv_ != PrivMode::MACHINE) {
     return false;
   }
 
@@ -137,19 +137,19 @@ bool ExecMret(CpuState& cpu, CsrBank& csrs) {
   csrs.mstatus_ = mstatus;
 
   cpu.pc = csrs.mepc_ & csrs.Isa().IalignMask();
-  cpu.priv = next_priv;
+  csrs.priv_ = next_priv;
   cpu.reservation_valid = false;
   return true;
 }
 
 bool ExecSret(CpuState& cpu, CsrBank& csrs) {
   if (!csrs.Isa().HasSupervisor() ||
-      (cpu.priv != PrivMode::MACHINE && cpu.priv != PrivMode::SUPERVISOR)) {
+      (csrs.priv_ != PrivMode::MACHINE && csrs.priv_ != PrivMode::SUPERVISOR)) {
     return false;
   }
 
   // `mstatus.TSR == 1` traps `SRET` only when executing in S-mode.
-  if (cpu.priv == PrivMode::SUPERVISOR && (csrs.mstatus_ & csr::kMstatusTsr) != 0) {
+  if (csrs.priv_ == PrivMode::SUPERVISOR && (csrs.mstatus_ & csr::kMstatusTsr) != 0) {
     return false;
   }
 
@@ -165,12 +165,12 @@ bool ExecSret(CpuState& cpu, CsrBank& csrs) {
   csrs.mstatus_ = mstatus;
 
   cpu.pc = csrs.sepc_ & csrs.Isa().IalignMask();
-  cpu.priv = next_priv;
+  csrs.priv_ = next_priv;
   cpu.reservation_valid = false;
   return true;
 }
 
-std::optional<TrapCause> CheckPendingInterrupt(const CpuState& cpu, const CsrBank& csrs) {
+std::optional<TrapCause> CheckPendingInterrupt(const CpuState&, const CsrBank& csrs) {
   const uint64_t mstatus = csrs.Mstatus();
   const uint64_t mideleg = csrs.Mideleg();
   // Sample `EffectiveMip()` once so `Sstc` timer reads (`ReadMtime()`) do not
@@ -180,7 +180,7 @@ std::optional<TrapCause> CheckPendingInterrupt(const CpuState& cpu, const CsrBan
   // M-mode (non-delegated) interrupts are globally enabled in U/S-mode, and in
   // M-mode when `mstatus.MIE == 1`. They strictly outrank S-mode IRQs.
   const uint64_t m_pending = effective_mip & csrs.Mie() & ~mideleg;
-  const bool m_enabled = (cpu.priv != PrivMode::MACHINE) || ((mstatus & csr::kMstatusMie) != 0);
+  const bool m_enabled = (csrs.Priv() != PrivMode::MACHINE) || ((mstatus & csr::kMstatusMie) != 0);
   if (m_enabled && m_pending != 0ULL) {
     if (const auto m_irq = PickHighestPriorityIrq(m_pending)) {
       return m_irq;
@@ -190,9 +190,9 @@ std::optional<TrapCause> CheckPendingInterrupt(const CpuState& cpu, const CsrBan
   // S-mode interrupts (delegated via `mideleg` or virtual via `Smaia` `mvien`)
   // are globally enabled in U-mode, enabled in S-mode when `sstatus.SIE == 1`,
   // and never taken while executing in M-mode.
-  if (csrs.Isa().HasSupervisor() && cpu.priv != PrivMode::MACHINE) {
+  if (csrs.Isa().HasSupervisor() && csrs.Priv() != PrivMode::MACHINE) {
     const uint64_t s_pending = csrs.EffectiveSipFromMip(effective_mip) & csrs.EffectiveSie();
-    const bool s_enabled = (cpu.priv == PrivMode::USER) || ((mstatus & csr::kMstatusSie) != 0);
+    const bool s_enabled = (csrs.Priv() == PrivMode::USER) || ((mstatus & csr::kMstatusSie) != 0);
     if (s_enabled && s_pending != 0ULL) {
       if (const auto s_irq = PickHighestPriorityIrq(s_pending)) {
         return s_irq;

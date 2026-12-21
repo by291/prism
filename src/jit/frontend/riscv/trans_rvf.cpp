@@ -75,14 +75,14 @@ TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst) {
       const IrTemp addr = EmitFpEffectiveAddr(ir, inst);
       const IrTemp raw32 = ir.EmitGuestLoad(MemWidth::U32, addr);
       const IrTemp boxed = ir.EmitAlu(IrOp::OR, raw32, ir.EmitConst(kNanBoxPrefix));
-      ir.EmitWriteFpr(inst.rd, boxed);
+      ir.EmitWriteVregLo(inst.rd, boxed);
       return FinishFprWrite(ctx, inst, /*emit_mark_dirty_call=*/true);
     }
 
     case RvOpcode::FSW: {
       // `FSW` stores raw low 32 bits without NaN-box checking and never dirties `FS`.
       const IrTemp addr = EmitFpEffectiveAddr(ir, inst);
-      const IrTemp val = ir.EmitReadFpr(inst.rs2);
+      const IrTemp val = ir.EmitReadVregLo(inst.rs2);
       ir.EmitGuestStore(MemWidth::U32, addr, val);
       return TransStatus::CONTINUE;
     }
@@ -93,7 +93,7 @@ TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst) {
       if (inst.rd == 0U) {
         return TransStatus::CONTINUE;
       }
-      const IrTemp raw = ir.EmitReadFpr(inst.rs1);
+      const IrTemp raw = ir.EmitReadVregLo(inst.rs1);
       ir.EmitWriteGpr(inst.rd, ir.EmitAlu(IrOp::SEXT32, raw));
       return TransStatus::CONTINUE;
     }
@@ -101,7 +101,7 @@ TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst) {
     case RvOpcode::FMV_W_X: {
       const IrTemp raw32 = ir.EmitAlu(IrOp::ZEXT32, ir.EmitReadGpr(inst.rs1));
       const IrTemp boxed = ir.EmitAlu(IrOp::OR, raw32, ir.EmitConst(kNanBoxPrefix));
-      ir.EmitWriteFpr(inst.rd, boxed);
+      ir.EmitWriteVregLo(inst.rd, boxed);
       return FinishFprWrite(ctx, inst, /*emit_mark_dirty_call=*/true);
     }
 
@@ -110,8 +110,8 @@ TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst) {
     case RvOpcode::FSGNJX_S: {
       // Single-precision `FSGNJ*.S` checks NaN-boxing on both inputs and NaN-boxes output.
       // When `rs1 == rs2` (`FMV.S`/`FABS.S`/`FNEG.S`), unbox once to halve IR ops.
-      const IrTemp ua = EmitUnboxF32(ir, ir.EmitReadFpr(inst.rs1));
-      const IrTemp ub = (inst.rs2 == inst.rs1) ? ua : EmitUnboxF32(ir, ir.EmitReadFpr(inst.rs2));
+      const IrTemp ua = EmitUnboxF32(ir, ir.EmitReadVregLo(inst.rs1));
+      const IrTemp ub = (inst.rs2 == inst.rs1) ? ua : EmitUnboxF32(ir, ir.EmitReadVregLo(inst.rs2));
       const IrTemp sgn_b = ir.EmitAlu(IrOp::AND, ub, ir.EmitConst(kSignMaskF32));
 
       IrTemp res32 = kInvalidTemp;
@@ -128,7 +128,7 @@ TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst) {
       }
 
       const IrTemp boxed = ir.EmitAlu(IrOp::OR, res32, ir.EmitConst(kNanBoxPrefix));
-      ir.EmitWriteFpr(inst.rd, boxed);
+      ir.EmitWriteVregLo(inst.rd, boxed);
       return FinishFprWrite(ctx, inst, /*emit_mark_dirty_call=*/true);
     }
 

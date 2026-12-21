@@ -64,13 +64,13 @@ A64TransStatus TranslateA64Branch(A64TransCtx& ctx, const DecodedA64Insn& insn) 
             a64::kPstateN,
             a64::kPstateV,
         };
-        const IrTemp flag =
-            b.EmitAlu(IrOp::AND, b.EmitReadNzcv(), b.EmitConst(kFlagMasks[cond_pair]));
+        const IrTemp flag = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(a64_slot::kNzcv),
+                                      b.EmitConst(kFlagMasks[cond_pair]));
         const CondCode fall_cc = invert ? CondCode::NE : CondCode::EQ;
         br_fall = b.EmitBranchCond(fall_cc, flag, b.EmitConst(0ULL), 0ULL);
       } else if (cond_pair == 4U) {
-        const IrTemp cz =
-            b.EmitAlu(IrOp::AND, b.EmitReadNzcv(), b.EmitConst(a64::kPstateC | a64::kPstateZ));
+        const IrTemp cz = b.EmitAlu(IrOp::AND, b.EmitReadCpuU64(a64_slot::kNzcv),
+                                    b.EmitConst(a64::kPstateC | a64::kPstateZ));
         const CondCode fall_cc = invert ? CondCode::EQ : CondCode::NE;
         br_fall = b.EmitBranchCond(fall_cc, cz, b.EmitConst(a64::kPstateC), 0ULL);
       } else {

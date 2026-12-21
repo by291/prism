@@ -10,7 +10,7 @@
 //   - `FS_BASE`, `GS_BASE`, `IA32_KERNEL_GS_BASE`, `CR2`, and `CPL`
 //   - `instret`, `trap_pending`, `pending_trap.{is_interrupt, code, tval}`
 //   - Halt / triple-fault flags
-//   - All 16 128-bit `XMM0..15` (`cpu.fpr[0..15]`, `cpu.vreg_hi[0..15]`)
+//   - All 16 128-bit `XMM0..15` (`cpu.vreg_lo[0..15]`, `cpu.vreg_hi[0..15]`)
 //   - `MXCSR` (`prism::X86Mxcsr(cpu)`)
 //   - Complete `X86FpuState` (`st_phys[0..7]` `{mant, sign_exp}`, `fcw`, `fsw`,
 //     `ftw_abridged`, `fop`, `fip`, `fdp`, `fcs`, `fds`)
@@ -226,10 +226,10 @@ struct X86DiffEnv {
   uint64_t Gpr(X86Gpr reg) const { return ctx.cpu.gpr[static_cast<size_t>(reg)]; }
 
   void SetXmm(uint8_t idx, uint64_t lo, uint64_t hi) {
-    ctx.cpu.fpr[idx & 15U] = lo;
+    ctx.cpu.vreg_lo[idx & 15U] = lo;
     ctx.cpu.vreg_hi[idx & 15U] = hi;
   }
-  uint64_t XmmLo(uint8_t idx) const { return ctx.cpu.fpr[idx & 15U]; }
+  uint64_t XmmLo(uint8_t idx) const { return ctx.cpu.vreg_lo[idx & 15U]; }
   uint64_t XmmHi(uint8_t idx) const { return ctx.cpu.vreg_hi[idx & 15U]; }
 
   void WriteBytes(Addr paddr, const std::vector<uint8_t>& bytes) {
@@ -363,7 +363,7 @@ void CompareX86(const std::function<void(X86DiffEnv&)>& setup,
 
   // Bit-exact verification of all 16 128-bit XMM registers, MXCSR, and full x87/MMX state.
   for (size_t i = 0U; i < 16U; ++i) {
-    EXPECT_EQ(jit.ctx.cpu.fpr[i], ir.ctx.cpu.fpr[i]) << "XMM" << i << " lo mismatch";
+    EXPECT_EQ(jit.ctx.cpu.vreg_lo[i], ir.ctx.cpu.vreg_lo[i]) << "XMM" << i << " lo mismatch";
     EXPECT_EQ(jit.ctx.cpu.vreg_hi[i], ir.ctx.cpu.vreg_hi[i]) << "XMM" << i << " hi mismatch";
   }
   EXPECT_EQ(prism::X86Mxcsr(jit.ctx.cpu), prism::X86Mxcsr(ir.ctx.cpu)) << "MXCSR mismatch";

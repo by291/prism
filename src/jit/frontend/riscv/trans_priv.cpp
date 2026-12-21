@@ -9,9 +9,9 @@
 //
 // ARCHITECTURAL NOTES:
 // - `ECALL` passes `kTrapCauseEcall` and `tval = 0` to `helpers.trap` so the
-//   runtime helper computes `EnvironmentCallFrom{U,S,M}` from `cpu->priv`.
+//   runtime helper computes `EnvironmentCallFrom{U,S,M}` from `csrs.Priv()`.
 // - `MRET` and `SRET` emit `CallHelper` returning the restored `mepc`/`sepc`
-//   target into `ExitIndirect` (while trapping cleanly if `cpu->priv` or
+//   target into `ExitIndirect` (while trapping cleanly if `csrs.Priv()` or
 //   `mstatus.TSR` forbids the return).
 // - `SFENCE.VMA`, `FENCE.I`, and `WFI` emit `CallHelper` followed by an
 //   unchainable `ExitIndirect` (`emit_serialized_exit`) to `pc + inst.len` with

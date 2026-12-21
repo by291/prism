@@ -60,7 +60,7 @@ A64TransStatus TranslateA64DpImm(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       if (set_flags) {
         const IrOp nzcv_op = is_sub ? (is64 ? IrOp::NZCV_SUB : IrOp::NZCV_SUB_W)
                                     : (is64 ? IrOp::NZCV_ADD : IrOp::NZCV_ADD_W);
-        b.EmitWriteNzcv(b.EmitAlu(nzcv_op, lhs, rhs));
+        b.EmitWriteCpuU64(a64_slot::kNzcv, b.EmitAlu(nzcv_op, lhs, rhs));
       }
 
       const IrOp alu_op =

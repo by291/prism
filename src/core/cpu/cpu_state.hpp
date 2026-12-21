@@ -13,9 +13,10 @@
 //     entire struct stays well under 4 KiB for single-instruction addressing.
 //   - Holds hot JIT runtime pointers (`tlb_ptr`, `jump_cache_ptr`,
 //     `machine_ptr`), exit/trap handoff fields (`exec_budget`, `exit_reason`,
-//     `exit_slot_addr`, `next_pc`, `pending_trap`), RV64 (`fpr`, `fcsr`) and
-//     SIMD/flag state (`vreg_hi`, `nzcv`, `fpcr`, `fpsr`), and the arch-neutral
-//     `arch_u64[kNumArchHotU64]` hot register slot bank.
+//     `exit_slot_addr`, `next_pc`, `pending_trap`), split 128-bit FP/SIMD lanes
+//     (`vreg_lo`, `vreg_hi`), and the arch-neutral `arch_u64[kNumArchHotU64]`
+//     hot register slot bank (RV64 `fcsr`, AArch64 `PSTATE`/`NZCV`/`FPCR`/
+//     `FPSR`/`TPIDR*`/`SP_EL0`, x86_64 segment bases/RFLAGS/MXCSR/cc_op).
 // =============================================================================
 
 #include <cstddef>
@@ -87,13 +88,12 @@ inline constexpr size_t kNumArchHotU64 = 16;
 //    field is reachable via a single `ldr`/`str` `[x19, #offset]` instruction
 //    and every `bool` / `uint8_t` flag is reachable via `ldrb`/`strb`.
 struct CpuState {
-  uint64_t gpr[kNumGprs]{};  // Integer registers (`x0..x31` on RV64; `X0..X30,SP` on AArch64)
-  uint64_t pc = 0;           // Next guest PC, or faulting PC on synchronous trap
-  PrivMode priv = PrivMode::MACHINE;  // Current privilege mode (RV64 U=0/S=1/M=3)
-  int64_t exec_budget = 0;            // Signed JIT slice budget (mirrored in ARM64 `x20`)
-  int64_t slice_start_budget = 0;     // Anchor budget for lazy `instret` delta accounting
-  uint64_t instret = 0;               // Total retired guest instructions
-  uint64_t cpu_id = 0;                // Logical CPU index (`0..num_cpus-1`; RV64 `mhartid`)
+  uint64_t gpr[kNumGprs]{};        // Integer registers (`x0..x31` on RV64; `X0..X30,SP` on AArch64)
+  uint64_t pc = 0;                 // Next guest PC, or faulting PC on synchronous trap
+  int64_t exec_budget = 0;         // Signed JIT slice budget (mirrored in ARM64 `x20`)
+  int64_t slice_start_budget = 0;  // Anchor budget for lazy `instret` delta accounting
+  uint64_t instret = 0;            // Total retired guest instructions
+  uint64_t cpu_id = 0;             // Logical CPU index (`0..num_cpus-1`; RV64 `mhartid`)
 
   // Hot exclusive-monitor armed flag checked inline by JIT store fast paths
   // and cleared on trap/return boundaries; cold metadata (`paddr`, `value_lo`,
@@ -120,20 +120,14 @@ struct CpuState {
   uint64_t tlb_hits = 0;             // Inline JIT SoftTLB fast-path hit counter
   uint64_t indirect_cache_hits = 0;  // Inline JIT `JumpCache` fast-path hit counter
 
-  uint64_t fpr[kNumFprs]{};          // FP / SIMD low 64-bit lanes (`f0..f31` on RV64; `V0..V31` lo)
-  uint32_t fcsr = 0;                 // RV64 FP control/status: `frm[7:5] | fflags[4:0]`
+  uint64_t vreg_lo[kNumFprs]{};      // FP / SIMD low 64-bit lanes (`f0..f31` RV64; `V/XMM` lo)
+  uint64_t vreg_hi[kNumFprs]{};      // High 64 bits of 128-bit vector regs (`V0..V31` / `XMM0..15`)
 
-  // Extended SIMD/flag state appended after RV64 fields so existing
-  // JIT `offsetof` values stay stable while keeping `sizeof(CpuState) <= 4096`.
-  uint64_t vreg_hi[kNumFprs]{};  // High 64 bits of 128-bit vector regs `V0..V31`
-  uint64_t nzcv = 0;             // Hot condition flags (AArch64 NZCV bits [31:28]; others 0)
-  uint32_t fpcr = 0;             // AArch64 floating-point control register
-  uint32_t fpsr = 0;             // AArch64 floating-point status register
-
-  // Arch-neutral bank of hot 64-bit per-ISA control/TLS/shadow registers
-  // (e.g. AArch64 `PSTATE`, `TPIDR*`, `SP_EL0` via `a64_slot::*`; x86_64
-  // segment bases/CRs/MSR mirrors) so `READ_CPU_U64`/`WRITE_CPU_U64` lowers to
-  // a single `[base, #offset]` load/store with zero C-ABI helper calls.
+  // Arch-neutral bank of hot 64-bit per-ISA control/TLS/flag/shadow registers
+  // (e.g. RV64 `fcsr` via `rv_slot::*`; AArch64 `PSTATE`, `TPIDR*`, `SP_EL0`,
+  // `NZCV`, `FPCR`, `FPSR` via `a64_slot::*`; x86_64 segment bases/RFLAGS/MXCSR)
+  // so `READ_CPU_U64`/`WRITE_CPU_U64` lowers to a single `[base, #offset]`
+  // load/store with zero C-ABI helper calls.
   uint64_t arch_u64[kNumArchHotU64]{};
 };
 
@@ -149,12 +143,9 @@ static_assert(std::is_trivially_copyable_v<CpuState>,
               "CpuState must remain trivially copyable POD");
 static_assert(offsetof(CpuState, gpr) == 0,
               "CpuState::gpr must reside at offset 0 for ARM64 [x19, #reg*8]");
-static_assert(offsetof(CpuState, fpr) % 8 == 0 && offsetof(CpuState, fcsr) % 4 == 0,
-              "CpuState::fpr and fcsr must remain naturally aligned for JIT addressing");
-static_assert(offsetof(CpuState, vreg_hi) % 8 == 0 && offsetof(CpuState, nzcv) % 8 == 0 &&
-                  offsetof(CpuState, fpcr) % 4 == 0 && offsetof(CpuState, fpsr) % 4 == 0 &&
+static_assert(offsetof(CpuState, vreg_lo) % 8 == 0 && offsetof(CpuState, vreg_hi) % 8 == 0 &&
                   offsetof(CpuState, arch_u64) % 8 == 0,
-              "Extended CpuState fields must remain naturally aligned for JIT addressing");
+              "CpuState vector and arch_u64 banks must remain 8-byte aligned for JIT addressing");
 static_assert(sizeof(CpuState) <= 4096,
               "CpuState must fit within 4 KiB for single-instruction ARM64 [x19, #off]");
 

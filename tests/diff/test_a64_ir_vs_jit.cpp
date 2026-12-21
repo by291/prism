@@ -164,15 +164,15 @@ void RunAndCompareA64(const std::function<void(A64DiffEnv&)>& setup, Addr start_
     for (size_t r = 0; r < 32U; ++r) {
       EXPECT_EQ(jit_env.cpu.gpr[r], ir_env.cpu.gpr[r])
           << "GPR mismatch at X" << r << " step " << step;
-      EXPECT_EQ(jit_env.cpu.fpr[r], ir_env.cpu.fpr[r])
+      EXPECT_EQ(jit_env.cpu.vreg_lo[r], ir_env.cpu.vreg_lo[r])
           << "V.lo mismatch at V" << r << " step " << step;
       EXPECT_EQ(jit_env.cpu.vreg_hi[r], ir_env.cpu.vreg_hi[r])
           << "V.hi mismatch at V" << r << " step " << step;
     }
     EXPECT_EQ(prism::A64Pstate(jit_env.cpu), prism::A64Pstate(ir_env.cpu)) << "step " << step;
-    EXPECT_EQ(jit_env.cpu.nzcv, ir_env.cpu.nzcv) << "step " << step;
-    EXPECT_EQ(jit_env.cpu.fpcr, ir_env.cpu.fpcr) << "step " << step;
-    EXPECT_EQ(jit_env.cpu.fpsr, ir_env.cpu.fpsr) << "step " << step;
+    EXPECT_EQ(prism::A64Nzcv(jit_env.cpu), prism::A64Nzcv(ir_env.cpu)) << "step " << step;
+    EXPECT_EQ(prism::A64Fpcr(jit_env.cpu), prism::A64Fpcr(ir_env.cpu)) << "step " << step;
+    EXPECT_EQ(prism::A64Fpsr(jit_env.cpu), prism::A64Fpsr(ir_env.cpu)) << "step " << step;
     EXPECT_EQ(jit_env.cpu.instret, ir_env.cpu.instret) << "step " << step;
     EXPECT_EQ(jit_env.cpu.trap_pending, ir_env.cpu.trap_pending) << "step " << step;
     EXPECT_EQ(jit_env.cpu.reservation_valid, ir_env.cpu.reservation_valid) << "step " << step;
@@ -329,12 +329,12 @@ TEST(A64IrVsJitDiffTest, ScalarFp128BitAsimdNeonAndFpenTrapParity) {
       kCode, 1U,
       [&](const A64DiffEnv& e) {
         EXPECT_FALSE(e.cpu.trap_pending);
-        EXPECT_EQ(e.cpu.fpr[2], std::bit_cast<uint64_t>(8.0));
-        EXPECT_EQ(e.cpu.fpr[3], std::bit_cast<uint64_t>(23.0));  // 3 * 5 + 8 = 23.0
-        EXPECT_EQ(e.cpu.fpr[4], std::bit_cast<uint64_t>(3.0));   // D0 < D1 -> selected D0
+        EXPECT_EQ(e.cpu.vreg_lo[2], std::bit_cast<uint64_t>(8.0));
+        EXPECT_EQ(e.cpu.vreg_lo[3], std::bit_cast<uint64_t>(23.0));  // 3 * 5 + 8 = 23.0
+        EXPECT_EQ(e.cpu.vreg_lo[4], std::bit_cast<uint64_t>(3.0));   // D0 < D1 -> selected D0
         EXPECT_EQ(e.cpu.gpr[2], 23ULL);
-        EXPECT_EQ(e.cpu.fpr[8], 32ULL);                          // 4 * (3 + 5) = 32
-        EXPECT_EQ(e.cpu.fpr[9], 0x0000'0008'0000'0008ULL);
+        EXPECT_EQ(e.cpu.vreg_lo[8], 32ULL);                          // 4 * (3 + 5) = 32
+        EXPECT_EQ(e.cpu.vreg_lo[9], 0x0000'0008'0000'0008ULL);
         EXPECT_EQ(e.cpu.vreg_hi[9], 0x0000'0008'0000'0008ULL);
       });
 
@@ -601,7 +601,7 @@ TEST(A64IrVsJitDiffTest, GuestDebugSoftStepExecBpAndWatchpointParity) {
     EXPECT_EQ(jit_st.ctx.cpu.gpr[r], ir_st.ctx.cpu.gpr[r]) << "GPR X" << r;
   }
   EXPECT_EQ(prism::A64Pstate(jit_st.ctx.cpu), prism::A64Pstate(ir_st.ctx.cpu));
-  EXPECT_EQ(jit_st.ctx.cpu.nzcv, ir_st.ctx.cpu.nzcv);
+  EXPECT_EQ(prism::A64Nzcv(jit_st.ctx.cpu), prism::A64Nzcv(ir_st.ctx.cpu));
   EXPECT_EQ(jit_st.ctx.cpu.instret, ir_st.ctx.cpu.instret);
   EXPECT_EQ(jit_st.raw->SysRegs().EsrEl1(), ir_st.raw->SysRegs().EsrEl1());
   EXPECT_EQ(jit_st.raw->SysRegs().FarEl1(), ir_st.raw->SysRegs().FarEl1());

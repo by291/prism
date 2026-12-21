@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/rv_defs.hpp"
 
 #include <array>
 #include <cassert>
@@ -207,15 +208,14 @@ struct CsrStaticTable {
   // Unprivileged `Zicntr` counters (`cycle`, `time`, `instret`): gated by
   // `mcounteren` in S-mode and both `mcounteren` & `scounteren` in U-mode
   // (RISC-V Privileged Spec §3.1.11 / §4.1.6).
-  static bool CanAccessCounterCsr(const CsrBank& bank, const CpuState& cpu,
-                                  uint16_t addr) noexcept {
+  static bool CanAccessCounterCsr(const CsrBank& bank, const CpuState&, uint16_t addr) noexcept {
     assert(addr >= csr::kCycle && addr <= csr::kInstret);
     const uint64_t counter_bit = uint64_t{1} << (addr - csr::kCycle);
 
-    if (cpu.priv == PrivMode::SUPERVISOR) {
+    if (bank.priv_ == PrivMode::SUPERVISOR) {
       return (bank.mcounteren_ & counter_bit) != 0ULL;
     }
-    if (cpu.priv == PrivMode::USER) {
+    if (bank.priv_ == PrivMode::USER) {
       return (bank.mcounteren_ & counter_bit) != 0ULL && (bank.scounteren_ & counter_bit) != 0ULL;
     }
     return true;
@@ -223,8 +223,8 @@ struct CsrStaticTable {
 
   // `stimecmp` (`Sstc`): S-mode access requires `menvcfg.STCE == 1` and
   // `mcounteren.TM == 1`.
-  static bool CanAccessStimecmp(const CsrBank& bank, const CpuState& cpu, uint16_t) noexcept {
-    if (cpu.priv == PrivMode::SUPERVISOR) {
+  static bool CanAccessStimecmp(const CsrBank& bank, const CpuState&, uint16_t) noexcept {
+    if (bank.priv_ == PrivMode::SUPERVISOR) {
       return (bank.menvcfg_ & csr::kMenvcfgStce) != 0ULL &&
              (bank.mcounteren_ & csr::kCounterenTm) != 0ULL;
     }
@@ -232,8 +232,8 @@ struct CsrStaticTable {
   }
 
   // `satp`: S-mode access traps when `mstatus.TVM == 1`.
-  static bool CanAccessSatp(const CsrBank& bank, const CpuState& cpu, uint16_t) noexcept {
-    return !(cpu.priv == PrivMode::SUPERVISOR && (bank.mstatus_ & csr::kMstatusTvm) != 0ULL);
+  static bool CanAccessSatp(const CsrBank& bank, const CpuState&, uint16_t) noexcept {
+    return !(bank.priv_ == PrivMode::SUPERVISOR && (bank.mstatus_ & csr::kMstatusTvm) != 0ULL);
   }
 
   // `mireg` / `sireg` (`Smaia` / `Ssaia`): legal iff the active `miselect` /
@@ -261,47 +261,51 @@ struct CsrStaticTable {
   // ---------------------------------------------------------------------------
 
   static uint64_t ReadFflags(const CsrBank&, const CpuState& cpu, uint16_t) noexcept {
-    return static_cast<uint64_t>(cpu.fcsr) & csr::kFflagsMask;
+    return static_cast<uint64_t>(RvFcsr(cpu)) & csr::kFflagsMask;
   }
 
   static uint8_t WriteFflags(CsrBank& bank, CpuState& cpu, uint16_t, uint64_t val) noexcept {
     const uint8_t old_fs = bank.FsState();
-    const uint32_t old_fcsr = cpu.fcsr;
+    const uint32_t old_fcsr = RvFcsr(cpu);
 
-    cpu.fcsr = (cpu.fcsr & ~static_cast<uint32_t>(csr::kFflagsMask)) |
-               static_cast<uint32_t>(val & csr::kFflagsMask);
+    const uint32_t next_fcsr = (old_fcsr & ~static_cast<uint32_t>(csr::kFflagsMask)) |
+                               static_cast<uint32_t>(val & csr::kFflagsMask);
+    SetRvFcsr(cpu, next_fcsr);
     (void)bank.MarkFsDirty();
 
-    return ComputeFpCsrWriteChanges(old_fs, bank.FsState(), old_fcsr, cpu.fcsr);
+    return ComputeFpCsrWriteChanges(old_fs, bank.FsState(), old_fcsr, next_fcsr);
   }
 
   static uint64_t ReadFrm(const CsrBank&, const CpuState& cpu, uint16_t) noexcept {
-    return (static_cast<uint64_t>(cpu.fcsr) >> csr::kFrmShift) & csr::kFrmMask;
+    return (static_cast<uint64_t>(RvFcsr(cpu)) >> csr::kFrmShift) & csr::kFrmMask;
   }
 
   static uint8_t WriteFrm(CsrBank& bank, CpuState& cpu, uint16_t, uint64_t val) noexcept {
     const uint8_t old_fs = bank.FsState();
-    const uint32_t old_fcsr = cpu.fcsr;
+    const uint32_t old_fcsr = RvFcsr(cpu);
 
-    const uint32_t cleared = cpu.fcsr & ~(static_cast<uint32_t>(csr::kFrmMask) << csr::kFrmShift);
-    cpu.fcsr = cleared | static_cast<uint32_t>((val & csr::kFrmMask) << csr::kFrmShift);
+    const uint32_t cleared = old_fcsr & ~(static_cast<uint32_t>(csr::kFrmMask) << csr::kFrmShift);
+    const uint32_t next_fcsr =
+        cleared | static_cast<uint32_t>((val & csr::kFrmMask) << csr::kFrmShift);
+    SetRvFcsr(cpu, next_fcsr);
     (void)bank.MarkFsDirty();
 
-    return ComputeFpCsrWriteChanges(old_fs, bank.FsState(), old_fcsr, cpu.fcsr);
+    return ComputeFpCsrWriteChanges(old_fs, bank.FsState(), old_fcsr, next_fcsr);
   }
 
   static uint64_t ReadFcsr(const CsrBank&, const CpuState& cpu, uint16_t) noexcept {
-    return static_cast<uint64_t>(cpu.fcsr) & csr::kFcsrMask;
+    return static_cast<uint64_t>(RvFcsr(cpu)) & csr::kFcsrMask;
   }
 
   static uint8_t WriteFcsr(CsrBank& bank, CpuState& cpu, uint16_t, uint64_t val) noexcept {
     const uint8_t old_fs = bank.FsState();
-    const uint32_t old_fcsr = cpu.fcsr;
+    const uint32_t old_fcsr = RvFcsr(cpu);
 
-    cpu.fcsr = static_cast<uint32_t>(val & csr::kFcsrMask);
+    const uint32_t next_fcsr = static_cast<uint32_t>(val & csr::kFcsrMask);
+    SetRvFcsr(cpu, next_fcsr);
     (void)bank.MarkFsDirty();
 
-    return ComputeFpCsrWriteChanges(old_fs, bank.FsState(), old_fcsr, cpu.fcsr);
+    return ComputeFpCsrWriteChanges(old_fs, bank.FsState(), old_fcsr, next_fcsr);
   }
 
   static uint64_t ReadCycle(const CsrBank& bank, const CpuState& cpu, uint16_t) noexcept {
@@ -1094,8 +1098,10 @@ CsrBank::CsrBank(const IsaConfig& isa) : isa_(isa), misa_(isa.MisaValue()) {
 }
 
 void CsrBank::Reset() noexcept {
-  // Restore RV64 `UXL = 2` and `SXL = 2` in `mstatus` for implemented modes
-  // while clearing all dynamic privilege, interrupt, trap, PMP, and trigger state.
+  // Restore M-mode privilege and RV64 `UXL = 2` / `SXL = 2` in `mstatus` for
+  // implemented modes while clearing all dynamic interrupt, trap, PMP, and
+  // trigger state.
+  priv_ = PrivMode::MACHINE;
   mstatus_ = 0ULL;
   if (isa_.HasUser()) {
     mstatus_ |= uint64_t{2} << csr::kMstatusUxlShift;
@@ -1247,7 +1253,7 @@ std::vector<CsrMeta> CsrBank::ImplementedCsrs() const {
 }
 
 bool CsrBank::CanAccess(const CsrDescriptor& desc, const CpuState& cpu) const noexcept {
-  if (static_cast<uint8_t>(cpu.priv) < static_cast<uint8_t>(desc.min_priv)) {
+  if (static_cast<uint8_t>(priv_) < static_cast<uint8_t>(desc.min_priv)) {
     return false;
   }
 
@@ -1293,7 +1299,7 @@ CsrResult CsrBank::Read(uint16_t addr, const CpuState& cpu) const {
   if (!IsImplementedForIsa(entry.meta, isa_)) {
     return CsrResult{false, 0};
   }
-  if (static_cast<uint8_t>(cpu.priv) < static_cast<uint8_t>(entry.meta.min_priv)) {
+  if (static_cast<uint8_t>(priv_) < static_cast<uint8_t>(entry.meta.min_priv)) {
     return CsrResult{false, 0};
   }
   if (entry.can_access != nullptr && !entry.can_access(*this, cpu, addr)) {
@@ -1326,7 +1332,7 @@ CsrWriteResult CsrBank::WriteWithChanges(uint16_t addr, CpuState& cpu, uint64_t 
   if (entry.meta.read_only || !IsImplementedForIsa(entry.meta, isa_)) {
     return CsrWriteResult{false, csr_change::kNone};
   }
-  if (static_cast<uint8_t>(cpu.priv) < static_cast<uint8_t>(entry.meta.min_priv)) {
+  if (static_cast<uint8_t>(priv_) < static_cast<uint8_t>(entry.meta.min_priv)) {
     return CsrWriteResult{false, csr_change::kNone};
   }
   if (entry.can_access != nullptr && !entry.can_access(*this, cpu, addr)) {
@@ -1344,7 +1350,7 @@ CsrWriteResult CsrBank::WriteWithChanges(uint16_t addr, CpuState& cpu, uint64_t 
   return CsrWriteResult{true, static_cast<uint8_t>(entry.write_changes | dynamic_changes)};
 }
 
-CsrResult CsrBank::AccessTopei(uint16_t addr, const CpuState& cpu, bool perform_claim) {
+CsrResult CsrBank::AccessTopei(uint16_t addr, const CpuState&, bool perform_claim) {
   if (addr != csr::kMtopei && addr != csr::kStopei) {
     return CsrResult{false, 0ULL};
   }
@@ -1357,7 +1363,7 @@ CsrResult CsrBank::AccessTopei(uint16_t addr, const CpuState& cpu, bool perform_
   const CsrStaticTable::StaticCsrEntry& entry =
       CsrStaticTable::kBuiltinCsrTable[static_cast<std::size_t>(idx)];
   if (!IsImplementedForIsa(entry.meta, isa_) ||
-      static_cast<uint8_t>(cpu.priv) < static_cast<uint8_t>(entry.meta.min_priv) ||
+      static_cast<uint8_t>(priv_) < static_cast<uint8_t>(entry.meta.min_priv) ||
       imsic_target_ == nullptr) {
     return CsrResult{false, 0ULL};
   }

@@ -76,6 +76,7 @@ struct HelperCallLog {
 
   uint64_t return_val = 0;
   bool force_trap = false;
+  prism::PrivMode ecall_priv = prism::PrivMode::MACHINE;
   uint64_t trap_cause = 0;
   uint64_t trap_tval = 0;
 };
@@ -177,8 +178,9 @@ extern "C" uint64_t StubTrap(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a
   }
   if (cpu != nullptr) {
     cpu->trap_pending = true;
-    const uint64_t cause =
-        (a0 == prism::kTrapCauseEcall) ? (8ULL + static_cast<uint64_t>(cpu->priv)) : a0;
+    const uint64_t cause = (a0 == prism::kTrapCauseEcall)
+                               ? (8ULL + static_cast<uint64_t>(g_helper_log->ecall_priv))
+                               : a0;
     cpu->pending_trap = prism::TrapCause{false, cause, a1};
     cpu->pc = a2;
     cpu->instret += a3;
@@ -1004,8 +1006,8 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
   // ECALL passes kTrapCauseEcall sentinel and tval=0, ends TB cleanly.
   {
     log = HelperCallLog{};
+    log.ecall_priv = prism::PrivMode::SUPERVISOR;
     CpuState cpu{};
-    cpu.priv = prism::PrivMode::SUPERVISOR;
     const TransStatus status =
         TranslateAndRunSingle(0x00000073U, 0x80001000ULL, 2, cpu, helpers, hooks);
     EXPECT_EQ(status, TransStatus::END_BLOCK);
@@ -1223,7 +1225,7 @@ TEST(TranslatorExtTest, Rv64fdNativeLoadStoreFmvFsgnjUnboxAndFsLifecycle) {
     // `flw f0, 0(x10)` -> writes NaN-boxed `0xFFFFFFFF3F800000` into `f0`.
     EXPECT_EQ(translate_run(EncodeI(0, 10, 2U, 0, 0x07U), cpu, 2U, false, mem_hooks, &flw_blk),
               TransStatus::CONTINUE);
-    EXPECT_EQ(cpu.fpr[0], 0xFFFF'FFFF'3F80'0000ULL);
+    EXPECT_EQ(cpu.vreg_lo[0], 0xFFFF'FFFF'3F80'0000ULL);
     for (const auto& inst : flw_blk.insts) {
       EXPECT_NE(inst.op, IrOp::CALL_HELPER);
     }
@@ -1231,7 +1233,7 @@ TEST(TranslatorExtTest, Rv64fdNativeLoadStoreFmvFsgnjUnboxAndFsLifecycle) {
     // Unboxed `f1 = 0x12345678_80001234`: `FSW` stores raw `0x80001234`, `FMV.X.W` sign-extends
     // raw `0xFFFFFFFF_80001234`, while `FSGNJ.S f2, f1, f1` unboxes `f1` -> canonical qNaN
     // `0xFFFFFFFF_7FC00000`!
-    cpu.fpr[1] = 0x1234'5678'8000'1234ULL;
+    cpu.vreg_lo[1] = 0x1234'5678'8000'1234ULL;
     EXPECT_EQ(translate_run(EncodeS(0, 1, 10, 2U, 0x27U), cpu, 2U, false, mem_hooks),
               TransStatus::CONTINUE);
     EXPECT_EQ(stored_word, 0x8000'1234U);
@@ -1244,7 +1246,7 @@ TEST(TranslatorExtTest, Rv64fdNativeLoadStoreFmvFsgnjUnboxAndFsLifecycle) {
     EXPECT_EQ(
         translate_run(EncodeR(0x10U, 1, 1, 0U, 2, 0x53U), cpu, 2U, false, mem_hooks, &fsgnj_blk),
         TransStatus::CONTINUE);
-    EXPECT_EQ(cpu.fpr[2], 0xFFFF'FFFF'7FC0'0000ULL);
+    EXPECT_EQ(cpu.vreg_lo[2], 0xFFFF'FFFF'7FC0'0000ULL);
     for (const auto& inst : fsgnj_blk.insts) {
       EXPECT_NE(inst.op, IrOp::CALL_HELPER);
     }
@@ -1255,7 +1257,6 @@ TEST(TranslatorExtTest, Rv64fdNativeLoadStoreFmvFsgnjUnboxAndFsLifecycle) {
   {
     prism::CsrBank csrs(gc_isa);
     CpuState cpu{};
-    cpu.priv = prism::PrivMode::MACHINE;
     bool ctx_changed = false;
     ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusFsClean, ctx_changed));
     prism::RuntimeEnv env{};
@@ -1289,7 +1290,7 @@ TEST(TranslatorExtTest, Rv64fdNativeLoadStoreFmvFsgnjUnboxAndFsLifecycle) {
     EXPECT_EQ(translate_run(EncodeI(0, 10, 2U, 0, 0x07U), cpu, 1U, false, ok_load),
               TransStatus::END_BLOCK);
     EXPECT_FALSE(cpu.trap_pending);
-    EXPECT_EQ(cpu.fpr[0], 0xFFFF'FFFF'4040'0000ULL);
+    EXPECT_EQ(cpu.vreg_lo[0], 0xFFFF'FFFF'4040'0000ULL);
     EXPECT_EQ(csrs.FsState(), 2U);
   }
 }
@@ -1336,14 +1337,14 @@ TEST(TranslatorExtTest, FpCommonElidesZeroImmAddrAndRdZeroWritesAndTagsPreserves
   EXPECT_EQ(count_op(translate_raw(EncodeI(8, 10, 2U, 1, 0x07U)), IrOp::ADD), 1U);
   EXPECT_EQ(count_op(translate_raw(EncodeI(8, 10, 3U, 1, 0x07U)), IrOp::ADD), 1U);
 
-  // 2. `rd == 0` on `FMV.X.W` / `FMV.X.D` emits zero `WRITE_GPR` and zero `READ_FPR`.
+  // 2. `rd == 0` on `FMV.X.W` / `FMV.X.D` emits zero `WRITE_GPR` and zero `READ_VREG_LO`.
   const IrBlock fmvxw_x0 = translate_raw(EncodeR(0x70U, 0, 1, 0U, 0, 0x53U));
   EXPECT_EQ(count_op(fmvxw_x0, IrOp::WRITE_GPR), 0U);
-  EXPECT_EQ(count_op(fmvxw_x0, IrOp::READ_FPR), 0U);
+  EXPECT_EQ(count_op(fmvxw_x0, IrOp::READ_VREG_LO), 0U);
 
   const IrBlock fmvxd_x0 = translate_raw(EncodeR(0x71U, 0, 1, 0U, 0, 0x53U));
   EXPECT_EQ(count_op(fmvxd_x0, IrOp::WRITE_GPR), 0U);
-  EXPECT_EQ(count_op(fmvxd_x0, IrOp::READ_FPR), 0U);
+  EXPECT_EQ(count_op(fmvxd_x0, IrOp::READ_VREG_LO), 0U);
 
   // 3. `rd == 0` on `FEQ.S` and `FCVT.W.S` still calls the helper (for `fflags`)
   //    tagged `PRESERVES_GPR`, but elides `WRITE_GPR(x0, ...)`.

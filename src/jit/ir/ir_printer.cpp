@@ -60,12 +60,12 @@ std::string PrintIr(const IrBlock& block) {
         out += fmt::format("write_gpr x{}, {}\n", inst.subop, FormatTemp(inst.src1));
         break;
 
-      case IrOp::READ_FPR:
-        out += fmt::format("{} = read_fpr f{}\n", FormatTemp(inst.dst), inst.subop);
+      case IrOp::READ_VREG_LO:
+        out += fmt::format("{} = read_vreg_lo v{}\n", FormatTemp(inst.dst), inst.subop);
         break;
 
-      case IrOp::WRITE_FPR:
-        out += fmt::format("write_fpr f{}, {}\n", inst.subop, FormatTemp(inst.src1));
+      case IrOp::WRITE_VREG_LO:
+        out += fmt::format("write_vreg_lo v{}, {}\n", inst.subop, FormatTemp(inst.src1));
         break;
 
       case IrOp::READ_VREG_HI:
@@ -74,14 +74,6 @@ std::string PrintIr(const IrBlock& block) {
 
       case IrOp::WRITE_VREG_HI:
         out += fmt::format("write_vreg_hi v{}, {}\n", inst.subop, FormatTemp(inst.src1));
-        break;
-
-      case IrOp::READ_NZCV:
-        out += fmt::format("{} = read_nzcv\n", FormatTemp(inst.dst));
-        break;
-
-      case IrOp::WRITE_NZCV:
-        out += fmt::format("write_nzcv {}\n", FormatTemp(inst.src1));
         break;
 
       case IrOp::READ_CPU_U64:

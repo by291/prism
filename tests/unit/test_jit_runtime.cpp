@@ -696,13 +696,13 @@ TEST(JitRuntimeTest, Arm64BackendReadWriteFprAndLiveNzcvPreservation) {
   // `SET_COND` comparison, writes `f0` (must preserve live NZCV flags!), and
   // branches on `SET_COND` dst == 1 to slot 1 (`0x80000020`).
   prism::IrBuilder b(0x80000000ULL);
-  const prism::IrTemp v0 = b.EmitReadFpr(0);
-  b.EmitWriteFpr(31, v0);
+  const prism::IrTemp v0 = b.EmitReadVregLo(0);
+  b.EmitWriteVregLo(31, v0);
   const prism::IrTemp c1 = b.EmitConst(10ULL);
   const prism::IrTemp c2 = b.EmitConst(20ULL);
   const prism::IrTemp cmp = b.EmitSetCond(prism::CondCode::LT, c1, c2);
   const prism::IrTemp new_f0 = b.EmitConst(0x4009'21FB'5444'2D18ULL);  // pi (f64)
-  b.EmitWriteFpr(0, new_f0);
+  b.EmitWriteVregLo(0, new_f0);
   const prism::IrTemp zero = b.EmitConst(0ULL);
   const size_t br = b.EmitBranchCond(prism::CondCode::NE, cmp, zero, 0);
   b.EmitExitDirect(0, 0x80000010ULL, 1);
@@ -717,12 +717,12 @@ TEST(JitRuntimeTest, Arm64BackendReadWriteFprAndLiveNzcvPreservation) {
   ASSERT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
 
   prism::CpuState cpu{};
-  cpu.fpr[0] = 0xFFFF'FFFF'3F80'0000ULL;
+  cpu.vreg_lo[0] = 0xFFFF'FFFF'3F80'0000ULL;
   cpu.exec_budget = 10;
   ASSERT_TRUE(trampoline.Enter(cpu, compiled_res.Value().entry).IsOk());
 
-  EXPECT_EQ(cpu.fpr[31], 0xFFFF'FFFF'3F80'0000ULL);
-  EXPECT_EQ(cpu.fpr[0], 0x4009'21FB'5444'2D18ULL);
+  EXPECT_EQ(cpu.vreg_lo[31], 0xFFFF'FFFF'3F80'0000ULL);
+  EXPECT_EQ(cpu.vreg_lo[0], 0x4009'21FB'5444'2D18ULL);
   EXPECT_EQ(cpu.pc, 0x80000020ULL);
 }
 
@@ -2359,16 +2359,16 @@ TEST(JitRuntimeTest, X86_64BackendFenceMfenceFprLiveFlagsAndEdgeCases) {
     EXPECT_EQ(cpu.pc, 0x8000'0008ULL);
   }
 
-  // 2. `READ_FPR`/`WRITE_FPR` + `LiveFlags` preservation across `WRITE_FPR`
+  // 2. `READ_VREG_LO`/`WRITE_VREG_LO` + `LiveFlags` preservation across `WRITE_VREG_LO`
   //    and invalidation across non-whitelisted `DIV`.
   {
     prism::IrBuilder b(0x8000'0100ULL);
-    const prism::IrTemp f0 = b.EmitReadFpr(0);
-    b.EmitWriteFpr(31, f0);
+    const prism::IrTemp f0 = b.EmitReadVregLo(0);
+    b.EmitWriteVregLo(31, f0);
     const prism::IrTemp lhs = b.EmitReadGpr(1);
     const prism::IrTemp rhs = b.EmitReadGpr(2);
     const prism::IrTemp cmp = b.EmitSetCond(prism::CondCode::LT, lhs, rhs);
-    b.EmitWriteFpr(0, f0);  // Preserves live EFLAGS!
+    b.EmitWriteVregLo(0, f0);  // Preserves live EFLAGS!
     const prism::IrTemp zero = b.EmitConst(0ULL);
     const size_t br = b.EmitBranchCond(prism::CondCode::NE, cmp, zero, 0);
     b.EmitExitDirect(0, 0x8000'0110ULL, 1);
@@ -2380,12 +2380,12 @@ TEST(JitRuntimeTest, X86_64BackendFenceMfenceFprLiveFlagsAndEdgeCases) {
     ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
 
     prism::CpuState cpu{};
-    cpu.fpr[0] = 0x4009'21FB'5444'2D18ULL;
+    cpu.vreg_lo[0] = 0x4009'21FB'5444'2D18ULL;
     cpu.gpr[1] = 10ULL;
     cpu.gpr[2] = 20ULL;
     cpu.exec_budget = 10;
     ASSERT_TRUE(trampoline.Enter(cpu, tb_res.Value().entry).IsOk());
-    EXPECT_EQ(cpu.fpr[31], 0x4009'21FB'5444'2D18ULL);
+    EXPECT_EQ(cpu.vreg_lo[31], 0x4009'21FB'5444'2D18ULL);
     EXPECT_EQ(cpu.pc, 0x8000'0120ULL);
 
     // Non-whitelisted `DIV` between `SET_COND` and `BRANCH_COND` clears `LiveFlags`.

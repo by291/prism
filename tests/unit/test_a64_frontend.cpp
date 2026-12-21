@@ -180,7 +180,7 @@ TEST(A64FrontendTest, DpImmDpRegNzcvBitfieldsDivBitopsAndCrc32) {
   EXPECT_EQ(h.cpu.gpr[6], (0x5648ULL >> 4) | (0x5678'1234ULL << 60));
   EXPECT_EQ(h.cpu.gpr[8], 0ULL);
   EXPECT_EQ(h.cpu.gpr[9], 0ULL);
-  EXPECT_EQ(h.cpu.nzcv, a64::kPstateZ | a64::kPstateC);
+  EXPECT_EQ(prism::A64Nzcv(h.cpu), a64::kPstateZ | a64::kPstateC);
   EXPECT_EQ(h.cpu.gpr[10], 0x5678'1234ULL);
   EXPECT_EQ(h.cpu.gpr[11], uint64_t{0} - 0x5648ULL);
   EXPECT_EQ(h.cpu.gpr[12], 0ULL);

@@ -382,6 +382,8 @@ class CsrBank {
   uint64_t SoftwareSip() const noexcept;
 
   // Direct fast getters for MMU, trap handling, and JIT control loops.
+  PrivMode Priv() const noexcept { return priv_; }
+  void SetPriv(PrivMode priv) noexcept { priv_ = priv; }
   uint64_t Satp() const noexcept { return satp_; }
   uint64_t Mstatus() const noexcept { return mstatus_; }
   uint64_t Sstatus() const noexcept;
@@ -485,7 +487,9 @@ class CsrBank {
   std::function<uint64_t()> mtime_source_;
   ImsicCsrTarget* imsic_target_ = nullptr;
 
-  // Architectural CSR state (zero-initialized except reset `UXL`/`SXL` in `mstatus_`).
+  // Architectural CSR state (zero-initialized except reset `priv_` = M-mode
+  // and `UXL`/`SXL` in `mstatus_`).
+  PrivMode priv_ = PrivMode::MACHINE;
   uint64_t mstatus_ = 0;
   uint64_t misa_ = 0;
   uint64_t medeleg_ = 0;
@@ -539,13 +543,13 @@ class CsrBank {
 }
 
 // Resolves the effective data-access privilege mode (`mstatus.MPRV`/`MPP` when
-// executing in M-mode with `MPRV=1`, otherwise `cpu.priv`), shared identically
-// by the MMU, runtime helpers, and `Sdtrig` data triggers.
-[[nodiscard]] inline PrivMode EffectiveDataPriv(const CpuState& cpu, const CsrBank& csrs) noexcept {
-  if (cpu.priv == PrivMode::MACHINE && (csrs.Mstatus() & csr::kMstatusMprv) != 0ULL) {
+// executing in M-mode with `MPRV=1`, otherwise `csrs.Priv()`), shared
+// identically by the MMU, runtime helpers, and `Sdtrig` data triggers.
+[[nodiscard]] inline PrivMode EffectiveDataPriv(const CsrBank& csrs) noexcept {
+  if (csrs.Priv() == PrivMode::MACHINE && (csrs.Mstatus() & csr::kMstatusMprv) != 0ULL) {
     return DecodeMpp(csrs.Mstatus(), csrs.Isa());
   }
-  return cpu.priv;
+  return csrs.Priv();
 }
 
 }  // namespace prism
