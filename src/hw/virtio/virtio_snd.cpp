@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/endian.hpp"
+
 namespace prism {
 namespace {
 
@@ -34,23 +36,6 @@ constexpr size_t kControlRespHdrBytes = 4U;
 
 constexpr size_t kMaxControlReqBytes = 4096U;
 constexpr size_t kMaxControlRespBytes = 65536U;
-
-uint32_t ReadLe32(const uint8_t* p) noexcept {
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
-         (static_cast<uint32_t>(p[2]) << 16U) | (static_cast<uint32_t>(p[3]) << 24U);
-}
-
-void WriteLe32(uint8_t* dst, uint32_t val) noexcept {
-  dst[0] = static_cast<uint8_t>(val & 0xFFU);
-  dst[1] = static_cast<uint8_t>((val >> 8U) & 0xFFU);
-  dst[2] = static_cast<uint8_t>((val >> 16U) & 0xFFU);
-  dst[3] = static_cast<uint8_t>((val >> 24U) & 0xFFU);
-}
-
-void WriteLe64(uint8_t* dst, uint64_t val) noexcept {
-  WriteLe32(dst, static_cast<uint32_t>(val & 0xFFFF'FFFFULL));
-  WriteLe32(dst + 4U, static_cast<uint32_t>(val >> 32U));
-}
 
 bool DecodePcmFormat(uint8_t wire_fmt, AudioSampleFormat& out) noexcept {
   switch (wire_fmt) {
@@ -107,8 +92,8 @@ std::array<uint8_t, kPcmInfoBytes> BuildStream0PcmInfo() noexcept {
       (1ULL << VirtioSndBackend::kRate16000) | (1ULL << VirtioSndBackend::kRate22050) |
       (1ULL << VirtioSndBackend::kRate32000) | (1ULL << VirtioSndBackend::kRate44100) |
       (1ULL << VirtioSndBackend::kRate48000);
-  WriteLe64(info.data() + 8U, formats);
-  WriteLe64(info.data() + 16U, rates);
+  StoreLe64(info.data() + 8U, formats);
+  StoreLe64(info.data() + 16U, rates);
   info[24] = VirtioSndBackend::kDirOutput;  // direction = OUTPUT
   info[25] = 1U;                            // channels_min = 1
   info[26] = 2U;                            // channels_max = 2
@@ -202,10 +187,10 @@ uint64_t VirtioSndBackend::ReadConfig(uint64_t offset, uint8_t size) const {
   }
 
   std::array<uint8_t, kConfigSpaceBytes> cfg{};
-  WriteLe32(cfg.data() + 0U, kNumJacks);
-  WriteLe32(cfg.data() + 4U, kNumStreams);
-  WriteLe32(cfg.data() + 8U, kNumChmaps);
-  WriteLe32(cfg.data() + 12U, kNumControls);
+  StoreLe32(cfg.data() + 0U, kNumJacks);
+  StoreLe32(cfg.data() + 4U, kNumStreams);
+  StoreLe32(cfg.data() + 8U, kNumChmaps);
+  StoreLe32(cfg.data() + 12U, kNumControls);
 
   uint64_t val = 0ULL;
   for (uint8_t i = 0U; i < size; ++i) {
@@ -265,7 +250,7 @@ void VirtioSndBackend::CompleteControlChain(VirtioTransportAccess& transport, ui
                                             const std::vector<VirtqDesc>& writable_descs,
                                             uint32_t status_code) {
   std::array<uint8_t, kControlRespHdrBytes> hdr{};
-  WriteLe32(hdr.data(), status_code);
+  StoreLe32(hdr.data(), status_code);
 
   size_t written = 0U;
   (void)VirtqChain::ScatterToDescs(transport, writable_descs, hdr, written);
@@ -288,8 +273,8 @@ void VirtioSndBackend::CompleteTxChain(VirtioTransportAccess& transport, uint16_
                                        const std::vector<VirtqDesc>& writable_descs,
                                        uint32_t status_code, uint32_t latency_bytes) {
   std::array<uint8_t, kPcmStatusBytes> status{};
-  WriteLe32(status.data() + 0U, status_code);
-  WriteLe32(status.data() + 4U, latency_bytes);
+  StoreLe32(status.data() + 0U, status_code);
+  StoreLe32(status.data() + 4U, latency_bytes);
 
   size_t written = 0U;
   (void)VirtqChain::ScatterToDescs(transport, writable_descs, status, written);
@@ -320,7 +305,7 @@ void VirtioSndBackend::ProcessControlQueue(VirtioTransportAccess& transport) {
       continue;
     }
 
-    const uint32_t code = ReadLe32(req.data());
+    const uint32_t code = LoadLe32(req.data());
 
     // 1. Synchronous in-memory query & jack commands.
     if (code == kReqJackInfo) {
@@ -340,9 +325,9 @@ void VirtioSndBackend::ProcessControlQueue(VirtioTransportAccess& transport) {
         continue;
       }
 
-      const uint32_t start_id = ReadLe32(req.data() + 4U);
-      const uint32_t count = ReadLe32(req.data() + 8U);
-      const uint32_t item_size = ReadLe32(req.data() + 12U);
+      const uint32_t start_id = LoadLe32(req.data() + 4U);
+      const uint32_t count = LoadLe32(req.data() + 8U);
+      const uint32_t item_size = LoadLe32(req.data() + 12U);
       const uint32_t total_items = (code == kReqPcmInfo) ? kNumStreams : kNumChmaps;
       const size_t min_item_bytes = (code == kReqPcmInfo) ? kPcmInfoBytes : kChmapInfoBytes;
 
@@ -363,7 +348,7 @@ void VirtioSndBackend::ProcessControlQueue(VirtioTransportAccess& transport) {
       // Zero-initialize full response so `item_size - min_item_bytes` padding
       // bytes are always zeroed per VirtIO 1.2 §5.14.6.4.
       std::vector<uint8_t> resp(total_resp, 0U);
-      WriteLe32(resp.data(), kStatusOk);
+      StoreLe32(resp.data(), kStatusOk);
       if (code == kReqPcmInfo) {
         const auto info = BuildStream0PcmInfo();
         std::memcpy(resp.data() + kControlRespHdrBytes, info.data(), info.size());
@@ -383,10 +368,10 @@ void VirtioSndBackend::ProcessControlQueue(VirtioTransportAccess& transport) {
         continue;
       }
 
-      const uint32_t stream_id = ReadLe32(req.data() + 4U);
-      const uint32_t buffer_bytes = ReadLe32(req.data() + 8U);
-      const uint32_t period_bytes = ReadLe32(req.data() + 12U);
-      const uint32_t features = ReadLe32(req.data() + 16U);
+      const uint32_t stream_id = LoadLe32(req.data() + 4U);
+      const uint32_t buffer_bytes = LoadLe32(req.data() + 8U);
+      const uint32_t period_bytes = LoadLe32(req.data() + 12U);
+      const uint32_t features = LoadLe32(req.data() + 16U);
       const uint8_t channels = req[20];
       const uint8_t wire_fmt = req[21];
       const uint8_t wire_rate = req[22];
@@ -451,7 +436,7 @@ void VirtioSndBackend::ProcessControlQueue(VirtioTransportAccess& transport) {
         continue;
       }
 
-      const uint32_t stream_id = ReadLe32(req.data() + 4U);
+      const uint32_t stream_id = LoadLe32(req.data() + 4U);
       if (stream_id >= kNumStreams) {
         CompleteControlChain(transport, chain.head_idx, writable_descs, kStatusBadMsg);
         continue;
@@ -566,7 +551,7 @@ void VirtioSndBackend::ProcessTxQueue(VirtioTransportAccess& transport) {
       continue;
     }
 
-    const uint32_t stream_id = ReadLe32(raw.data());
+    const uint32_t stream_id = LoadLe32(raw.data());
     const size_t pcm_len = raw.size() - kPcmXferHdrBytes;
     const uint32_t frame_bytes = params_.BytesPerFrame();
     if (stream_id >= kNumStreams || frame_bytes == 0U || (pcm_len % frame_bytes) != 0U) {
@@ -613,8 +598,8 @@ void VirtioSndBackend::ProcessRxQueue(VirtioTransportAccess& transport) {
         chain.descs.begin() + static_cast<ptrdiff_t>(part.write_start), chain.descs.end());
 
     std::array<uint8_t, kPcmStatusBytes> status{};
-    WriteLe32(status.data() + 0U, kStatusNotSupp);
-    WriteLe32(status.data() + 4U, 0U);
+    StoreLe32(status.data() + 0U, kStatusNotSupp);
+    StoreLe32(status.data() + 4U, 0U);
 
     const size_t status_offset = part.total_writable - kPcmStatusBytes;
     size_t end_written = 0U;

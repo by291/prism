@@ -19,6 +19,7 @@
 #include <string_view>
 #include <utility>
 
+#include "core/endian.hpp"
 #include "core/host_entropy.hpp"
 #include "host/display/vnc_auth.hpp"
 #include "host/display/vnc_keymap.hpp"
@@ -59,27 +60,6 @@ bool ConfigureNonBlockingSocket(int fd) noexcept {
   (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
   return true;
-}
-
-uint16_t ReadBe16(const uint8_t* p) noexcept {
-  return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
-}
-
-uint32_t ReadBe32(const uint8_t* p) noexcept {
-  return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
-         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
-}
-
-void AppendBe16(std::vector<uint8_t>& dst, uint16_t val) {
-  dst.push_back(static_cast<uint8_t>((val >> 8) & 0xFFU));
-  dst.push_back(static_cast<uint8_t>(val & 0xFFU));
-}
-
-void AppendBe32(std::vector<uint8_t>& dst, uint32_t val) {
-  dst.push_back(static_cast<uint8_t>((val >> 24) & 0xFFU));
-  dst.push_back(static_cast<uint8_t>((val >> 16) & 0xFFU));
-  dst.push_back(static_cast<uint8_t>((val >> 8) & 0xFFU));
-  dst.push_back(static_cast<uint8_t>(val & 0xFFU));
 }
 
 DisplayRect UnionRects(const DisplayRect& a, const DisplayRect& b) noexcept {
@@ -698,9 +678,9 @@ void VncServer::ParseClientRxOnLoop() {
             .depth = data[5],
             .big_endian = data[6] != 0U,
             .true_color = data[7] != 0U,
-            .red_max = ReadBe16(data + 8U),
-            .green_max = ReadBe16(data + 10U),
-            .blue_max = ReadBe16(data + 12U),
+            .red_max = LoadBe16(data + 8U),
+            .green_max = LoadBe16(data + 10U),
+            .blue_max = LoadBe16(data + 12U),
             .red_shift = data[14],
             .green_shift = data[15],
             .blue_shift = data[16],
@@ -713,7 +693,7 @@ void VncServer::ParseClientRxOnLoop() {
         if (avail < 4U) {
           goto done_parsing;
         }
-        const uint16_t count = ReadBe16(data + 2U);
+        const uint16_t count = LoadBe16(data + 2U);
         if (count > 1024U) {
           DisconnectClientOnLoop();
           return;
@@ -727,7 +707,7 @@ void VncServer::ParseClientRxOnLoop() {
         supports_desktop_size_ = false;
         supports_hextile_ = false;
         for (uint16_t i = 0U; i < count; ++i) {
-          const int32_t enc = static_cast<int32_t>(ReadBe32(data + 4U + i * 4U));
+          const int32_t enc = static_cast<int32_t>(LoadBe32(data + 4U + i * 4U));
           if (enc == kEncodingDesktopSize) {
             supports_desktop_size_ = true;
           } else if (enc == kEncodingHextile) {
@@ -744,10 +724,10 @@ void VncServer::ParseClientRxOnLoop() {
         }
         const bool incremental = (data[1] != 0U);
         req_rect_ = DisplayRect{
-            .x = ReadBe16(data + 2U),
-            .y = ReadBe16(data + 4U),
-            .width = ReadBe16(data + 6U),
-            .height = ReadBe16(data + 8U),
+            .x = LoadBe16(data + 2U),
+            .y = LoadBe16(data + 4U),
+            .width = LoadBe16(data + 6U),
+            .height = LoadBe16(data + 8U),
         };
         consumed += 10U;
 
@@ -773,7 +753,7 @@ void VncServer::ParseClientRxOnLoop() {
           goto done_parsing;
         }
         const bool down = (data[1] != 0U);
-        const uint32_t keysym = ReadBe32(data + 4U);
+        const uint32_t keysym = LoadBe32(data + 4U);
         consumed += 8U;
         DispatchKeyEventOnLoop(down, keysym);
         break;
@@ -784,8 +764,8 @@ void VncServer::ParseClientRxOnLoop() {
           goto done_parsing;
         }
         const uint8_t btn_mask = data[1];
-        const uint16_t x = ReadBe16(data + 2U);
-        const uint16_t y = ReadBe16(data + 4U);
+        const uint16_t x = LoadBe16(data + 2U);
+        const uint16_t y = LoadBe16(data + 4U);
         consumed += 6U;
         DispatchPointerEventOnLoop(btn_mask, x, y);
         break;
@@ -795,7 +775,7 @@ void VncServer::ParseClientRxOnLoop() {
         if (avail < 8U) {
           goto done_parsing;
         }
-        const uint32_t len = ReadBe32(data + 4U);
+        const uint32_t len = LoadBe32(data + 4U);
         if (len > kMaxCutTextBytes) {
           DisconnectClientOnLoop();
           return;

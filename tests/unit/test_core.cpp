@@ -14,6 +14,7 @@
 #include "core/arch/riscv/trap.hpp"
 #include "core/arch/x86_64/x86_defs.hpp"
 #include "core/cpu/cpu_state.hpp"
+#include "core/endian.hpp"
 #include "core/stats.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
@@ -611,6 +612,92 @@ TEST(CoreTest, X86DefsHotSlotsSpecFlagsAndCanonicalAddr) {
   EXPECT_EQ(prism::kX86DefaultMxcsr, 0x1F80ULL);
   EXPECT_EQ(prism::kX86MsrEfer, 0xC000'0080U);
   EXPECT_EQ(prism::kX86MsrKernelGsBase, 0xC000'0102U);
+}
+
+TEST(CoreTest, EndianLoadStoreAndAppendHelpers) {
+  // 1. Little-endian 16/32/64-bit round-trips and exact byte layout at aligned and unaligned
+  //    offsets inside a byte buffer.
+  std::array<uint8_t, 16> le_buf{};
+  prism::StoreLe16(le_buf.data() + 1U, 0x1234U);
+  EXPECT_EQ(le_buf[1], 0x34U);
+  EXPECT_EQ(le_buf[2], 0x12U);
+  EXPECT_EQ(prism::LoadLe16(le_buf.data() + 1U), 0x1234U);
+
+  prism::StoreLe32(le_buf.data() + 3U, 0x1234'5678U);
+  EXPECT_EQ(le_buf[3], 0x78U);
+  EXPECT_EQ(le_buf[4], 0x56U);
+  EXPECT_EQ(le_buf[5], 0x34U);
+  EXPECT_EQ(le_buf[6], 0x12U);
+  EXPECT_EQ(prism::LoadLe32(le_buf.data() + 3U), 0x1234'5678U);
+
+  prism::StoreLe64(le_buf.data() + 5U, 0x0102'0304'0506'0708ULL);
+  EXPECT_EQ(le_buf[5], 0x08U);
+  EXPECT_EQ(le_buf[6], 0x07U);
+  EXPECT_EQ(le_buf[7], 0x06U);
+  EXPECT_EQ(le_buf[8], 0x05U);
+  EXPECT_EQ(le_buf[9], 0x04U);
+  EXPECT_EQ(le_buf[10], 0x03U);
+  EXPECT_EQ(le_buf[11], 0x02U);
+  EXPECT_EQ(le_buf[12], 0x01U);
+  EXPECT_EQ(prism::LoadLe64(le_buf.data() + 5U), 0x0102'0304'0506'0708ULL);
+
+  // 2. Big-endian 16/32/64-bit round-trips and exact byte layout at unaligned offsets.
+  std::array<uint8_t, 16> be_buf{};
+  prism::StoreBe16(be_buf.data() + 1U, 0x1234U);
+  EXPECT_EQ(be_buf[1], 0x12U);
+  EXPECT_EQ(be_buf[2], 0x34U);
+  EXPECT_EQ(prism::LoadBe16(be_buf.data() + 1U), 0x1234U);
+
+  prism::StoreBe32(be_buf.data() + 3U, 0x1234'5678U);
+  EXPECT_EQ(be_buf[3], 0x12U);
+  EXPECT_EQ(be_buf[4], 0x34U);
+  EXPECT_EQ(be_buf[5], 0x56U);
+  EXPECT_EQ(be_buf[6], 0x78U);
+  EXPECT_EQ(prism::LoadBe32(be_buf.data() + 3U), 0x1234'5678U);
+
+  prism::StoreBe64(be_buf.data() + 5U, 0x0102'0304'0506'0708ULL);
+  EXPECT_EQ(be_buf[5], 0x01U);
+  EXPECT_EQ(be_buf[6], 0x02U);
+  EXPECT_EQ(be_buf[7], 0x03U);
+  EXPECT_EQ(be_buf[8], 0x04U);
+  EXPECT_EQ(be_buf[9], 0x05U);
+  EXPECT_EQ(be_buf[10], 0x06U);
+  EXPECT_EQ(be_buf[11], 0x07U);
+  EXPECT_EQ(be_buf[12], 0x08U);
+  EXPECT_EQ(prism::LoadBe64(be_buf.data() + 5U), 0x0102'0304'0506'0708ULL);
+
+  // 3. `constexpr` usability of `Load*`/`Store*` helpers.
+  constexpr std::array<uint8_t, 8> kConstBytes = {0x01U, 0x02U, 0x03U, 0x04U,
+                                                  0x05U, 0x06U, 0x07U, 0x08U};
+  static_assert(prism::LoadLe16(kConstBytes.data()) == 0x0201U);
+  static_assert(prism::LoadLe32(kConstBytes.data()) == 0x0403'0201U);
+  static_assert(prism::LoadLe64(kConstBytes.data()) == 0x0807'0605'0403'0201ULL);
+  static_assert(prism::LoadBe16(kConstBytes.data()) == 0x0102U);
+  static_assert(prism::LoadBe32(kConstBytes.data()) == 0x0102'0304U);
+  static_assert(prism::LoadBe64(kConstBytes.data()) == 0x0102'0304'0506'0708ULL);
+
+  // 4. `AppendLe*` and `AppendBe*` exact serialized byte order.
+  std::vector<uint8_t> appended_le;
+  prism::AppendLe16(appended_le, 0x1234U);
+  prism::AppendLe32(appended_le, 0x1234'5678U);
+  prism::AppendLe64(appended_le, 0x0102'0304'0506'0708ULL);
+  const std::vector<uint8_t> kExpectedLe = {
+      0x34U, 0x12U,                                            // LE16
+      0x78U, 0x56U, 0x34U, 0x12U,                              // LE32
+      0x08U, 0x07U, 0x06U, 0x05U, 0x04U, 0x03U, 0x02U, 0x01U,  // LE64
+  };
+  EXPECT_EQ(appended_le, kExpectedLe);
+
+  std::vector<uint8_t> appended_be;
+  prism::AppendBe16(appended_be, 0x1234U);
+  prism::AppendBe32(appended_be, 0x1234'5678U);
+  prism::AppendBe64(appended_be, 0x0102'0304'0506'0708ULL);
+  const std::vector<uint8_t> kExpectedBe = {
+      0x12U, 0x34U,                                            // BE16
+      0x12U, 0x34U, 0x56U, 0x78U,                              // BE32
+      0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U,  // BE64
+  };
+  EXPECT_EQ(appended_be, kExpectedBe);
 }
 
 }  // namespace

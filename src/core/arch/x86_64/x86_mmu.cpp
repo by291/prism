@@ -13,6 +13,7 @@
 
 #include "core/arch/x86_64/x86_trap.hpp"
 #include "core/mmu/address_space.hpp"
+#include "core/mmu/dram_atomic.hpp"
 
 namespace prism {
 namespace {
@@ -158,30 +159,12 @@ uint64_t ApplyX86AtomicOpSized(uint8_t size, X86AtomicOp op, uint64_t old_val, u
 template <typename T>
 void AtomicDramRmw(uint8_t* ptr, X86AtomicOp op, uint64_t operand, bool carry_in,
                    uint64_t& old_val_out, uint64_t& new_val_out) noexcept {
-  std::atomic_ref<T> cell(*reinterpret_cast<T*>(ptr));
-  T expected = cell.load(std::memory_order_acquire);
   const T rhs = static_cast<T>(operand);
-  for (;;) {
-    const T desired = ApplyX86AtomicOp<T>(op, expected, rhs, carry_in);
-    if (cell.compare_exchange_weak(expected, desired, std::memory_order_acq_rel,
-                                   std::memory_order_acquire)) {
-      old_val_out = static_cast<uint64_t>(expected);
-      new_val_out = static_cast<uint64_t>(desired);
-      return;
-    }
-  }
-}
-
-template <typename T>
-bool AtomicDramCas(uint8_t* ptr, uint64_t expected_val, uint64_t desired_val,
-                   uint64_t& old_val_out) noexcept {
-  std::atomic_ref<T> cell(*reinterpret_cast<T*>(ptr));
-  T expected = static_cast<T>(expected_val);
-  const T desired = static_cast<T>(desired_val);
-  const bool matched = cell.compare_exchange_strong(expected, desired, std::memory_order_acq_rel,
-                                                    std::memory_order_acquire);
-  old_val_out = static_cast<uint64_t>(expected);
-  return matched;
+  const DramRmwResult res = DramAtomicRmw<T>(ptr, [op, rhs, carry_in](T cur) noexcept {
+    return ApplyX86AtomicOp<T>(op, cur, rhs, carry_in);
+  });
+  old_val_out = res.old_val;
+  new_val_out = res.new_val;
 }
 
 bool AtomicDramCas128(uint8_t* ptr, uint64_t expected_lo, uint64_t expected_hi, uint64_t desired_lo,
@@ -1347,16 +1330,16 @@ bool X86Mmu::AtomicCmpxchg(CpuState& cpu, const X86SysRegBank& sysregs, Addr vad
     if (TrySoftTlbDramHostPtr(cpu, sysregs, vaddr, /*need_read=*/true, /*need_write=*/true, dram)) {
       switch (size) {
         case 1U:
-          matched_out = AtomicDramCas<uint8_t>(dram, expected, desired, old_val_out);
+          matched_out = DramAtomicCas<uint8_t>(dram, expected, desired, old_val_out);
           return true;
         case 2U:
-          matched_out = AtomicDramCas<uint16_t>(dram, expected, desired, old_val_out);
+          matched_out = DramAtomicCas<uint16_t>(dram, expected, desired, old_val_out);
           return true;
         case 4U:
-          matched_out = AtomicDramCas<uint32_t>(dram, expected, desired, old_val_out);
+          matched_out = DramAtomicCas<uint32_t>(dram, expected, desired, old_val_out);
           return true;
         case 8U:
-          matched_out = AtomicDramCas<uint64_t>(dram, expected, desired, old_val_out);
+          matched_out = DramAtomicCas<uint64_t>(dram, expected, desired, old_val_out);
           return true;
         default:
           return false;
@@ -1390,16 +1373,16 @@ bool X86Mmu::AtomicCmpxchg(CpuState& cpu, const X86SysRegBank& sysregs, Addr vad
     if (dram != nullptr) {
       switch (size) {
         case 1U:
-          matched_out = AtomicDramCas<uint8_t>(dram, expected, desired, old_val_out);
+          matched_out = DramAtomicCas<uint8_t>(dram, expected, desired, old_val_out);
           break;
         case 2U:
-          matched_out = AtomicDramCas<uint16_t>(dram, expected, desired, old_val_out);
+          matched_out = DramAtomicCas<uint16_t>(dram, expected, desired, old_val_out);
           break;
         case 4U:
-          matched_out = AtomicDramCas<uint32_t>(dram, expected, desired, old_val_out);
+          matched_out = DramAtomicCas<uint32_t>(dram, expected, desired, old_val_out);
           break;
         case 8U:
-          matched_out = AtomicDramCas<uint64_t>(dram, expected, desired, old_val_out);
+          matched_out = DramAtomicCas<uint64_t>(dram, expected, desired, old_val_out);
           break;
         default:
           return false;

@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "core/arch/x86_64/x86_flags.hpp"
+#include "core/endian.hpp"
 
 namespace prism {
 namespace {
@@ -55,24 +56,6 @@ constexpr bool IsContributoryException(uint8_t vec) noexcept {
          vec == static_cast<uint8_t>(X86Exception::GP);
 }
 
-uint64_t ReadLeU64(const uint8_t* buf) noexcept {
-  uint64_t val = 0ULL;
-  std::memcpy(&val, buf, 8U);
-  return val;
-}
-
-uint32_t ReadLeU32(const uint8_t* buf) noexcept {
-  uint32_t val = 0U;
-  std::memcpy(&val, buf, 4U);
-  return val;
-}
-
-uint16_t ReadLeU16(const uint8_t* buf) noexcept {
-  uint16_t val = 0U;
-  std::memcpy(&val, buf, 2U);
-  return val;
-}
-
 constexpr uint64_t MaskToWidthU64(uint64_t val, uint8_t size) noexcept {
   switch (size) {
     case 2U:
@@ -103,23 +86,21 @@ void WriteStackPtr(uint64_t& reg, uint8_t stack_sz, uint64_t val) noexcept {
 
 uint64_t ReadSlotLe(const uint8_t* ptr, uint8_t op_size) noexcept {
   if (op_size == 8U) {
-    return ReadLeU64(ptr);
+    return LoadLe64(ptr);
   }
   if (op_size == 4U) {
-    return static_cast<uint64_t>(ReadLeU32(ptr));
+    return static_cast<uint64_t>(LoadLe32(ptr));
   }
-  return static_cast<uint64_t>(ReadLeU16(ptr));
+  return static_cast<uint64_t>(LoadLe16(ptr));
 }
 
 void WriteSlotLe(uint8_t* ptr, uint8_t op_size, uint64_t val) noexcept {
   if (op_size == 8U) {
-    std::memcpy(ptr, &val, 8U);
+    StoreLe64(ptr, val);
   } else if (op_size == 4U) {
-    const uint32_t v = static_cast<uint32_t>(val);
-    std::memcpy(ptr, &v, 4U);
+    StoreLe32(ptr, static_cast<uint32_t>(val));
   } else {
-    const uint16_t v = static_cast<uint16_t>(val);
-    std::memcpy(ptr, &v, 2U);
+    StoreLe16(ptr, static_cast<uint16_t>(val));
   }
 }
 
@@ -308,7 +289,7 @@ bool FetchLegacySegDesc(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu, uint
     return false;
   }
 
-  desc_out = ParseX86LegacySegDesc(ReadLeU64(raw_bytes.data()), selector);
+  desc_out = ParseX86LegacySegDesc(LoadLe64(raw_bytes.data()), selector);
   return true;
 }
 
@@ -456,16 +437,16 @@ bool DeliverX86Trap(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu,
       continue;
     }
 
-    const uint64_t off_lo = ReadLeU16(gate.data() + 0);
-    const uint16_t target_sel = ReadLeU16(gate.data() + 2);
+    const uint64_t off_lo = LoadLe16(gate.data() + 0);
+    const uint16_t target_sel = LoadLe16(gate.data() + 2);
     const uint8_t ist = static_cast<uint8_t>(gate[4] & 0x07U);
     const uint8_t type_attr = gate[5];
     const uint8_t gate_type = static_cast<uint8_t>(type_attr & 0x0FU);
     const bool s_bit = (type_attr & 0x10U) != 0U;
     const uint8_t gate_dpl = static_cast<uint8_t>((type_attr >> 5) & 0x03U);
     const bool gate_present = (type_attr & 0x80U) != 0U;
-    const uint64_t off_mid = ReadLeU16(gate.data() + 6);
-    const uint64_t off_hi = ReadLeU32(gate.data() + 8);
+    const uint64_t off_mid = LoadLe16(gate.data() + 6);
+    const uint64_t off_hi = LoadLe32(gate.data() + 8);
     const uint64_t target_rip = off_lo | (off_mid << 16) | (off_hi << 32);
 
     if (s_bit || (gate_type != kIdtGateInterrupt64 && gate_type != kIdtGateTrap64)) {
@@ -582,7 +563,7 @@ bool DeliverX86Trap(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu,
         }
         continue;
       }
-      new_rsp = ReadLeU64(sp_bytes.data());
+      new_rsp = LoadLe64(sp_bytes.data());
     }
 
     new_rsp &= ~0xFULL;
@@ -669,11 +650,11 @@ bool ExecuteX86Iretq(CpuState& cpu, X86SysRegBank& sysregs, X86Mmu& mmu) noexcep
     return false;
   }
 
-  uint64_t new_rip = ReadLeU64(frame_buf.data() + 0);
-  const uint16_t new_cs_sel = static_cast<uint16_t>(ReadLeU64(frame_buf.data() + 8) & 0xFFFFULL);
-  const uint64_t popped_rflags = ReadLeU64(frame_buf.data() + 16);
-  const uint64_t new_rsp = ReadLeU64(frame_buf.data() + 24);
-  const uint16_t new_ss_sel = static_cast<uint16_t>(ReadLeU64(frame_buf.data() + 32) & 0xFFFFULL);
+  uint64_t new_rip = LoadLe64(frame_buf.data() + 0);
+  const uint16_t new_cs_sel = static_cast<uint16_t>(LoadLe64(frame_buf.data() + 8) & 0xFFFFULL);
+  const uint64_t popped_rflags = LoadLe64(frame_buf.data() + 16);
+  const uint64_t new_rsp = LoadLe64(frame_buf.data() + 24);
+  const uint16_t new_ss_sel = static_cast<uint16_t>(LoadLe64(frame_buf.data() + 32) & 0xFFFFULL);
 
   // 2. Validate target `CS` descriptor and privilege transition.
   if ((new_cs_sel & 0xFFFCU) == 0U) {

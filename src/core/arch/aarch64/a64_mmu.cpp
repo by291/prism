@@ -10,6 +10,7 @@
 
 #include "core/arch/aarch64/a64_trap.hpp"
 #include "core/mmu/address_space.hpp"
+#include "core/mmu/dram_atomic.hpp"
 
 namespace prism {
 namespace {
@@ -56,26 +57,9 @@ T ApplyLseOp(A64LseOp op, T old_val, T operand) noexcept {
 
 template <typename T>
 uint64_t AtomicDramRmw(uint8_t* ptr, A64LseOp op, uint64_t operand) noexcept {
-  std::atomic_ref<T> cell(*reinterpret_cast<T*>(ptr));
-  T expected = cell.load(std::memory_order_acquire);
   const T rhs = static_cast<T>(operand);
-  for (;;) {
-    const T desired = ApplyLseOp<T>(op, expected, rhs);
-    if (cell.compare_exchange_weak(expected, desired, std::memory_order_acq_rel,
-                                   std::memory_order_acquire)) {
-      return static_cast<uint64_t>(expected);
-    }
-  }
-}
-
-template <typename T>
-uint64_t AtomicDramCas(uint8_t* ptr, uint64_t expected_val, uint64_t desired_val) noexcept {
-  std::atomic_ref<T> cell(*reinterpret_cast<T*>(ptr));
-  T expected = static_cast<T>(expected_val);
-  const T desired = static_cast<T>(desired_val);
-  (void)cell.compare_exchange_strong(expected, desired, std::memory_order_acq_rel,
-                                     std::memory_order_acquire);
-  return static_cast<uint64_t>(expected);
+  return DramAtomicRmw<T>(ptr, [op, rhs](T cur) noexcept { return ApplyLseOp<T>(op, cur, rhs); })
+      .old_val;
 }
 
 }  // namespace
@@ -1132,37 +1116,20 @@ bool A64Mmu::StoreExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr va
 
   bool succeeded = false;
   if (dram != nullptr) {
+    uint64_t ignored_old = 0ULL;
     switch (size) {
-      case 1U: {
-        uint8_t exp = static_cast<uint8_t>(expected_lo);
-        succeeded = std::atomic_ref<uint8_t>(*dram).compare_exchange_strong(
-            exp, static_cast<uint8_t>(lo_val), std::memory_order_acq_rel,
-            std::memory_order_acquire);
+      case 1U:
+        succeeded = DramAtomicCas<uint8_t>(dram, expected_lo, lo_val, ignored_old);
         break;
-      }
-      case 2U: {
-        uint16_t exp = static_cast<uint16_t>(expected_lo);
-        succeeded =
-            std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t*>(dram))
-                .compare_exchange_strong(exp, static_cast<uint16_t>(lo_val),
-                                         std::memory_order_acq_rel, std::memory_order_acquire);
+      case 2U:
+        succeeded = DramAtomicCas<uint16_t>(dram, expected_lo, lo_val, ignored_old);
         break;
-      }
-      case 4U: {
-        uint32_t exp = static_cast<uint32_t>(expected_lo);
-        succeeded =
-            std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(dram))
-                .compare_exchange_strong(exp, static_cast<uint32_t>(lo_val),
-                                         std::memory_order_acq_rel, std::memory_order_acquire);
+      case 4U:
+        succeeded = DramAtomicCas<uint32_t>(dram, expected_lo, lo_val, ignored_old);
         break;
-      }
-      case 8U: {
-        uint64_t exp = expected_lo;
-        succeeded = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(dram))
-                        .compare_exchange_strong(exp, lo_val, std::memory_order_acq_rel,
-                                                 std::memory_order_acquire);
+      case 8U:
+        succeeded = DramAtomicCas<uint64_t>(dram, expected_lo, lo_val, ignored_old);
         break;
-      }
       case 16U: {
         // Perform both 64-bit accesses via `std::atomic_ref<uint64_t>` under
         // `mmio_amo_mutex` so concurrent 64-bit loads/stores remain TSan-clean.
@@ -1374,20 +1341,16 @@ bool A64Mmu::AtomicLseCas(CpuState& cpu, const A64SysRegBank& sysregs, Addr vadd
   if (dram != nullptr) {
     switch (size) {
       case 1U:
-        old_lo_out = AtomicDramCas<uint8_t>(dram, expected_lo, desired_lo);
-        swapped = (static_cast<uint8_t>(old_lo_out) == static_cast<uint8_t>(expected_lo));
+        swapped = DramAtomicCas<uint8_t>(dram, expected_lo, desired_lo, old_lo_out);
         break;
       case 2U:
-        old_lo_out = AtomicDramCas<uint16_t>(dram, expected_lo, desired_lo);
-        swapped = (static_cast<uint16_t>(old_lo_out) == static_cast<uint16_t>(expected_lo));
+        swapped = DramAtomicCas<uint16_t>(dram, expected_lo, desired_lo, old_lo_out);
         break;
       case 4U:
-        old_lo_out = AtomicDramCas<uint32_t>(dram, expected_lo, desired_lo);
-        swapped = (static_cast<uint32_t>(old_lo_out) == static_cast<uint32_t>(expected_lo));
+        swapped = DramAtomicCas<uint32_t>(dram, expected_lo, desired_lo, old_lo_out);
         break;
       case 8U:
-        old_lo_out = AtomicDramCas<uint64_t>(dram, expected_lo, desired_lo);
-        swapped = (old_lo_out == expected_lo);
+        swapped = DramAtomicCas<uint64_t>(dram, expected_lo, desired_lo, old_lo_out);
         break;
       case 16U: {
         std::unique_lock<std::mutex> lock;

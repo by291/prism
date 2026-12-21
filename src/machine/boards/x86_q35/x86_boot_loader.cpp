@@ -15,6 +15,7 @@
 #include <string>
 #include <utility>
 
+#include "core/endian.hpp"
 #include "machine/boards/x86_q35/x86_acpi.hpp"
 #include "machine/boot/boot_loader.hpp"
 #include "machine/boot/elf_loader.hpp"
@@ -98,31 +99,6 @@ constexpr uint64_t kTwoMiB = uint64_t{1} << 21;
 // A single PML4 entry (`PML4[0]`) addresses `[0, 512 GiB)`.
 constexpr uint64_t kMaxIdentityMapEnd = uint64_t{512} * kOneGiB;
 
-uint16_t ReadLe16(const uint8_t* ptr) noexcept {
-  return static_cast<uint16_t>(ptr[0]) | static_cast<uint16_t>(uint16_t{ptr[1]} << 8U);
-}
-
-uint32_t ReadLe32(const uint8_t* ptr) noexcept {
-  return static_cast<uint32_t>(ptr[0]) | (static_cast<uint32_t>(ptr[1]) << 8U) |
-         (static_cast<uint32_t>(ptr[2]) << 16U) | (static_cast<uint32_t>(ptr[3]) << 24U);
-}
-
-uint64_t ReadLe64(const uint8_t* ptr) noexcept {
-  return static_cast<uint64_t>(ReadLe32(ptr)) | (static_cast<uint64_t>(ReadLe32(ptr + 4U)) << 32U);
-}
-
-void WriteLe32(uint8_t* ptr, uint32_t value) noexcept {
-  ptr[0] = static_cast<uint8_t>(value & 0xFFU);
-  ptr[1] = static_cast<uint8_t>((value >> 8U) & 0xFFU);
-  ptr[2] = static_cast<uint8_t>((value >> 16U) & 0xFFU);
-  ptr[3] = static_cast<uint8_t>((value >> 24U) & 0xFFU);
-}
-
-void WriteLe64(uint8_t* ptr, uint64_t value) noexcept {
-  WriteLe32(ptr, static_cast<uint32_t>(value & 0xFFFF'FFFFULL));
-  WriteLe32(ptr + 4U, static_cast<uint32_t>((value >> 32U) & 0xFFFF'FFFFULL));
-}
-
 constexpr uint64_t AlignDown(uint64_t value, uint64_t align) noexcept {
   return value & ~(align - 1ULL);
 }
@@ -133,9 +109,9 @@ void AppendE820Entry(std::array<uint8_t, kBootParamsSize>& boot_params, uint8_t&
     return;
   }
   uint8_t* const dst = boot_params.data() + kOffBootParamsE820Table + (count * kE820EntrySize);
-  WriteLe64(dst, addr);
-  WriteLe64(dst + 8U, size);
-  WriteLe32(dst + 16U, type);
+  StoreLe64(dst, addr);
+  StoreLe64(dst + 8U, size);
+  StoreLe32(dst + 16U, type);
   ++count;
 }
 
@@ -147,7 +123,7 @@ Status WriteBootGdt(AddressSpace& bus) {
                          "LoadX86BootImages: boot GDT address is not backed by DRAM");
   }
   for (size_t i = 0U; i < kBootGdtEntries.size(); ++i) {
-    WriteLe64(dst + (i * 8U), kBootGdtEntries[i]);
+    StoreLe64(dst + (i * 8U), kBootGdtEntries[i]);
   }
   return Status::Ok();
 }
@@ -172,17 +148,17 @@ Status WriteBootIdentityPageTables(AddressSpace& bus) {
   uint8_t* const pd_base = pt_base + (2U * kPageSize);
 
   // PML4[0] maps `[0, 512 GiB)` via PDPT.
-  WriteLe64(pml4, pdpt_addr | kPteNonLeaf);
+  StoreLe64(pml4, pdpt_addr | kPteNonLeaf);
 
   // PDPT[0..3] reference PD0..PD3 covering `[0, 4 GiB)` with 2 MiB pages.
   for (uint64_t g = 0ULL; g < 4ULL; ++g) {
     const uint64_t pd_addr = pd0_addr + (g * kPageSize);
-    WriteLe64(pdpt + (g * 8U), pd_addr | kPteNonLeaf);
+    StoreLe64(pdpt + (g * 8U), pd_addr | kPteNonLeaf);
 
     uint8_t* const pd = pd_base + (g * kPageSize);
     for (uint64_t i = 0ULL; i < 512ULL; ++i) {
       const uint64_t phys_2m = (g * kOneGiB) | (i * kTwoMiB);
-      WriteLe64(pd + (i * 8U), phys_2m | kPteLargeLeaf);
+      StoreLe64(pd + (i * 8U), phys_2m | kPteLargeLeaf);
     }
   }
 
@@ -197,7 +173,7 @@ Status WriteBootIdentityPageTables(AddressSpace& bus) {
     const uint64_t start_gib = seg.base >> 30U;
     const uint64_t end_gib_excl = ((seg_end - 1ULL) >> 30U) + 1ULL;
     for (uint64_t gib = start_gib; gib < end_gib_excl; ++gib) {
-      WriteLe64(pdpt + (gib * 8U), (gib << 30U) | kPteLargeLeaf);
+      StoreLe64(pdpt + (gib * 8U), (gib << 30U) | kPteLargeLeaf);
     }
   }
 
@@ -271,21 +247,21 @@ Result<X86BootLoadResult> LoadBzImage(const X86BootLoadRequest& req, AddressSpac
   }
 
   // 3. Validate boot signature, `"HdrS"` magic, protocol version, and 64-bit capability.
-  const uint16_t boot_flag = ReadLe16(hdr.data() + kOffBootFlag);
+  const uint16_t boot_flag = LoadLe16(hdr.data() + kOffBootFlag);
   if (boot_flag != kBootFlagMagic) {
     return Status::Errorf(ErrorCode::ELF_ERROR,
                           "LoadX86BootImages: '{}' invalid boot_flag 0x{:04x} (expected 0xaa55)",
                           req.kernel_path, boot_flag);
   }
 
-  const uint32_t magic = ReadLe32(hdr.data() + kOffHeaderMagic);
+  const uint32_t magic = LoadLe32(hdr.data() + kOffHeaderMagic);
   if (magic != kHdrSMagic) {
     return Status::Errorf(ErrorCode::ELF_ERROR,
                           "LoadX86BootImages: '{}' invalid HdrS magic 0x{:08x} (expected 0x{:08x})",
                           req.kernel_path, magic, kHdrSMagic);
   }
 
-  const uint16_t version = ReadLe16(hdr.data() + kOffProtocolVersion);
+  const uint16_t version = LoadLe16(hdr.data() + kOffProtocolVersion);
   if (version < kMinProtocolVersion) {
     return Status::Errorf(ErrorCode::ELF_ERROR,
                           "LoadX86BootImages: '{}' boot protocol 0x{:04x} < required 0x{:04x}",
@@ -313,7 +289,7 @@ Result<X86BootLoadResult> LoadBzImage(const X86BootLoadRequest& req, AddressSpac
                             "LoadX86BootImages: '{}' setup_header truncated before xloadflags",
                             req.kernel_path);
     }
-    const uint16_t xloadflags = ReadLe16(hdr.data() + kOffXloadFlags);
+    const uint16_t xloadflags = LoadLe16(hdr.data() + kOffXloadFlags);
     if ((xloadflags & kXlfKernel64) == 0U) {
       return Status::Errorf(ErrorCode::ELF_ERROR,
                             "LoadX86BootImages: '{}' is not a 64-bit kernel (missing "
@@ -329,7 +305,7 @@ Result<X86BootLoadResult> LoadBzImage(const X86BootLoadRequest& req, AddressSpac
                           req.cmdline.size(), x86_q35_map::kCmdlineMaxSize - 1U);
   }
   if (raw_header_end >= 0x023CU) {
-    const uint32_t kernel_cmdline_max = ReadLe32(hdr.data() + kOffCmdlineSize);
+    const uint32_t kernel_cmdline_max = LoadLe32(hdr.data() + kOffCmdlineSize);
     if (kernel_cmdline_max != 0U && req.cmdline.size() > kernel_cmdline_max) {
       return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
                             "LoadX86BootImages: cmdline ({} bytes) exceeds kernel cmdline_size "
@@ -353,13 +329,13 @@ Result<X86BootLoadResult> LoadBzImage(const X86BootLoadRequest& req, AddressSpac
                           req.kernel_path, payload_size, kStartup64Offset);
   }
 
-  const uint32_t kernel_alignment = ReadLe32(hdr.data() + kOffKernelAlignment);
+  const uint32_t kernel_alignment = LoadLe32(hdr.data() + kOffKernelAlignment);
   const uint8_t relocatable = hdr[kOffRelocatableKernel];
   const uint64_t pref_address = (version >= kProtocolInitSizeVersion && raw_header_end >= 0x0260U)
-                                    ? ReadLe64(hdr.data() + kOffPrefAddress)
+                                    ? LoadLe64(hdr.data() + kOffPrefAddress)
                                     : 0ULL;
   const uint64_t init_size = (version >= kProtocolInitSizeVersion && raw_header_end >= 0x0264U)
-                                 ? static_cast<uint64_t>(ReadLe32(hdr.data() + kOffInitSize))
+                                 ? static_cast<uint64_t>(LoadLe32(hdr.data() + kOffInitSize))
                                  : 0ULL;
 
   const uint64_t align = (kernel_alignment != 0U && std::has_single_bit(kernel_alignment))
@@ -422,7 +398,7 @@ Result<X86BootLoadResult> LoadBzImage(const X86BootLoadRequest& req, AddressSpac
                             req.initrd_path);
     }
 
-    const uint32_t raw_initrd_max = ReadLe32(hdr.data() + kOffInitrdAddrMax);
+    const uint32_t raw_initrd_max = LoadLe32(hdr.data() + kOffInitrdAddrMax);
     const uint32_t initrd_addr_max =
         (raw_initrd_max != 0U) ? raw_initrd_max : kDefaultInitrdAddrMax;
     const uint64_t initrd_ceiling =
@@ -529,12 +505,12 @@ Result<X86BootLoadResult> LoadBzImage(const X86BootLoadRequest& req, AddressSpac
 
   // 11. Build and install 4 KiB zero page (`boot_params`) and E820 memory map.
   std::array<uint8_t, kBootParamsSize> boot_params{};
-  WriteLe64(boot_params.data() + kOffBootParamsAcpiRsdp, acpi_res.Value().rsdp_addr);
-  WriteLe32(boot_params.data() + kOffBootParamsExtRamdiskImage,
+  StoreLe64(boot_params.data() + kOffBootParamsAcpiRsdp, acpi_res.Value().rsdp_addr);
+  StoreLe32(boot_params.data() + kOffBootParamsExtRamdiskImage,
             static_cast<uint32_t>(initrd_addr >> 32U));
-  WriteLe32(boot_params.data() + kOffBootParamsExtRamdiskSize,
+  StoreLe32(boot_params.data() + kOffBootParamsExtRamdiskSize,
             static_cast<uint32_t>(initrd_size >> 32U));
-  WriteLe32(boot_params.data() + kOffBootParamsExtCmdLinePtr,
+  StoreLe32(boot_params.data() + kOffBootParamsExtCmdLinePtr,
             static_cast<uint32_t>(x86_q35_map::kCmdlineAddr >> 32U));
 
   std::memcpy(boot_params.data() + kSetupHeaderStart, hdr.data() + kSetupHeaderStart,
@@ -542,9 +518,9 @@ Result<X86BootLoadResult> LoadBzImage(const X86BootLoadRequest& req, AddressSpac
   boot_params[kOffTypeOfLoader] = kTypeOfLoaderCustom;
   boot_params[kOffLoadFlags] = static_cast<uint8_t>(boot_params[kOffLoadFlags] |
                                                     kLoadflagLoadedHigh | kLoadflagKeepSegments);
-  WriteLe32(boot_params.data() + kOffRamdiskImage, static_cast<uint32_t>(initrd_addr));
-  WriteLe32(boot_params.data() + kOffRamdiskSize, static_cast<uint32_t>(initrd_size));
-  WriteLe32(boot_params.data() + kOffCmdLinePtr, static_cast<uint32_t>(x86_q35_map::kCmdlineAddr));
+  StoreLe32(boot_params.data() + kOffRamdiskImage, static_cast<uint32_t>(initrd_addr));
+  StoreLe32(boot_params.data() + kOffRamdiskSize, static_cast<uint32_t>(initrd_size));
+  StoreLe32(boot_params.data() + kOffCmdLinePtr, static_cast<uint32_t>(x86_q35_map::kCmdlineAddr));
 
   uint8_t e820_count = 0U;
   AppendE820Entry(boot_params, e820_count, x86_q35_map::kLowDramBase,

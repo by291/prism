@@ -82,10 +82,7 @@ void AppendBytes(std::vector<uint8_t>& out, std::span<const uint8_t> bytes) {
 }
 
 void WriteLe32At(std::vector<uint8_t>& out, size_t offset, uint32_t value) {
-  out[offset + 0U] = static_cast<uint8_t>(value & 0xFFU);
-  out[offset + 1U] = static_cast<uint8_t>((value >> 8U) & 0xFFU);
-  out[offset + 2U] = static_cast<uint8_t>((value >> 16U) & 0xFFU);
-  out[offset + 3U] = static_cast<uint8_t>((value >> 24U) & 0xFFU);
+  StoreLe32(out.data() + offset, value);
 }
 
 void AppendNameSeg(std::vector<uint8_t>& out, std::string_view seg) {
@@ -131,23 +128,6 @@ std::vector<uint8_t> WrapPrefixedPayload(std::span<const uint8_t> opcode,
 // =============================================================================
 // SDT & RSDP Serialization Primitives
 // =============================================================================
-
-void AppendLe16(std::vector<uint8_t>& out, uint16_t value) {
-  out.push_back(static_cast<uint8_t>(value & 0xFFU));
-  out.push_back(static_cast<uint8_t>((value >> 8U) & 0xFFU));
-}
-
-void AppendLe32(std::vector<uint8_t>& out, uint32_t value) {
-  out.push_back(static_cast<uint8_t>(value & 0xFFU));
-  out.push_back(static_cast<uint8_t>((value >> 8U) & 0xFFU));
-  out.push_back(static_cast<uint8_t>((value >> 16U) & 0xFFU));
-  out.push_back(static_cast<uint8_t>((value >> 24U) & 0xFFU));
-}
-
-void AppendLe64(std::vector<uint8_t>& out, uint64_t value) {
-  AppendLe32(out, static_cast<uint32_t>(value & 0xFFFF'FFFFULL));
-  AppendLe32(out, static_cast<uint32_t>(value >> 32U));
-}
 
 void AppendAcpiGas(std::vector<uint8_t>& out, const AcpiGas& gas) {
   out.push_back(gas.addr_space);

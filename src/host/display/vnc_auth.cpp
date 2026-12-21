@@ -11,6 +11,8 @@
 #include <span>
 #include <string_view>
 
+#include "core/endian.hpp"
+
 namespace prism {
 namespace {
 
@@ -102,23 +104,6 @@ uint32_t RotateLeft28(uint32_t val, uint8_t shift) noexcept {
   return ((val << shift) | (val >> (28U - shift))) & 0x0FFFFFFFU;
 }
 
-uint64_t LoadBe64(std::span<const uint8_t, 8> bytes) noexcept {
-  uint64_t v = 0ULL;
-  for (size_t i = 0U; i < 8U; ++i) {
-    v = (v << 8U) | static_cast<uint64_t>(bytes[i]);
-  }
-  return v;
-}
-
-std::array<uint8_t, 8> StoreBe64(uint64_t v) noexcept {
-  std::array<uint8_t, 8> out{};
-  for (size_t i = 0U; i < 8U; ++i) {
-    out[7U - i] = static_cast<uint8_t>(v & 0xFFULL);
-    v >>= 8U;
-  }
-  return out;
-}
-
 uint8_t ReverseByteBits(uint8_t b) noexcept {
   b = static_cast<uint8_t>(((b & 0xF0U) >> 4U) | ((b & 0x0FU) << 4U));
   b = static_cast<uint8_t>(((b & 0xCCU) >> 2U) | ((b & 0x33U) << 2U));
@@ -144,7 +129,7 @@ uint32_t Feistel(uint32_t r, uint64_t subkey) noexcept {
 
 std::array<uint8_t, 8> DesEncryptBlock(std::span<const uint8_t, 8> key,
                                        std::span<const uint8_t, 8> plaintext) noexcept {
-  const uint64_t key56 = PermuteBits(LoadBe64(key), 64U, kPc1);
+  const uint64_t key56 = PermuteBits(LoadBe64(key.data()), 64U, kPc1);
   uint32_t c = static_cast<uint32_t>((key56 >> 28U) & 0x0FFFFFFFULL);
   uint32_t d = static_cast<uint32_t>(key56 & 0x0FFFFFFFULL);
 
@@ -156,7 +141,7 @@ std::array<uint8_t, 8> DesEncryptBlock(std::span<const uint8_t, 8> key,
     subkeys[round] = PermuteBits(cd, 56U, kPc2);
   }
 
-  const uint64_t permuted = PermuteBits(LoadBe64(plaintext), 64U, kIp);
+  const uint64_t permuted = PermuteBits(LoadBe64(plaintext.data()), 64U, kIp);
   uint32_t l = static_cast<uint32_t>(permuted >> 32U);
   uint32_t r = static_cast<uint32_t>(permuted & 0xFFFFFFFFULL);
 
@@ -168,7 +153,9 @@ std::array<uint8_t, 8> DesEncryptBlock(std::span<const uint8_t, 8> key,
 
   // Note the standard final swap (`R16 || L16`) prior to `FP`.
   const uint64_t pre_fp = (static_cast<uint64_t>(r) << 32U) | static_cast<uint64_t>(l);
-  return StoreBe64(PermuteBits(pre_fp, 64U, kFp));
+  std::array<uint8_t, 8> out{};
+  StoreBe64(out.data(), PermuteBits(pre_fp, 64U, kFp));
+  return out;
 }
 
 std::array<uint8_t, 16> VncEncryptChallenge(std::string_view password,

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <utility>
 
+#include "core/endian.hpp"
 #include "core/types.hpp"
 
 namespace prism {
@@ -37,23 +38,6 @@ uint32_t ClassCodeForVirtioDevice(uint32_t virtio_dev_id) noexcept {
     default:
       return 0x00FF00U;
   }
-}
-
-void WriteLe32(uint8_t* dst, uint32_t val) noexcept {
-  dst[0] = static_cast<uint8_t>(val & 0xFFU);
-  dst[1] = static_cast<uint8_t>((val >> 8) & 0xFFU);
-  dst[2] = static_cast<uint8_t>((val >> 16) & 0xFFU);
-  dst[3] = static_cast<uint8_t>((val >> 24) & 0xFFU);
-}
-
-void WriteLe16(uint8_t* dst, uint16_t val) noexcept {
-  dst[0] = static_cast<uint8_t>(val & 0xFFU);
-  dst[1] = static_cast<uint8_t>((val >> 8) & 0xFFU);
-}
-
-void WriteLe64(uint8_t* dst, uint64_t val) noexcept {
-  WriteLe32(dst, static_cast<uint32_t>(val & 0xFFFF'FFFFULL));
-  WriteLe32(dst + 4U, static_cast<uint32_t>(val >> 32));
 }
 
 }  // namespace
@@ -142,8 +126,8 @@ void VirtioPciDevice::RegisterVirtioCapabilities() {
     body[1] = cfg_type;  // `cfg_type`
     body[2] = kBarIndex;
     body[3] = 0U;        // `id`
-    WriteLe32(body.data() + 6U, offset);
-    WriteLe32(body.data() + 10U, length);
+    StoreLe32(body.data() + 6U, offset);
+    StoreLe32(body.data() + 10U, length);
     (void)AddCapability(kPciCapIdVendor, body);
   };
 
@@ -156,9 +140,9 @@ void VirtioPciDevice::RegisterVirtioCapabilities() {
     body[1] = kCapTypeNotifyCfg;
     body[2] = kBarIndex;
     body[3] = 0U;
-    WriteLe32(body.data() + 6U, kNotifyCfgOffset);
-    WriteLe32(body.data() + 10U, kRegionLength);
-    WriteLe32(body.data() + 14U, kNotifyOffMultiplier);
+    StoreLe32(body.data() + 6U, kNotifyCfgOffset);
+    StoreLe32(body.data() + 10U, kRegionLength);
+    StoreLe32(body.data() + 14U, kNotifyOffMultiplier);
     (void)AddCapability(kPciCapIdVendor, body);
   }
 
@@ -173,10 +157,10 @@ void VirtioPciDevice::RegisterVirtioCapabilities() {
     body[1] = kCapTypeSharedMemoryCfg;
     body[2] = kShmBarIndex;
     body[3] = shm_region_->id;
-    WriteLe32(body.data() + 6U, 0U);   // `offset_lo`
-    WriteLe32(body.data() + 10U, static_cast<uint32_t>(shm_region_->size & 0xFFFF'FFFFULL));
-    WriteLe32(body.data() + 14U, 0U);  // `offset_hi`
-    WriteLe32(body.data() + 18U, static_cast<uint32_t>(shm_region_->size >> 32U));
+    StoreLe32(body.data() + 6U, 0U);   // `offset_lo`
+    StoreLe32(body.data() + 10U, static_cast<uint32_t>(shm_region_->size & 0xFFFF'FFFFULL));
+    StoreLe32(body.data() + 14U, 0U);  // `offset_hi`
+    StoreLe32(body.data() + 18U, static_cast<uint32_t>(shm_region_->size >> 32U));
     (void)AddCapability(kPciCapIdVendor, body);
   }
 }
@@ -204,23 +188,23 @@ uint64_t VirtioPciDevice::ReadCommonCfg(uint64_t offset, uint8_t size) const {
                              ? queue_msix_vectors_[qsel].load(std::memory_order_acquire)
                              : kMsixNoVector;
 
-  WriteLe32(cfg.data() + kCommonDeviceFeatureSel, transport_.ReadDeviceFeaturesSel());
-  WriteLe32(cfg.data() + kCommonDeviceFeature, transport_.ReadDeviceFeatures());
-  WriteLe32(cfg.data() + kCommonDriverFeatureSel, transport_.ReadDriverFeaturesSel());
-  WriteLe32(cfg.data() + kCommonDriverFeature, transport_.ReadDriverFeatures());
-  WriteLe16(cfg.data() + kCommonConfigMsixVector, cfg_vec);
-  WriteLe16(cfg.data() + kCommonNumQueues, num_queues);
+  StoreLe32(cfg.data() + kCommonDeviceFeatureSel, transport_.ReadDeviceFeaturesSel());
+  StoreLe32(cfg.data() + kCommonDeviceFeature, transport_.ReadDeviceFeatures());
+  StoreLe32(cfg.data() + kCommonDriverFeatureSel, transport_.ReadDriverFeaturesSel());
+  StoreLe32(cfg.data() + kCommonDriverFeature, transport_.ReadDriverFeatures());
+  StoreLe16(cfg.data() + kCommonConfigMsixVector, cfg_vec);
+  StoreLe16(cfg.data() + kCommonNumQueues, num_queues);
   cfg[kCommonDeviceStatus] = transport_.ReadStatus();
   cfg[kCommonConfigGeneration] = transport_.ReadConfigGeneration();
-  WriteLe16(cfg.data() + kCommonQueueSelect, static_cast<uint16_t>(qsel));
-  WriteLe16(cfg.data() + kCommonQueueSize, static_cast<uint16_t>(transport_.ReadQueueSize()));
-  WriteLe16(cfg.data() + kCommonQueueMsixVector, q_vec);
-  WriteLe16(cfg.data() + kCommonQueueEnable,
+  StoreLe16(cfg.data() + kCommonQueueSelect, static_cast<uint16_t>(qsel));
+  StoreLe16(cfg.data() + kCommonQueueSize, static_cast<uint16_t>(transport_.ReadQueueSize()));
+  StoreLe16(cfg.data() + kCommonQueueMsixVector, q_vec);
+  StoreLe16(cfg.data() + kCommonQueueEnable,
             transport_.ReadQueueReady() ? uint16_t{1U} : uint16_t{0U});
-  WriteLe16(cfg.data() + kCommonQueueNotifyOff, notify_off);
-  WriteLe64(cfg.data() + kCommonQueueDescLow, transport_.ReadQueueDesc());
-  WriteLe64(cfg.data() + kCommonQueueDriverLow, transport_.ReadQueueDriver());
-  WriteLe64(cfg.data() + kCommonQueueDeviceLow, transport_.ReadQueueDevice());
+  StoreLe16(cfg.data() + kCommonQueueNotifyOff, notify_off);
+  StoreLe64(cfg.data() + kCommonQueueDescLow, transport_.ReadQueueDesc());
+  StoreLe64(cfg.data() + kCommonQueueDriverLow, transport_.ReadQueueDriver());
+  StoreLe64(cfg.data() + kCommonQueueDeviceLow, transport_.ReadQueueDevice());
 
   uint64_t out = 0ULL;
   std::memcpy(&out, cfg.data() + offset, size);

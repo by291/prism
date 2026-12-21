@@ -38,11 +38,6 @@
 
 namespace prism {
 
-// Architectural RFLAGS bits preserved during materialization (matches `x86_flags.cpp`).
-inline constexpr uint64_t kX86RflagsValidMask =
-    kX86RflagsArithMask | kX86RflagsReserved1 | kX86RflagsTf | kX86RflagsIf | kX86RflagsDf |
-    kX86RflagsIoplMask | kX86RflagsNt | kX86RflagsRf | kX86RflagsVm | kX86RflagsAc | kX86RflagsId;
-
 // Maps a byte width (`1`, `2`, `4`, or `8`) onto the corresponding `X86CcOp`
 // starting from the 8-bit base enumerator (`ADD8`, `SUB8`, `LOGIC8`, `INC8`,
 // `DEC8`, `SHL8`, `SHR8`, `SAR8`).

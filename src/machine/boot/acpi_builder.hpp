@@ -26,6 +26,8 @@
 #include <string_view>
 #include <vector>
 
+#include "core/endian.hpp"
+
 namespace prism {
 
 // Standard ACPI header and structure byte sizes (ACPI 6.4 §5.2).
@@ -54,10 +56,8 @@ struct AcpiGas {
   uint64_t address = 0ULL;
 };
 
-// Little-endian serialization helpers shared by ACPI table generators.
-void AppendLe16(std::vector<uint8_t>& out, uint16_t value);
-void AppendLe32(std::vector<uint8_t>& out, uint32_t value);
-void AppendLe64(std::vector<uint8_t>& out, uint64_t value);
+// Little-endian serialization helpers (`AppendLe16/32/64`) come from
+// `core/endian.hpp`. Appends a 12-byte ACPI Generic Address Structure.
 void AppendAcpiGas(std::vector<uint8_t>& out, const AcpiGas& gas);
 
 // Returns the byte `c` such that `(sum(bytes) + c) % 256 == 0`.

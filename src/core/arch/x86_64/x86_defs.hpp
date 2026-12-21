@@ -250,6 +250,12 @@ inline constexpr uint64_t kX86RflagsId = uint64_t{1} << 21;        // CPUID Iden
 inline constexpr uint64_t kX86RflagsArithMask =
     kX86RflagsCf | kX86RflagsPf | kX86RflagsAf | kX86RflagsZf | kX86RflagsSf | kX86RflagsOf;
 
+// Architectural RFLAGS bits preserved by materialization (bit 1 is always forced
+// to 1; reserved bits 3, 5, 15, and [63:22] are cleared).
+inline constexpr uint64_t kX86RflagsValidMask =
+    kX86RflagsArithMask | kX86RflagsReserved1 | kX86RflagsTf | kX86RflagsIf | kX86RflagsDf |
+    kX86RflagsIoplMask | kX86RflagsNt | kX86RflagsRf | kX86RflagsVm | kX86RflagsAc | kX86RflagsId;
+
 inline constexpr uint64_t kX86DefaultRflags = 0x2ULL;    // Bit 1 reserved-1 on reset.
 inline constexpr uint64_t kX86DefaultMxcsr = 0x1F80ULL;  // Mask bits [12:7], round-to-nearest.
 

@@ -19,14 +19,15 @@
 //     `std::atomic_ref<uint8_t>` operations so alignment preconditions are
 //     never violated under UBSan or hardware atomics.
 //
-// RESTRICTED INCLUSION: Include ONLY from `prism_mmu` translation units built
-// with `-fno-strict-aliasing`.
+// RESTRICTED INCLUSION: Include ONLY from `prism_core` translation units (and
+// tests) built with `-fno-strict-aliasing`.
 // =============================================================================
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace prism {
 
@@ -157,6 +158,56 @@ inline void DramCopyToRelaxed(uint8_t* dst_dram, size_t len, const uint8_t* src)
     DramStoreRelaxed(dst_dram + done, chunk, val);
     done += chunk;
   }
+}
+
+// -----------------------------------------------------------------------------
+// Lock-Free Aligned RMW & CAS Helpers for Guest DRAM Atomics
+// -----------------------------------------------------------------------------
+
+// Result returned by `DramAtomicRmw`: zero-extended pre- and post-update values.
+struct DramRmwResult {
+  uint64_t old_val = 0ULL;
+  uint64_t new_val = 0ULL;
+};
+
+// Atomically reads a naturally aligned `T`-sized cell at `ptr`, evaluates
+// `compute_next(expected)`, and commits the updated value via a lock-free
+// `compare_exchange_weak` loop. Caller must ensure `ptr` satisfies
+// `std::atomic_ref<T>::required_alignment`.
+template <typename T, typename ComputeFn>
+inline DramRmwResult DramAtomicRmw(uint8_t* ptr, ComputeFn&& compute_next,
+                                   std::memory_order order = std::memory_order_acq_rel) noexcept {
+  static_assert(std::is_unsigned_v<T> &&
+                    (sizeof(T) == 1U || sizeof(T) == 2U || sizeof(T) == 4U || sizeof(T) == 8U),
+                "DramAtomicRmw requires an unsigned 1/2/4/8-byte integer type");
+  std::atomic_ref<T> cell(*reinterpret_cast<T*>(ptr));
+  T expected = cell.load(std::memory_order_acquire);
+  for (;;) {
+    const T desired = static_cast<T>(compute_next(expected));
+    if (cell.compare_exchange_weak(expected, desired, order, std::memory_order_acquire)) {
+      return DramRmwResult{static_cast<uint64_t>(expected), static_cast<uint64_t>(desired)};
+    }
+  }
+}
+
+// Atomically compares a naturally aligned `T`-sized cell at `ptr` against
+// `static_cast<T>(expected_val)` and, if equal, replaces it with
+// `static_cast<T>(desired_val)`. Always stores the zero-extended observed cell
+// value into `old_val_out` and returns `true` iff the exchange succeeded.
+// Caller must ensure `ptr` satisfies `std::atomic_ref<T>::required_alignment`.
+template <typename T>
+inline bool DramAtomicCas(uint8_t* ptr, uint64_t expected_val, uint64_t desired_val,
+                          uint64_t& old_val_out, std::memory_order succ = std::memory_order_acq_rel,
+                          std::memory_order fail = std::memory_order_acquire) noexcept {
+  static_assert(std::is_unsigned_v<T> &&
+                    (sizeof(T) == 1U || sizeof(T) == 2U || sizeof(T) == 4U || sizeof(T) == 8U),
+                "DramAtomicCas requires an unsigned 1/2/4/8-byte integer type");
+  std::atomic_ref<T> cell(*reinterpret_cast<T*>(ptr));
+  T expected = static_cast<T>(expected_val);
+  const T desired = static_cast<T>(desired_val);
+  const bool matched = cell.compare_exchange_strong(expected, desired, succ, fail);
+  old_val_out = static_cast<uint64_t>(expected);
+  return matched;
 }
 
 }  // namespace prism

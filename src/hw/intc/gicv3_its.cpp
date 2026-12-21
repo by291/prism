@@ -9,6 +9,7 @@
 #include <cstring>
 #include <vector>
 
+#include "core/endian.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/types.hpp"
 
@@ -40,12 +41,6 @@ constexpr uint64_t kCmdOffsetMask = 0x000F'FFE0ULL;  // 32-byte aligned command 
 //   - CIDbits = 15 (bits [35:32]) + CIL = 1 (bit 36): 16-bit Collection IDs
 constexpr uint64_t kGitsTyper = (uint64_t{1} << 0) | (uint64_t{7} << 4) | (uint64_t{15} << 8) |
                                 (uint64_t{15} << 13) | (uint64_t{15} << 32) | (uint64_t{1} << 36);
-
-uint64_t LoadLe64(const uint8_t* ptr) noexcept {
-  uint64_t val = 0ULL;
-  std::memcpy(&val, ptr, sizeof(val));
-  return val;
-}
 
 }  // namespace
 

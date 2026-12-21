@@ -207,7 +207,6 @@ struct X86HelperTable {
   HelperFn eval_cond = nullptr;
   HelperFn div_u64 = nullptr;
   HelperFn div_s64 = nullptr;
-  HelperFn mul_128 = nullptr;
   HelperFn atomic_rmw = nullptr;
   HelperFn cmpxchg = nullptr;
   HelperFn cmpxchg16b = nullptr;
@@ -284,9 +283,6 @@ uint64_t HelperX86DivU64(CpuState* cpu, uint64_t divisor, uint64_t width, uint64
                          uint64_t insns) noexcept;
 uint64_t HelperX86DivS64(CpuState* cpu, uint64_t divisor, uint64_t width, uint64_t pc,
                          uint64_t insns) noexcept;
-// `a0 = lhs, a1 = rhs, a2 = is_signed (0/1), a3 = unused -> lo` (writes `RDX:RAX`, sets `CF`/`OF`)
-uint64_t HelperX86Mul128(CpuState* cpu, uint64_t lhs, uint64_t rhs, uint64_t is_signed,
-                         uint64_t unused) noexcept;
 
 // `a0 = vaddr, a1 = PackX86AtomicArg(...), a2 = operand, a3 = pc -> old_val` (updates flags)
 uint64_t HelperX86AtomicRmw(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64_t operand,

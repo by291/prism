@@ -33,6 +33,7 @@
 #include "core/arch/x86_64/x86_sysregs.hpp"
 #include "core/cpu/softfp.hpp"
 #include "core/cpu/softfp_f80.hpp"
+#include "core/endian.hpp"
 
 namespace prism {
 namespace {
@@ -99,36 +100,6 @@ bool StoreMemChecked(CpuState* cpu, X86RuntimeEnv* env, uint64_t vaddr, const ui
     return false;
   }
   return true;
-}
-
-uint16_t ReadLe16(const uint8_t* p) noexcept {
-  uint16_t v = 0U;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-uint32_t ReadLe32(const uint8_t* p) noexcept {
-  uint32_t v = 0U;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-uint64_t ReadLe64(const uint8_t* p) noexcept {
-  uint64_t v = 0ULL;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-void WriteLe16(uint8_t* p, uint16_t v) noexcept {
-  std::memcpy(p, &v, sizeof(v));
-}
-
-void WriteLe32(uint8_t* p, uint32_t v) noexcept {
-  std::memcpy(p, &v, sizeof(v));
-}
-
-void WriteLe64(uint8_t* p, uint64_t v) noexcept {
-  std::memcpy(p, &v, sizeof(v));
 }
 
 void SetArithRflags(CpuState& cpu, uint64_t arith_bits) noexcept {
@@ -205,9 +176,9 @@ void WriteXmm(CpuState& cpu, uint8_t reg, Vec128 v) noexcept {
 Vec128 VecFromBytes(const uint8_t* p, size_t len) noexcept {
   Vec128 v{};
   if (len >= 8U) {
-    v.lo = ReadLe64(p);
+    v.lo = LoadLe64(p);
     if (len >= 16U) {
-      v.hi = ReadLe64(p + 8);
+      v.hi = LoadLe64(p + 8);
     }
   } else {
     uint64_t tmp = 0ULL;
@@ -648,10 +619,10 @@ bool LoadF80FromMem(const uint8_t* buf, uint8_t mem_size, softfp::Float80& out,
   flags_out = 0U;
   switch (mem_size) {
     case 4U:
-      out = softfp::F32ToF80(ReadLe32(buf), flags_out);
+      out = softfp::F32ToF80(LoadLe32(buf), flags_out);
       return true;
     case 8U:
-      out = softfp::F64ToF80(ReadLe64(buf), flags_out);
+      out = softfp::F64ToF80(LoadLe64(buf), flags_out);
       return true;
     case 10U:
       out = softfp::LoadFloat80(buf);
@@ -664,11 +635,11 @@ bool LoadF80FromMem(const uint8_t* buf, uint8_t mem_size, softfp::Float80& out,
 int64_t ReadSignedIntFromMem(const uint8_t* buf, uint8_t mem_size) noexcept {
   switch (mem_size) {
     case 2U:
-      return static_cast<int16_t>(ReadLe16(buf));
+      return static_cast<int16_t>(LoadLe16(buf));
     case 4U:
-      return static_cast<int32_t>(ReadLe32(buf));
+      return static_cast<int32_t>(LoadLe32(buf));
     case 8U:
-      return static_cast<int64_t>(ReadLe64(buf));
+      return static_cast<int64_t>(LoadLe64(buf));
     default:
       return 0;
   }
@@ -764,31 +735,31 @@ uint64_t HelperX86LoadXmm(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64
 
   switch (op) {
     case X86XmmMemOp::FULL128:
-      cpu->fpr[reg] = ReadLe64(buf);
-      cpu->vreg_hi[reg] = ReadLe64(buf + 8);
+      cpu->fpr[reg] = LoadLe64(buf);
+      cpu->vreg_hi[reg] = LoadLe64(buf + 8);
       break;
     case X86XmmMemOp::LO64_ZERO_HI:
-      cpu->fpr[reg] = ReadLe64(buf);
+      cpu->fpr[reg] = LoadLe64(buf);
       cpu->vreg_hi[reg] = 0ULL;
       break;
     case X86XmmMemOp::LO64_PRESERVE_HI:
-      cpu->fpr[reg] = ReadLe64(buf);
+      cpu->fpr[reg] = LoadLe64(buf);
       break;
     case X86XmmMemOp::HI64_PRESERVE_LO:
-      cpu->vreg_hi[reg] = ReadLe64(buf);
+      cpu->vreg_hi[reg] = LoadLe64(buf);
       break;
     case X86XmmMemOp::LO32_ZERO_HI:
-      cpu->fpr[reg] = static_cast<uint64_t>(ReadLe32(buf));
+      cpu->fpr[reg] = static_cast<uint64_t>(LoadLe32(buf));
       cpu->vreg_hi[reg] = 0ULL;
       break;
     case X86XmmMemOp::MM64:
-      env->sysregs->Fpu().WriteMmx(reg, ReadLe64(buf));
+      env->sysregs->Fpu().WriteMmx(reg, LoadLe64(buf));
       break;
     case X86XmmMemOp::MM32:
-      env->sysregs->Fpu().WriteMmx(reg, static_cast<uint64_t>(ReadLe32(buf)));
+      env->sysregs->Fpu().WriteMmx(reg, static_cast<uint64_t>(LoadLe32(buf)));
       break;
     case X86XmmMemOp::MOVDDUP_64: {
-      const uint64_t q = ReadLe64(buf);
+      const uint64_t q = LoadLe64(buf);
       cpu->fpr[reg] = q;
       cpu->vreg_hi[reg] = q;
       break;
@@ -815,31 +786,31 @@ uint64_t HelperX86StoreXmm(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint6
   bool enter_mmx = false;
   switch (op) {
     case X86XmmMemOp::FULL128:
-      WriteLe64(buf, cpu->fpr[reg]);
-      WriteLe64(buf + 8, cpu->vreg_hi[reg]);
+      StoreLe64(buf, cpu->fpr[reg]);
+      StoreLe64(buf + 8, cpu->vreg_hi[reg]);
       len = 16U;
       break;
     case X86XmmMemOp::LO64_ZERO_HI:
     case X86XmmMemOp::LO64_PRESERVE_HI:
     case X86XmmMemOp::MOVDDUP_64:
-      WriteLe64(buf, cpu->fpr[reg]);
+      StoreLe64(buf, cpu->fpr[reg]);
       len = 8U;
       break;
     case X86XmmMemOp::HI64_PRESERVE_LO:
-      WriteLe64(buf, cpu->vreg_hi[reg]);
+      StoreLe64(buf, cpu->vreg_hi[reg]);
       len = 8U;
       break;
     case X86XmmMemOp::LO32_ZERO_HI:
-      WriteLe32(buf, static_cast<uint32_t>(cpu->fpr[reg]));
+      StoreLe32(buf, static_cast<uint32_t>(cpu->fpr[reg]));
       len = 4U;
       break;
     case X86XmmMemOp::MM64:
-      WriteLe64(buf, env->sysregs->Fpu().ReadMmx(reg));
+      StoreLe64(buf, env->sysregs->Fpu().ReadMmx(reg));
       len = 8U;
       enter_mmx = true;
       break;
     case X86XmmMemOp::MM32:
-      WriteLe32(buf, static_cast<uint32_t>(env->sysregs->Fpu().ReadMmx(reg)));
+      StoreLe32(buf, static_cast<uint32_t>(env->sysregs->Fpu().ReadMmx(reg)));
       len = 4U;
       enter_mmx = true;
       break;
@@ -1464,7 +1435,7 @@ uint64_t HelperX86SimdIntExec(CpuState* cpu, uint64_t packed, uint64_t ea, uint6
     }
     if (is_mem) {
       uint8_t buf[8]{};
-      WriteLe64(buf, val);
+      StoreLe64(buf, val);
       if (!StoreMemChecked(cpu, env, ea, buf, len, /*align16=*/false, is_ss_seg, pc, insns)) {
         return 0ULL;
       }
@@ -2485,9 +2456,9 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
         uint8_t buf[10]{};
         if ((fpu.fcw & kX86FcwIm) != 0U) {
           if (mem_size == 4U) {
-            WriteLe32(buf, 0xFFC0'0000U);
+            StoreLe32(buf, 0xFFC0'0000U);
           } else if (mem_size == 8U) {
-            WriteLe64(buf, 0xFFF8'0000'0000'0000ULL);
+            StoreLe64(buf, 0xFFF8'0000'0000'0000ULL);
           } else {
             softfp::StoreFloat80(softfp::kF80Indefinite, buf);
           }
@@ -2511,9 +2482,9 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
       uint32_t flags = 0U;
       const softfp::RoundMode rm = FcwRoundMode(fpu.fcw);
       if (mem_size == 4U) {
-        WriteLe32(buf, softfp::F80ToF32(fpu.st_phys[top], rm, flags));
+        StoreLe32(buf, softfp::F80ToF32(fpu.st_phys[top], rm, flags));
       } else if (mem_size == 8U) {
-        WriteLe64(buf, softfp::F80ToF64(fpu.st_phys[top], rm, flags));
+        StoreLe64(buf, softfp::F80ToF64(fpu.st_phys[top], rm, flags));
       } else {
         softfp::StoreFloat80(fpu.st_phys[top], buf);
       }
@@ -2577,11 +2548,11 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
       if (fpu.IsEmpty(top)) {
         if ((fpu.fcw & kX86FcwIm) != 0U) {
           if (mem_size == 2U) {
-            WriteLe16(buf, 0x8000U);
+            StoreLe16(buf, 0x8000U);
           } else if (mem_size == 4U) {
-            WriteLe32(buf, 0x8000'0000U);
+            StoreLe32(buf, 0x8000'0000U);
           } else {
-            WriteLe64(buf, 0x8000'0000'0000'0000ULL);
+            StoreLe64(buf, 0x8000'0000'0000'0000ULL);
           }
           if (!env->mmu->StoreBytes(*cpu, *env->sysregs, ea, buf, mem_size, is_ss_seg,
                                     &env->gdb_watch_info)) {
@@ -2600,11 +2571,11 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
       }
 
       if (mem_size == 2U) {
-        WriteLe16(buf, static_cast<uint16_t>(softfp::F80ToInt16(fpu.st_phys[top], rm, flags)));
+        StoreLe16(buf, static_cast<uint16_t>(softfp::F80ToInt16(fpu.st_phys[top], rm, flags)));
       } else if (mem_size == 4U) {
-        WriteLe32(buf, static_cast<uint32_t>(softfp::F80ToInt32(fpu.st_phys[top], rm, flags)));
+        StoreLe32(buf, static_cast<uint32_t>(softfp::F80ToInt32(fpu.st_phys[top], rm, flags)));
       } else {
-        WriteLe64(buf, static_cast<uint64_t>(softfp::F80ToInt64(fpu.st_phys[top], rm, flags)));
+        StoreLe64(buf, static_cast<uint64_t>(softfp::F80ToInt64(fpu.st_phys[top], rm, flags)));
       }
       if (HasUnmaskedX87StoreSuppressExc(fpu, flags)) {
         CommitX87ExcFlags(fpu, flags);
@@ -2837,20 +2808,20 @@ uint64_t HelperX86X87Exec(CpuState* cpu, uint64_t packed, uint64_t ea, uint64_t 
       if (!LoadMemChecked(cpu, env, ea, buf, 2U, /*align16=*/false, is_ss_seg, pc, insns)) {
         return 0ULL;
       }
-      X87Fldcw(fpu, ReadLe16(buf));
+      X87Fldcw(fpu, LoadLe16(buf));
       break;
     }
 
     case X86X87Op::FNSTCW: {
       uint8_t buf[2]{};
-      WriteLe16(buf, fpu.fcw);
+      StoreLe16(buf, fpu.fcw);
       succeeded = StoreMemChecked(cpu, env, ea, buf, 2U, /*align16=*/false, is_ss_seg, pc, insns);
       break;
     }
 
     case X86X87Op::FNSTSW_MEM: {
       uint8_t buf[2]{};
-      WriteLe16(buf, fpu.fsw);
+      StoreLe16(buf, fpu.fsw);
       succeeded = StoreMemChecked(cpu, env, ea, buf, 2U, /*align16=*/false, is_ss_seg, pc, insns);
       break;
     }
@@ -2945,28 +2916,28 @@ uint64_t HelperX86FxsaveFxrstor(CpuState* cpu, uint64_t packed, uint64_t vaddr, 
   switch (op) {
     case X86FxStateOp::FXSAVE: {
       uint8_t buf[512]{};
-      WriteLe16(buf + 0, fpu.fcw);
-      WriteLe16(buf + 2, fpu.fsw);
+      StoreLe16(buf + 0, fpu.fcw);
+      StoreLe16(buf + 2, fpu.fsw);
       buf[4] = fpu.ftw_abridged;
       buf[5] = 0U;
-      WriteLe16(buf + 6, static_cast<uint16_t>(fpu.fop & 0x07FFU));
+      StoreLe16(buf + 6, static_cast<uint16_t>(fpu.fop & 0x07FFU));
       if (is_64) {
-        WriteLe64(buf + 8, fpu.fip);
-        WriteLe64(buf + 16, fpu.fdp);
+        StoreLe64(buf + 8, fpu.fip);
+        StoreLe64(buf + 16, fpu.fdp);
       } else {
-        WriteLe32(buf + 8, static_cast<uint32_t>(fpu.fip));
-        WriteLe16(buf + 12, fpu.fcs);
-        WriteLe32(buf + 16, static_cast<uint32_t>(fpu.fdp));
-        WriteLe16(buf + 20, fpu.fds);
+        StoreLe32(buf + 8, static_cast<uint32_t>(fpu.fip));
+        StoreLe16(buf + 12, fpu.fcs);
+        StoreLe32(buf + 16, static_cast<uint32_t>(fpu.fdp));
+        StoreLe16(buf + 20, fpu.fds);
       }
-      WriteLe32(buf + 24, static_cast<uint32_t>(X86Mxcsr(*cpu)));
-      WriteLe32(buf + 28, kX86MxcsrValidMask);
+      StoreLe32(buf + 24, static_cast<uint32_t>(X86Mxcsr(*cpu)));
+      StoreLe32(buf + 28, kX86MxcsrValidMask);
       for (uint8_t i = 0U; i < 8U; ++i) {
         softfp::StoreFloat80(fpu.ConstSt(i), buf + 32 + (static_cast<size_t>(i) * 16U));
       }
       for (uint8_t i = 0U; i < 16U; ++i) {
-        WriteLe64(buf + 160 + (static_cast<size_t>(i) * 16U), cpu->fpr[i]);
-        WriteLe64(buf + 168 + (static_cast<size_t>(i) * 16U), cpu->vreg_hi[i]);
+        StoreLe64(buf + 160 + (static_cast<size_t>(i) * 16U), cpu->fpr[i]);
+        StoreLe64(buf + 168 + (static_cast<size_t>(i) * 16U), cpu->vreg_hi[i]);
       }
       StoreMemChecked(cpu, env, vaddr, buf, sizeof(buf), /*align16=*/true, is_ss_seg, pc, insns);
       break;
@@ -2978,24 +2949,24 @@ uint64_t HelperX86FxsaveFxrstor(CpuState* cpu, uint64_t packed, uint64_t vaddr, 
                           insns)) {
         return 0ULL;
       }
-      const uint32_t new_mxcsr = ReadLe32(buf + 24);
+      const uint32_t new_mxcsr = LoadLe32(buf + 24);
       if ((new_mxcsr & ~kX86MxcsrValidMask) != 0U) {
         RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
         return 0ULL;
       }
 
-      fpu.fcw = ReadLe16(buf + 0);
-      fpu.fsw = ReadLe16(buf + 2);
+      fpu.fcw = LoadLe16(buf + 0);
+      fpu.fsw = LoadLe16(buf + 2);
       fpu.ftw_abridged = buf[4];
-      fpu.fop = static_cast<uint16_t>(ReadLe16(buf + 6) & 0x07FFU);
+      fpu.fop = static_cast<uint16_t>(LoadLe16(buf + 6) & 0x07FFU);
       if (is_64) {
-        fpu.fip = ReadLe64(buf + 8);
-        fpu.fdp = ReadLe64(buf + 16);
+        fpu.fip = LoadLe64(buf + 8);
+        fpu.fdp = LoadLe64(buf + 16);
       } else {
-        fpu.fip = static_cast<uint64_t>(ReadLe32(buf + 8));
-        fpu.fcs = ReadLe16(buf + 12);
-        fpu.fdp = static_cast<uint64_t>(ReadLe32(buf + 16));
-        fpu.fds = ReadLe16(buf + 20);
+        fpu.fip = static_cast<uint64_t>(LoadLe32(buf + 8));
+        fpu.fcs = LoadLe16(buf + 12);
+        fpu.fdp = static_cast<uint64_t>(LoadLe32(buf + 16));
+        fpu.fds = LoadLe16(buf + 20);
       }
       fpu.SyncEsAndBusy();
       X86Mxcsr(*cpu) = static_cast<uint64_t>(new_mxcsr);
@@ -3003,8 +2974,8 @@ uint64_t HelperX86FxsaveFxrstor(CpuState* cpu, uint64_t packed, uint64_t vaddr, 
         fpu.St(i) = softfp::LoadFloat80(buf + 32 + (static_cast<size_t>(i) * 16U));
       }
       for (uint8_t i = 0U; i < 16U; ++i) {
-        cpu->fpr[i] = ReadLe64(buf + 160 + (static_cast<size_t>(i) * 16U));
-        cpu->vreg_hi[i] = ReadLe64(buf + 168 + (static_cast<size_t>(i) * 16U));
+        cpu->fpr[i] = LoadLe64(buf + 160 + (static_cast<size_t>(i) * 16U));
+        cpu->vreg_hi[i] = LoadLe64(buf + 168 + (static_cast<size_t>(i) * 16U));
       }
       break;
     }
@@ -3014,7 +2985,7 @@ uint64_t HelperX86FxsaveFxrstor(CpuState* cpu, uint64_t packed, uint64_t vaddr, 
       if (!LoadMemChecked(cpu, env, vaddr, buf, 4U, /*align16=*/false, is_ss_seg, pc, insns)) {
         return 0ULL;
       }
-      const uint32_t new_mxcsr = ReadLe32(buf);
+      const uint32_t new_mxcsr = LoadLe32(buf);
       if ((new_mxcsr & ~kX86MxcsrValidMask) != 0U) {
         RaiseAndExit(cpu, MakeX86Exception(X86Exception::GP, true, 0U), pc, insns);
         return 0ULL;
@@ -3025,7 +2996,7 @@ uint64_t HelperX86FxsaveFxrstor(CpuState* cpu, uint64_t packed, uint64_t vaddr, 
 
     case X86FxStateOp::STMXCSR: {
       uint8_t buf[4]{};
-      WriteLe32(buf, static_cast<uint32_t>(X86Mxcsr(*cpu)));
+      StoreLe32(buf, static_cast<uint32_t>(X86Mxcsr(*cpu)));
       StoreMemChecked(cpu, env, vaddr, buf, 4U, /*align16=*/false, is_ss_seg, pc, insns);
       break;
     }

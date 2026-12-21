@@ -32,6 +32,7 @@
 #include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/mmu/address_space.hpp"
+#include "core/mmu/dram_atomic.hpp"
 #include "core/mmu/soft_tlb.hpp"
 #include "core/stats.hpp"
 #include "core/types.hpp"
@@ -184,17 +185,16 @@ bool ExecDramAtomicAmo(AmoOp op, uint8_t* dram_ptr, UInt src_val, std::memory_or
     case AmoOp::MAX:
     case AmoOp::MIN_U:
     case AmoOp::MAX_U: {
-      UInt cur = atom.load(std::memory_order_acquire);
-      while (true) {
-        UInt next = 0;
-        if (!EvalAmoOp<UInt, SInt>(op, cur, src_val, next)) {
-          return false;
-        }
-        if (atom.compare_exchange_weak(cur, next, order, std::memory_order_acquire)) {
-          old_out = cur;
-          return true;
-        }
-      }
+      const DramRmwResult res = DramAtomicRmw<UInt>(
+          dram_ptr,
+          [op, src_val](UInt cur) noexcept -> UInt {
+            UInt next = cur;
+            (void)EvalAmoOp<UInt, SInt>(op, cur, src_val, next);
+            return next;
+          },
+          order);
+      old_out = static_cast<UInt>(res.old_val);
+      return true;
     }
     default:
       return false;
@@ -751,17 +751,12 @@ uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
       (reinterpret_cast<uintptr_t>(dram_ptr) & (static_cast<uintptr_t>(size) - 1U)) == 0U) {
     const std::memory_order succ =
         (aq || rl) ? std::memory_order_seq_cst : std::memory_order_acq_rel;
-    bool cas_ok = false;
-    if (size == 4U) {
-      uint32_t expected32 = static_cast<uint32_t>(expected_val);
-      cas_ok = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(dram_ptr))
-                   .compare_exchange_strong(expected32, static_cast<uint32_t>(src_val), succ,
-                                            std::memory_order_acquire);
-    } else {
-      uint64_t expected64 = expected_val;
-      cas_ok = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(dram_ptr))
-                   .compare_exchange_strong(expected64, src_val, succ, std::memory_order_acquire);
-    }
+    uint64_t ignored_old = 0ULL;
+    const bool cas_ok = (size == 4U)
+                            ? DramAtomicCas<uint32_t>(dram_ptr, expected_val, src_val, ignored_old,
+                                                      succ, std::memory_order_acquire)
+                            : DramAtomicCas<uint64_t>(dram_ptr, expected_val, src_val, ignored_old,
+                                                      succ, std::memory_order_acquire);
 
     if (!cas_ok) {
       return 1ULL;

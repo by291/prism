@@ -1013,11 +1013,6 @@ TEST(X86RuntimeHelpersTest, IoPortsDivMulRepStringAtomicsMsrAndCr) {
             static_cast<uint8_t>(X86Exception::DE));
   rig.cpu.trap_pending = false;
 
-  // `MUL128`: unsigned overflow sets CF|OF.
-  EXPECT_EQ(prism::HelperX86Mul128(&rig.cpu, uint64_t{1} << 40, uint64_t{1} << 32, 0U, 0U), 0ULL);
-  EXPECT_EQ(rig.cpu.gpr[kRdx], uint64_t{1} << 8);
-  EXPECT_EQ(prism::ReadMaterializedRflags(rig.cpu) & (kCf | kOf), kCf | kOf);
-
   // 3. `REP` string ops: `MOVS`, `STOS`, `LODS`, `CMPS`, `SCAS` + precise fault.
   constexpr uint64_t kSrcBuf = 0x14000ULL;
   constexpr uint64_t kDstBuf = 0x15000ULL;

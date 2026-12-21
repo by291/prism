@@ -19,6 +19,7 @@
 #include "core/arch/x86_64/x86_sysregs.hpp"
 #include "core/cpu/softfp.hpp"
 #include "core/cpu/softfp_f80.hpp"
+#include "core/endian.hpp"
 
 namespace prism {
 namespace {
@@ -412,27 +413,6 @@ inline double F80ToDoubleNoFlags(softfp::Float80 x) noexcept {
 inline softfp::Float80 DoubleToF80(double d) noexcept {
   uint32_t dummy = 0U;
   return softfp::F64ToF80(std::bit_cast<uint64_t>(d), dummy);
-}
-
-inline uint16_t ReadLe16(const uint8_t* p) noexcept {
-  return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8U));
-}
-
-inline uint32_t ReadLe32(const uint8_t* p) noexcept {
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
-         (static_cast<uint32_t>(p[2]) << 16U) | (static_cast<uint32_t>(p[3]) << 24U);
-}
-
-inline void WriteLe16(uint8_t* p, uint16_t v) noexcept {
-  p[0] = static_cast<uint8_t>(v & 0xFFU);
-  p[1] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
-}
-
-inline void WriteLe32(uint8_t* p, uint32_t v) noexcept {
-  p[0] = static_cast<uint8_t>(v & 0xFFU);
-  p[1] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
-  p[2] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
-  p[3] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
 }
 
 }  // namespace
@@ -1212,32 +1192,32 @@ X87ExecResult X87Fnclex(X86FpuState& fpu) noexcept {
 
 void X87SaveEnv28(X86FpuState& fpu, uint8_t out[28]) noexcept {
   // 32-bit protected-mode `FNSTENV` layout (Intel SDM Vol. 1 Fig. 8-10).
-  WriteLe16(out + 0, fpu.fcw);
-  WriteLe16(out + 2, 0U);
-  WriteLe16(out + 4, fpu.fsw);
-  WriteLe16(out + 6, 0U);
-  WriteLe16(out + 8, fpu.FullTagWord());
-  WriteLe16(out + 10, 0U);
-  WriteLe32(out + 12, static_cast<uint32_t>(fpu.fip));
-  WriteLe16(out + 16, fpu.fcs);
-  WriteLe16(out + 18, static_cast<uint16_t>(fpu.fop & 0x07FFU));
-  WriteLe32(out + 20, static_cast<uint32_t>(fpu.fdp));
-  WriteLe16(out + 24, fpu.fds);
-  WriteLe16(out + 26, 0U);
+  StoreLe16(out + 0, fpu.fcw);
+  StoreLe16(out + 2, 0U);
+  StoreLe16(out + 4, fpu.fsw);
+  StoreLe16(out + 6, 0U);
+  StoreLe16(out + 8, fpu.FullTagWord());
+  StoreLe16(out + 10, 0U);
+  StoreLe32(out + 12, static_cast<uint32_t>(fpu.fip));
+  StoreLe16(out + 16, fpu.fcs);
+  StoreLe16(out + 18, static_cast<uint16_t>(fpu.fop & 0x07FFU));
+  StoreLe32(out + 20, static_cast<uint32_t>(fpu.fdp));
+  StoreLe16(out + 24, fpu.fds);
+  StoreLe16(out + 26, 0U);
   // Intel SDM Vol. 2A `FSTENV`/`FNSTENV`: mask all FP exceptions after saving.
   fpu.fcw = static_cast<uint16_t>(fpu.fcw | kX86FcwExcMask);
   fpu.SyncEsAndBusy();
 }
 
 void X87LoadEnv28(X86FpuState& fpu, const uint8_t in[28]) noexcept {
-  fpu.fcw = ReadLe16(in + 0);
-  fpu.fsw = ReadLe16(in + 4);
-  fpu.SetFullTagWord(ReadLe16(in + 8));
-  fpu.fip = static_cast<uint64_t>(ReadLe32(in + 12));
-  fpu.fcs = ReadLe16(in + 16);
-  fpu.fop = static_cast<uint16_t>(ReadLe16(in + 18) & 0x07FFU);
-  fpu.fdp = static_cast<uint64_t>(ReadLe32(in + 20));
-  fpu.fds = ReadLe16(in + 24);
+  fpu.fcw = LoadLe16(in + 0);
+  fpu.fsw = LoadLe16(in + 4);
+  fpu.SetFullTagWord(LoadLe16(in + 8));
+  fpu.fip = static_cast<uint64_t>(LoadLe32(in + 12));
+  fpu.fcs = LoadLe16(in + 16);
+  fpu.fop = static_cast<uint16_t>(LoadLe16(in + 18) & 0x07FFU);
+  fpu.fdp = static_cast<uint64_t>(LoadLe32(in + 20));
+  fpu.fds = LoadLe16(in + 24);
   fpu.SyncEsAndBusy();
 }
 

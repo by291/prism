@@ -202,47 +202,6 @@ void DivModU128By64(uint64_t hi, uint64_t lo, uint64_t d, uint64_t& q_out,
 #endif
 }
 
-// 64x64->128 multiply returning `(lo, hi)`.
-void Mul64To128(uint64_t a, uint64_t b, bool is_signed, uint64_t& lo_out,
-                uint64_t& hi_out) noexcept {
-#if defined(__SIZEOF_INT128__)
-  if (is_signed) {
-    __extension__ using i128 = __int128;
-    const i128 prod =
-        static_cast<i128>(static_cast<int64_t>(a)) * static_cast<i128>(static_cast<int64_t>(b));
-    lo_out = static_cast<uint64_t>(prod);
-    hi_out = static_cast<uint64_t>(static_cast<unsigned __int128>(prod) >> 64U);
-  } else {
-    __extension__ using u128 = unsigned __int128;
-    const u128 prod = static_cast<u128>(a) * static_cast<u128>(b);
-    lo_out = static_cast<uint64_t>(prod);
-    hi_out = static_cast<uint64_t>(prod >> 64U);
-  }
-#else
-  const uint64_t a_lo = a & 0xFFFF'FFFFULL;
-  const uint64_t a_hi = a >> 32;
-  const uint64_t b_lo = b & 0xFFFF'FFFFULL;
-  const uint64_t b_hi = b >> 32;
-  const uint64_t p0 = a_lo * b_lo;
-  const uint64_t p1 = a_lo * b_hi;
-  const uint64_t p2 = a_hi * b_lo;
-  const uint64_t p3 = a_hi * b_hi;
-  const uint64_t mid = (p0 >> 32) + (p1 & 0xFFFF'FFFFULL) + (p2 & 0xFFFF'FFFFULL);
-  uint64_t lo = (p0 & 0xFFFF'FFFFULL) | (mid << 32);
-  uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
-  if (is_signed) {
-    if (static_cast<int64_t>(a) < 0) {
-      hi -= b;
-    }
-    if (static_cast<int64_t>(b) < 0) {
-      hi -= a;
-    }
-  }
-  lo_out = lo;
-  hi_out = hi;
-#endif
-}
-
 X86CcOp SelectCcOp(X86CcOp base8, uint8_t size) noexcept {
   const uint8_t off = (size == 1U) ? 0U : (size == 2U) ? 1U : (size == 4U) ? 2U : 3U;
   return static_cast<X86CcOp>(static_cast<uint8_t>(base8) + off);
@@ -416,7 +375,6 @@ X86HelperTable MakeDefaultX86Helpers() noexcept {
   t.eval_cond = &HelperX86EvalCond;
   t.div_u64 = &HelperX86DivU64;
   t.div_s64 = &HelperX86DivS64;
-  t.mul_128 = &HelperX86Mul128;
   t.atomic_rmw = &HelperX86AtomicRmw;
   t.cmpxchg = &HelperX86Cmpxchg;
   t.cmpxchg16b = &HelperX86Cmpxchg16b;
@@ -692,28 +650,6 @@ uint64_t HelperX86DivS64(CpuState* cpu, uint64_t divisor, uint64_t width, uint64
       RaiseAndExit(cpu, MakeX86Exception(X86Exception::DE), pc, insns);
       return 0ULL;
   }
-}
-
-uint64_t HelperX86Mul128(CpuState* cpu, uint64_t lhs, uint64_t rhs, uint64_t is_signed,
-                         uint64_t /*unused*/) noexcept {
-  if (cpu == nullptr) {
-    return 0ULL;
-  }
-  const bool sign = (is_signed != 0ULL);
-  uint64_t lo = 0ULL;
-  uint64_t hi = 0ULL;
-  Mul64To128(lhs, rhs, sign, lo, hi);
-  cpu->gpr[kRax] = lo;
-  cpu->gpr[kRdx] = hi;
-
-  const bool overflow =
-      sign ? (hi != ((static_cast<int64_t>(lo) < 0) ? ~uint64_t{0} : 0ULL)) : (hi != 0ULL);
-  uint64_t rflags = MaterializeRflags(*cpu) & ~(kX86RflagsCf | kX86RflagsOf);
-  if (overflow) {
-    rflags |= kX86RflagsCf | kX86RflagsOf;
-  }
-  X86Rflags(*cpu) = rflags;
-  return lo;
 }
 
 uint64_t HelperX86AtomicRmw(CpuState* cpu, uint64_t vaddr, uint64_t packed, uint64_t operand,

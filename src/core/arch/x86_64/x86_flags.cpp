@@ -11,12 +11,6 @@
 namespace prism {
 namespace {
 
-// Architectural RFLAGS bits preserved by materialization (bit 1 is always forced
-// to 1; reserved bits 3, 5, 15, and [63:22] are cleared).
-constexpr uint64_t kX86RflagsValidMask =
-    kX86RflagsArithMask | kX86RflagsReserved1 | kX86RflagsTf | kX86RflagsIf | kX86RflagsDf |
-    kX86RflagsIoplMask | kX86RflagsNt | kX86RflagsRf | kX86RflagsVm | kX86RflagsAc | kX86RflagsId;
-
 // 256-entry even-parity lookup table mapping low byte `dst & 0xFF` to
 // `kX86RflagsPf` (bit 2) when the popcount is even, or `0` when odd.
 consteval std::array<uint8_t, 256> BuildParityTable() noexcept {

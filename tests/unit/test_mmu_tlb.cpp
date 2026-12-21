@@ -22,6 +22,7 @@
 #include "core/io_port_device.hpp"
 #include "core/mmio_device.hpp"
 #include "core/mmu/address_space.hpp"
+#include "core/mmu/dram_atomic.hpp"
 #include "core/mmu/io_port_space.hpp"
 #include "core/mmu/soft_tlb.hpp"
 #include "core/types.hpp"
@@ -2793,6 +2794,81 @@ TEST(MmuTlbTest, SoftTlbPagedFlushApiPreservesMachineAndGlobalEntries) {
   tlb.FlushPaged();
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, kSupGlobalVa).read_tag, prism::kInvalidTlbTag);
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, kMachPa).read_tag, kMachPa);
+}
+
+TEST(MmuTlbTest, DramAtomicRmwAndCasHelpers) {
+  // 8-byte aligned DRAM buffer covering 1/2/4/8-byte atomic cells.
+  alignas(8) uint8_t storage[8]{};
+
+  // 1. `uint8_t` RMW + CAS (match & mismatch).
+  storage[0] = 0x10U;
+  const prism::DramRmwResult rmw8 = prism::DramAtomicRmw<uint8_t>(
+      storage, [](uint8_t cur) noexcept -> uint8_t { return static_cast<uint8_t>(cur + 0x05U); });
+  EXPECT_EQ(rmw8.old_val, 0x10ULL);
+  EXPECT_EQ(rmw8.new_val, 0x15ULL);
+  EXPECT_EQ(storage[0], 0x15U);
+
+  uint64_t cas_old = 0ULL;
+  EXPECT_FALSE(prism::DramAtomicCas<uint8_t>(storage, 0x99ULL, 0x42ULL, cas_old));
+  EXPECT_EQ(cas_old, 0x15ULL);
+  EXPECT_EQ(storage[0], 0x15U);
+
+  EXPECT_TRUE(prism::DramAtomicCas<uint8_t>(storage, 0xFF15ULL, 0xAA42ULL, cas_old));
+  EXPECT_EQ(cas_old, 0x15ULL);
+  EXPECT_EQ(storage[0], 0x42U);
+
+  // 2. `uint16_t` RMW + CAS (match & mismatch).
+  prism::DramStoreRelaxed(storage, 2U, 0x1234ULL);
+  const prism::DramRmwResult rmw16 = prism::DramAtomicRmw<uint16_t>(
+      storage,
+      [](uint16_t cur) noexcept -> uint16_t { return static_cast<uint16_t>(cur ^ 0x00FFU); });
+  EXPECT_EQ(rmw16.old_val, 0x1234ULL);
+  EXPECT_EQ(rmw16.new_val, 0x12CBULL);
+  EXPECT_EQ(prism::DramLoadRelaxed(storage, 2U), 0x12CBULL);
+
+  EXPECT_FALSE(prism::DramAtomicCas<uint16_t>(storage, 0x1234ULL, 0xBEEFULL, cas_old));
+  EXPECT_EQ(cas_old, 0x12CBULL);
+  EXPECT_EQ(prism::DramLoadRelaxed(storage, 2U), 0x12CBULL);
+
+  EXPECT_TRUE(prism::DramAtomicCas<uint16_t>(storage, 0xFFFF'12CBULL, 0xDEAD'BEEFULL, cas_old));
+  EXPECT_EQ(cas_old, 0x12CBULL);
+  EXPECT_EQ(prism::DramLoadRelaxed(storage, 2U), 0xBEEFULL);
+
+  // 3. `uint32_t` RMW + CAS (match & mismatch).
+  prism::DramStoreRelaxed(storage, 4U, 0x8000'0010ULL);
+  const prism::DramRmwResult rmw32 = prism::DramAtomicRmw<uint32_t>(
+      storage, [](uint32_t cur) noexcept -> uint32_t { return cur | 0x0000'0005U; },
+      std::memory_order_seq_cst);
+  EXPECT_EQ(rmw32.old_val, 0x8000'0010ULL);
+  EXPECT_EQ(rmw32.new_val, 0x8000'0015ULL);
+  EXPECT_EQ(prism::DramLoadRelaxed(storage, 4U), 0x8000'0015ULL);
+
+  EXPECT_FALSE(prism::DramAtomicCas<uint32_t>(storage, 0x8000'0010ULL, 0xCAFE'BABEULL, cas_old));
+  EXPECT_EQ(cas_old, 0x8000'0015ULL);
+  EXPECT_EQ(prism::DramLoadRelaxed(storage, 4U), 0x8000'0015ULL);
+
+  EXPECT_TRUE(prism::DramAtomicCas<uint32_t>(storage, 0x1234'8000'0015ULL, 0xCAFE'BABEULL, cas_old,
+                                             std::memory_order_seq_cst, std::memory_order_acquire));
+  EXPECT_EQ(cas_old, 0x8000'0015ULL);
+  EXPECT_EQ(prism::DramLoadRelaxed(storage, 4U), 0xCAFE'BABEULL);
+
+  // 4. `uint64_t` RMW + CAS (match & mismatch).
+  prism::DramStoreRelaxed(storage, 8U, 0x0102'0304'0506'0708ULL);
+  const prism::DramRmwResult rmw64 = prism::DramAtomicRmw<uint64_t>(
+      storage, [](uint64_t cur) noexcept -> uint64_t { return cur + 0x10ULL; });
+  EXPECT_EQ(rmw64.old_val, 0x0102'0304'0506'0708ULL);
+  EXPECT_EQ(rmw64.new_val, 0x0102'0304'0506'0718ULL);
+  EXPECT_EQ(prism::DramLoadRelaxed(storage, 8U), 0x0102'0304'0506'0718ULL);
+
+  EXPECT_FALSE(prism::DramAtomicCas<uint64_t>(storage, 0x0102'0304'0506'0708ULL,
+                                              0xDEAD'BEEF'CAFE'BABEULL, cas_old));
+  EXPECT_EQ(cas_old, 0x0102'0304'0506'0718ULL);
+  EXPECT_EQ(prism::DramLoadRelaxed(storage, 8U), 0x0102'0304'0506'0718ULL);
+
+  EXPECT_TRUE(prism::DramAtomicCas<uint64_t>(storage, 0x0102'0304'0506'0718ULL,
+                                             0xDEAD'BEEF'CAFE'BABEULL, cas_old));
+  EXPECT_EQ(cas_old, 0x0102'0304'0506'0718ULL);
+  EXPECT_EQ(prism::DramLoadRelaxed(storage, 8U), 0xDEAD'BEEF'CAFE'BABEULL);
 }
 
 }  // namespace

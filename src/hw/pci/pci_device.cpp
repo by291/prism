@@ -8,21 +8,10 @@
 #include <cstring>
 #include <utility>
 
+#include "core/endian.hpp"
+
 namespace prism {
 namespace {
-
-void WriteLe16(std::array<uint8_t, PciDevice::kConfigSpaceBytes>& cfg, uint16_t off,
-               uint16_t val) noexcept {
-  cfg[off] = static_cast<uint8_t>(val & 0xFFU);
-  cfg[off + 1U] = static_cast<uint8_t>((val >> 8) & 0xFFU);
-}
-
-void WriteLe32Buf(uint8_t* dst, uint32_t val) noexcept {
-  dst[0] = static_cast<uint8_t>(val & 0xFFU);
-  dst[1] = static_cast<uint8_t>((val >> 8) & 0xFFU);
-  dst[2] = static_cast<uint8_t>((val >> 16) & 0xFFU);
-  dst[3] = static_cast<uint8_t>((val >> 24) & 0xFFU);
-}
 
 uint32_t BarTypeBits(const PciBarInfo& bar) noexcept {
   uint32_t bits = 0U;
@@ -38,15 +27,15 @@ uint32_t BarTypeBits(const PciBarInfo& bar) noexcept {
 }  // namespace
 
 PciDevice::PciDevice(const PciDeviceId& id) : id_(id) {
-  WriteLe16(config_, kCfgVendorId, id_.vendor_id);
-  WriteLe16(config_, kCfgDeviceId, id_.device_id);
+  StoreLe16(config_.data() + kCfgVendorId, id_.vendor_id);
+  StoreLe16(config_.data() + kCfgDeviceId, id_.device_id);
   config_[kCfgRevisionId] = id_.revision_id;
   config_[kCfgProgIf] = static_cast<uint8_t>(id_.class_code & 0xFFU);
   config_[kCfgSubclass] = static_cast<uint8_t>((id_.class_code >> 8) & 0xFFU);
   config_[kCfgBaseClass] = static_cast<uint8_t>((id_.class_code >> 16) & 0xFFU);
   config_[kCfgHeaderType] = 0x00U;  // Type 0 single-function header.
-  WriteLe16(config_, kCfgSubsysVendorId, id_.subsystem_vendor_id);
-  WriteLe16(config_, kCfgSubsysId, id_.subsystem_id);
+  StoreLe16(config_.data() + kCfgSubsysVendorId, id_.subsystem_vendor_id);
+  StoreLe16(config_.data() + kCfgSubsysId, id_.subsystem_id);
   config_[kCfgCapPtr] = 0x00U;
   config_[kCfgInterruptLine] = 0x00U;
   config_[kCfgInterruptPin] = id_.interrupt_pin;
@@ -139,8 +128,8 @@ bool PciDevice::EnableMsix(uint16_t num_vectors, uint8_t table_bar, uint32_t tab
   std::array<uint8_t, 10> body{};
   body[0] = static_cast<uint8_t>(init_ctrl & 0xFFU);
   body[1] = static_cast<uint8_t>((init_ctrl >> 8U) & 0xFFU);
-  WriteLe32Buf(body.data() + 2U, (table_offset & ~7U) | (table_bar & 7U));
-  WriteLe32Buf(body.data() + 6U, (pba_offset & ~7U) | (pba_bar & 7U));
+  StoreLe32(body.data() + 2U, (table_offset & ~7U) | (table_bar & 7U));
+  StoreLe32(body.data() + 6U, (pba_offset & ~7U) | (pba_bar & 7U));
 
   if (!AddCapability(kPciCapIdMsix, body)) {
     return false;
