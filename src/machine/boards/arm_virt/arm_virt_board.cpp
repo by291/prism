@@ -13,6 +13,7 @@
 #include <string>
 #include <utility>
 
+#include "core/arch/aarch64/a64_defs.hpp"
 #include "host/io/io_event_loop.hpp"
 #include "machine/arch/aarch64/aarch64_cpu.hpp"
 #include "machine/boards/arm_virt/arm_virt_fdt.hpp"
@@ -343,9 +344,15 @@ void ArmVirtBoard::SyncCpuIrqLines(uint32_t cpu_id, ArchCpu& arch_cpu) const noe
   a64_cpu.SetPendingFiq(gic_.FiqPending(cpu_id));
 }
 
-bool ArmVirtBoard::HasPendingWfiIrq(uint32_t cpu_id, uint64_t /*wake_mask*/,
+bool ArmVirtBoard::HasPendingWfiIrq(uint32_t cpu_id, uint64_t wake_mask,
                                     uint64_t cpu_timer_deadline) const noexcept {
-  if (gic_.HasPendingWake(cpu_id)) {
+  // Powered-off and non-sleeping CPUs publish `wake_mask == 0ULL` inside
+  // `SmpCoordinator`; never report a stale GIC wake or expired timer deadline
+  // for them, or all-sleeping sibling checks could spin indefinitely.
+  if (wake_mask == 0ULL) {
+    return false;
+  }
+  if ((wake_mask & kA64WfiWakeIrq) != 0ULL && gic_.HasPendingWake(cpu_id)) {
     return true;
   }
   if (cpu_timer_deadline != std::numeric_limits<uint64_t>::max() &&

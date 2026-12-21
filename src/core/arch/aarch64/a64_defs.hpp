@@ -603,4 +603,16 @@ struct A64TbSpecFlags {
   }
 };
 
+// -----------------------------------------------------------------------------
+// `SnapshotWfiWakeMask` / `HasPendingWfiIrq` WFI wake bitmask flags
+// -----------------------------------------------------------------------------
+//
+// Opaque bit flags shared by `Aarch64Cpu` and `ArmVirtBoard` inside
+// `SmpCoordinator`'s lock-free WFI poll (mirroring `kX86WfiWakeMaskable` in
+// `core/arch/x86_64/x86_apic_interface.hpp`). Powered-off and non-sleeping CPUs
+// publish `wake_mask == 0ULL`, while active AArch64 WFI sleepers publish
+// `kA64WfiWakeIrq` (per ARMv8-A WFI, any pending IRQ/FIQ wakes WFI even when
+// `PSTATE.I` is masked).
+inline constexpr uint64_t kA64WfiWakeIrq = uint64_t{1} << 0;
+
 }  // namespace prism

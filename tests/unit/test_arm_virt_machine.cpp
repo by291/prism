@@ -28,6 +28,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -1046,6 +1047,53 @@ TEST(ArmVirtMachineTest, KvmValidationAndFullSmp2MachinePsciIsv0Mmio) {
   RunAccelSmp2PsciIsv0MmioTest(MachineConfig::ExecMode::KVM, prism::HypervisorBackendKind::KVM, 'K',
                                /*exercise_cpu_suspend=*/false, /*min_hypercall_exits=*/1ULL,
                                "kvm_smp2", "Linux ARM64 KVM (/dev/kvm) unavailable on this host");
+}
+
+// -----------------------------------------------------------------------------
+// 8. `ArmVirtBoard::HasPendingWfiIrq` `wake_mask` Gating Regression
+// -----------------------------------------------------------------------------
+
+TEST(ArmVirtMachineTest, HasPendingWfiIrqHonorsZeroWakeMaskForPoweredOffCpu) {
+  prism::PlatformBoardConfig cfg{};
+  cfg.num_cpus = 2U;
+  cfg.ram_mb = 16U;
+
+  auto board_res = ArmVirtBoard::Create(cfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  auto& board = *board_res.Value();
+
+  // Enable GICv3 Distributor Group 1, enable PPI 27 (EL1 Virtual Timer) in
+  // CPU 1's Redistributor, enable CPU 1's Group 1 CPU interface, and assert
+  // PPI 27 so `GicDev().HasPendingWake(1U)` is true.
+  board.GicDev().WriteGicd(0x0000ULL, 4U, 0x12ULL);
+  board.GicDev().WriteGicr(vmap::kGicrStride + 0x10100ULL, 4U, uint64_t{1} << vmap::kIntidVtimer);
+  prism::A64GicSysRegTarget* const cpu1_gic = board.GicDev().CpuGicTarget(1U);
+  ASSERT_NE(cpu1_gic, nullptr);
+  ASSERT_TRUE(cpu1_gic->WriteIccSysReg(kIccPmrEl1, 0xFFULL));
+  ASSERT_TRUE(cpu1_gic->WriteIccSysReg(kIccIgrpen1El1, 1ULL));
+  board.GicDev().SetPpi(1U, vmap::kIntidVtimer, true);
+  ASSERT_TRUE(board.GicDev().HasPendingWake(1U));
+
+  constexpr uint64_t kNoDeadline = std::numeric_limits<uint64_t>::max();
+
+  // Active WFI CPU (`wake_mask = kA64WfiWakeIrq`) observes the pending GIC wake.
+  EXPECT_TRUE(board.HasPendingWfiIrq(1U, prism::kA64WfiWakeIrq, kNoDeadline));
+
+  // Powered-off / non-sleeping CPU (`wake_mask == 0ULL`) must NOT report a
+  // pending WFI wake even with a stale pending GIC bit.
+  EXPECT_FALSE(board.HasPendingWfiIrq(1U, 0ULL, kNoDeadline));
+
+  // Clear the GIC PPI so the remaining checks exercise `cpu_timer_deadline`.
+  board.GicDev().SetPpi(1U, vmap::kIntidVtimer, false);
+  ASSERT_FALSE(board.GicDev().HasPendingWake(1U));
+
+  // No pending GIC wake and no timer deadline -> false even with `kA64WfiWakeIrq`.
+  EXPECT_FALSE(board.HasPendingWfiIrq(1U, prism::kA64WfiWakeIrq, kNoDeadline));
+
+  // Expired `cpu_timer_deadline` (`0ULL` <= `counter_.Now()`) wakes an active
+  // WFI CPU (`kA64WfiWakeIrq`) but must still return false when `wake_mask == 0ULL`.
+  EXPECT_TRUE(board.HasPendingWfiIrq(1U, prism::kA64WfiWakeIrq, 0ULL));
+  EXPECT_FALSE(board.HasPendingWfiIrq(1U, 0ULL, 0ULL));
 }
 
 }  // namespace

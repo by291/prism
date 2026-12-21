@@ -13,6 +13,7 @@
 #include <fmt/format.h>
 #include <spdlog/logger.h>
 
+#include "core/arch/aarch64/a64_defs.hpp"
 #include "core/arch/aarch64/a64_trap.hpp"
 #include "core/mmu/address_space.hpp"
 #include "machine/cpu_context.hpp"
@@ -323,7 +324,8 @@ bool Aarch64Cpu::HasWfiWakeEvent() const noexcept {
 
 uint64_t Aarch64Cpu::SnapshotWfiWakeMask(uint64_t& cpu_timer_deadline_out) const noexcept {
   cpu_timer_deadline_out = sysregs_.NextEnabledTimerDeadline();
-  return 1ULL;  // Any pending IRQ/FIQ wakes WFI (even when PSTATE.I is masked, per ARMv8 WFI!).
+  // Any pending IRQ/FIQ wakes WFI (even when PSTATE.I is masked, per ARMv8 WFI!).
+  return kA64WfiWakeIrq;
 }
 
 bool Aarch64Cpu::ComputeNextTimerDeadline(uint64_t timer_now, uint64_t board_timer_cmp,
