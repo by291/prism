@@ -425,7 +425,7 @@ Status Machine::InitCpuEngines() {
   if (smp_mode && cfg_.platform.exec_mode == MachineConfig::ExecMode::JIT) {
     const size_t shared_bytes = (cfg_.runtime.shared_code_cache_bytes > 0U)
                                     ? cfg_.runtime.shared_code_cache_bytes
-                                    : kSmpCodeCacheBytes;
+                                    : SharedTbStore::kDefaultCapacityBytes;
     auto shared_res =
         CreateSharedTbStore(shared_bytes, board_->Bus(), cpus_[0]->arch->SlowPathHelpers(),
                             cfg_.debug.enable_inline_stats);
@@ -516,9 +516,10 @@ Status Machine::InitCpuEngines() {
       CpuContext& target = *cpus_[c];
       target.engine->FlushSpecVaddr(target, user_only, fp_only);
     };
-    hooks.on_flush_vaddr_page = [this, c](uint64_t vaddr, bool napot_active, bool asid_scoped) {
+    hooks.on_flush_vaddr_page = [this, c](uint64_t vaddr, uint8_t inv_page_shift,
+                                          bool asid_scoped) {
       CpuContext& target = *cpus_[c];
-      target.engine->FlushVaddrPage(target, vaddr, napot_active, asid_scoped);
+      target.engine->FlushVaddrPage(target, vaddr, inv_page_shift, asid_scoped);
     };
     hooks.on_priv_change = [this, c](uint8_t priv_bank) {
       CpuContext& target = *cpus_[c];

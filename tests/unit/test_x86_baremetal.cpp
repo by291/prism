@@ -168,8 +168,8 @@ struct X86TestHarness {
     hooks.on_flush_spec_vaddr = [this](bool user_only, bool fp_only) {
       ctx.engine->FlushSpecVaddr(ctx, user_only, fp_only);
     };
-    hooks.on_flush_vaddr_page = [this](uint64_t va, bool wide, bool asid) {
-      ctx.engine->FlushVaddrPage(ctx, va, wide, asid);
+    hooks.on_flush_vaddr_page = [this](uint64_t va, uint8_t inv_page_shift, bool asid) {
+      ctx.engine->FlushVaddrPage(ctx, va, inv_page_shift, asid);
     };
     hooks.on_priv_change = [this](uint8_t bank) { ctx.engine->SyncPriv(ctx, bank); };
     hooks.on_code_page_write = smc_cb;

@@ -706,9 +706,11 @@ uint64_t HelperA64Sys(CpuState* cpu, uint64_t sys_key, uint64_t val, uint64_t in
         // `Xt[43:0]` holds `VA[55:12]`; sign-extend bit 55 across `[63:56]`.
         const Addr va = a64::StripTbiTag((val & 0x0000'0FFF'FFFF'FFFFULL) << 12);
         const bool wide_or_full = env->mmu->FlushVaddrTlb(va, *env->sysregs);
+        const uint8_t inv_page_shift =
+            wide_or_full ? uint8_t{16U} : static_cast<uint8_t>(kPageShift);
         const bool asid_scoped = (op2 == 1U || op2 == 5U);
         if (env->on_flush_vaddr_page) {
-          env->on_flush_vaddr_page(va, wide_or_full, asid_scoped);
+          env->on_flush_vaddr_page(va, inv_page_shift, asid_scoped);
         }
         bcast_scope = 2U;
         bcast_va = va;

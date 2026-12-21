@@ -17,6 +17,7 @@
 #include "jit/backend/jit_trampoline.hpp"
 #include "jit/backend/local_vaddr_cache.hpp"
 #include "jit/backend/shared_tb_store.hpp"
+#include "jit/backend/tb_types.hpp"
 #include "jit/ir/ir_builder.hpp"
 
 namespace {
@@ -84,6 +85,12 @@ struct StoreFixture {
     return builder.TakeBlock();
   }
 };
+
+TEST(SharedTbStoreTest, DefaultCapacityIs64MiB) {
+  static_assert(SharedTbStore::kDefaultCapacityBytes == 64ULL * 1024ULL * 1024ULL,
+                "SharedTbStore::kDefaultCapacityBytes must be unified at 64 MiB");
+  EXPECT_EQ(SharedTbStore::kDefaultCapacityBytes, 64ULL * 1024ULL * 1024ULL);
+}
 
 TEST(SharedTbStoreTest, EmitDeduplicationAndLookupPhys) {
   StoreFixture fx;
@@ -491,7 +498,8 @@ TEST(SharedTbStoreTest, LocalVaddrCacheVaHalfFilterAndSparseJumpCacheClear) {
   const uint64_t lo_va = 0x0000'0000'0001'0000ULL;
   cache.BindVaddr(lo_va, tb_lo, /*is_global=*/false);
 
-  const uint8_t mask = cache.FlushPageBanks(lo_va, /*napot_active=*/false, /*asid_scoped=*/false);
+  const uint8_t mask = cache.FlushPageBanks(lo_va, static_cast<uint8_t>(prism::kPageShift),
+                                            /*asid_scoped=*/false);
   EXPECT_EQ(mask, static_cast<uint8_t>(1U << prism::kPrivBankUser));
   EXPECT_EQ(cache.LookupVaddr(lo_va), nullptr);
   EXPECT_EQ(cache.JumpCacheData(prism::kPrivBankUser)[prism::JumpCacheIndex(lo_va)].vaddr,

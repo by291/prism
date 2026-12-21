@@ -94,7 +94,7 @@ class ExecutionEngine {
   virtual void FlushNonGlobalVaddr(CpuContext& /*ctx*/) {}
   virtual void FlushLowHalfNonGlobalVaddr(CpuContext& /*ctx*/) {}
   virtual void FlushSpecVaddr(CpuContext& /*ctx*/, bool /*user_only*/, bool /*fp_only*/ = false) {}
-  virtual void FlushVaddrPage(CpuContext& /*ctx*/, Addr /*vaddr*/, bool /*napot_active*/,
+  virtual void FlushVaddrPage(CpuContext& /*ctx*/, Addr /*vaddr*/, uint8_t /*inv_page_shift*/,
                               bool /*asid_scoped*/) {}
   virtual void SyncPriv(CpuContext& /*ctx*/, uint8_t /*priv_bank*/) {}
 
@@ -112,7 +112,7 @@ class ExecutionEngine {
 };
 
 // Creates a machine-wide thread-safe `SharedTbStore` (used when `--smp > 1`).
-// `capacity_bytes == 0` selects `SharedTbStore::kDefaultCapacityBytes` (`128 MiB`).
+// `capacity_bytes == 0` selects `SharedTbStore::kDefaultCapacityBytes` (`64 MiB`).
 Result<std::unique_ptr<SharedTbStore>> CreateSharedTbStore(size_t capacity_bytes, AddressSpace& bus,
                                                            const JitSlowPathHelpers& helpers,
                                                            bool enable_inline_stats = false);

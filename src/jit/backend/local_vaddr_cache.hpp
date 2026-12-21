@@ -181,11 +181,14 @@ class LocalVaddrCache {
   }
 
   // Queries whether `priv_bank` may contain any executable TB overlapping
-  // `vaddr`'s 4 KiB page (or any of the 16 pages in its 64 KiB `Svnapot` block
-  // when `napot_active` is true).
-  bool MayContainExecPageRange(uint8_t priv_bank, uint64_t vaddr,
-                               bool napot_active) const noexcept {
-    if (!napot_active) {
+  // `vaddr`'s aligned `1ULL << inv_page_shift` invalidation range (4 KiB pages
+  // at `inv_page_shift <= kPageShift`, multi-page aligned ranges up to 512 KiB
+  // for `kPageShift < inv_page_shift < 20`, or conservative VA-half-filtered
+  // hit for `inv_page_shift >= 20`).
+  bool MayContainExecPageRange(
+      uint8_t priv_bank, uint64_t vaddr,
+      uint8_t inv_page_shift = static_cast<uint8_t>(kPageShift)) const noexcept {
+    if (inv_page_shift <= kPageShift) {
       return MayContainExecPage(priv_bank, vaddr);
     }
     const PrivVaddrBank& bank = priv_banks_[ClampBank(priv_bank)];
@@ -193,11 +196,16 @@ class LocalVaddrCache {
     if (high_half ? !bank.has_high_half_exec : !bank.has_low_half_exec) {
       return false;
     }
+    if (inv_page_shift >= 20U) {
+      return true;
+    }
     if (bank.superpage_filter.MayContain(vaddr)) {
       return true;
     }
-    const uint64_t base = vaddr & ~uint64_t{0xFFFFULL};
-    for (size_t k = 0U; k < 16U; ++k) {
+    const uint64_t range_bytes = uint64_t{1} << inv_page_shift;
+    const uint64_t base = vaddr & ~(range_bytes - 1ULL);
+    const size_t num_pages = size_t{1} << (inv_page_shift - kPageShift);
+    for (size_t k = 0U; k < num_pages; ++k) {
       if (MayContainExecPage(priv_bank, base + (static_cast<uint64_t>(k) * kPageSize))) {
         return true;
       }
@@ -206,18 +214,19 @@ class LocalVaddrCache {
   }
 
   // Selectively flushes `kPrivBankUser` and/or `kPrivBankSupervisor` banks
-  // affected by a VA-scoped TLB invalidation (`sfence.vma vaddr` / `TLBI VAE1`).
-  // When `asid_scoped` is true, skips a global-only supervisor bank.
-  // Returns a bitmask of flushed banks (`1 << priv_bank`).
-  uint8_t FlushPageBanks(uint64_t vaddr, bool napot_active, bool asid_scoped) noexcept {
+  // affected by a VA-scoped TLB invalidation (`sfence.vma vaddr` / `TLBI VAE1` /
+  // `INVLPG`) spanning `1ULL << inv_page_shift` bytes. When `asid_scoped` is
+  // true, skips a global-only supervisor bank. Returns a bitmask of flushed
+  // banks (`1 << priv_bank`).
+  uint8_t FlushPageBanks(uint64_t vaddr, uint8_t inv_page_shift, bool asid_scoped) noexcept {
     uint8_t flushed_mask = 0U;
     if (IsBankActive(kPrivBankUser) &&
-        MayContainExecPageRange(kPrivBankUser, vaddr, napot_active)) {
+        MayContainExecPageRange(kPrivBankUser, vaddr, inv_page_shift)) {
       ClearBank(kPrivBankUser, /*reset_exec_tracking=*/true);
       flushed_mask |= static_cast<uint8_t>(1U << kPrivBankUser);
     }
     if (IsBankActive(kPrivBankSupervisor) && (!asid_scoped || HasNonGlobal(kPrivBankSupervisor)) &&
-        MayContainExecPageRange(kPrivBankSupervisor, vaddr, napot_active)) {
+        MayContainExecPageRange(kPrivBankSupervisor, vaddr, inv_page_shift)) {
       ClearBank(kPrivBankSupervisor, /*reset_exec_tracking=*/true);
       flushed_mask |= static_cast<uint8_t>(1U << kPrivBankSupervisor);
     }

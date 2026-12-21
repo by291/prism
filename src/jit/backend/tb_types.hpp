@@ -77,7 +77,7 @@ static_assert(offsetof(JumpCacheEntry, tb_entry) == 8);
 // physical pages (e.g., COW or separate address spaces) never collide.
 struct TbKey {
   uint64_t phys_pc = 0;
-  GuestArch arch = GuestArch::RISCV64;
+  GuestArch arch;
   uint8_t priv_bank =
       kPrivBankMachine;  // Dense bank 0..2 (`U/S/M` on RV64; `EL0/EL1/EL2` on AArch64).
   uint32_t flags = 0;

@@ -417,7 +417,8 @@ void Aarch64Cpu::FlushTlbLocal(CpuContext& ctx, uint8_t scope, Addr vaddr, bool 
   } else if (scope == 2U) {
     const bool wide_or_full = mmu_.FlushVaddrTlb(vaddr, sysregs_);
     if (ctx.engine != nullptr) {
-      ctx.engine->FlushVaddrPage(ctx, vaddr, wide_or_full, asid_scoped);
+      const uint8_t inv_page_shift = wide_or_full ? uint8_t{16U} : static_cast<uint8_t>(kPageShift);
+      ctx.engine->FlushVaddrPage(ctx, vaddr, inv_page_shift, asid_scoped);
     }
   } else {
     mmu_.FlushPagedTlb();

@@ -292,8 +292,8 @@ BareMetalRunResult RunBareMetalElf(const std::filesystem::path& elf_path, bool u
   hooks.stop_requested = &stop;
   hooks.on_flush_vaddr_cache = [&]() { ctx.engine->FlushVaddr(ctx); };
   hooks.on_flush_non_global_vaddr = [&]() { ctx.engine->FlushNonGlobalVaddr(ctx); };
-  hooks.on_flush_vaddr_page = [&](uint64_t va, bool wide, bool asid) {
-    ctx.engine->FlushVaddrPage(ctx, va, wide, asid);
+  hooks.on_flush_vaddr_page = [&](uint64_t va, uint8_t inv_page_shift, bool asid) {
+    ctx.engine->FlushVaddrPage(ctx, va, inv_page_shift, asid);
   };
   hooks.on_priv_change = [&](uint8_t bank) { ctx.engine->SyncPriv(ctx, bank); };
   ctx.arch->BindRuntimeHooks(ctx, hooks);
@@ -563,8 +563,8 @@ DebugRunOutcome RunDebugBareMetal(const std::vector<uint32_t>& el1_boot,
   hooks.on_flush_spec_vaddr = [&](bool user_only, bool fp_only) {
     ctx.engine->FlushSpecVaddr(ctx, user_only, fp_only);
   };
-  hooks.on_flush_vaddr_page = [&](uint64_t va, bool wide, bool asid) {
-    ctx.engine->FlushVaddrPage(ctx, va, wide, asid);
+  hooks.on_flush_vaddr_page = [&](uint64_t va, uint8_t inv_page_shift, bool asid) {
+    ctx.engine->FlushVaddrPage(ctx, va, inv_page_shift, asid);
   };
   hooks.on_priv_change = [&](uint8_t bank) { ctx.engine->SyncPriv(ctx, bank); };
   ctx.arch->BindRuntimeHooks(ctx, hooks);

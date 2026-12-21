@@ -694,7 +694,7 @@ void X86Cpu::FlushTlbLocal(CpuContext& ctx, uint8_t scope, Addr vaddr, bool asid
   } else if (scope == 2U) {
     mmu_.Invlpg(vaddr);
     if (ctx.engine != nullptr) {
-      ctx.engine->FlushVaddrPage(ctx, vaddr, /*napot_active=*/false, asid_scoped);
+      ctx.engine->FlushVaddrPage(ctx, vaddr, static_cast<uint8_t>(kPageShift), asid_scoped);
     }
   } else {
     mmu_.FlushPagedTlb();

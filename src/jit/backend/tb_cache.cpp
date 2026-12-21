@@ -15,19 +15,11 @@ TbCache::ChainKind TbCache::ClassifyChain(const CachedTb& from_tb, const CachedT
   return ClassifyTbChain(from_tb, to_tb);
 }
 
-CachedTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
-                          uint64_t phys_page1, bool is_global, bool is_superpage,
-                          uint8_t superpage_shift) {
-  // Support both unified 3-argument callers (where `key.phys_page1` is already
-  // populated) and legacy 4-argument callers passing `phys_page1` separately.
-  TbKey effective_key = key;
-  if (effective_key.phys_page1 == kInvalidPhysPage && phys_page1 != kInvalidPhysPage) {
-    effective_key.phys_page1 = phys_page1;
-  }
-
+CachedTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb, bool is_global,
+                          bool is_superpage, uint8_t superpage_shift) {
   // `Insert()` intentionally leaves `stats_->tbs_compiled` untouched: callers
   // increment `tbs_compiled` directly when compiling a new TB.
-  CachedTb* const stored = phys_index_.Insert(effective_key, tb);
+  CachedTb* const stored = phys_index_.Insert(key, tb);
   if (stored == nullptr) {
     return nullptr;
   }
@@ -96,8 +88,8 @@ void TbCache::FlushSpecVaddrCache(bool user_only, bool fp_only) {
   vaddr_cache_.ClearSpecVaddr(user_only, fp_only);
 }
 
-void TbCache::FlushVaddrPage(uint64_t vaddr, bool napot_active, bool asid_scoped) {
-  const uint8_t flushed_mask = vaddr_cache_.FlushPageBanks(vaddr, napot_active, asid_scoped);
+void TbCache::FlushVaddrPage(uint64_t vaddr, uint8_t inv_page_shift, bool asid_scoped) {
+  const uint8_t flushed_mask = vaddr_cache_.FlushPageBanks(vaddr, inv_page_shift, asid_scoped);
   if ((flushed_mask & (1U << kPrivBankUser)) != 0U) {
     phys_index_.UnchainCrossPagePriv(kPrivBankUser, backend_, code_cache_);
   }

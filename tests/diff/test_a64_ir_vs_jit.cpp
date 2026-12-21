@@ -574,8 +574,8 @@ TEST(A64IrVsJitDiffTest, GuestDebugSoftStepExecBpAndWatchpointParity) {
     hooks.on_flush_spec_vaddr = [&](bool u, bool f) {
       st.ctx.engine->FlushSpecVaddr(st.ctx, u, f);
     };
-    hooks.on_flush_vaddr_page = [&](uint64_t va, bool w, bool a) {
-      st.ctx.engine->FlushVaddrPage(st.ctx, va, w, a);
+    hooks.on_flush_vaddr_page = [&](uint64_t va, uint8_t inv_page_shift, bool a) {
+      st.ctx.engine->FlushVaddrPage(st.ctx, va, inv_page_shift, a);
     };
     hooks.on_priv_change = [&](uint8_t bank) { st.ctx.engine->SyncPriv(st.ctx, bank); };
     st.ctx.arch->BindRuntimeHooks(st.ctx, hooks);

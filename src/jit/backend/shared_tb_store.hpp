@@ -77,7 +77,7 @@ class SharedTbStore {
  public:
   // Default shared `CodeCache` size (`64 MiB`), matching QEMU's `ram_size / 4`
   // heuristic for 256 MiB guests while staying inside ARM64 `±128 MiB` `B` range.
-  static constexpr size_t kDefaultCapacityBytes = 128ULL * 1024ULL * 1024ULL;
+  static constexpr size_t kDefaultCapacityBytes = 64ULL * 1024ULL * 1024ULL;
 
   // Constructs a shared store owning `code_cache` and a stateless `patch_backend`
   // used strictly for atomic direct-jump patching/unpatching under `mu_`.

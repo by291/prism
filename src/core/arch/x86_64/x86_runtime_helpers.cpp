@@ -1285,7 +1285,7 @@ uint64_t HelperX86Invlpg(CpuState* cpu, uint64_t vaddr, uint64_t pc, uint64_t in
   }
   env->mmu->Invlpg(vaddr);
   if (env->on_flush_vaddr_page) {
-    env->on_flush_vaddr_page(vaddr, /*napot_active=*/false, /*asid_scoped=*/false);
+    env->on_flush_vaddr_page(vaddr, static_cast<uint8_t>(kPageShift), /*asid_scoped=*/false);
   }
   cpu->exec_budget = 0;
   return 0ULL;

@@ -1600,16 +1600,14 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
   }
 
   // 2a. Distinct `phys_page1` COW straddles coexist without overwriting each
-  //     other (including via the 4-arg legacy `Insert(..., phys_page1)` overload),
-  //     survive `FlushVaddrCache()` in `phys_table_`, and reclaim cleanly on SMC.
+  //     other, survive `FlushVaddrCache()` in `phys_table_`, and reclaim
+  //     cleanly on SMC.
   {
     constexpr uint64_t kP0 = kDramBase + 0x10000ULL;
     constexpr uint64_t kP1 = kDramBase + 0x11000ULL;
     constexpr uint64_t kP2 = kDramBase + 0x12000ULL;
     constexpr uint64_t kVa1 = 0x10FFEULL;
     constexpr uint64_t kVa2 = 0x20FFEULL;
-    const TbKey base_key{kP0 + 0xFFEULL, prism::GuestArch::RISCV64, prism::kPrivBankUser,
-                         1U | prism::kTbSpecFlagStraddle};
     const TbKey key1{kP0 + 0xFFEULL, prism::GuestArch::RISCV64, prism::kPrivBankUser,
                      1U | prism::kTbSpecFlagStraddle, kP1};
     const TbKey key2{kP0 + 0xFFEULL, prism::GuestArch::RISCV64, prism::kPrivBankUser,
@@ -1632,8 +1630,8 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     tb2.exit_patch_addrs[1] = code2 + 8;
 
     h.tb_cache.SetActivePriv(prism::kPrivBankUser);
-    CachedTb* s1 = h.tb_cache.Insert(base_key, kVa1, tb1, kP1);
-    CachedTb* s2 = h.tb_cache.Insert(base_key, kVa2, tb2, kP2);
+    CachedTb* s1 = h.tb_cache.Insert(key1, kVa1, tb1);
+    CachedTb* s2 = h.tb_cache.Insert(key2, kVa2, tb2);
     ASSERT_NE(s1, nullptr);
     ASSERT_NE(s2, nullptr);
     EXPECT_EQ(h.tb_cache.LookupPhys(key1), s1);
@@ -2430,7 +2428,9 @@ TEST(ChainingTest, SurgicalVaddrFlushBloomFilterAsidScopedAndInvalidatePhysPageS
   // 1. ASID-scoped `sfence.vma` on a user DATA page (`asid_scoped=true`) must
   //    flush NEITHER `USER` (bloom miss) NOR global-only `SUPERVISOR` (even
   //    though `SUPERVISOR` has `has_superpage == true`!).
-  EXPECT_EQ(lvc.FlushPageBanks(kUserDataVa, /*napot_active=*/false, /*asid_scoped=*/true), 0U);
+  EXPECT_EQ(lvc.FlushPageBanks(kUserDataVa, static_cast<uint8_t>(prism::kPageShift),
+                               /*asid_scoped=*/true),
+            0U);
   lvc.SetActivePriv(prism::kPrivBankUser);
   EXPECT_EQ(lvc.LookupVaddr(kUserExecVa), &tb_user_local);
   lvc.SetActivePriv(prism::kPrivBankSupervisor);
@@ -2460,8 +2460,8 @@ TEST(ChainingTest, SurgicalVaddrFlushBloomFilterAsidScopedAndInvalidatePhysPageS
   //    `SUPERVISOR` whenever `has_superpage == true` (protecting 2 MiB/1 GiB code pages).
   lvc.SetActivePriv(prism::kPrivBankSupervisor);
   lvc.BindVaddr(kSupExecVa, tb_sup_global, /*is_global=*/true, /*is_superpage=*/true);
-  const uint8_t flushed =
-      lvc.FlushPageBanks(kSupExecVa + 0x2000ULL, /*napot_active=*/false, /*asid_scoped=*/false);
+  const uint8_t flushed = lvc.FlushPageBanks(
+      kSupExecVa + 0x2000ULL, static_cast<uint8_t>(prism::kPageShift), /*asid_scoped=*/false);
   EXPECT_NE(flushed & (1U << prism::kPrivBankSupervisor), 0U);
   EXPECT_EQ(lvc.LookupVaddr(kSupExecVa), nullptr);
 }
@@ -2567,6 +2567,41 @@ TEST(ChainingTest, ArchNeutralStraddleClassifyChainAndOddPcJumpCache) {
   EXPECT_EQ(jc[idx_odd].tb_entry, nullptr);
   EXPECT_EQ(jc[0].vaddr, prism::kInvalidJumpVaddr);
   EXPECT_EQ(jc[0].tb_entry, nullptr);
+}
+
+TEST(TbCacheTest, LocalVaddrCacheInvPageShiftRangesAndConservativeLargeShift) {
+  prism::LocalVaddrCache lvc;
+  prism::CachedTb tb{};
+  tb.code.entry = reinterpret_cast<void*>(0x10000ULL);
+
+  constexpr uint64_t kBase = 0x100000ULL;
+  constexpr uint64_t kExecPage = kBase + (7ULL * prism::kPageSize);
+  constexpr uint64_t kHighHalfVa = 0xFFFF'8000'0000'0000ULL;
+
+  lvc.SetActivePriv(prism::kPrivBankUser);
+  lvc.BindVaddr(kExecPage, tb, /*is_global=*/false, /*is_superpage=*/false);
+
+  // Default / 4 KiB shift misses unrelated page `kBase`, hits exact `kExecPage`.
+  EXPECT_FALSE(lvc.MayContainExecPageRange(prism::kPrivBankUser, kBase));
+  EXPECT_FALSE(lvc.MayContainExecPageRange(prism::kPrivBankUser, kBase, 12U));
+  EXPECT_TRUE(lvc.MayContainExecPageRange(prism::kPrivBankUser, kExecPage, 12U));
+
+  // 16 KiB aligned range (`shift == 14`): `[kBase, kBase + 16 KiB)` misses page 7,
+  // while `[kBase + 16 KiB, kBase + 32 KiB)` covers page 7.
+  EXPECT_FALSE(lvc.MayContainExecPageRange(prism::kPrivBankUser, kBase, 14U));
+  EXPECT_TRUE(
+      lvc.MayContainExecPageRange(prism::kPrivBankUser, kBase + (4ULL * prism::kPageSize), 14U));
+
+  // 64 KiB aligned range (`shift == 16`) hits page 7 inside `[kBase, kBase + 64 KiB)`.
+  EXPECT_TRUE(lvc.MayContainExecPageRange(prism::kPrivBankUser, kBase, 16U));
+
+  // Large shifts (`>= 20`, including `>= 64` with zero shift UB) return `true`
+  // conservatively when the targeted VA half has bound executable TBs, and
+  // `false` when the VA-half filter rejects an empty half.
+  EXPECT_TRUE(lvc.MayContainExecPageRange(prism::kPrivBankUser, kBase + 0x100000ULL, 21U));
+  EXPECT_TRUE(lvc.MayContainExecPageRange(prism::kPrivBankUser, kBase + 0x100000ULL, 64U));
+  EXPECT_FALSE(lvc.MayContainExecPageRange(prism::kPrivBankUser, kHighHalfVa, 21U));
+  EXPECT_FALSE(lvc.MayContainExecPageRange(prism::kPrivBankUser, kHighHalfVa, 64U));
 }
 
 }  // namespace

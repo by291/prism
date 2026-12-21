@@ -910,14 +910,16 @@ uint64_t HelperSfenceVma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
     // Single-page flush (`rs1 != 0`): flush the target page in SoftTLB and
     // selectively flush only vaddr/JumpCache banks whose executable-page bloom
     // filter matches (skipping global-only `SUPERVISOR` when `rs2 != 0`).
-    const bool napot_active = (env->mmu != nullptr) && env->mmu->HasNapotTlbEntry();
+    const uint8_t inv_page_shift = ((env->mmu != nullptr) && env->mmu->HasNapotTlbEntry())
+                                       ? uint8_t{16U}
+                                       : static_cast<uint8_t>(kPageShift);
     if (env->mmu != nullptr) {
       env->mmu->FlushTlbVaddr(vaddr);
     } else if (env->tlb != nullptr) {
       env->tlb->FlushVaddr(vaddr);
     }
     if (env->on_flush_vaddr_page) {
-      env->on_flush_vaddr_page(vaddr, napot_active, /*asid_scoped=*/rs2 != 0U);
+      env->on_flush_vaddr_page(vaddr, inv_page_shift, /*asid_scoped=*/rs2 != 0U);
     } else if (env->on_flush_vaddr_cache) {
       env->on_flush_vaddr_cache();
     }

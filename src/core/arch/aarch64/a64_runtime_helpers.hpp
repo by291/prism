@@ -49,7 +49,7 @@ struct A64RuntimeEnv {
   std::function<void()> on_flush_non_global_vaddr;
   std::function<void()> on_flush_low_half_vaddr;
   std::function<void(bool user_only, bool fp_only)> on_flush_spec_vaddr;
-  std::function<void(uint64_t vaddr, bool napot_active, bool asid_scoped)> on_flush_vaddr_page;
+  std::function<void(uint64_t vaddr, uint8_t inv_page_shift, bool asid_scoped)> on_flush_vaddr_page;
   std::function<void(uint8_t priv_bank)> on_priv_change;
   std::function<void(uint64_t paddr)> on_code_page_write;
   std::function<void()> on_drain_smc;

@@ -294,8 +294,8 @@ class PrivateTbPolicy {
   void OnFlushSpecVaddr(bool user_only, bool fp_only) {
     tb_cache_.FlushSpecVaddrCache(user_only, fp_only);
   }
-  void OnFlushVaddrPage(Addr vaddr, bool napot_active, bool asid_scoped) {
-    tb_cache_.FlushVaddrPage(vaddr, napot_active, asid_scoped);
+  void OnFlushVaddrPage(Addr vaddr, uint8_t inv_page_shift, bool asid_scoped) {
+    tb_cache_.FlushVaddrPage(vaddr, inv_page_shift, asid_scoped);
   }
 
   EpochSnapshot CaptureEpoch() const noexcept {
@@ -380,8 +380,8 @@ class PrivateTbPolicy {
       return asm_st;
     }
 
-    return tb_cache_.Insert(fe.key, pc, compiled, kInvalidPhysPage, fe.fetch.is_global,
-                            fe.fetch.is_superpage, fe.fetch.superpage_shift);
+    return tb_cache_.Insert(fe.key, pc, compiled, fe.fetch.is_global, fe.fetch.is_superpage,
+                            fe.fetch.superpage_shift);
   }
 
   Status TryChainEdge(void* exit_slot, const CachedTb& target_tb, const EpochSnapshot& saved_epoch,
@@ -466,8 +466,8 @@ class SharedTbPolicy {
   void OnFlushSpecVaddr(bool user_only, bool fp_only) {
     local_vaddr_.ClearSpecVaddr(user_only, fp_only);
   }
-  void OnFlushVaddrPage(Addr vaddr, bool napot_active, bool asid_scoped) {
-    (void)local_vaddr_.FlushPageBanks(vaddr, napot_active, asid_scoped);
+  void OnFlushVaddrPage(Addr vaddr, uint8_t inv_page_shift, bool asid_scoped) {
+    (void)local_vaddr_.FlushPageBanks(vaddr, inv_page_shift, asid_scoped);
   }
 
   void OnInvalidatePhysPage(Addr /*page_base*/) {
@@ -886,9 +886,9 @@ class JitExecutionEngine final : public ExecutionEngine {
     policy_.OnFlushSpecVaddr(user_only, fp_only);
   }
 
-  void FlushVaddrPage(CpuContext& /*ctx*/, Addr vaddr, bool napot_active,
+  void FlushVaddrPage(CpuContext& /*ctx*/, Addr vaddr, uint8_t inv_page_shift,
                       bool asid_scoped) override {
-    policy_.OnFlushVaddrPage(vaddr, napot_active, asid_scoped);
+    policy_.OnFlushVaddrPage(vaddr, inv_page_shift, asid_scoped);
   }
 
   void SyncPriv(CpuContext& ctx, uint8_t priv_bank) override {

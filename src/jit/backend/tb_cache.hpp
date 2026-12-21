@@ -77,12 +77,11 @@ class TbCache {
     return phys_index_.LookupPatchOwner(patch_addr);
   }
 
-  // Stores `tb` under `key` (promoting optional `phys_page1` into `key.phys_page1`
-  // when not already set on `key`), registers its patch slots and physical page(s)
-  // in `PhysTbIndex`, and binds `vaddr` in the active `LocalVaddrCache` bank.
+  // Stores `tb` under `key` (with `key.phys_page1` already populated for
+  // page-straddling TBs), registers its patch slots and physical page(s) in
+  // `PhysTbIndex`, and binds `vaddr` in the active `LocalVaddrCache` bank.
   // Returns `nullptr` if `tb.entry == nullptr`.
-  CachedTb* Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
-                   uint64_t phys_page1 = kInvalidPhysPage, bool is_global = false,
+  CachedTb* Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb, bool is_global = false,
                    bool is_superpage = false, uint8_t superpage_shift = 0U);
 
   // Binds `vaddr` -> `tb` in the active privilege bank's `vaddr_slots` and `jump_cache`.
@@ -123,9 +122,10 @@ class TbCache {
   void FlushSpecVaddrCache(bool user_only, bool fp_only = false);
 
   // Selectively flushes only banks whose executable-page bloom filter (or
-  // superpage flag) matches `vaddr` on `sfence.vma vaddr` (`rs1 != 0`).
-  // Skips a global-only `SUPERVISOR` bank when `asid_scoped` (`rs2 != 0`) is true.
-  void FlushVaddrPage(uint64_t vaddr, bool napot_active, bool asid_scoped);
+  // superpage range filter) overlaps `vaddr`'s aligned `1ULL << inv_page_shift`
+  // invalidation range. Skips a global-only `SUPERVISOR` bank when
+  // `asid_scoped` is true.
+  void FlushVaddrPage(uint64_t vaddr, uint8_t inv_page_shift, bool asid_scoped);
 
   // Invalidates and unchains ONLY the TBs whose physical bytes reside on the
   // 4 KiB physical page containing `paddr`, leaving all other pages cached and

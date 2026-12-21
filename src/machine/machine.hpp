@@ -141,7 +141,7 @@ struct MachineConfig {
     bool enable_stdin = true;
     uint64_t insns_per_tick = 1;
     size_t shared_code_cache_bytes =
-        0;  // 0 selects `SharedTbStore::kDefaultCapacityBytes` (128 MiB).
+        0;  // 0 selects `SharedTbStore::kDefaultCapacityBytes` (64 MiB).
     std::function<void(uint8_t)> uart_tx_callback;
   } runtime;
 };
@@ -156,10 +156,6 @@ class Machine {
  public:
   static constexpr uint64_t kDramBase = 0x8000'0000ULL;
   static constexpr uint32_t kMaxCpus = prism::kMaxCpus;
-
-  // Default shared JIT code cache in SMP mode (`64 MiB`, matching QEMU's
-  // `ram_size / 4` sizing for 256 MiB guests while staying inside ARM64 `±128 MiB` `B` range).
-  static constexpr size_t kSmpCodeCacheBytes = 64ULL * 1024ULL * 1024ULL;
 
   static Result<std::unique_ptr<Machine>> Create(const MachineConfig& cfg);
   ~Machine();

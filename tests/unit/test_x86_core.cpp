@@ -1265,11 +1265,14 @@ TEST(X86RuntimeHelpersTest, IoPortsDivMulRepStringAtomicsMsrAndCr) {
 
   // `INVLPG` invokes `on_flush_vaddr_page` hook.
   uint64_t flushed_va = 0ULL;
-  rig.env.on_flush_vaddr_page = [&](uint64_t va, bool /*napot*/, bool /*asid*/) {
+  uint8_t flushed_shift = 0U;
+  rig.env.on_flush_vaddr_page = [&](uint64_t va, uint8_t inv_page_shift, bool /*asid*/) {
     flushed_va = va;
+    flushed_shift = inv_page_shift;
   };
   prism::HelperX86Invlpg(&rig.cpu, 0x14000ULL, 0x1000ULL, 0U, 0U);
   EXPECT_EQ(flushed_va, 0x14000ULL);
+  EXPECT_EQ(flushed_shift, static_cast<uint8_t>(prism::kPageShift));
 
   // `ApplySysRegChanges` fires `on_priv_change` with the 3-bank priv ID on `CR0.PG` flips
   // (`kPrivBankMachine = 2` <-> `kPrivBankSupervisor = 1`) in non-64 Compatibility Mode.
