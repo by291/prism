@@ -6,10 +6,10 @@
 //
 // Bridges `WalkVmsa64Stage1`, `SoftTlb`, and `AddressSpace` for an AArch64 CPU:
 //   - Maps AArch64 privilege & PAN cleanly onto `SoftTlb`'s 4 banks:
-//       * `SCTLR_EL1.M == 0`         -> `TlbBank::MACHINE` (bare identity)
+//       * `SCTLR_EL1.M == 0`         -> `TlbBank::BARE` (bare identity)
 //       * `EL == 0`                  -> `TlbBank::USER`
-//       * `EL == 1 && PAN == 1`      -> `TlbBank::SUPERVISOR`
-//       * `EL == 1 && PAN == 0`      -> `TlbBank::SUPERVISOR_SUM`
+//       * `EL == 1 && PAN == 1`      -> `TlbBank::KERNEL`
+//       * `EL == 1 && PAN == 0`      -> `TlbBank::KERNEL_USER_ACCESS`
 //   - Never caches `MAIR_EL1` Device pages or non-DRAM pages in `SoftTlb`, and
 //     always installs canonical untagged VAs into `SoftTlb` so `TLBI VAE1` and
 //     tagged-VA `FAR_EL1` remain exact.

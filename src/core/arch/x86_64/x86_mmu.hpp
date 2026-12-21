@@ -7,14 +7,14 @@
 // Bridges `WalkX86PageTable`, `SoftTlb`, `BlockRangeFilter`, and multi-segment
 // `AddressSpace` for an x86_64 vCPU:
 //   - Maps x86_64 paging, privilege, and `SMAP` state onto `SoftTlb`'s 4 banks:
-//       * `CR0.PG == 0`                  -> `TlbBank::MACHINE` (bare identity)
+//       * `CR0.PG == 0`                  -> `TlbBank::BARE` (bare identity)
 //       * `CPL == 3`                     -> `TlbBank::USER`
-//       * `CPL < 3 && SMAP && !AC`       -> `TlbBank::SUPERVISOR`
-//       * `CPL < 3 && (!SMAP || AC)`     -> `TlbBank::SUPERVISOR_SUM`
+//       * `CPL < 3 && SMAP && !AC`       -> `TlbBank::KERNEL`
+//       * `CPL < 3 && (!SMAP || AC)`     -> `TlbBank::KERNEL_USER_ACCESS`
 //     Switching `RFLAGS.AC` (`STAC`/`CLAC`) updates `cpu.tlb_ptr` in O(1)
 //     without flushing cached entries.
 //   - Multi-segment DRAM safety (Q35 split low + high RAM at `0x1'0000'0000+`):
-//     NEVER recovers `paddr` via `host_ptr - bus_.DramHostPtr(DramBase(), 0)`.
+//     NEVER assumes single-segment DRAM base subtraction to recover `paddr`.
 //     `TranslateFetch` consults a small parallel per-bank `(vtag, paddr)` cache
 //     populated alongside `SoftTlb`, while `SoftTlb` `write_tag` hits are
 //     guaranteed non-code-page DRAM and misses pass the walked `paddr` directly
@@ -223,7 +223,7 @@ class X86Mmu {
  private:
   // Parallel per-bank physical-address cache paired with `SoftTlb` so
   // `TranslateFetch` hits remain O(1) across disjoint multi-segment DRAM
-  // without ever subtracting `DramHostPtr(DramBase(), 0)`.
+  // without scanning segments on every fetch hit.
   struct PaddrCacheEntry {
     Addr vtag = kInvalidTlbTag;
     Addr paddr = 0ULL;

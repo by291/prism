@@ -93,20 +93,20 @@ TEST(A64MmuTest, Walk4KiBAnd64KiBAndPermissionsPanExecuteOnlyAndWxn) {
   CpuState cpu{};
   prism::A64Pstate(cpu) = a64::kPstateEl1 | a64::kPstateSpSel;  // EL1h, PAN=0.
   mmu.SyncActiveTlb(cpu, sysregs);
-  EXPECT_EQ(tlb.ActiveBank(), TlbBank::SUPERVISOR_SUM);
+  EXPECT_EQ(tlb.ActiveBank(), TlbBank::KERNEL_USER_ACCESS);
 
   // 1. EL1 with PAN=0 reads user page 0 (including tagged TBI0 pointer!), and
   //    installs canonical untagged VA into `SoftTlb`.
   uint64_t val = 0ULL;
   ASSERT_TRUE(mmu.Load(cpu, sysregs, 0xAB00'0000'0000'0000ULL, MemWidth::U64, val));
   EXPECT_EQ(val, 0x1122'3344'5566'7788ULL);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR_SUM, 0ULL).read_tag, 0ULL);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL_USER_ACCESS, 0ULL).read_tag, 0ULL);
 
-  // 2. Enabling `PAN = 1` switches to `TlbBank::SUPERVISOR` and blocks EL1
+  // 2. Enabling `PAN = 1` switches to `TlbBank::KERNEL` and blocks EL1
   //    reads of user page 0, while `LDTR` (`unprivileged=true`) still succeeds!
   prism::A64Pstate(cpu) |= a64::kPstatePan;
   mmu.SyncActiveTlb(cpu, sysregs);
-  EXPECT_EQ(tlb.ActiveBank(), TlbBank::SUPERVISOR);
+  EXPECT_EQ(tlb.ActiveBank(), TlbBank::KERNEL);
   EXPECT_FALSE(mmu.Load(cpu, sysregs, 0xAB00'0000'0000'0000ULL, MemWidth::U64, val));
   EXPECT_TRUE(cpu.trap_pending);
   EXPECT_EQ(prism::UnpackA64EsrEc(cpu.pending_trap.code), A64Ec::DATA_ABORT_SAME);
@@ -145,7 +145,7 @@ TEST(A64MmuTest, Walk4KiBAnd64KiBAndPermissionsPanExecuteOnlyAndWxn) {
   mmu.SyncActiveTlb(cpu, sysregs);
   ASSERT_TRUE(mmu.Load(cpu, sysregs, 0x3000ULL, MemWidth::U64, val));
   EXPECT_EQ(val, 0xCAFE'BABE'DEAD'BEEFULL);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR_SUM, 0x3000ULL).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL_USER_ACCESS, 0x3000ULL).read_tag, prism::kInvalidTlbTag);
 
   EXPECT_FALSE(mmu.Load(cpu, sysregs, 0x3001ULL, MemWidth::U32, val));
   EXPECT_EQ(cpu.pending_trap.code & 0x3FULL, static_cast<uint64_t>(A64Fsc::ALIGNMENT));
@@ -192,12 +192,13 @@ TEST(A64MmuTest, BlockDescriptorTlbiAnd64KiBGranule) {
   uint64_t val = 0ULL;
   ASSERT_TRUE(mmu.Load(cpu, sysregs, 0x0020'1000ULL, MemWidth::U64, val));
   EXPECT_EQ(val, 0x55AA'66BB'77CC'88DDULL);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR_SUM, 0x0020'1000ULL).read_tag, 0x0020'1000ULL);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL_USER_ACCESS, 0x0020'1000ULL).read_tag, 0x0020'1000ULL);
 
   // `TLBI VAE1` targeting block base (`0x0020'0000`, which itself was never
   // cached!) MUST evict cached sub-page `0x0020'1000` via `has_block_tlb_entry_`.
   EXPECT_TRUE(mmu.FlushVaddrTlb(0x0020'0000ULL, sysregs));
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR_SUM, 0x0020'1000ULL).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL_USER_ACCESS, 0x0020'1000ULL).read_tag,
+            prism::kInvalidTlbTag);
 
   // 2. 64 KiB granule (`TG0 = 0b01`, `T0SZ = 22` -> 42-bit VA, start_level = 2):
   //    L2 @ +0x10000 -> L3 @ +0x20000 -> 64 KiB page @ +0x30000.
@@ -214,10 +215,10 @@ TEST(A64MmuTest, BlockDescriptorTlbiAnd64KiBGranule) {
 
   ASSERT_TRUE(mmu.Load(cpu, sysregs, 0xF000ULL, MemWidth::U64, val));
   EXPECT_EQ(val, 0xFACE'B00C'1234'5678ULL);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR_SUM, 0xF000ULL).read_tag, 0xF000ULL);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL_USER_ACCESS, 0xF000ULL).read_tag, 0xF000ULL);
   // Flushing VA `0x0000` under 64 KiB granule clears all 16 4 KiB sub-slots.
   EXPECT_TRUE(mmu.FlushVaddrTlb(0x0000ULL, sysregs));
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR_SUM, 0xF000ULL).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL_USER_ACCESS, 0xF000ULL).read_tag, prism::kInvalidTlbTag);
 }
 
 TEST(A64MmuTest, ExclusiveMonitorAndLseAtomics) {
@@ -318,8 +319,8 @@ TEST(A64MmuTest, AtomicsAndExclusivesUseSoftTlbFastPathOnNonCodePages) {
 
   // Warm the SoftTLB slot (`read_tag` + `write_tag`) via a regular `Store`.
   ASSERT_TRUE(mmu.Store(cpu, sysregs, data_addr, prism::MemWidth::U64, 50ULL));
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, data_addr).read_tag, data_addr);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, data_addr).write_tag, data_addr);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, data_addr).read_tag, data_addr);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, data_addr).write_tag, data_addr);
 
   // SoftTLB-hit `AtomicLseRmw`, `AtomicLseCas`, and `LDXR`/`STXR` must succeed
   // with zero SMC notifications on a non-code page.

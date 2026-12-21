@@ -543,8 +543,10 @@ TEST(MachineComponentsTest, VirtBoardRegistersVirtMapDevicesAndSyncsIrqLines) {
   ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
   prism::VirtBoard& board = *board_res.Value();
 
-  EXPECT_EQ(board.Bus().DramBase(), prism::virt_map::kDramBase);
-  EXPECT_EQ(board.Bus().DramSize(), 4ULL * 1024ULL * 1024ULL);
+  const auto primary = board.Bus().PrimaryDramSegment();
+  ASSERT_TRUE(primary.has_value());
+  EXPECT_EQ(primary->base, prism::virt_map::kDramBase);
+  EXPECT_EQ(primary->size, 4ULL * 1024ULL * 1024ULL);
 
   // UART TX via physical bus routes to the configured callback.
   ASSERT_TRUE(board.Bus().WritePhys(prism::virt_map::kUartBase, 1U, 'Z'));

@@ -74,10 +74,15 @@ Result<size_t> LoadRawBinary(const std::string& path, AddressSpace& bus, Addr pa
 
   uint8_t* const dst = bus.DramHostPtr(paddr, file_size);
   if (dst == nullptr) {
+    const auto primary = bus.PrimaryDramSegment();
+    if (!primary.has_value()) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "LoadRawBinary: address space has no primary DRAM segment");
+    }
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
                           "LoadRawBinary: '{}' ({} bytes) at 0x{:x} does not fit in DRAM "
                           "[0x{:x}, +0x{:x})",
-                          path, file_size, paddr, bus.DramBase(), bus.DramSize());
+                          path, file_size, paddr, primary->base, primary->size);
   }
 
   std::ifstream file(path, std::ios::binary);
@@ -107,8 +112,13 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
                          "LoadFirmwareBootImages: build_fdt callback must not be null");
   }
 
-  const Addr dram_base = bus.DramBase();
-  const uint64_t dram_size = static_cast<uint64_t>(bus.DramSize());
+  const auto primary = bus.PrimaryDramSegment();
+  if (!primary.has_value()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "LoadFirmwareBootImages: address space has no primary DRAM segment");
+  }
+  const Addr dram_base = primary->base;
+  const uint64_t dram_size = static_cast<uint64_t>(primary->size);
   const Addr dram_end = dram_base + dram_size;
 
   if (dram_size <= kLinuxKernelOffset) {
@@ -321,8 +331,14 @@ Result<Arm64BootLoadResult> LoadArm64BootImages(const Arm64BootLoadRequest& req,
                          "LoadArm64BootImages: kernel_path must not be empty");
   }
 
-  const Addr dram_base = bus.DramBase();
-  const Addr dram_end = dram_base + bus.DramSize();
+  const auto primary = bus.PrimaryDramSegment();
+  if (!primary.has_value()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "LoadArm64BootImages: address space has no primary DRAM segment");
+  }
+  const Addr dram_base = primary->base;
+  const size_t dram_size = primary->size;
+  const Addr dram_end = dram_base + dram_size;
 
   auto is_elf_res = IsElfFile(req.kernel_path);
   if (!is_elf_res.IsOk()) {
@@ -445,7 +461,7 @@ Result<Arm64BootLoadResult> LoadArm64BootImages(const Arm64BootLoadRequest& req,
       dummy_initrd = std::make_pair(dram_base, dram_base + initrd_size);
     }
 
-    auto est_dtb_res = req.build_fdt(dram_base, bus.DramSize(), dummy_initrd);
+    auto est_dtb_res = req.build_fdt(dram_base, dram_size, dummy_initrd);
     if (!est_dtb_res.IsOk()) {
       return est_dtb_res.GetStatus();
     }
@@ -457,7 +473,7 @@ Result<Arm64BootLoadResult> LoadArm64BootImages(const Arm64BootLoadRequest& req,
     const Addr max_dtb_ceiling =
         std::min<Addr>(dram_end, dram_base + (Addr{512} * Addr{1024} * Addr{1024}));
     const uint64_t dtb_align =
-        (bus.DramSize() >= 4ULL * 1024ULL * 1024ULL) ? kDtbMegaAlign : (64ULL * 1024ULL);
+        (dram_size >= 4ULL * 1024ULL * 1024ULL) ? kDtbMegaAlign : (64ULL * 1024ULL);
     if (max_dtb_ceiling < dram_base + dtb_reserve) {
       return Status::Error(ErrorCode::INVALID_ARGUMENT,
                            "LoadArm64BootImages: DRAM too small to hold DTB");
@@ -495,7 +511,7 @@ Result<Arm64BootLoadResult> LoadArm64BootImages(const Arm64BootLoadRequest& req,
     }
 
     // Pass 2: build final DTB with exact `[initrd_start, initrd_end)` bounds.
-    auto final_dtb_res = req.build_fdt(dram_base, bus.DramSize(), final_initrd);
+    auto final_dtb_res = req.build_fdt(dram_base, dram_size, final_initrd);
     if (!final_dtb_res.IsOk()) {
       return final_dtb_res.GetStatus();
     }

@@ -44,6 +44,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -79,8 +80,8 @@ class AlignedDramBuffer {
   AlignedDramBuffer& operator=(const AlignedDramBuffer&) = delete;
 
   // Move transfers ownership while zeroing `other.ptr_` and `other.size_` so a
-  // moved-from `AddressSpace` reports `DramSize() == 0`, returns `nullptr` from
-  // `DramHostPtr`, and destroys cleanly without double-free.
+  // moved-from `AddressSpace` reports `PrimaryDramSegment() == std::nullopt`,
+  // returns `nullptr` from `DramHostPtr`, and destroys cleanly without double-free.
   AlignedDramBuffer(AlignedDramBuffer&& other) noexcept
       : ptr_(std::exchange(other.ptr_, nullptr)),
         size_(std::exchange(other.size_, 0U)),
@@ -160,6 +161,11 @@ class AddressSpace {
   // returns a pointer for MMIO, unmapped, or straddling physical addresses).
   uint8_t* DramHostPtr(uint64_t paddr, size_t len) const;
 
+  // Reverse-maps a host pointer pointing inside any registered DRAM segment
+  // back to its guest physical address, or returns `std::nullopt` for `nullptr`,
+  // one-past-end, or pointers outside all DRAM segments.
+  std::optional<Addr> HostPtrToPhys(const uint8_t* host_ptr) const noexcept;
+
   // Returns `true` if `[paddr, paddr + len)` is backed completely by DRAM or by
   // a single registered MMIO window.
   bool IsPhysMapped(uint64_t paddr, size_t len) const;
@@ -232,10 +238,13 @@ class AddressSpace {
   DramSegmentView DramSegmentAt(size_t index) const noexcept;
   size_t TotalDramSize() const noexcept;
 
-  // Backward-compatible accessors returning segment 0's base and size (0 if empty).
-  uint64_t DramBase() const noexcept { return (segment_count_ > 0U) ? segments_[0].base : 0ULL; }
-  size_t DramSize() const noexcept {
-    return (segment_count_ > 0U) ? segments_[0].buffer.size() : 0U;
+  // Returns the primary (segment 0) DRAM view, or `std::nullopt` when no DRAM
+  // segment is registered (e.g. zero-size or moved-from `AddressSpace`).
+  std::optional<DramSegmentView> PrimaryDramSegment() const noexcept {
+    if (segment_count_ == 0U) {
+      return std::nullopt;
+    }
+    return DramSegmentAt(0U);
   }
 
  private:

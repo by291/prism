@@ -394,10 +394,11 @@ TEST(X86MmuTest, MultiSegmentDramAtomicsAndCodePageWriteCallbacks) {
   uint64_t val = 0ULL;
   ASSERT_TRUE(mmu.Load(cpu, sysregs, kVaHighData, MemWidth::U64, val));
   EXPECT_EQ(val, 0x1111'2222'3333'4444ULL);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR_SUM, kVaHighData).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL_USER_ACCESS, kVaHighData).write_tag,
+            prism::kInvalidTlbTag);
   ASSERT_TRUE(mmu.Store(cpu, sysregs, kVaHighData, MemWidth::U64, 100ULL));
   EXPECT_NE(ReadEntry(bus, kHighPt, kVaHighData, 12U) & kPteD, 0ULL);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR_SUM, kVaHighData).write_tag, kVaHighData);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL_USER_ACCESS, kVaHighData).write_tag, kVaHighData);
   // Non-code page write does not trigger SMC callback.
   EXPECT_TRUE(smc_hits.empty());
 
@@ -662,7 +663,7 @@ TEST(X86MmuTest, CanonicalChecksSmapBankSwitchInvlpgAndDebug) {
 
   // Bare mode (`CR0.PG = 0`) selects MACHINE bank and identity-maps DRAM.
   mmu.SyncActiveTlb(cpu, sysregs);
-  EXPECT_EQ(tlb.ActiveBank(), TlbBank::MACHINE);
+  EXPECT_EQ(tlb.ActiveBank(), TlbBank::BARE);
   ASSERT_TRUE(bus.WritePhys(0x12000ULL, 8U, 0xCAFE'BABEULL));
   uint64_t val = 0ULL;
   ASSERT_TRUE(mmu.Load(cpu, sysregs, 0x12000ULL, MemWidth::U64, val));
@@ -678,7 +679,7 @@ TEST(X86MmuTest, CanonicalChecksSmapBankSwitchInvlpgAndDebug) {
   sysregs.ResetToLongMode(cpu, 0x1000ULL, kPml4Pa, kGdtPa);
   EXPECT_TRUE(sysregs.WriteCr4(sysregs.Cr4() | prism::kX86Cr4Pge | prism::kX86Cr4Smap).ok);
   mmu.SyncActiveTlb(cpu, sysregs);
-  EXPECT_EQ(tlb.ActiveBank(), TlbBank::SUPERVISOR);
+  EXPECT_EQ(tlb.ActiveBank(), TlbBank::KERNEL);
 
   // 1. Canonical checks raise `#GP(0)` (`is_ss_seg = false`) and `#SS(0)` (`is_ss_seg = true`).
   constexpr Addr kNonCanon = 0x0000'8000'0000'0000ULL;
@@ -722,20 +723,20 @@ TEST(X86MmuTest, CanonicalChecksSmapBankSwitchInvlpgAndDebug) {
   // Fetching user page under SMAP=1, AC=0, SMEP=0 installs `exec_tag` without `read_tag`.
   const X86FetchTranslation ufetch = mmu.TranslateFetch(cpu, sysregs, kVaUser);
   ASSERT_TRUE(ufetch.ok);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR, kVaUser).exec_tag, kVaUser);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR, kVaUser).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL, kVaUser).exec_tag, kVaUser);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL, kVaUser).read_tag, prism::kInvalidTlbTag);
   EXPECT_FALSE(mmu.Load(cpu, sysregs, kVaUser, MemWidth::U64, val));
   EXPECT_EQ(prism::UnpackX86TrapErrorCode(cpu.pending_trap.code), kPfP);
   cpu.trap_pending = false;
 
-  // Toggle RFLAGS.AC=1 -> switches to SUPERVISOR_SUM in O(1) without flushing SUPERVISOR entries.
+  // Toggle RFLAGS.AC=1 -> switches to KERNEL_USER_ACCESS in O(1) without flushing KERNEL entries.
   prism::X86Rflags(cpu) |= prism::kX86RflagsAc;
   mmu.SyncActiveTlb(cpu, sysregs);
-  EXPECT_EQ(tlb.ActiveBank(), TlbBank::SUPERVISOR_SUM);
+  EXPECT_EQ(tlb.ActiveBank(), TlbBank::KERNEL_USER_ACCESS);
   ASSERT_TRUE(mmu.Load(cpu, sysregs, kVaUser, MemWidth::U64, val));
   EXPECT_EQ(val, 0x1234'5678ULL);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR_SUM, kVaUser).read_tag, kVaUser);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR, kVaUser).exec_tag, kVaUser);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL_USER_ACCESS, kVaUser).read_tag, kVaUser);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL, kVaUser).exec_tag, kVaUser);
 
   // CPL=3 selects USER bank.
   sysregs.SetCpl(3U);
@@ -750,26 +751,25 @@ TEST(X86MmuTest, CanonicalChecksSmapBankSwitchInvlpgAndDebug) {
   // Populate 4K non-global entry and 2M global kernel block entry.
   ASSERT_TRUE(mmu.Load(cpu, sysregs, kVa4kNg, MemWidth::U64, val));
   ASSERT_TRUE(mmu.Load(cpu, sysregs, kVa2mBlock + 0x12000ULL, MemWidth::U64, val));
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR, kVa4kNg).read_tag, kVa4kNg);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR, kVa2mBlock + 0x12000ULL).read_tag,
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL, kVa4kNg).read_tag, kVa4kNg);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL, kVa2mBlock + 0x12000ULL).read_tag,
             kVa2mBlock + 0x12000ULL);
 
   // `Invlpg` on unrelated 4K page preserves the cached 2M kernel block entry.
   mmu.Invlpg(kVa4kNg);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR, kVa4kNg).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR, kVa2mBlock + 0x12000ULL).read_tag,
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL, kVa4kNg).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL, kVa2mBlock + 0x12000ULL).read_tag,
             kVa2mBlock + 0x12000ULL);
 
   // `FlushNonGlobalTlb` preserves G=1 2M block while clearing G=0 user entry.
   mmu.FlushNonGlobalTlb();
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR_SUM, kVaUser).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR, kVa2mBlock + 0x12000ULL).read_tag,
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL_USER_ACCESS, kVaUser).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL, kVa2mBlock + 0x12000ULL).read_tag,
             kVa2mBlock + 0x12000ULL);
 
   // `Invlpg` inside the 2M block clears the block entry.
   mmu.Invlpg(kVa2mBlock + 0x5000ULL);
-  EXPECT_EQ(tlb.EntryFor(TlbBank::SUPERVISOR, kVa2mBlock + 0x12000ULL).read_tag,
-            prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(TlbBank::KERNEL, kVa2mBlock + 0x12000ULL).read_tag, prism::kInvalidTlbTag);
 
   // `DebugRead` / `DebugWrite` are side-effect-free on A/D bits and trap state.
   constexpr Addr kVaDbg = 0x0000'0000'0002'2000ULL;
@@ -1324,7 +1324,7 @@ TEST(X86MmuTest, PerCpuXapicMmioRoutingRelocationOverDramAndDisableFallback) {
   ASSERT_TRUE(bus.MarkCodePage(kDramPa, 0U));
   ASSERT_TRUE(mmu0.Load(cpu0, sys0, kVaDram + 0x40ULL, MemWidth::U32, v0));
   EXPECT_EQ(v0, 0xCAFE'BABEULL);
-  EXPECT_EQ(tlb0.EntryFor(TlbBank::SUPERVISOR_SUM, kVaDram).read_tag, kVaDram);
+  EXPECT_EQ(tlb0.EntryFor(TlbBank::KERNEL_USER_ACCESS, kVaDram).read_tag, kVaDram);
 
   uint32_t msr_chg = 0U;
   ASSERT_TRUE(sys0.WriteMsr(prism::kX86MsrApicBase, kDramPa | X86SysRegBank::kApicBaseEnable, cpu0,
@@ -1336,13 +1336,13 @@ TEST(X86MmuTest, PerCpuXapicMmioRoutingRelocationOverDramAndDisableFallback) {
   // TranslateFetch must not install a SoftTLB read_tag for the relocated LAPIC page.
   const X86FetchTranslation ft = mmu0.TranslateFetch(cpu0, sys0, kVaDram);
   ASSERT_TRUE(ft.ok);
-  EXPECT_EQ(tlb0.EntryFor(TlbBank::SUPERVISOR_SUM, kVaDram).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb0.EntryFor(TlbBank::KERNEL_USER_ACCESS, kVaDram).read_tag, prism::kInvalidTlbTag);
 
   ASSERT_TRUE(mmu0.Store(cpu0, sys0, kVaDram + 0x40ULL, MemWidth::U32, 0x1234'5678U));
   ASSERT_TRUE(mmu0.Load(cpu0, sys0, kVaDram + 0x40ULL, MemWidth::U32, v0));
   EXPECT_EQ(v0, 0x1234'5678ULL);
-  EXPECT_EQ(tlb0.EntryFor(TlbBank::SUPERVISOR_SUM, kVaDram).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb0.EntryFor(TlbBank::SUPERVISOR_SUM, kVaDram).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb0.EntryFor(TlbBank::KERNEL_USER_ACCESS, kVaDram).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb0.EntryFor(TlbBank::KERNEL_USER_ACCESS, kVaDram).write_tag, prism::kInvalidTlbTag);
   EXPECT_TRUE(smc_hits.empty());
   ASSERT_TRUE(bus.PeekPhys(kDramPa + 0x40ULL, 4U, bus_val));
   EXPECT_EQ(bus_val, 0xCAFE'BABEULL);

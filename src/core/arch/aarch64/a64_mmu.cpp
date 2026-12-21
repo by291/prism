@@ -66,17 +66,21 @@ uint64_t AtomicDramRmw(uint8_t* ptr, A64LseOp op, uint64_t operand) noexcept {
 
 A64Mmu::A64Mmu(AddressSpace& bus, SoftTlb& tlb, std::function<void(uint64_t)> on_code_page_write,
                bool /*smp_mode*/)
-    : bus_(bus), tlb_(tlb), on_code_page_write_(std::move(on_code_page_write)) {}
+    : bus_(bus), tlb_(tlb), on_code_page_write_(std::move(on_code_page_write)) {
+  // AArch64 splits TTBR0_EL1 vs TTBR1_EL1 on VA bit 55 (preserving TBI tags in
+  // bits [63:56]).
+  tlb_.SetAddressSplitBit(55U);
+}
 
 TlbBank A64Mmu::SelectBank(const CpuState& cpu, const A64SysRegBank& sysregs) const noexcept {
   if (!sysregs.SctlrEl1MmuEnabled()) {
-    return TlbBank::MACHINE;
+    return TlbBank::BARE;
   }
   if (a64::CurrentEl(A64Pstate(cpu)) == 0U) {
     return TlbBank::USER;
   }
-  return ((A64Pstate(cpu) & a64::kPstatePan) != 0ULL) ? TlbBank::SUPERVISOR
-                                                      : TlbBank::SUPERVISOR_SUM;
+  return ((A64Pstate(cpu) & a64::kPstatePan) != 0ULL) ? TlbBank::KERNEL
+                                                      : TlbBank::KERNEL_USER_ACCESS;
 }
 
 void A64Mmu::SyncActiveTlb(CpuState& cpu, const A64SysRegBank& sysregs) noexcept {
@@ -271,7 +275,7 @@ bool A64Mmu::TranslateDataBytePage(const CpuState& cpu, const A64SysRegBank& sys
     out.writable = true;
     out.executable = true;
 
-    // When MMU is off, `TlbBank::MACHINE` is shared across EL0 and EL1, so
+    // When MMU is off, `TlbBank::BARE` is shared across EL0 and EL1, so
     // skip installing tags whenever either EL0 or EL1 watches this page.
     if (allow_tlb_install && host_ptr != nullptr && !unprivileged &&
         !IsPageWatchedForData(vaddr, /*el=*/0U, sysregs) &&
@@ -360,14 +364,16 @@ A64FetchTranslation A64Mmu::TranslateFetch(const CpuState& cpu, const A64SysRegB
   const SoftTlbEntry& slot = tlb_.EntryFor(bank, canon_pc);
   if (slot.exec_tag == page_va) {
     const uintptr_t host_addr = static_cast<uintptr_t>(canon_pc) + slot.host_addend;
-    const uintptr_t dram_base_host =
-        reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0U));
-    res.ok = true;
-    res.paddr = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
-    res.is_global = tlb_.IsSlotGlobal(bank, canon_pc);
-    res.is_superpage = tlb_.IsSlotSuperpage(bank, canon_pc);
-    res.superpage_shift = res.is_superpage ? tlb_.SlotSuperpageShift(bank, canon_pc) : 0U;
-    return res;
+    if (const std::optional<Addr> phys =
+            bus_.HostPtrToPhys(reinterpret_cast<const uint8_t*>(host_addr));
+        phys.has_value()) {
+      res.ok = true;
+      res.paddr = *phys;
+      res.is_global = tlb_.IsSlotGlobal(bank, canon_pc);
+      res.is_superpage = tlb_.IsSlotSuperpage(bank, canon_pc);
+      res.superpage_shift = res.is_superpage ? tlb_.SlotSuperpageShift(bank, canon_pc) : 0U;
+      return res;
+    }
   }
 
   const A64WalkConfig cfg = MakeWalkConfig(cpu, sysregs, /*unprivileged=*/false);
@@ -964,12 +970,15 @@ bool A64Mmu::TrySoftTlbDramHostPtr(const CpuState& cpu, const A64SysRegBank& sys
   }
 
   const uintptr_t host_addr = static_cast<uintptr_t>(canon_va) + slot.host_addend;
-  host_ptr_out = reinterpret_cast<uint8_t*>(host_addr);
+  auto* const host_ptr = reinterpret_cast<uint8_t*>(host_addr);
   if (paddr_out != nullptr) {
-    const uintptr_t dram_base_host =
-        reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0U));
-    *paddr_out = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
+    const std::optional<Addr> phys = bus_.HostPtrToPhys(host_ptr);
+    if (!phys.has_value()) {
+      return false;
+    }
+    *paddr_out = *phys;
   }
+  host_ptr_out = host_ptr;
   return true;
 }
 

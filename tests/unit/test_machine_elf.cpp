@@ -1855,7 +1855,7 @@ TEST(MachineElfTest, CpuContextResetToBootWarmRebootFlushesMmuBankAndNapotState)
       .fw_dynamic_info_addr = kDramBase + 0x9000ULL,
   };
   hart.ResetToBoot(boot_params, /*is_warm_reboot=*/false);
-  EXPECT_EQ(hart.tlb.ActiveBank(), prism::TlbBank::MACHINE);
+  EXPECT_EQ(hart.tlb.ActiveBank(), prism::TlbBank::BARE);
 
   const uint64_t sv39_satp =
       (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) | (kL2Pt >> 12);
@@ -1865,8 +1865,8 @@ TEST(MachineElfTest, CpuContextResetToBootWarmRebootFlushesMmuBankAndNapotState)
   uint64_t loaded = 0ULL;
   ASSERT_TRUE(rv.MmuDev().Load(hart.cpu, rv.Csrs(), kVaBase, 8U, loaded));
   EXPECT_EQ(loaded, kOldValue);
-  EXPECT_EQ(hart.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
-  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase).read_tag, kVaBase);
+  EXPECT_EQ(hart.tlb.ActiveBank(), prism::TlbBank::KERNEL);
+  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::KERNEL, kVaBase).read_tag, kVaBase);
 
   // Dirty preserved counters/pointers and volatile runtime state before warm reboot.
   int jump_cache_sentinel = 0;
@@ -1912,8 +1912,8 @@ TEST(MachineElfTest, CpuContextResetToBootWarmRebootFlushesMmuBankAndNapotState)
   EXPECT_FALSE(hart.has_pending_smc.load(std::memory_order_acquire));
   EXPECT_TRUE(hart.pending_smc_pages.empty());
   EXPECT_EQ(rv.Csrs().Satp(), 0ULL);
-  EXPECT_EQ(hart.tlb.ActiveBank(), prism::TlbBank::MACHINE);
-  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(hart.tlb.ActiveBank(), prism::TlbBank::BARE);
+  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::KERNEL, kVaBase).read_tag, prism::kInvalidTlbTag);
 
   // 3. Re-enable Sv39 with the SAME `satp` after remapping `kVaBase` and
   //    `kVaBase + 4 KiB` as plain 4 KiB pages: no stale TLB hit occurs, and
@@ -1932,13 +1932,13 @@ TEST(MachineElfTest, CpuContextResetToBootWarmRebootFlushesMmuBankAndNapotState)
   EXPECT_EQ(loaded, kNewValue0);
   ASSERT_TRUE(rv.MmuDev().Load(hart.cpu, rv.Csrs(), kVaBase + prism::kPageSize, 8U, loaded));
   EXPECT_EQ(loaded, kNewValue1);
-  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase).read_tag, kVaBase);
-  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase + prism::kPageSize).read_tag,
+  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::KERNEL, kVaBase).read_tag, kVaBase);
+  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::KERNEL, kVaBase + prism::kPageSize).read_tag,
             kVaBase + prism::kPageSize);
 
   rv.MmuDev().FlushTlbVaddr(kVaBase);
-  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase + prism::kPageSize).read_tag,
+  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::KERNEL, kVaBase).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::KERNEL, kVaBase + prism::kPageSize).read_tag,
             kVaBase + prism::kPageSize);
 }
 

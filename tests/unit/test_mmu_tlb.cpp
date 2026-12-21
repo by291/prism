@@ -908,10 +908,10 @@ TEST(MmuTlbTest, FourBankSoftTlbPreservesEntriesAcrossPrivAndSumAndShootsDownWri
 
   uint64_t val = 0;
 
-  // 1. Populate all 4 banks (`MACHINE`, `USER`, `SUPERVISOR`, `SUPERVISOR_SUM`).
+  // 1. Populate all 4 banks (`BARE`, `USER`, `KERNEL`, `KERNEL_USER_ACCESS`).
   ASSERT_TRUE(mmu.Store(cpu, csrs, m_pa, 8, 0x9999'AAAA'BBBB'CCCCULL));
-  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::MACHINE);
-  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::MACHINE));
+  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::BARE);
+  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::BARE));
 
   cpu.priv = PrivMode::USER;
   ASSERT_TRUE(mmu.Store(cpu, csrs, va_u, 8, 0x5555'6666'7777'8888ULL));
@@ -920,45 +920,45 @@ TEST(MmuTlbTest, FourBankSoftTlbPreservesEntriesAcrossPrivAndSumAndShootsDownWri
 
   cpu.priv = PrivMode::SUPERVISOR;
   ASSERT_TRUE(mmu.Store(cpu, csrs, va_s, 8, 0x1111'2222'3333'4444ULL));
-  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
-  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::SUPERVISOR));
+  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::KERNEL);
+  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::KERNEL));
 
   ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu, prism::csr::kSstatusSum, ctx_changed));
   ASSERT_TRUE(mmu.Load(cpu, csrs, va_u, 8, val));
   EXPECT_EQ(val, 0x5555'6666'7777'8888ULL);
-  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::SUPERVISOR_SUM);
-  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::SUPERVISOR_SUM));
+  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::KERNEL_USER_ACCESS);
+  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::KERNEL_USER_ACCESS));
 
   // 2. Verify all 4 banks remained simultaneously warm without flushing one another!
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, m_pa).write_tag, m_pa);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, m_pa).write_tag, m_pa);
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, va_u).write_tag, va_u);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_s).write_tag, va_s);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR_SUM, va_u).read_tag, va_u);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_s).write_tag, va_s);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL_USER_ACCESS, va_u).read_tag, va_u);
 
   // 3. Clearing `SUM` switches back to `SUPERVISOR` bank and still forbids `va_u`.
   ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu, 0ULL, ctx_changed));
   mmu.SyncActiveTlb(cpu, csrs);
-  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
-  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::SUPERVISOR));
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_s).write_tag, va_s);
+  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::KERNEL);
+  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::KERNEL));
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_s).write_tag, va_s);
   EXPECT_FALSE(mmu.Load(cpu, csrs, va_u, 8, val));
   cpu.trap_pending = false;
 
   // 4. `InvalidateAllWriteTags` clears `write_tag` across ALL 4 banks for SMP SMC.
   tlb.InvalidateAllWriteTags();
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, m_pa).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, m_pa).write_tag, prism::kInvalidTlbTag);
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, va_u).write_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_s).write_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR_SUM, va_u).read_tag, va_u);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_s).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL_USER_ACCESS, va_u).read_tag, va_u);
 
   // 5. `FlushSv39Tlb` clears all 3 Sv39 banks while preserving the bare `MACHINE` bank.
   cpu.priv = PrivMode::MACHINE;
   ASSERT_TRUE(mmu.Load(cpu, csrs, m_pa, 8, val));
   mmu.FlushSv39Tlb();
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, va_u).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_s).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR_SUM, va_u).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, m_pa).read_tag, m_pa);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_s).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL_USER_ACCESS, va_u).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, m_pa).read_tag, m_pa);
 }
 
 TEST(MmuTlbTest, DebugReadMmioUsesSideEffectFreePeek) {
@@ -1506,14 +1506,14 @@ TEST(MmuTlbTest, PmpEnforcementAndSubPageSoftTlbGating) {
   WriteU64Dram(bus, page1_pa + 0xFF8ULL, 0xAAAA'BBBB'CCCC'DDDDULL);
   WriteU64Dram(bus, page2_pa + 0x100ULL, 0xDEAD'BEEF'CAFE'BABEULL);
 
-  // 1. M-mode populates `TlbBank::MACHINE` for `page0_pa`, then configures PMP
+  // 1. M-mode populates `TlbBank::BARE` for `page0_pa`, then configures PMP
   //    that does NOT permit `page0_pa` in S-mode (`satp == Bare`). S-mode MUST
-  //    use `TlbBank::SUPERVISOR` (not `MACHINE`) and fault on `page0_pa`.
+  //    use `TlbBank::KERNEL` (not `MACHINE`) and fault on `page0_pa`.
   cpu.priv = PrivMode::MACHINE;
   uint64_t val = 0;
   ASSERT_TRUE(mmu.Load(cpu, csrs, page0_pa, 8, val));
   EXPECT_EQ(val, 0x1111'2222'3333'4444ULL);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, page0_pa).read_tag, page0_pa);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, page0_pa).read_tag, page0_pa);
 
   // PMP layout:
   //   Entry 0: 4 KiB NAPOT `page1_pa`, R|W
@@ -1535,7 +1535,7 @@ TEST(MmuTlbTest, PmpEnforcementAndSubPageSoftTlbGating) {
        << 24);
   ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpcfg0, cpu, pmpcfg0).ok);
 
-  // Drop to S-mode Bare WITHOUT flushing `TlbBank::MACHINE` manually: bank
+  // Drop to S-mode Bare WITHOUT flushing `TlbBank::BARE` manually: bank
   // isolation alone must prevent S-mode from hitting M-mode's cached `page0_pa`.
   cpu.priv = PrivMode::SUPERVISOR;
   cpu.trap_pending = false;
@@ -1548,16 +1548,16 @@ TEST(MmuTlbTest, PmpEnforcementAndSubPageSoftTlbGating) {
   cpu.trap_pending = false;
   ASSERT_TRUE(mmu.Load(cpu, csrs, page1_pa + 0xFF8ULL, 8, val));
   EXPECT_EQ(val, 0xAAAA'BBBB'CCCC'DDDDULL);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, page1_pa).read_tag, page1_pa);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, page1_pa).read_tag, page1_pa);
 
   // 3. Sub-page NA4 (`page2_pa + 0x100..0x103`) succeeds via slow path WITHOUT
   //    installing into SoftTLB; adjacent byte `+0x104` and straddling `+0x102` fault.
   ASSERT_TRUE(mmu.Load(cpu, csrs, page2_pa + 0x100ULL, 4, val));
   EXPECT_EQ(val, 0xCAFE'BABEULL);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, page2_pa).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, page2_pa).read_tag, prism::kInvalidTlbTag);
 
   ASSERT_TRUE(mmu.Store(cpu, csrs, page2_pa + 0x100ULL, 4, 0x1234'5678ULL));
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, page2_pa).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, page2_pa).write_tag, prism::kInvalidTlbTag);
   ASSERT_TRUE(mmu.Load(cpu, csrs, page2_pa + 0x100ULL, 4, val));
   EXPECT_EQ(val, 0x1234'5678ULL);
 
@@ -1762,18 +1762,18 @@ TEST(MmuTlbTest, SvpbmtAndSvnapotTranslationValidationAndSfence) {
   //    invalidate ALL 16 constituent 4 KiB SoftTLB slots while preserving
   //    unrelated page `va_other` outside the 64 KiB block!
   ASSERT_TRUE(mmu.Load(cpu, csrs, va_other, 8, val));
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_other).read_tag, va_other);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_napot_base).read_tag, va_napot_base);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_napot_base + 0xF000ULL).read_tag,
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_other).read_tag, va_other);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_napot_base).read_tag, va_napot_base);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_napot_base + 0xF000ULL).read_tag,
             va_napot_base + 0xF000ULL);
 
   mmu.FlushTlbVaddr(va_napot_base + 0x5000ULL);
   for (uint64_t pg = 0; pg < 16ULL; ++pg) {
     const uint64_t sub_va = va_napot_base + (pg * 0x1000ULL);
-    EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, sub_va).read_tag, prism::kInvalidTlbTag)
+    EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, sub_va).read_tag, prism::kInvalidTlbTag)
         << "sub-page " << pg;
   }
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_other).read_tag, va_other);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_other).read_tag, va_other);
 
   // 4. Non-leaf PTE with `PBMT != 0` or `N == 1`, and level-1 superpage with `N == 1`,
   //    all raise Page Fault.
@@ -1825,8 +1825,9 @@ TEST(MmuTlbTest, DramBufferIsPageAlignedAndSharedCodePageBitIsIsolated) {
 
   AddressSpace moved_bus = std::move(odd_bus);
   EXPECT_EQ(moved_bus.DramHostPtr(kDramBase, 1U), odd_ptr);
-  EXPECT_EQ(moved_bus.DramSize(), kOddDramSize);
-  EXPECT_EQ(odd_bus.DramSize(), 0U);
+  ASSERT_TRUE(moved_bus.PrimaryDramSegment().has_value());
+  EXPECT_EQ(moved_bus.PrimaryDramSegment()->size, kOddDramSize);
+  EXPECT_FALSE(odd_bus.PrimaryDramSegment().has_value());
   EXPECT_EQ(odd_bus.DramHostPtr(kDramBase, 1U), nullptr);
 
   // Shared bit 31 is isolated from per-hart code-page helpers (`hart_id < 31`).
@@ -2029,7 +2030,7 @@ TEST(MmuTlbTest, StoreTranslatedPhysPropagatesSvnapotFlagForVaddrFlush) {
 
   ASSERT_TRUE(
       mmu.StoreTranslatedPhys(cpu, csrs, target_va, tr.paddr, 4U, 0xABCD'1234ULL, tr.is_napot));
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, target_va).write_tag, target_va);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, target_va).write_tag, target_va);
 
   // Install a second 4 KiB slot in the same 64 KiB `Svnapot` region (plus an
   // unrelated slot outside the region) directly in `SoftTlb` so only
@@ -2037,19 +2038,19 @@ TEST(MmuTlbTest, StoreTranslatedPhysPropagatesSvnapotFlagForVaddrFlush) {
   const uint64_t second_va = va_napot_base + 0x2000ULL;
   tlb.InstallWrite(second_va, bus.DramHostPtr(napot_pa_base + 0x2000ULL, prism::kPageSize));
   tlb.InstallRead(va_other, bus.DramHostPtr(other_pa, prism::kPageSize));
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, second_va).write_tag, second_va);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, second_va).write_tag, second_va);
 
   mmu.FlushTlbVaddr(va_napot_base + 0x9000ULL);
   for (uint64_t pg = 0; pg < 16ULL; ++pg) {
     const uint64_t sub_va = va_napot_base + (pg * prism::kPageSize);
-    EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, sub_va).read_tag, prism::kInvalidTlbTag)
+    EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, sub_va).read_tag, prism::kInvalidTlbTag)
         << "sub-page " << pg;
-    EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, sub_va).write_tag, prism::kInvalidTlbTag)
+    EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, sub_va).write_tag, prism::kInvalidTlbTag)
         << "sub-page " << pg;
-    EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, sub_va).exec_tag, prism::kInvalidTlbTag)
+    EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, sub_va).exec_tag, prism::kInvalidTlbTag)
         << "sub-page " << pg;
   }
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_other).read_tag, va_other);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_other).read_tag, va_other);
 }
 
 TEST(MmuTlbTest, PageTableWalkerCheckCboMPoliciesAndPmpPermissions) {
@@ -2172,7 +2173,7 @@ TEST(MmuTlbTest, PageTableWalkerCheckCboMPoliciesAndPmpPermissions) {
   EXPECT_EQ(ReadU64Dram(bus, pte_ro_addr), pte_ro_before);
   EXPECT_EQ(ReadU64Dram(bus, pte_rw_addr), pte_rw_before);
   EXPECT_FALSE(cpu.trap_pending);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_rw).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_rw).read_tag, prism::kInvalidTlbTag);
 }
 
 TEST(MmuTlbTest, GuestMemoryInspectorIsSideEffectFreeAndNotifiesCodePageWrites) {
@@ -2239,10 +2240,10 @@ TEST(MmuTlbTest, GuestMemoryInspectorIsSideEffectFreeAndNotifiesCodePageWrites) 
   EXPECT_EQ(ReadU64Dram(bus, pte_code_addr), pte_code_before);
   EXPECT_EQ(ReadU64Dram(bus, pte_data_addr), pte_data_before);
   EXPECT_FALSE(cpu.trap_pending);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_code).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_code).write_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_data).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_data).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_code).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_code).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_data).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_data).write_tag, prism::kInvalidTlbTag);
 }
 
 TEST(MmuTlbTest, GlobalPreservationMultiTagInstallAndFastTranslatePaths) {
@@ -2284,20 +2285,20 @@ TEST(MmuTlbTest, GlobalPreservationMultiTagInstallAndFastTranslatePaths) {
   uint64_t val = 0;
   ASSERT_TRUE(mmu.Load(cpu, csrs, va_global, 8, val));
   EXPECT_EQ(val, 0x1122'3344'5566'7788ULL);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).read_tag, va_global);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).write_tag, va_global);
-  EXPECT_TRUE(tlb.IsSlotGlobal(prism::TlbBank::SUPERVISOR, va_global));
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_global).read_tag, va_global);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_global).write_tag, va_global);
+  EXPECT_TRUE(tlb.IsSlotGlobal(prism::TlbBank::KERNEL, va_global));
 
   // 2. Single LOAD on a compiled code page must install ONLY `read_tag` (never `write_tag`).
   ASSERT_TRUE(mmu.Load(cpu, csrs, va_code, 8, val));
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_code).read_tag, va_code);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_code).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_code).read_tag, va_code);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_code).write_tag, prism::kInvalidTlbTag);
 
   // 3. Single STORE on a non-global `R|W|A|D` page installs BOTH `write_tag` and `read_tag`.
   ASSERT_TRUE(mmu.Store(cpu, csrs, va_local, 8, 0xCAFE'BABE'1234'5678ULL));
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_local).write_tag, va_local);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_local).read_tag, va_local);
-  EXPECT_FALSE(tlb.IsSlotGlobal(prism::TlbBank::SUPERVISOR, va_local));
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_local).write_tag, va_local);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_local).read_tag, va_local);
+  EXPECT_FALSE(tlb.IsSlotGlobal(prism::TlbBank::KERNEL, va_local));
 
   // 4. `InstallExecTlb` + `TryFastTranslateExec` / `TryFastTranslateRead` /
   // `TryFastTranslateWrite`.
@@ -2324,14 +2325,14 @@ TEST(MmuTlbTest, GlobalPreservationMultiTagInstallAndFastTranslatePaths) {
   // 5. `FlushNonGlobalSv39Tlb` preserves `PTE.G == 1` (`va_global`) and evicts `PTE.G == 0`
   //    (`va_local`), while full `FlushSv39Tlb` evicts both.
   mmu.FlushNonGlobalSv39Tlb(csrs);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).read_tag, va_global);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).exec_tag, va_global);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_local).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_local).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_global).read_tag, va_global);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_global).exec_tag, va_global);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_local).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_local).write_tag, prism::kInvalidTlbTag);
 
   mmu.FlushSv39Tlb();
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_global).exec_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_global).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, va_global).exec_tag, prism::kInvalidTlbTag);
 }
 
 TEST(MmuTlbTest, CboZeroOptInDeviceZeroBlockVsRegisterMmioFault) {
@@ -2428,8 +2429,10 @@ TEST(AddressSpaceTest, MultiSegmentDramRoutingMmioHoleAndCodePages) {
   ASSERT_TRUE(bus.AddDramSegment(kSeg2Base, kSeg2Size).IsOk());
 
   EXPECT_EQ(bus.DramSegmentCount(), 3U);
-  EXPECT_EQ(bus.DramBase(), kSeg0Base);
-  EXPECT_EQ(bus.DramSize(), kSeg0Size);
+  const auto primary_seg = bus.PrimaryDramSegment();
+  ASSERT_TRUE(primary_seg.has_value());
+  EXPECT_EQ(primary_seg->base, kSeg0Base);
+  EXPECT_EQ(primary_seg->size, kSeg0Size);
   EXPECT_EQ(bus.TotalDramSize(), kSeg0Size + kSeg1Size + kSeg2Size);
 
   const AddressSpace::DramSegmentView seg0 = bus.DramSegmentAt(0U);
@@ -2563,8 +2566,7 @@ TEST(AddressSpaceTest, MultiSegmentDramRoutingMmioHoleAndCodePages) {
   ASSERT_TRUE(bus.WritePhys(kSeg3Base + 0x40ULL, 8, 0xABCD'1234'5678'9EF0ULL));
   AddressSpace moved_bus(std::move(bus));
   EXPECT_EQ(bus.DramSegmentCount(), 0U);
-  EXPECT_EQ(bus.DramBase(), 0ULL);
-  EXPECT_EQ(bus.DramSize(), 0U);
+  EXPECT_FALSE(bus.PrimaryDramSegment().has_value());
   EXPECT_EQ(bus.TotalDramSize(), 0U);
   EXPECT_EQ(bus.DramHostPtr(kSeg3Base + 0x40ULL, 8), nullptr);
   EXPECT_EQ(moved_bus.DramSegmentCount(), AddressSpace::kMaxDramSegments);
@@ -2774,26 +2776,26 @@ TEST(MmuTlbTest, SoftTlbPagedFlushApiPreservesMachineAndGlobalEntries) {
 
   tlb.InstallTagsInBank(prism::TlbBank::USER, kUserVa, page_host, SoftTlb::kTagRead,
                         /*is_global=*/false);
-  tlb.InstallTagsInBank(prism::TlbBank::SUPERVISOR, kSupLocalVa, page_host, SoftTlb::kTagRead,
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL, kSupLocalVa, page_host, SoftTlb::kTagRead,
                         /*is_global=*/false);
-  tlb.InstallTagsInBank(prism::TlbBank::SUPERVISOR, kSupGlobalVa, page_host, SoftTlb::kTagRead,
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL, kSupGlobalVa, page_host, SoftTlb::kTagRead,
                         /*is_global=*/true);
-  tlb.InstallTagsInBank(prism::TlbBank::SUPERVISOR_SUM, kSupSumVa, page_host, SoftTlb::kTagRead,
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL_USER_ACCESS, kSupSumVa, page_host, SoftTlb::kTagRead,
                         /*is_global=*/false);
-  tlb.InstallTagsInBank(prism::TlbBank::MACHINE, kMachPa, page_host, SoftTlb::kTagRead,
+  tlb.InstallTagsInBank(prism::TlbBank::BARE, kMachPa, page_host, SoftTlb::kTagRead,
                         /*is_global=*/false);
 
   tlb.FlushNonGlobalPaged();
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, kUserVa).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, kSupLocalVa).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, kSupGlobalVa).read_tag, kSupGlobalVa);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR_SUM, kSupSumVa).read_tag,
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, kSupLocalVa).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, kSupGlobalVa).read_tag, kSupGlobalVa);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL_USER_ACCESS, kSupSumVa).read_tag,
             prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, kMachPa).read_tag, kMachPa);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, kMachPa).read_tag, kMachPa);
 
   tlb.FlushPaged();
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, kSupGlobalVa).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, kMachPa).read_tag, kMachPa);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, kSupGlobalVa).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, kMachPa).read_tag, kMachPa);
 }
 
 TEST(MmuTlbTest, DramAtomicRmwAndCasHelpers) {
@@ -2869,6 +2871,139 @@ TEST(MmuTlbTest, DramAtomicRmwAndCasHelpers) {
                                              0xDEAD'BEEF'CAFE'BABEULL, cas_old));
   EXPECT_EQ(cas_old, 0x0102'0304'0506'0718ULL);
   EXPECT_EQ(prism::DramLoadRelaxed(storage, 8U), 0xDEAD'BEEF'CAFE'BABEULL);
+}
+
+TEST(MmuTlbTest, AddressSpaceHostPtrToPhysAndPrimaryDramSegment) {
+  constexpr uint64_t kLowBase = 0x0ULL;
+  constexpr size_t kLowSize = 0x10000U;
+  constexpr uint64_t kHighBase = 0x1'0000'0000ULL;
+  constexpr size_t kHighSize = 0x20000U;
+
+  AddressSpace bus(kLowBase, kLowSize);
+  uint8_t* const ptr0 = bus.DramHostPtr(kLowBase, kLowSize);
+  ASSERT_NE(ptr0, nullptr);
+
+  // Verify boundary rejection on segment 0 alone before adding segment 1 (host
+  // allocators may place consecutive 16 KiB-aligned buffers contiguously, making
+  // `ptr0 + kLowSize == ptr1` once segment 1 is allocated).
+  const auto* const before_ptr0 =
+      reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(ptr0) - 1U);
+  EXPECT_EQ(bus.HostPtrToPhys(before_ptr0), std::nullopt);
+  EXPECT_EQ(bus.HostPtrToPhys(ptr0 + kLowSize), std::nullopt);
+
+  ASSERT_TRUE(bus.AddDramSegment(kHighBase, kHighSize).IsOk());
+
+  uint8_t* const ptr1 = bus.DramHostPtr(kHighBase, kHighSize);
+  ASSERT_NE(ptr1, nullptr);
+
+  const auto primary = bus.PrimaryDramSegment();
+  ASSERT_TRUE(primary.has_value());
+  EXPECT_EQ(primary->base, kLowBase);
+  EXPECT_EQ(primary->host_ptr, ptr0);
+  EXPECT_EQ(primary->size, kLowSize);
+
+  // Valid pointers across both segment 0 and segment 1 (including start, middle, and last byte).
+  EXPECT_EQ(bus.HostPtrToPhys(ptr0), kLowBase);
+  EXPECT_EQ(bus.HostPtrToPhys(ptr0 + 0x1234U), kLowBase + 0x1234ULL);
+  EXPECT_EQ(bus.HostPtrToPhys(ptr0 + kLowSize - 1U), kLowBase + kLowSize - 1ULL);
+  EXPECT_EQ(bus.HostPtrToPhys(ptr1), kHighBase);
+  EXPECT_EQ(bus.HostPtrToPhys(ptr1 + 0x1'2345U), kHighBase + 0x1'2345ULL);
+  EXPECT_EQ(bus.HostPtrToPhys(ptr1 + kHighSize - 1U), kHighBase + kHighSize - 1ULL);
+
+  // Invalid pointers on the multi-segment bus: null, below the lowest host
+  // segment, one-past-end of the highest host segment, and a host stack address.
+  EXPECT_EQ(bus.HostPtrToPhys(nullptr), std::nullopt);
+  const uintptr_t min_start =
+      std::min(reinterpret_cast<uintptr_t>(ptr0), reinterpret_cast<uintptr_t>(ptr1));
+  const uintptr_t max_end = std::max(reinterpret_cast<uintptr_t>(ptr0 + kLowSize),
+                                     reinterpret_cast<uintptr_t>(ptr1 + kHighSize));
+  EXPECT_EQ(bus.HostPtrToPhys(reinterpret_cast<const uint8_t*>(min_start - 1U)), std::nullopt);
+  EXPECT_EQ(bus.HostPtrToPhys(reinterpret_cast<const uint8_t*>(max_end)), std::nullopt);
+  const uint8_t stack_byte = 0x5AU;
+  EXPECT_EQ(bus.HostPtrToPhys(&stack_byte), std::nullopt);
+
+  // Moved-from AddressSpace reports std::nullopt for both PrimaryDramSegment and HostPtrToPhys.
+  AddressSpace moved(std::move(bus));
+  EXPECT_EQ(bus.PrimaryDramSegment(), std::nullopt);
+  EXPECT_EQ(bus.HostPtrToPhys(ptr0), std::nullopt);
+  EXPECT_EQ(bus.HostPtrToPhys(ptr1), std::nullopt);
+  ASSERT_TRUE(moved.PrimaryDramSegment().has_value());
+  EXPECT_EQ(moved.HostPtrToPhys(ptr1 + 0x80U), kHighBase + 0x80ULL);
+}
+
+TEST(MmuTlbTest, SoftTlbConfigurableAddressSplitBitAndNeutralBanks) {
+  AddressSpace bus(kDramBase, kDramSize);
+  uint8_t* const page_host = bus.DramHostPtr(kDramBase, prism::kPageSize);
+  ASSERT_NE(page_host, nullptr);
+
+  SoftTlb tlb;
+  EXPECT_EQ(tlb.AddressSplitBit(), 63U);
+  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::BARE);
+
+  constexpr uint64_t kLowVa = 0x0000'0000'0001'0000ULL;
+  constexpr uint64_t kBit55Va = 0x0080'0000'0000'0000ULL;
+  constexpr uint64_t kBit55VaSlot2 = 0x0080'0000'0000'2000ULL;
+  constexpr uint64_t kBit63Va = 0xFFFF'8000'0000'0000ULL;
+  constexpr uint64_t kBit63VaSlot2 = 0xFFFF'8000'0000'2000ULL;
+  constexpr uint64_t kBarePa = kDramBase;
+
+  // Verify neutral TlbBank::{USER, KERNEL, KERNEL_USER_ACCESS, BARE} isolation and default split
+  // bit 63: `kBit55Va` / `kBit55VaSlot2` have bit 55 set but bit 63 clear, so FlushLowHalf flushes
+  // them while `kBit63Va` / `kBit63VaSlot2` (bit 63 set) and `TlbBank::BARE` survive.
+  tlb.InstallTagsInBank(prism::TlbBank::USER, kLowVa, page_host, SoftTlb::kTagRead);
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL, kBit55VaSlot2, page_host, SoftTlb::kTagRead,
+                        /*is_global=*/true);
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL, kBit63Va, page_host, SoftTlb::kTagRead,
+                        /*is_global=*/false);
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL_USER_ACCESS, kBit55Va, page_host, SoftTlb::kTagRead,
+                        /*is_global=*/false);
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL_USER_ACCESS, kBit63VaSlot2, page_host,
+                        SoftTlb::kTagRead, /*is_global=*/false);
+  tlb.InstallTagsInBank(prism::TlbBank::BARE, kBarePa, page_host, SoftTlb::kTagRead);
+
+  tlb.FlushLowHalf();
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, kLowVa).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, kBit55VaSlot2).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, kBit63Va).read_tag, kBit63Va);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL_USER_ACCESS, kBit55Va).read_tag,
+            prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL_USER_ACCESS, kBit63VaSlot2).read_tag,
+            kBit63VaSlot2);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, kBarePa).read_tag, kBarePa);
+
+  // Reconfiguring the split bit to 55 (e.g. AArch64 TTBR0/TTBR1 with TBI) flushes prior state so
+  // `has_low_half_` tracking never goes stale.
+  tlb.SetAddressSplitBit(55U);
+  EXPECT_EQ(tlb.AddressSplitBit(), 55U);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, kBit63Va).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL_USER_ACCESS, kBit63VaSlot2).read_tag,
+            prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, kBarePa).read_tag, prism::kInvalidTlbTag);
+
+  // With split bit 55, `kLowVa` (bit 55 clear) is flushed on FlushLowHalf(), while `kBit55Va`
+  // (bit 55 set, bit 63 clear) survives.
+  tlb.InstallTagsInBank(prism::TlbBank::USER, kLowVa, page_host, SoftTlb::kTagRead);
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL, kLowVa, page_host, SoftTlb::kTagRead,
+                        /*is_global=*/true);
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL, kBit55Va, page_host, SoftTlb::kTagRead,
+                        /*is_global=*/false);
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL_USER_ACCESS, kLowVa, page_host, SoftTlb::kTagRead);
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL_USER_ACCESS, kBit55Va, page_host, SoftTlb::kTagRead);
+  tlb.InstallTagsInBank(prism::TlbBank::BARE, kBarePa, page_host, SoftTlb::kTagRead);
+
+  tlb.FlushLowHalf();
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, kLowVa).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, kLowVa).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, kBit55Va).read_tag, kBit55Va);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL_USER_ACCESS, kLowVa).read_tag,
+            prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL_USER_ACCESS, kBit55Va).read_tag, kBit55Va);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, kBarePa).read_tag, kBarePa);
+
+  // Setting the same split bit is a no-op and preserves cached entries.
+  tlb.SetAddressSplitBit(55U);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, kBit55Va).read_tag, kBit55Va);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, kBarePa).read_tag, kBarePa);
 }
 
 }  // namespace

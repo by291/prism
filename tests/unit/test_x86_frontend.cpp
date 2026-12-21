@@ -2479,11 +2479,11 @@ TEST(X86TranslatorCtrlSysTest, FusedJccCmovSetccCallRetRepStringsAndSysOps) {
     ASSERT_TRUE(h.sysregs.WriteCr4(h.sysregs.Cr4() | prism::kX86Cr4Smap).ok);
     h.SetRflags(prism::kX86RflagsReserved1);
     h.mmu.SyncActiveTlb(h.cpu, h.sysregs);
-    EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
+    EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::KERNEL);
     // Warm one slot in `SUPERVISOR` so we can verify STAC/CLAC doesn't flush it.
     uint64_t dummy = 0ULL;
     ASSERT_TRUE(h.mmu.Load(h.cpu, h.sysregs, kX86DataBase, prism::MemWidth::U64, dummy));
-    const prism::SoftTlbEntry* sup_entries = h.tlb.Data(prism::TlbBank::SUPERVISOR);
+    const prism::SoftTlbEntry* sup_entries = h.tlb.Data(prism::TlbBank::KERNEL);
     const size_t tlb_idx = (kX86DataBase >> prism::kPageShift) & prism::SoftTlb::kIndexMask;
     EXPECT_EQ(sup_entries[tlb_idx].read_tag, kX86DataBase & ~prism::kPageMask);
 
@@ -2503,8 +2503,8 @@ TEST(X86TranslatorCtrlSysTest, FusedJccCmovSetccCallRetRepStringsAndSysOps) {
     EXPECT_EQ(h.cpu.pc, kX86CodeBase + 3ULL);
     EXPECT_EQ(h.cpu.exec_budget, 0);
     EXPECT_NE(h.Rflags() & prism::kX86RflagsAc, 0ULL);
-    EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR_SUM);
-    EXPECT_EQ(h.cpu.tlb_ptr, h.tlb.Data(prism::TlbBank::SUPERVISOR_SUM));
+    EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::KERNEL_USER_ACCESS);
+    EXPECT_EQ(h.cpu.tlb_ptr, h.tlb.Data(prism::TlbBank::KERNEL_USER_ACCESS));
     EXPECT_EQ(sup_entries[tlb_idx].read_tag, kX86DataBase & ~prism::kPageMask);
 
     h.cpu.exec_budget = 100;
@@ -2512,7 +2512,7 @@ TEST(X86TranslatorCtrlSysTest, FusedJccCmovSetccCallRetRepStringsAndSysOps) {
     EXPECT_EQ(load_clac_blk.guest_insn_count, 2U);
     EXPECT_EQ(h.Gpr(X86Gpr::RAX), 0x0123'4567'89AB'CDEFULL);
     EXPECT_EQ(h.Rflags() & prism::kX86RflagsAc, 0ULL);
-    EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
+    EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::KERNEL);
     EXPECT_EQ(h.cpu.exec_budget, 0);
 
     // `POPFQ` at CPL 0 flipping `AC` under `CR4.SMAP` syncs `SoftTlb` bank, zeroes
@@ -2527,8 +2527,8 @@ TEST(X86TranslatorCtrlSysTest, FusedJccCmovSetccCallRetRepStringsAndSysOps) {
     const prism::IrBlock popf_ac_on = h.RunAt(kX86CodeBase);
     EXPECT_EQ(popf_ac_on.guest_insn_count, 1U);
     EXPECT_NE(h.Rflags() & prism::kX86RflagsAc, 0ULL);
-    EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR_SUM);
-    EXPECT_EQ(h.cpu.tlb_ptr, h.tlb.Data(prism::TlbBank::SUPERVISOR_SUM));
+    EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::KERNEL_USER_ACCESS);
+    EXPECT_EQ(h.cpu.tlb_ptr, h.tlb.Data(prism::TlbBank::KERNEL_USER_ACCESS));
     EXPECT_EQ(h.cpu.exec_budget, 0);
 
     h.WriteU64(kX86StackTop - 8ULL, prism::kX86RflagsReserved1 | prism::kX86RflagsIf);
@@ -2538,8 +2538,8 @@ TEST(X86TranslatorCtrlSysTest, FusedJccCmovSetccCallRetRepStringsAndSysOps) {
     EXPECT_EQ(popf_ac_off_if_on.guest_insn_count, 1U);
     EXPECT_EQ(h.Rflags() & prism::kX86RflagsAc, 0ULL);
     EXPECT_NE(h.Rflags() & prism::kX86RflagsIf, 0ULL);
-    EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
-    EXPECT_EQ(h.cpu.tlb_ptr, h.tlb.Data(prism::TlbBank::SUPERVISOR));
+    EXPECT_EQ(h.tlb.ActiveBank(), prism::TlbBank::KERNEL);
+    EXPECT_EQ(h.cpu.tlb_ptr, h.tlb.Data(prism::TlbBank::KERNEL));
     EXPECT_EQ(h.cpu.exec_budget, 0);
 
     // STAC at CPL 3 raises `#UD`.

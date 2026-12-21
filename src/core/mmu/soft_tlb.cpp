@@ -6,11 +6,21 @@
 
 #include <atomic>
 #include <bit>
+#include <cassert>
 
 namespace prism {
 
-SoftTlb::SoftTlb() noexcept {
+SoftTlb::SoftTlb(uint8_t address_split_bit) noexcept : address_split_bit_(address_split_bit) {
+  assert(address_split_bit_ <= 63U && "SoftTlb address_split_bit must be <= 63");
   FlushAll();
+}
+
+void SoftTlb::SetAddressSplitBit(uint8_t bit) noexcept {
+  assert(bit <= 63U && "SoftTlb address_split_bit must be <= 63");
+  if (bit != address_split_bit_) {
+    FlushAll();
+    address_split_bit_ = bit;
+  }
 }
 
 void SoftTlb::FlushBank(TlbBank bank) noexcept {
@@ -102,10 +112,10 @@ void SoftTlb::FlushLowHalfBank(TlbBank bank) noexcept {
                                     ? entry.read_tag
                                     : ((wtag != kInvalidTlbTag) ? wtag : entry.exec_tag);
 
-    // Clear every cached virtual page in the low half (`bit[55] == 0`, AArch64
-    // `TTBR0_EL1`), including global early-boot idmap pages, while preserving
-    // all high-half `TTBR1_EL1` kernel entries even when KPTI marks them `nG=1`.
-    if (active_tag != kInvalidTlbTag && ((active_tag >> 55) & 1ULL) == 0ULL) {
+    // Clear every cached virtual page in the low half (`bit[address_split_bit_] == 0`),
+    // including global early-boot idmap pages, while preserving all high-half kernel
+    // entries even when mapped non-global (e.g. KPTI).
+    if (active_tag != kInvalidTlbTag && ((active_tag >> address_split_bit_) & 1ULL) == 0ULL) {
       entry.read_tag = kInvalidTlbTag;
       write_tag_atom.store(kInvalidTlbTag, std::memory_order_relaxed);
       entry.exec_tag = kInvalidTlbTag;
@@ -125,20 +135,20 @@ void SoftTlb::FlushLowHalfBank(TlbBank bank) noexcept {
 
 void SoftTlb::FlushLowHalf() noexcept {
   FlushLowHalfBank(TlbBank::USER);
-  FlushLowHalfBank(TlbBank::SUPERVISOR);
-  FlushLowHalfBank(TlbBank::SUPERVISOR_SUM);
+  FlushLowHalfBank(TlbBank::KERNEL);
+  FlushLowHalfBank(TlbBank::KERNEL_USER_ACCESS);
 }
 
 void SoftTlb::FlushPaged() noexcept {
   FlushBank(TlbBank::USER);
-  FlushBank(TlbBank::SUPERVISOR);
-  FlushBank(TlbBank::SUPERVISOR_SUM);
+  FlushBank(TlbBank::KERNEL);
+  FlushBank(TlbBank::KERNEL_USER_ACCESS);
 }
 
 void SoftTlb::FlushNonGlobalPaged() noexcept {
   FlushNonGlobalBank(TlbBank::USER);
-  FlushNonGlobalBank(TlbBank::SUPERVISOR);
-  FlushNonGlobalBank(TlbBank::SUPERVISOR_SUM);
+  FlushNonGlobalBank(TlbBank::KERNEL);
+  FlushNonGlobalBank(TlbBank::KERNEL_USER_ACCESS);
 }
 
 void SoftTlb::FlushAll() noexcept {
@@ -172,14 +182,14 @@ void SoftTlb::FlushVaddr(uint64_t vaddr) noexcept {
     }
   };
 
-  // Flush `vaddr` across all paged banks (`USER`, `SUPERVISOR`, `SUPERVISOR_SUM`).
+  // Flush `vaddr` across all paged banks (`USER`, `KERNEL`, `KERNEL_USER_ACCESS`).
   for (size_t b = 0U; b < kPagedBankCount; ++b) {
     flush_bank_slot(b);
   }
 
-  // Also flush the `MACHINE` bank if the caller explicitly targets it while active.
-  if (active_bank_ == TlbBank::MACHINE) {
-    flush_bank_slot(BankIndex(TlbBank::MACHINE));
+  // Also flush the `BARE` bank if the caller explicitly targets it while active.
+  if (active_bank_ == TlbBank::BARE) {
+    flush_bank_slot(BankIndex(TlbBank::BARE));
   }
 }
 
@@ -187,7 +197,7 @@ void SoftTlb::ClearWriteTagAtomic(uint64_t vaddr) noexcept {
   const size_t slot_idx = IndexFor(vaddr);
 
   // Clear `write_tag` across all 4 banks so an inactive bank (e.g., `USER` or
-  // `SUPERVISOR_SUM`) can never retain a stale writable entry for a code page.
+  // `KERNEL_USER_ACCESS`) can never retain a stale writable entry for a code page.
   for (size_t b = 0U; b < kNumBanks; ++b) {
     std::atomic_ref<uint64_t>(banks_[b][slot_idx].write_tag)
         .store(kInvalidTlbTag, std::memory_order_release);
@@ -278,7 +288,7 @@ void SoftTlb::InstallTagsInBank(TlbBank bank, uint64_t vaddr, uint8_t* page_host
   } else {
     global_bits_[bank_idx][word] &= ~bit;
   }
-  if (((page_vaddr >> 55) & 1ULL) == 0ULL) {
+  if (((page_vaddr >> address_split_bit_) & 1ULL) == 0ULL) {
     has_low_half_[bank_idx] = true;
   }
 

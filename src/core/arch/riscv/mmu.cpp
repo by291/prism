@@ -5,7 +5,9 @@
 #include "core/arch/riscv/mmu.hpp"
 
 #include <atomic>
+#include <cassert>
 #include <cstring>
+#include <optional>
 #include <utility>
 
 #include "core/mmu/dram_atomic.hpp"
@@ -87,18 +89,18 @@ TlbBank Mmu::PrepareTlbBank(const CpuState& cpu, const CsrBank& csrs) noexcept {
   const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
   const uint64_t sstatus = csrs.Sstatus();
 
-  // Keep `TlbBank::MACHINE` strictly isolated for M-mode so S/U-mode accesses
+  // Keep `TlbBank::BARE` strictly isolated for M-mode so S/U-mode accesses
   // under `satp.MODE == Bare` never hit cached M-mode entries and bypass PMP.
-  TlbBank bank = TlbBank::MACHINE;
+  TlbBank bank = TlbBank::BARE;
   if (data_priv == PrivMode::USER) {
     bank = TlbBank::USER;
   } else if (data_priv == PrivMode::SUPERVISOR) {
     bank = ((sstatus & csr::kSstatusSum) != 0ULL && mode != csr::kSatpModeBare)
-               ? TlbBank::SUPERVISOR_SUM
-               : TlbBank::SUPERVISOR;
+               ? TlbBank::KERNEL_USER_ACCESS
+               : TlbBank::KERNEL;
   }
 
-  if (bank != TlbBank::MACHINE) {
+  if (bank != TlbBank::BARE) {
     const bool mxr = (sstatus & csr::kSstatusMxr) != 0ULL;
     const BankContext current{satp, mode, mxr, true};
     BankContext& cached = bank_ctx_[SoftTlb::BankIndex(bank)];
@@ -180,7 +182,7 @@ bool Mmu::CanUseTlb(const CpuState& cpu, const CsrBank& csrs, AccessType type) c
 
   // Under `MPRV == 1` in M-mode with `MPP < M`, instruction fetches still
   // execute in M-mode Bare with M-mode PMP permissions while `SoftTlb` holds
-  // `MPP`'s bank (`USER` or `SUPERVISOR`); bypass `SoftTlb` on fetch whenever
+  // `MPP`'s bank (`USER` or `KERNEL`); bypass `SoftTlb` on fetch whenever
   // paged translation OR active PMP could differentiate M-mode from `MPP`.
   if (type == AccessType::FETCH && cpu.priv == PrivMode::MACHINE &&
       data_priv != PrivMode::MACHINE &&
@@ -465,9 +467,11 @@ bool Mmu::TryFastTranslateExec(CpuState& cpu, const CsrBank& csrs, uint64_t vadd
   }
 
   const uintptr_t host_addr = static_cast<uintptr_t>(vaddr) + slot.host_addend;
-  const uintptr_t dram_base_host =
-      reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0));
-  paddr_out = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
+  const std::optional<Addr> phys = bus_.HostPtrToPhys(reinterpret_cast<const uint8_t*>(host_addr));
+  if (!phys.has_value()) {
+    return false;
+  }
+  paddr_out = *phys;
   is_global_out = tlb_.IsSlotGlobal(vaddr);
   is_superpage_out = tlb_.IsSlotSuperpage(vaddr);
   if (superpage_shift_out != nullptr) {
@@ -517,10 +521,13 @@ bool Mmu::TryFastTranslateRead(CpuState& cpu, const CsrBank& csrs, uint64_t vadd
   }
 
   const uintptr_t host_addr = static_cast<uintptr_t>(vaddr) + slot.host_addend;
-  const uintptr_t dram_base_host =
-      reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0));
-  paddr_out = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
-  dram_ptr_out = reinterpret_cast<uint8_t*>(host_addr);
+  auto* const host_ptr = reinterpret_cast<uint8_t*>(host_addr);
+  const std::optional<Addr> phys = bus_.HostPtrToPhys(host_ptr);
+  if (!phys.has_value()) {
+    return false;
+  }
+  paddr_out = *phys;
+  dram_ptr_out = host_ptr;
   return true;
 }
 
@@ -537,10 +544,13 @@ bool Mmu::TryFastTranslateWrite(CpuState& cpu, const CsrBank& csrs, uint64_t vad
   }
 
   const uintptr_t host_addr = static_cast<uintptr_t>(vaddr) + slot.host_addend;
-  const uintptr_t dram_base_host =
-      reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0));
-  paddr_out = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
-  dram_ptr_out = reinterpret_cast<uint8_t*>(host_addr);
+  auto* const host_ptr = reinterpret_cast<uint8_t*>(host_addr);
+  const std::optional<Addr> phys = bus_.HostPtrToPhys(host_ptr);
+  if (!phys.has_value()) {
+    return false;
+  }
+  paddr_out = *phys;
+  dram_ptr_out = host_ptr;
   return true;
 }
 
@@ -694,15 +704,16 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
       const SoftTlbEntry& slot = tlb_.EntryFor(vaddr);
       if (tlb_.LoadWriteTagAtomic(vaddr) == page_vaddr) {
         const uintptr_t host_addr = static_cast<uintptr_t>(vaddr) + slot.host_addend;
-        DramStoreRelaxed(reinterpret_cast<uint8_t*>(host_addr), size, val);
+        auto* const host_ptr = reinterpret_cast<uint8_t*>(host_addr);
+        DramStoreRelaxed(host_ptr, size, val);
 
         if (phys_out != nullptr) {
-          // Every writable SoftTLB entry points into contiguous guest DRAM, so
-          // subtracting `DramHostPtr(DramBase(), 0)` recovers the exact physical
-          // address in O(1) without repeating Sv39 translation.
-          const uintptr_t dram_base_host =
-              reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0));
-          phys_out->paddr1 = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
+          // Every writable SoftTLB entry points into a registered guest DRAM
+          // segment, so `HostPtrToPhys` recovers the exact physical address
+          // without repeating Sv39 translation.
+          const std::optional<Addr> phys = bus_.HostPtrToPhys(host_ptr);
+          assert(phys.has_value() && "SoftTLB write_tag entry must map into registered DRAM");
+          phys_out->paddr1 = phys.value_or(0ULL);
           phys_out->len1 = size;
           phys_out->paddr2 = 0ULL;
           phys_out->len2 = 0U;
@@ -854,12 +865,13 @@ bool Mmu::CboZero(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t* 
     const SoftTlbEntry& entry = tlb_.EntryFor(vaddr_base);
     if (tlb_.LoadWriteTagAtomic(vaddr_base) == (vaddr_base & ~kPageMask)) {
       const uintptr_t host_addr = static_cast<uintptr_t>(vaddr_base) + entry.host_addend;
-      ZeroDramCacheBlockRelaxed(reinterpret_cast<uint8_t*>(host_addr));
+      auto* const host_ptr = reinterpret_cast<uint8_t*>(host_addr);
+      ZeroDramCacheBlockRelaxed(host_ptr);
 
       if (paddr_out != nullptr) {
-        const uintptr_t dram_base_host =
-            reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0));
-        *paddr_out = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
+        const std::optional<Addr> phys = bus_.HostPtrToPhys(host_ptr);
+        assert(phys.has_value() && "SoftTLB write_tag entry must map into registered DRAM");
+        *paddr_out = phys.value_or(0ULL);
       }
       return true;
     }

@@ -88,11 +88,16 @@ Result<LoadedElf> LoadElf64(const std::string& path, AddressSpace& bus, GuestArc
 
     uint8_t* const dst = bus.DramHostPtr(paddr, static_cast<size_t>(memsz));
     if (dst == nullptr) {
+      const auto primary = bus.PrimaryDramSegment();
+      if (!primary.has_value()) {
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "LoadElf64: address space has no primary DRAM segment");
+      }
       return Status::Errorf(
           ErrorCode::ELF_ERROR,
           "LoadElf64: PT_LOAD segment [0x{:x}, +0x{:x}) in '{}' falls outside guest DRAM "
           "[0x{:x}, +0x{:x})",
-          paddr, memsz, path, bus.DramBase(), bus.DramSize());
+          paddr, memsz, path, primary->base, primary->size);
     }
 
     if (filesz > 0ULL) {

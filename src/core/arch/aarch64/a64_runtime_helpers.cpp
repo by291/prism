@@ -77,7 +77,7 @@ void ApplySysRegChanges(CpuState* cpu, A64RuntimeEnv* env, uint32_t change_flags
   if ((change_flags & a64_sysreg_change::kDebug) != 0U) {
     // Debug sysreg updates (`MDSCR_EL1`, `OSLAR_EL1`, `OSDLR_EL1`,
     // `DBGBVR/BCR`, `DBGWVR/WCR`) can arm/disarm watchpoints in both paged
-    // and MMU-off (`TlbBank::MACHINE`) modes and toggle single-step pages.
+    // and MMU-off (`TlbBank::BARE`) modes and toggle single-step pages.
     if (env->mmu != nullptr) {
       env->mmu->FlushAllTlb();
     }

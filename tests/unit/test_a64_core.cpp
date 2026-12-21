@@ -643,15 +643,15 @@ TEST(A64CoreTest, ScopedCpacrFpenAndTtbr0FlushFlagsAndLowHalfSoftTlb) {
   const uint64_t kHighVa = 0xFFFF'8000'8000'2000ULL;
   tlb.InstallTagsInBank(prism::TlbBank::USER, kLowVa, dummy_page, prism::SoftTlb::kTagRead,
                         /*is_global=*/false);
-  tlb.InstallTagsInBank(prism::TlbBank::SUPERVISOR, kLowVa, dummy_page, prism::SoftTlb::kTagRead,
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL, kLowVa, dummy_page, prism::SoftTlb::kTagRead,
                         /*is_global=*/false);
-  tlb.InstallTagsInBank(prism::TlbBank::SUPERVISOR, kHighVa, dummy_page, prism::SoftTlb::kTagRead,
+  tlb.InstallTagsInBank(prism::TlbBank::KERNEL, kHighVa, dummy_page, prism::SoftTlb::kTagRead,
                         /*is_global=*/false);
 
   tlb.FlushLowHalf();
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, kLowVa).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, kLowVa).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, kHighVa).read_tag, kHighVa);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, kLowVa).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::KERNEL, kHighVa).read_tag, kHighVa);
 }
 
 TEST(A64CoreTest, DebugUnitMdscrMaskLocksBreakpointAndWatchpointDecoding) {

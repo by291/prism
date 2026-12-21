@@ -431,7 +431,7 @@ void RiscvCpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool is_w
   ctx.cpu.tlb_ptr = ctx.tlb.Data();
   ctx.cpu.machine_ptr = &env_;
 
-  // Select `TlbBank::MACHINE`, refresh `cpu.tlb_ptr` to the active bank, and
+  // Select `TlbBank::BARE`, refresh `cpu.tlb_ptr` to the active bank, and
   // synchronize privilege-keyed execution engine caches.
   mmu_.SyncActiveTlb(ctx.cpu, csrs_);
   if (ctx.engine != nullptr) {

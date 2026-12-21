@@ -347,6 +347,31 @@ uint8_t* AddressSpace::DramHostPtr(uint64_t paddr, size_t len) const {
   return nullptr;
 }
 
+std::optional<Addr> AddressSpace::HostPtrToPhys(const uint8_t* host_ptr) const noexcept {
+  if (host_ptr == nullptr || segment_count_ == 0U) {
+    return std::nullopt;
+  }
+
+  const uintptr_t ptr = reinterpret_cast<uintptr_t>(host_ptr);
+  for (size_t i = 0U; i < segment_count_; ++i) {
+    const DramSegment& seg = segments_[i];
+    const size_t seg_size = seg.buffer.size();
+    if (seg_size == 0U) {
+      continue;
+    }
+
+    const uintptr_t seg_start = reinterpret_cast<uintptr_t>(seg.buffer.data());
+    // Overflow-safe half-open interval check `[seg_start, seg_start + seg_size)`
+    // using unsigned subtraction (`ptr - seg_start < seg_size`) so high host
+    // addresses can never wrap and one-past-end pointers are rejected.
+    if (ptr >= seg_start && (ptr - seg_start) < static_cast<uintptr_t>(seg_size)) {
+      return seg.base + static_cast<uint64_t>(ptr - seg_start);
+    }
+  }
+
+  return std::nullopt;
+}
+
 const MmioRegion* AddressSpace::FindMmioRegion(uint64_t paddr, size_t len) const noexcept {
   if (len == 0 || mmio_regions_.empty()) {
     return nullptr;

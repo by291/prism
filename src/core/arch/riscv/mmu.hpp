@@ -139,9 +139,9 @@ class Mmu {
   // drifted, and updates `cpu.tlb_ptr` (when non-null) without flushing other banks.
   void SyncActiveTlb(CpuState& cpu, const CsrBank& csrs) noexcept;
 
-  // Invalidates all three Sv39/Sv48/Sv57 `SoftTlb` banks (`USER`, `SUPERVISOR`,
-  // `SUPERVISOR_SUM`) and resets their cached contexts while keeping the bare
-  // `MACHINE` bank warm.
+  // Invalidates all three Sv39/Sv48/Sv57 `SoftTlb` banks (`USER`, `KERNEL`,
+  // `KERNEL_USER_ACCESS`) and resets their cached contexts while keeping the
+  // `BARE` bank warm.
   void FlushSv39Tlb() noexcept;
 
   // Invalidates only non-global (`PTE.G == 0`) entries across all three paged
@@ -149,7 +149,7 @@ class Mmu {
   // ASID-scoped `sfence.vma x0, asid`), keeping global kernel mappings warm.
   void FlushNonGlobalSv39Tlb(const CsrBank& csrs) noexcept;
 
-  // Invalidates all four `SoftTlb` banks (including `MACHINE`) and resets every
+  // Invalidates all four `SoftTlb` banks (including `BARE`) and resets every
   // cached bank context. Used when PMP configuration (`pmpcfg*`/`pmpaddr*`)
   // mutates, since locked PMP rules also constrain M-mode accesses.
   void FlushAllTlb() noexcept;

@@ -68,7 +68,7 @@ void ApplySysRegChanges(CpuState* cpu, X86RuntimeEnv* env, uint32_t change_flags
   }
 
   if ((change_flags & x86_sysreg_change::kTlbFlushAll) != 0U) {
-    // Include `TlbBank::MACHINE` when paging is disabled so relocating
+    // Include `TlbBank::BARE` when paging is disabled so relocating
     // `IA32_APIC_BASE` over DRAM in flat mode drops stale identity entries.
     if ((env->sysregs->Cr0() & kX86Cr0Pg) == 0ULL) {
       env->mmu->FlushAllTlb();
@@ -2006,7 +2006,7 @@ uint64_t HelperX86StacClac(CpuState* cpu, uint64_t is_stac, uint64_t pc, uint64_
   } else {
     X86Rflags(*cpu) &= ~kX86RflagsAc;
   }
-  // Switch between `SUPERVISOR` and `SUPERVISOR_SUM` in O(1) without flushing TBs,
+  // Switch between `KERNEL` and `KERNEL_USER_ACCESS` in O(1) without flushing TBs,
   // and zero `exec_budget` so JIT backends exit and reload pinned `tlb_ptr`.
   env->mmu->SyncActiveTlb(*cpu, *env->sysregs);
   cpu->exec_budget = 0;

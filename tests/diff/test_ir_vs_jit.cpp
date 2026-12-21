@@ -2339,8 +2339,7 @@ TEST(IrVsJitDiffTest, Rv64PmpSubPageExecutionSvpbmtAndSvnapot) {
     EXPECT_EQ(jit.cpu.pending_trap.tval, data_pa + 0x104ULL);
     EXPECT_EQ(jit.cpu.gpr[5], 0x1234'5678ULL);
     EXPECT_EQ(jit.cpu.gpr[8], 0ULL);
-    EXPECT_EQ(jit.tlb.EntryFor(prism::TlbBank::SUPERVISOR, data_pa).write_tag,
-              prism::kInvalidTlbTag);
+    EXPECT_EQ(jit.tlb.EntryFor(prism::TlbBank::KERNEL, data_pa).write_tag, prism::kInvalidTlbTag);
   }
 
   // 1b. Locked M-mode PMP entry (`locked_pa`, `L=1`, R-only): M-mode `ld` passes,
@@ -2455,9 +2454,9 @@ TEST(IrVsJitDiffTest, Rv64PmpSubPageExecutionSvpbmtAndSvnapot) {
     ASSERT_TRUE(jit.bus.ReadPhys(napot_pa + 0xF000ULL, 8, written));
     EXPECT_EQ(written, 0x1111'AAAA'2222'BBBBULL);
     // `sfence.vma x10, x0` must have cleared sub-page 5 and sub-page 15 too!
-    EXPECT_EQ(jit.tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_napot + 0x5000ULL).read_tag,
+    EXPECT_EQ(jit.tlb.EntryFor(prism::TlbBank::KERNEL, va_napot + 0x5000ULL).read_tag,
               prism::kInvalidTlbTag);
-    EXPECT_EQ(jit.tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_napot + 0xF000ULL).write_tag,
+    EXPECT_EQ(jit.tlb.EntryFor(prism::TlbBank::KERNEL, va_napot + 0xF000ULL).write_tag,
               prism::kInvalidTlbTag);
   }
 }

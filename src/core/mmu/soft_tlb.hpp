@@ -1,15 +1,15 @@
 #pragma once
 
 // =============================================================================
-// core/mmu/soft_tlb.hpp — Direct-Mapped Software TLB for ARM64 JIT & Sv39 MMU
+// core/mmu/soft_tlb.hpp — Arch-Neutral 4-Bank Direct-Mapped Software TLB
 // =============================================================================
 //
 // Defines the fixed 1024-entry direct-mapped `SoftTlb` and its 32-byte
-// `SoftTlbEntry` slot layout shared between the C++ Sv39 `Mmu` slow path and
-// emitted ARM64 JIT fast paths:
-//   - Each `SoftTlbEntry` is `alignas(32)` and exactly 32 bytes so ARM64 JIT
-//     code indexes `tlb_ptr + (((vaddr >> 12) & 0x3FF) << 5)` using a single
-//     `ubfx` + `add x_entry, x_tlb, x_idx, lsl #5` sequence.
+// `SoftTlbEntry` slot layout shared between guest MMU slow paths (RV64,
+// AArch64, x86_64) and emitted host JIT fast paths:
+//   - Each `SoftTlbEntry` is `alignas(32)` and exactly 32 bytes so JIT fast
+//     paths index `tlb_ptr + (((vaddr >> 12) & 0x3FF) << 5)` using a single
+//     bitfield extract + shifted add sequence.
 //   - Separate `read_tag`, `write_tag`, and `exec_tag` fields capture page
 //     permissions, hardware `A`/`D` readiness, and code-page write protection
 //     without extra flag branches on the JIT hot path.
@@ -22,9 +22,8 @@
 // 2. `host_addend = reinterpret_cast<uintptr_t>(page_host_ptr) - page_vaddr`
 //    computed in unsigned `uintptr_t` (modulo 2^64) arithmetic. On a TLB hit,
 //    `static_cast<uintptr_t>(vaddr) + host_addend` yields `page_host_ptr +
-//    (vaddr & 0xFFF)` directly—even for high-half canonical RISC-V kernel VAs
-//    (`0xFFFF'FFFF'8000'0000+`)—allowing single-instruction ARM64 indexed
-//    `ldr`/`str` `[x_vaddr, x_addend]`.
+//    (vaddr & 0xFFF)` directly—even for high-half canonical kernel VAs
+//    (`0xFFFF'8000'0000'0000+`)—allowing single-instruction indexed memory ops.
 // 3. All valid permission tags in one `SoftTlbEntry` share `host_addend` and
 //    therefore MUST belong to the exact same `page_vaddr -> page_host_ptr`
 //    mapping; installing a colliding page evicts all prior tags in that slot.
@@ -62,16 +61,16 @@ static_assert(offsetof(SoftTlbEntry, write_tag) == 8);
 static_assert(offsetof(SoftTlbEntry, exec_tag) == 16);
 static_assert(offsetof(SoftTlbEntry, host_addend) == 24);
 
-// Privilege / `sstatus.SUM` partition index for the 4-bank `SoftTlb`.
-// Separating `USER`, `SUPERVISOR`, `SUPERVISOR_SUM`, and `MACHINE` (Bare)
-// lets Linux `ecall` -> `sstatus.SUM` (`copy_to_user`) -> `sret` and OpenSBI
-// `ecall` -> `mret` transitions switch `cpu.tlb_ptr` (`x21`) in O(1) without
-// flushing any cached page translations.
+// Privilege / kernel-user-access partition index for the 4-bank `SoftTlb`.
+// Separating `USER`, `KERNEL`, `KERNEL_USER_ACCESS`, and `BARE` lets
+// user/kernel traps, kernel user-memory access toggles (RV64 `sstatus.SUM`,
+// AArch64 `PSTATE.PAN`, x86_64 `SMAP`/`RFLAGS.AC`), and bare-mode transitions
+// switch `cpu.tlb_ptr` in O(1) without flushing cached page translations.
 enum class TlbBank : uint8_t {
-  USER = 0,            // Sv39 effective data privilege == U.
-  SUPERVISOR = 1,      // Sv39 effective data privilege == S with `SUM == 0`.
-  SUPERVISOR_SUM = 2,  // Sv39 effective data privilege == S with `SUM == 1`.
-  MACHINE = 3,         // Bare physical mapping (`M`-mode or `satp.MODE == Bare`).
+  USER = 0,                // Unprivileged user mode (RV64 U / AArch64 EL0 / x86 CPL=3).
+  KERNEL = 1,              // Kernel mode without user-page data access (SUM=0 / PAN=1 / SMAP&&!AC).
+  KERNEL_USER_ACCESS = 2,  // Kernel mode with user-page data access (SUM=1 / PAN=0 / !SMAP||AC).
+  BARE = 3,                // Bare physical identity mapping (MMU off / RV64 M-mode).
 };
 
 // Fixed 4-bank x 1024-entry direct-mapped software TLB caching 4 KiB guest RAM pages.
@@ -88,7 +87,14 @@ class SoftTlb {
   static constexpr uint8_t kTagWrite = 1U << 1;
   static constexpr uint8_t kTagExec = 1U << 2;
 
-  SoftTlb() noexcept;
+  explicit SoftTlb(uint8_t address_split_bit = 63U) noexcept;
+
+  // Configures the virtual-address bit distinguishing low-half (`bit == 0`) from
+  // high-half (`bit == 1`) translations for `FlushLowHalf*` (default `63U` for
+  // canonical high/low split; `55U` for AArch64 `TTBR0`/`TTBR1` with TBI).
+  // Flushes all banks if the bit changes so `has_low_half_` never goes stale.
+  void SetAddressSplitBit(uint8_t bit) noexcept;
+  uint8_t AddressSplitBit() const noexcept { return address_split_bit_; }
 
   // Selects the active bank exposed by `Data()` and single-bank helpers.
   void SetActiveBank(TlbBank bank) noexcept { active_bank_ = bank; }
@@ -97,22 +103,22 @@ class SoftTlb {
   // Invalidates every entry in a single bank (no-op if that bank is already clean).
   void FlushBank(TlbBank bank) noexcept;
 
-  // Invalidates only non-global (`PTE.G == 0`) entries in `bank`, preserving
-  // global kernel mappings across `csrw satp` / `sfence.vma x0, asid`.
+  // Invalidates only non-global entries in `bank`, preserving global kernel
+  // mappings across address-space switches.
   void FlushNonGlobalBank(TlbBank bank) noexcept;
 
-  // Invalidates all three paged banks (`USER`, `SUPERVISOR`, `SUPERVISOR_SUM`)
-  // while keeping the bare `MACHINE` bank warm across translation switches/flushes.
+  // Invalidates all three paged banks (`USER`, `KERNEL`, `KERNEL_USER_ACCESS`)
+  // while keeping the `BARE` bank warm across translation switches/flushes.
   void FlushPaged() noexcept;
 
   // Invalidates only non-global entries across all three paged banks.
   void FlushNonGlobalPaged() noexcept;
 
   // Invalidates all entries belonging to the low virtual address half
-  // (`bit[55] == 0`, AArch64 `TTBR0_EL1`) across a single bank or all three
-  // paged banks. Preserves all high-half `TTBR1_EL1` kernel entries even when
-  // KPTI maps kernel pages with `nG == 1`, and returns in O(1) for banks that
-  // have not installed any low-half entry.
+  // (`((vaddr >> address_split_bit_) & 1) == 0`) across a single bank or all
+  // three paged banks. Preserves all high-half kernel entries even when mapped
+  // non-global (e.g. KPTI), and returns in O(1) for banks that have not
+  // installed any low-half entry.
   void FlushLowHalfBank(TlbBank bank) noexcept;
   void FlushLowHalf() noexcept;
 
@@ -120,7 +126,7 @@ class SoftTlb {
   void FlushAll() noexcept;
 
   // Invalidates any cached entry matching the 4 KiB virtual page containing
-  // `vaddr` across the paged banks (and the `MACHINE` bank if currently active).
+  // `vaddr` across the paged banks (and the `BARE` bank if currently active).
   void FlushVaddr(uint64_t vaddr) noexcept;
 
   // Unconditionally stores `kInvalidTlbTag` into the `write_tag` slot indexed
@@ -213,7 +219,8 @@ class SoftTlb {
   std::array<bool, kNumBanks> has_global_{false, false, false, false};
   std::array<bool, kNumBanks> has_low_half_{false, false, false, false};
   std::array<bool, kNumBanks> dirty_{true, true, true, true};
-  TlbBank active_bank_ = TlbBank::MACHINE;
+  uint8_t address_split_bit_ = 63U;
+  TlbBank active_bank_ = TlbBank::BARE;
 };
 
 }  // namespace prism

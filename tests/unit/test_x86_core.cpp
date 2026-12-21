@@ -887,7 +887,7 @@ TEST(X86TrapTest, Idt64Ring3To0IstIretqSyscallSysretAndNonCanonicalSysret) {
       prism::MakeX86Exception(X86Exception::PF, true, 0x05U, 0xBADC'0001ULL)));
   EXPECT_FALSE(rig.cpu.trap_pending);
   EXPECT_NE(prism::X86Rflags(rig.cpu) & prism::kX86RflagsAc, 0ULL);
-  EXPECT_EQ(rig.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR_SUM);
+  EXPECT_EQ(rig.tlb.ActiveBank(), prism::TlbBank::KERNEL_USER_ACCESS);
 }
 
 TEST(X86TrapTest, SoftwareInt8AndIrq8DeliveryFaultsDoNotTripleFault) {
@@ -1462,12 +1462,12 @@ TEST(X86SysRegsTest, PseTopologyCpuidLinuxBootMsrsAndApicBaseRelocationFlush) {
   constexpr uint64_t kDramTargetPage = 0x0002'0000ULL;
   uint64_t tmp = 0ULL;
   ASSERT_TRUE(mmu.Load(flat_cpu, flat_sys, kDramTargetPage, prism::MemWidth::U64, tmp));
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, kDramTargetPage).read_tag, kDramTargetPage);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, kDramTargetPage).read_tag, kDramTargetPage);
 
   prism::HelperX86Wrmsr(&flat_cpu, prism::kX86MsrApicBase,
                         kDramTargetPage | X86SysRegBank::kApicBaseEnable, 0x1000ULL, 0U);
   EXPECT_FALSE(flat_cpu.trap_pending);
-  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, kDramTargetPage).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::BARE, kDramTargetPage).read_tag, prism::kInvalidTlbTag);
 }
 
 TEST(X86RuntimeHelpersTest, BulkRepMovsStosMultiPageOverlapWrapSmcWatchpointAndFaults) {

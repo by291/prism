@@ -227,14 +227,14 @@ X86Mmu::X86Mmu(AddressSpace& bus, SoftTlb& tlb, std::function<void(uint64_t)> on
 
 TlbBank X86Mmu::SelectBank(const CpuState& cpu, const X86SysRegBank& sysregs) const noexcept {
   if ((sysregs.Cr0() & kX86Cr0Pg) == 0ULL) {
-    return TlbBank::MACHINE;
+    return TlbBank::BARE;
   }
   if (sysregs.Cpl() == 3U) {
     return TlbBank::USER;
   }
   const bool smap = (sysregs.Cr4() & kX86Cr4Smap) != 0ULL;
   const bool ac = (X86Rflags(cpu) & kX86RflagsAc) != 0ULL;
-  return (smap && !ac) ? TlbBank::SUPERVISOR : TlbBank::SUPERVISOR_SUM;
+  return (smap && !ac) ? TlbBank::KERNEL : TlbBank::KERNEL_USER_ACCESS;
 }
 
 void X86Mmu::SyncActiveTlb(CpuState& cpu, const X86SysRegBank& sysregs) noexcept {
@@ -296,8 +296,8 @@ void X86Mmu::Invlpg(Addr vaddr) noexcept {
       cached_paddr_[b][idx] = PaddrCacheEntry{};
     }
   }
-  if (tlb_.ActiveBank() == TlbBank::MACHINE) {
-    const size_t mb = SoftTlb::BankIndex(TlbBank::MACHINE);
+  if (tlb_.ActiveBank() == TlbBank::BARE) {
+    const size_t mb = SoftTlb::BankIndex(TlbBank::BARE);
     if (cached_paddr_[mb][idx].vtag == page_va) {
       cached_paddr_[mb][idx] = PaddrCacheEntry{};
     }
@@ -508,7 +508,7 @@ bool X86Mmu::TranslateDataPage(const CpuState& cpu, const X86SysRegBank& sysregs
         if (!bus_.IsCodePage(page_pa)) {
           tag_mask |= SoftTlb::kTagWrite;
         }
-        InstallTlbSlot(TlbBank::MACHINE, page_pa, page_pa, host_ptr, tag_mask,
+        InstallTlbSlot(TlbBank::BARE, page_pa, page_pa, host_ptr, tag_mask,
                        /*is_global=*/true, /*is_super=*/false, 0U);
       }
     }

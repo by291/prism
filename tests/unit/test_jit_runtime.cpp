@@ -1015,7 +1015,7 @@ TEST(JitRuntimeTest, Arm64BackendSpilledSoftTlbFastPathAndEdgeMisses) {
 
   alignas(4096) std::array<uint8_t, prism::kPageSize> host_page{};
   prism::SoftTlb tlb{};
-  tlb.SetActiveBank(prism::TlbBank::MACHINE);
+  tlb.SetActiveBank(prism::TlbBank::BARE);
 
   auto init_cpu = [&](uint64_t va, uint64_t sval) {
     prism::CpuState cpu{};

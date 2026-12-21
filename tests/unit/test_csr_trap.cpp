@@ -1782,7 +1782,7 @@ TEST(CsrTrapTest, ApplyCsrChangesMapsArchitecturalDomainsToRuntimeActions) {
   constexpr uint64_t kSupSumVa = 0x0000'3000ULL;
   constexpr uint64_t kMachPa = 0x8000'4000ULL;
 
-  // Enable Sv39 in S-mode so `SyncActiveTlb` switches between `SUPERVISOR` and `SUPERVISOR_SUM`.
+  // Enable Sv39 in S-mode so `SyncActiveTlb` switches between `KERNEL` and `KERNEL_USER_ACCESS`.
   cpu.priv = PrivMode::MACHINE;
   cpu.tlb_ptr = tlb.Data();
   ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kSatp, cpu,
@@ -1790,17 +1790,17 @@ TEST(CsrTrapTest, ApplyCsrChangesMapsArchitecturalDomainsToRuntimeActions) {
                   .ok);
   cpu.priv = PrivMode::SUPERVISOR;
   mmu.SyncActiveTlb(cpu, csrs);
-  ASSERT_EQ(tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
+  ASSERT_EQ(tlb.ActiveBank(), prism::TlbBank::KERNEL);
 
   auto seed_all_banks = [&]() {
     const prism::TlbBank saved = tlb.ActiveBank();
     tlb.SetActiveBank(prism::TlbBank::USER);
     tlb.InstallRead(kUserVa, dummy_page);
-    tlb.SetActiveBank(prism::TlbBank::SUPERVISOR);
+    tlb.SetActiveBank(prism::TlbBank::KERNEL);
     tlb.InstallRead(kSupVa, dummy_page);
-    tlb.SetActiveBank(prism::TlbBank::SUPERVISOR_SUM);
+    tlb.SetActiveBank(prism::TlbBank::KERNEL_USER_ACCESS);
     tlb.InstallRead(kSupSumVa, dummy_page);
-    tlb.SetActiveBank(prism::TlbBank::MACHINE);
+    tlb.SetActiveBank(prism::TlbBank::BARE);
     tlb.InstallRead(kMachPa, dummy_page);
     tlb.SetActiveBank(saved);
   };
@@ -1818,8 +1818,8 @@ TEST(CsrTrapTest, ApplyCsrChangesMapsArchitecturalDomainsToRuntimeActions) {
   prism::ApplyCsrChanges(prism::csr_change::kNone, cpu, csrs, &mmu, &tlb, flush_vaddr);
   EXPECT_EQ(cpu.exec_budget, 64);
   EXPECT_EQ(vaddr_flushes, 0);
-  EXPECT_TRUE(bank_warm(prism::TlbBank::SUPERVISOR, kSupVa));
-  EXPECT_TRUE(bank_warm(prism::TlbBank::MACHINE, kMachPa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::KERNEL, kSupVa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::BARE, kMachPa));
 
   // 2. `kInterruptOrTrapCtrl`: zeroes `exec_budget` only (no TLB or vaddr flush).
   cpu.exec_budget = 64;
@@ -1828,8 +1828,8 @@ TEST(CsrTrapTest, ApplyCsrChangesMapsArchitecturalDomainsToRuntimeActions) {
   EXPECT_EQ(cpu.exec_budget, 0);
   EXPECT_EQ(vaddr_flushes, 0);
   EXPECT_TRUE(bank_warm(prism::TlbBank::USER, kUserVa));
-  EXPECT_TRUE(bank_warm(prism::TlbBank::SUPERVISOR, kSupVa));
-  EXPECT_TRUE(bank_warm(prism::TlbBank::MACHINE, kMachPa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::KERNEL, kSupVa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::BARE, kMachPa));
 
   // 3. `kExecMode`: flushes vaddr cache + zeroes `exec_budget`, leaves all 4 TLB banks warm.
   cpu.exec_budget = 64;
@@ -1837,23 +1837,23 @@ TEST(CsrTrapTest, ApplyCsrChangesMapsArchitecturalDomainsToRuntimeActions) {
   EXPECT_EQ(cpu.exec_budget, 0);
   EXPECT_EQ(vaddr_flushes, 1);
   EXPECT_TRUE(bank_warm(prism::TlbBank::USER, kUserVa));
-  EXPECT_TRUE(bank_warm(prism::TlbBank::SUPERVISOR, kSupVa));
-  EXPECT_TRUE(bank_warm(prism::TlbBank::SUPERVISOR_SUM, kSupSumVa));
-  EXPECT_TRUE(bank_warm(prism::TlbBank::MACHINE, kMachPa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::KERNEL, kSupVa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::KERNEL_USER_ACCESS, kSupSumVa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::BARE, kMachPa));
 
-  // 4. `kTranslationMode`: syncs active SoftTLB bank (`SUPERVISOR` -> `SUPERVISOR_SUM`) + zeroes
+  // 4. `kTranslationMode`: syncs active SoftTLB bank (`KERNEL` -> `KERNEL_USER_ACCESS`) + zeroes
   //    `exec_budget`, without flushing any TLB entries or vaddr cache.
   ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kSstatus, cpu, prism::csr::kSstatusSum).ok);
   cpu.exec_budget = 64;
   prism::ApplyCsrChanges(prism::csr_change::kTranslationMode, cpu, csrs, &mmu, &tlb, flush_vaddr);
   EXPECT_EQ(cpu.exec_budget, 0);
   EXPECT_EQ(vaddr_flushes, 1);
-  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::SUPERVISOR_SUM);
-  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::SUPERVISOR_SUM));
+  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::KERNEL_USER_ACCESS);
+  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::KERNEL_USER_ACCESS));
   EXPECT_TRUE(bank_warm(prism::TlbBank::USER, kUserVa));
-  EXPECT_TRUE(bank_warm(prism::TlbBank::SUPERVISOR, kSupVa));
-  EXPECT_TRUE(bank_warm(prism::TlbBank::SUPERVISOR_SUM, kSupSumVa));
-  EXPECT_TRUE(bank_warm(prism::TlbBank::MACHINE, kMachPa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::KERNEL, kSupVa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::KERNEL_USER_ACCESS, kSupSumVa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::BARE, kMachPa));
 
   // 5. `kMxr`: with `Mmu`, syncs active TLB (flushing affected paged bank while preserving
   //    `MACHINE` bank and vaddr cache); without `Mmu`, falls back to `tlb->FlushPaged()`.
@@ -1864,8 +1864,8 @@ TEST(CsrTrapTest, ApplyCsrChangesMapsArchitecturalDomainsToRuntimeActions) {
   prism::ApplyCsrChanges(prism::csr_change::kMxr, cpu, csrs, &mmu, &tlb, flush_vaddr);
   EXPECT_EQ(cpu.exec_budget, 0);
   EXPECT_EQ(vaddr_flushes, 1);
-  EXPECT_FALSE(bank_warm(prism::TlbBank::SUPERVISOR_SUM, kSupSumVa));
-  EXPECT_TRUE(bank_warm(prism::TlbBank::MACHINE, kMachPa));
+  EXPECT_FALSE(bank_warm(prism::TlbBank::KERNEL_USER_ACCESS, kSupSumVa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::BARE, kMachPa));
 
   seed_all_banks();
   cpu.exec_budget = 64;
@@ -1873,9 +1873,9 @@ TEST(CsrTrapTest, ApplyCsrChangesMapsArchitecturalDomainsToRuntimeActions) {
   EXPECT_EQ(cpu.exec_budget, 0);
   EXPECT_EQ(vaddr_flushes, 1);
   EXPECT_FALSE(bank_warm(prism::TlbBank::USER, kUserVa));
-  EXPECT_FALSE(bank_warm(prism::TlbBank::SUPERVISOR, kSupVa));
-  EXPECT_FALSE(bank_warm(prism::TlbBank::SUPERVISOR_SUM, kSupSumVa));
-  EXPECT_TRUE(bank_warm(prism::TlbBank::MACHINE, kMachPa));
+  EXPECT_FALSE(bank_warm(prism::TlbBank::KERNEL, kSupVa));
+  EXPECT_FALSE(bank_warm(prism::TlbBank::KERNEL_USER_ACCESS, kSupSumVa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::BARE, kMachPa));
 
   // 6. `kAddressTranslation`: flushes all 3 paged banks (keeping `MACHINE` warm), syncs active
   //    TLB bank, flushes vaddr cache, and zeroes `exec_budget`.
@@ -1886,9 +1886,9 @@ TEST(CsrTrapTest, ApplyCsrChangesMapsArchitecturalDomainsToRuntimeActions) {
   EXPECT_EQ(cpu.exec_budget, 0);
   EXPECT_EQ(vaddr_flushes, 2);
   EXPECT_FALSE(bank_warm(prism::TlbBank::USER, kUserVa));
-  EXPECT_FALSE(bank_warm(prism::TlbBank::SUPERVISOR, kSupVa));
-  EXPECT_FALSE(bank_warm(prism::TlbBank::SUPERVISOR_SUM, kSupSumVa));
-  EXPECT_TRUE(bank_warm(prism::TlbBank::MACHINE, kMachPa));
+  EXPECT_FALSE(bank_warm(prism::TlbBank::KERNEL, kSupVa));
+  EXPECT_FALSE(bank_warm(prism::TlbBank::KERNEL_USER_ACCESS, kSupSumVa));
+  EXPECT_TRUE(bank_warm(prism::TlbBank::BARE, kMachPa));
 
   // 7. `kPmp`: flushes all 4 banks (including `MACHINE`), syncs active TLB, flushes vaddr cache,
   //    and zeroes `exec_budget`.
@@ -1898,9 +1898,9 @@ TEST(CsrTrapTest, ApplyCsrChangesMapsArchitecturalDomainsToRuntimeActions) {
   EXPECT_EQ(cpu.exec_budget, 0);
   EXPECT_EQ(vaddr_flushes, 3);
   EXPECT_FALSE(bank_warm(prism::TlbBank::USER, kUserVa));
-  EXPECT_FALSE(bank_warm(prism::TlbBank::SUPERVISOR, kSupVa));
-  EXPECT_FALSE(bank_warm(prism::TlbBank::SUPERVISOR_SUM, kSupSumVa));
-  EXPECT_FALSE(bank_warm(prism::TlbBank::MACHINE, kMachPa));
+  EXPECT_FALSE(bank_warm(prism::TlbBank::KERNEL, kSupVa));
+  EXPECT_FALSE(bank_warm(prism::TlbBank::KERNEL_USER_ACCESS, kSupSumVa));
+  EXPECT_FALSE(bank_warm(prism::TlbBank::BARE, kMachPa));
 
   // 8. `kTriggers`: flushes all 4 banks (including `MACHINE`), flushes vaddr cache, and zeroes
   //    `exec_budget`.
@@ -1910,9 +1910,9 @@ TEST(CsrTrapTest, ApplyCsrChangesMapsArchitecturalDomainsToRuntimeActions) {
   EXPECT_EQ(cpu.exec_budget, 0);
   EXPECT_EQ(vaddr_flushes, 4);
   EXPECT_FALSE(bank_warm(prism::TlbBank::USER, kUserVa));
-  EXPECT_FALSE(bank_warm(prism::TlbBank::SUPERVISOR, kSupVa));
-  EXPECT_FALSE(bank_warm(prism::TlbBank::SUPERVISOR_SUM, kSupSumVa));
-  EXPECT_FALSE(bank_warm(prism::TlbBank::MACHINE, kMachPa));
+  EXPECT_FALSE(bank_warm(prism::TlbBank::KERNEL, kSupVa));
+  EXPECT_FALSE(bank_warm(prism::TlbBank::KERNEL_USER_ACCESS, kSupSumVa));
+  EXPECT_FALSE(bank_warm(prism::TlbBank::BARE, kMachPa));
 }
 
 TEST(CsrTrapTest, SmaiaSsaiaIndirectCsrsMvienMvipTopiAndAtomicTopei) {

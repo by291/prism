@@ -588,9 +588,11 @@ TEST(ArmVirtMachineTest, LoadArm64BootImagesHandlesImageHeaderBssDtbInitrd) {
   AddressSpace bus = std::move(bus_res).Value();
 
   // Poison DRAM with `0xAA` to prove `.bss` tail is explicitly zeroed.
-  uint8_t* const dram_base_ptr = bus.DramHostPtr(vmap::kDramBase, bus.DramSize());
+  const auto primary = bus.PrimaryDramSegment();
+  ASSERT_TRUE(primary.has_value());
+  uint8_t* const dram_base_ptr = bus.DramHostPtr(vmap::kDramBase, primary->size);
   ASSERT_NE(dram_base_ptr, nullptr);
-  std::memset(dram_base_ptr, 0xAA, bus.DramSize());
+  std::memset(dram_base_ptr, 0xAA, primary->size);
 
   Arm64BootLoadRequest req{};
   req.kernel_path = img_path.string();
