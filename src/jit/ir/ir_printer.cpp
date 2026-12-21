@@ -93,20 +93,26 @@ std::string PrintIr(const IrBlock& block) {
                            FormatCond(inst.subop), FormatTemp(inst.src1), FormatTemp(inst.src2));
         break;
 
-      case IrOp::GUEST_LOAD:
-        out += fmt::format("{} = guest_load.{} [{}] ; pc=0x{:x} insns={}\n", FormatTemp(inst.dst),
-                           FormatWidth(inst.subop), FormatTemp(inst.src1), inst.guest_pc,
-                           inst.insns_so_far);
-        break;
-
-      case IrOp::GUEST_STORE:
-        out += fmt::format("guest_store.{} [{}], {} ; pc=0x{:x} insns={}\n",
-                           FormatWidth(inst.subop), FormatTemp(inst.src1), FormatTemp(inst.src2),
+      case IrOp::GUEST_LOAD: {
+        const std::string flags_suffix =
+            (inst.imm != 0ULL) ? fmt::format(" flags=0x{:02x}", inst.imm) : std::string{};
+        out += fmt::format("{} = guest_load.{} [{}]{} ; pc=0x{:x} insns={}\n", FormatTemp(inst.dst),
+                           FormatWidth(inst.subop), FormatTemp(inst.src1), flags_suffix,
                            inst.guest_pc, inst.insns_so_far);
         break;
+      }
 
-      case IrOp::CBO_ZERO:
-        out += fmt::format("cbo.zero [{}] ; pc=0x{:x} insns={}\n", FormatTemp(inst.src1),
+      case IrOp::GUEST_STORE: {
+        const std::string flags_suffix =
+            (inst.imm != 0ULL) ? fmt::format(" flags=0x{:02x}", inst.imm) : std::string{};
+        out += fmt::format("guest_store.{} [{}], {}{} ; pc=0x{:x} insns={}\n",
+                           FormatWidth(inst.subop), FormatTemp(inst.src1), FormatTemp(inst.src2),
+                           flags_suffix, inst.guest_pc, inst.insns_so_far);
+        break;
+      }
+
+      case IrOp::CACHE_ZERO_64:
+        out += fmt::format("cache_zero_64 [{}] ; pc=0x{:x} insns={}\n", FormatTemp(inst.src1),
                            inst.guest_pc, inst.insns_so_far);
         break;
 

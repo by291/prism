@@ -1403,26 +1403,14 @@ struct X86FrontendHarness {
   prism::IrRuntimeHooks Hooks() const {
     prism::IrRuntimeHooks h{};
     h.guest_load = [fn = helpers.load_slow](prism::CpuState& c, prism::Addr vaddr,
-                                            prism::MemWidth w, prism::Addr pc, uint16_t insns,
-                                            uint64_t& val_out) {
-      val_out = fn(&c, vaddr, prism::PackMemArg(w, insns), pc, 0ULL);
-      return !c.trap_pending && !c.debug_exit_pending;
-    };
-    h.guest_store = [fn = helpers.store_slow](prism::CpuState& c, prism::Addr vaddr, uint64_t val,
-                                              prism::MemWidth w, prism::Addr pc, uint16_t insns) {
-      fn(&c, vaddr, val, prism::PackMemArg(w, insns), pc);
-      return !c.trap_pending && !c.debug_exit_pending;
-    };
-    h.guest_load_flags = [fn = helpers.load_slow](
-                             prism::CpuState& c, prism::Addr vaddr, prism::MemWidth w,
-                             uint8_t mem_flags, prism::Addr pc, uint16_t insns, uint64_t& val_out) {
+                                            prism::MemWidth w, uint8_t mem_flags, prism::Addr pc,
+                                            uint16_t insns, uint64_t& val_out) {
       val_out = fn(&c, vaddr, prism::PackMemArg(w, insns, mem_flags), pc, 0ULL);
       return !c.trap_pending && !c.debug_exit_pending;
     };
-    h.guest_store_flags = [fn = helpers.store_slow](prism::CpuState& c, prism::Addr vaddr,
-                                                    uint64_t val, prism::MemWidth w,
-                                                    uint8_t mem_flags, prism::Addr pc,
-                                                    uint16_t insns) {
+    h.guest_store = [fn = helpers.store_slow](prism::CpuState& c, prism::Addr vaddr, uint64_t val,
+                                              prism::MemWidth w, uint8_t mem_flags, prism::Addr pc,
+                                              uint16_t insns) {
       fn(&c, vaddr, val, prism::PackMemArg(w, insns, mem_flags), pc);
       return !c.trap_pending && !c.debug_exit_pending;
     };

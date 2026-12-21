@@ -139,6 +139,10 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
         if (inst.subop > static_cast<uint8_t>(MemWidth::U64)) {
           return Fail(err, fmt::format("inst[{}]: invalid MemWidth {}", i, inst.subop));
         }
+        if (inst.imm > 0xFFULL) {
+          return Fail(err, fmt::format("inst[{}]: invalid {} mem_flags 0x{:x} (> 0xff)", i,
+                                       IrOpName(inst.op), inst.imm));
+        }
         break;
 
       case IrOp::BRANCH_COND:

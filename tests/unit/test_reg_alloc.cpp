@@ -114,7 +114,7 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
     if (inst.op == prism::IrOp::CALL_HELPER) {
       call_sites.push_back(i);
     } else if (inst.op == prism::IrOp::GUEST_LOAD || inst.op == prism::IrOp::GUEST_STORE ||
-               inst.op == prism::IrOp::CBO_ZERO) {
+               inst.op == prism::IrOp::CACHE_ZERO_64) {
       if (target.preserve_caller_saved_in_mem_slow_stub) {
         mem_slow_sites.push_back(i);
       } else {
@@ -1209,8 +1209,8 @@ TEST(RegAllocTest, CboZeroTracksMemSlowLiveCallerMasksAndCzeroCoalesces) {
   const prism::TargetRegInfo x64 = prism::MakeX86_64TargetRegInfo();
   const prism::TargetRegInfo a64 = prism::MakeArm64TargetRegInfo();
 
-  // 1. `CBO_ZERO` behaves identically to `GUEST_STORE` for cold-path caller-saved
-  //    preservation: 5 live temps across `CBO_ZERO` on x86_64 achieve 0 spills
+  // 1. `CACHE_ZERO_64` behaves identically to `GUEST_STORE` for cold-path caller-saved
+  //    preservation: 5 live temps across `CACHE_ZERO_64` on x86_64 achieve 0 spills
   //    and record exact `mem_slow_live_caller_masks`.
   for (const prism::TargetRegInfo& target : {x64, a64}) {
     prism::IrBuilder b(0x8000'0000ULL);
@@ -1219,7 +1219,7 @@ TEST(RegAllocTest, CboZeroTracksMemSlowLiveCallerMasksAndCzeroCoalesces) {
       live.push_back(b.EmitReadGpr(static_cast<prism::RegIdx>(10 + i)));
     }
     const size_t cbo_idx = b.NextInstIndex();
-    b.EmitCboZero(live[0]);
+    b.EmitCacheZero64(live[0]);
     for (int i = 0; i < 5; ++i) {
       b.EmitWriteGpr(static_cast<prism::RegIdx>(20 + i), live[static_cast<size_t>(i)]);
     }

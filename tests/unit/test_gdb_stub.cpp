@@ -2461,21 +2461,22 @@ TEST(GdbWatchpointTest, WatchpointSetsDebugExitPendingWithoutTouchingTrapOrReser
 
   // 3. `RunIrBlock` with `SharedIrRuntimeHooks`-equivalent hooks (`!cpu.HasPendingExit()`):
   //    verify BOTH outer and inner abort guards in `GUEST_LOAD`, `GUEST_STORE`,
-  //    `CBO_ZERO`, and `CALL_HELPER` never re-set `cpu.trap_pending = true` and
+  //    `CACHE_ZERO_64`, and `CALL_HELPER` never re-set `cpu.trap_pending = true` and
   //    abort before any trailing `WRITE_GPR` / `EXIT_DIRECT` executes.
   prism::IrRuntimeHooks hooks{};
   hooks.guest_load = [](prism::CpuState& cpu, prism::Addr vaddr, prism::MemWidth width,
-                        prism::Addr pc, uint16_t insns, uint64_t& out) -> bool {
-    out = prism::HelperLoadSlow(&cpu, vaddr, prism::PackMemArg(width, insns), pc, 0ULL);
+                        uint8_t mem_flags, prism::Addr pc, uint16_t insns, uint64_t& out) -> bool {
+    out = prism::HelperLoadSlow(&cpu, vaddr, prism::PackMemArg(width, insns, mem_flags), pc, 0ULL);
     return !cpu.HasPendingExit();
   };
   hooks.guest_store = [](prism::CpuState& cpu, prism::Addr vaddr, uint64_t val,
-                         prism::MemWidth width, prism::Addr pc, uint16_t insns) -> bool {
-    (void)prism::HelperStoreSlow(&cpu, vaddr, val, prism::PackMemArg(width, insns), pc);
+                         prism::MemWidth width, uint8_t mem_flags, prism::Addr pc,
+                         uint16_t insns) -> bool {
+    (void)prism::HelperStoreSlow(&cpu, vaddr, val, prism::PackMemArg(width, insns, mem_flags), pc);
     return !cpu.HasPendingExit();
   };
-  hooks.cbo_zero = [](prism::CpuState& cpu, prism::Addr vaddr, uint16_t insns,
-                      prism::Addr pc) -> bool {
+  hooks.cache_zero_64 = [](prism::CpuState& cpu, prism::Addr vaddr, uint16_t insns,
+                           prism::Addr pc) -> bool {
     (void)prism::HelperCboZero(&cpu, vaddr, insns, pc, 0ULL);
     return !cpu.HasPendingExit();
   };
@@ -2514,12 +2515,12 @@ TEST(GdbWatchpointTest, WatchpointSetsDebugExitPendingWithoutTouchingTrapOrReser
     EXPECT_EQ(cpu.gpr[11], 0ULL);
   }
 
-  // 3c. `CBO_ZERO` watchpoint abort.
+  // 3c. `CACHE_ZERO_64` watchpoint abort.
   {
     prism::IrBuilder b(kTestPc);
     b.SetCurrentGuestPc(kTestPc, 6U);
     const prism::IrTemp addr_t = b.EmitConst(kWatchedAddr);
-    b.EmitCboZero(addr_t);
+    b.EmitCacheZero64(addr_t);
     const prism::IrTemp marker_t = b.EmitConst(1U);
     b.EmitWriteGpr(12U, marker_t);
     b.EmitExitDirect(0U, kTestPc + 4ULL, 7U);

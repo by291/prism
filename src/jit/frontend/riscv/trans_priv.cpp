@@ -84,13 +84,13 @@ TransStatus TranslatePriv(TransContext& ctx, const DecodedInst& inst) {
     case RvOpcode::CBO_ZERO: {
       // `TbSpecFlags::cboz_enabled` bakes `(priv, menvcfg.CBZE, senvcfg.CBZE)`
       // into the TB key so disabled modes trap directly without a runtime check,
-      // while enabled modes stay in the same TB via inline SoftTLB `CBO_ZERO`.
+      // while enabled modes stay in the same TB via inline SoftTLB `CACHE_ZERO_64`.
       if (!ctx.cboz_enabled) {
         return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION),
                             inst.raw);
       }
       const IrTemp t_vaddr = ctx.ir.EmitReadGpr(inst.rs1);
-      ctx.ir.EmitCboZero(t_vaddr);
+      ctx.ir.EmitCacheZero64(t_vaddr);
       return TransStatus::CONTINUE;
     }
 

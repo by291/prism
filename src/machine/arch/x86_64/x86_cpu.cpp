@@ -26,23 +26,13 @@ namespace {
 const IrRuntimeHooks& SharedX86IrHooks() {
   static const IrRuntimeHooks kHooks = []() {
     IrRuntimeHooks h{};
-    h.guest_load = [](CpuState& cpu, Addr vaddr, MemWidth width, Addr pc, uint16_t insns,
-                      uint64_t& out) -> bool {
-      out = HelperX86LoadSlow(&cpu, vaddr, PackMemArg(width, insns), pc, 0ULL);
-      return !cpu.HasPendingExit();
-    };
-    h.guest_store = [](CpuState& cpu, Addr vaddr, uint64_t val, MemWidth width, Addr pc,
-                       uint16_t insns) -> bool {
-      (void)HelperX86StoreSlow(&cpu, vaddr, val, PackMemArg(width, insns), pc);
-      return !cpu.HasPendingExit();
-    };
-    h.guest_load_flags = [](CpuState& cpu, Addr vaddr, MemWidth width, uint8_t mem_flags, Addr pc,
-                            uint16_t insns, uint64_t& out) -> bool {
+    h.guest_load = [](CpuState& cpu, Addr vaddr, MemWidth width, uint8_t mem_flags, Addr pc,
+                      uint16_t insns, uint64_t& out) -> bool {
       out = HelperX86LoadSlow(&cpu, vaddr, PackMemArg(width, insns, mem_flags), pc, 0ULL);
       return !cpu.HasPendingExit();
     };
-    h.guest_store_flags = [](CpuState& cpu, Addr vaddr, uint64_t val, MemWidth width,
-                             uint8_t mem_flags, Addr pc, uint16_t insns) -> bool {
+    h.guest_store = [](CpuState& cpu, Addr vaddr, uint64_t val, MemWidth width, uint8_t mem_flags,
+                       Addr pc, uint16_t insns) -> bool {
       (void)HelperX86StoreSlow(&cpu, vaddr, val, PackMemArg(width, insns, mem_flags), pc);
       return !cpu.HasPendingExit();
     };

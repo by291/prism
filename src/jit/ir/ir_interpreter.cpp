@@ -22,7 +22,7 @@ uint64_t InvokeHelperDefault(void* fn, CpuState& cpu, const uint64_t args[4],
   if (fn == nullptr) {
     return 0;
   }
-  return reinterpret_cast<IrHelperFn>(fn)(&cpu, args[0], args[1], args[2], args[3]);
+  return reinterpret_cast<HelperFn>(fn)(&cpu, args[0], args[1], args[2], args[3]);
 }
 
 }  // namespace
@@ -107,7 +107,7 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         const uint8_t mem_flags = static_cast<uint8_t>(inst.imm);
         const Addr fault_pc =
             block.pcrel ? (cpu.pc_page_base + (inst.guest_pc & kPageMask)) : inst.guest_pc;
-        if (!hooks.guest_load_flags && !hooks.guest_load) {
+        if (!hooks.guest_load) {
           cpu.trap_pending = true;
           cpu.pending_trap = TrapCause::RawException(hooks.unbound_load_fault_code, vaddr);
           cpu.pc = fault_pc;
@@ -117,10 +117,7 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
 
         uint64_t loaded = 0;
         const bool ok =
-            hooks.guest_load_flags
-                ? hooks.guest_load_flags(cpu, vaddr, width, mem_flags, fault_pc, inst.insns_so_far,
-                                         loaded)
-                : hooks.guest_load(cpu, vaddr, width, fault_pc, inst.insns_so_far, loaded);
+            hooks.guest_load(cpu, vaddr, width, mem_flags, fault_pc, inst.insns_so_far, loaded);
         if (!ok || cpu.HasPendingExit()) {
           if (!cpu.HasPendingExit()) {
             cpu.trap_pending = true;
@@ -138,7 +135,7 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         const uint8_t mem_flags = static_cast<uint8_t>(inst.imm);
         const Addr fault_pc =
             block.pcrel ? (cpu.pc_page_base + (inst.guest_pc & kPageMask)) : inst.guest_pc;
-        if (!hooks.guest_store_flags && !hooks.guest_store) {
+        if (!hooks.guest_store) {
           cpu.trap_pending = true;
           cpu.pending_trap = TrapCause::RawException(hooks.unbound_store_fault_code, vaddr);
           cpu.pc = fault_pc;
@@ -147,10 +144,7 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         }
 
         const bool ok =
-            hooks.guest_store_flags
-                ? hooks.guest_store_flags(cpu, vaddr, val, width, mem_flags, fault_pc,
-                                          inst.insns_so_far)
-                : hooks.guest_store(cpu, vaddr, val, width, fault_pc, inst.insns_so_far);
+            hooks.guest_store(cpu, vaddr, val, width, mem_flags, fault_pc, inst.insns_so_far);
         if (!ok || cpu.HasPendingExit()) {
           if (!cpu.HasPendingExit()) {
             cpu.trap_pending = true;
@@ -160,11 +154,11 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         break;
       }
 
-      case IrOp::CBO_ZERO: {
+      case IrOp::CACHE_ZERO_64: {
         const Addr vaddr = temps[inst.src1];
         const Addr fault_pc =
             block.pcrel ? (cpu.pc_page_base + (inst.guest_pc & kPageMask)) : inst.guest_pc;
-        if (!hooks.cbo_zero) {
+        if (!hooks.cache_zero_64) {
           cpu.trap_pending = true;
           cpu.pending_trap = TrapCause::RawException(hooks.unbound_store_fault_code, vaddr);
           cpu.pc = fault_pc;
@@ -172,7 +166,7 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
           return;
         }
 
-        const bool ok = hooks.cbo_zero(cpu, vaddr, inst.insns_so_far, fault_pc);
+        const bool ok = hooks.cache_zero_64(cpu, vaddr, inst.insns_so_far, fault_pc);
         if (!ok || cpu.HasPendingExit()) {
           if (!cpu.HasPendingExit()) {
             cpu.trap_pending = true;

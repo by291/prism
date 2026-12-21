@@ -1144,7 +1144,7 @@ void EmitBitmanipAndExtInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSl
 }
 
 // Lowers inline SoftTLB guest memory operations (`GUEST_LOAD`, `GUEST_STORE`,
-// `CBO_ZERO`) and records their out-of-line slow-path stubs for emission at the
+// `CACHE_ZERO_64`) and records their out-of-line slow-path stubs for emission at the
 // tail of the Translation Block.
 void EmitMemoryInst(EmitCtx& ctx, size_t idx, const IrInst& inst) {
   asmjit::a64::Assembler& a = ctx.a;
@@ -1215,25 +1215,26 @@ void EmitMemoryInst(EmitCtx& ctx, size_t idx, const IrInst& inst) {
       return;
     }
 
-    case IrOp::CBO_ZERO: {
+    case IrOp::CACHE_ZERO_64: {
       const asmjit::Label slow_label = a.newLabel();
       const asmjit::Label resume_label = a.newLabel();
       const SoftTlbFastRegs fast = EmitSoftTlbFastPath(ctx, inst, /*is_store=*/true, slow_label);
 
       // Compute 64-byte-aligned host pointer `host_addend + (vaddr & ~63)` and
       // clear the entire cache block with 4 paired zero-register stores.
-      ctx.Check(a.and_(asmjit::a64::x16, fast.vaddr, ~uint64_t{63}), "and cbo_zero align");
-      ctx.Check(a.add(asmjit::a64::x16, fast.host_addend, asmjit::a64::x16), "add cbo_zero ptr");
+      ctx.Check(a.and_(asmjit::a64::x16, fast.vaddr, ~uint64_t{63}), "and cache_zero_64 align");
+      ctx.Check(a.add(asmjit::a64::x16, fast.host_addend, asmjit::a64::x16),
+                "add cache_zero_64 ptr");
       ctx.Check(a.stp(asmjit::a64::xzr, asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x16, 0)),
-                "stp cbo_zero 0");
+                "stp cache_zero_64 0");
       ctx.Check(a.stp(asmjit::a64::xzr, asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x16, 16)),
-                "stp cbo_zero 16");
+                "stp cache_zero_64 16");
       ctx.Check(a.stp(asmjit::a64::xzr, asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x16, 32)),
-                "stp cbo_zero 32");
+                "stp cache_zero_64 32");
       ctx.Check(a.stp(asmjit::a64::xzr, asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x16, 48)),
-                "stp cbo_zero 48");
+                "stp cache_zero_64 48");
 
-      ctx.Check(a.bind(resume_label), "bind cbo_zero_resume");
+      ctx.Check(a.bind(resume_label), "bind cache_zero_64_resume");
       ctx.mem_slow_stubs.push_back(MemSlowStub{idx, inst, slow_label, resume_label});
       return;
     }
@@ -1495,7 +1496,7 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
 
     case IrOp::GUEST_LOAD:
     case IrOp::GUEST_STORE:
-    case IrOp::CBO_ZERO:
+    case IrOp::CACHE_ZERO_64:
       EmitMemoryInst(ctx, idx, inst);
       return;
 

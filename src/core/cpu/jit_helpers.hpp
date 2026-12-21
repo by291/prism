@@ -10,7 +10,7 @@
 //     AAPCS64 (`x0..x4 -> x0`), System V AMD64 (`rdi,rsi,rdx,rcx,r8 -> rax`),
 //     and `IrInterpreter` helper dispatch without type-punning UB.
 //   - `JitSlowPathHelpers`: the exact 3 slow-path entry points emitted by JIT
-//     memory/cache-zero stubs (`load_slow`, `store_slow`, `cbo_zero`).
+//     memory/cache-zero stubs (`load_slow`, `store_slow`, `cache_zero_64`).
 //   - `PackMemArg` / `UnpackMemWidth` / `UnpackMemInsns` / `UnpackMemFlags`:
 //     bit-packed argument codec shared between JIT slow-path emitters and
 //     per-architecture memory helper implementations.
@@ -66,7 +66,7 @@ constexpr uint8_t UnpackMemFlags(uint64_t packed) noexcept {
 struct JitSlowPathHelpers {
   HelperFn load_slow = nullptr;
   HelperFn store_slow = nullptr;
-  HelperFn cbo_zero = nullptr;
+  HelperFn cache_zero_64 = nullptr;
 };
 
 }  // namespace prism

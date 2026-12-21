@@ -4,7 +4,7 @@
 //
 // Lowers AArch64 system, barrier, hint, and exception-generating instructions:
 //   - `MRS`, `MSR` (register & PSTATE immediate `SPSel`/`PAN`/`DAIFSet`/`DAIFClr`)
-//   - `SYS` (`DC ZVA` inline via `CBO_ZERO` + `TLBI`/`AT`/`IC`/`DC` via helper)
+//   - `SYS` (`DC ZVA` inline via `CACHE_ZERO_64` + `TLBI`/`AT`/`IC`/`DC` via helper)
 //   - `SVC`, `HVC`, `SMC`, `ERET`, `BRK`, `HLT`
 //   - `NOP`, `YIELD`, `WFE`, `SEV`, `SEVL` (no-ops), `WFI` (sleep exit)
 //   - `DMB`, `DSB`, `ISB`, `CLREX`
@@ -307,13 +307,13 @@ A64TransStatus TranslateA64Sys(A64TransCtx& ctx, const DecodedA64Insn& insn) {
       const uint8_t crm = static_cast<uint8_t>((raw >> 8) & 15U);
       const uint8_t op2 = static_cast<uint8_t>((raw >> 5) & 7U);
 
-      // `DC ZVA` (`op1=3, CRn=7, CRm=4, op2=1`): lower via `CBO_ZERO` fast path!
+      // `DC ZVA` (`op1=3, CRn=7, CRm=4, op2=1`): lower via `CACHE_ZERO_64` fast path!
       if (op1 == 3U && crn == 7U && crm == 4U && op2 == 1U) {
         if (ctx.spec.el == 0U && !ctx.spec.dze) {
           return ctx.EmitIllegal();
         }
         const IrTemp vaddr = ctx.ReadRegOrZero(insn.rd, /*is_64=*/true);
-        b.EmitCboZero(vaddr);
+        b.EmitCacheZero64(vaddr);
         return A64TransStatus::CONTINUE;
       }
 

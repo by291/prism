@@ -2578,7 +2578,7 @@ class MockDebugArchCpu final : public prism::ArchCpu {
     return prism::JitSlowPathHelpers{
         .load_slow = &DummySlowPath,
         .store_slow = &DummySlowPath,
-        .cbo_zero = &DummySlowPath,
+        .cache_zero_64 = &DummySlowPath,
     };
   }
   const prism::IrRuntimeHooks& IrHooks() const noexcept override { return ir_hooks_; }

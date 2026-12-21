@@ -160,8 +160,8 @@ void IrBuilder::EmitGuestStore(MemWidth width, IrTemp vaddr, IrTemp val, uint8_t
   block_.insts.push_back(inst);
 }
 
-void IrBuilder::EmitCboZero(IrTemp vaddr) {
-  IrInst inst = MakeBaseInst(IrOp::CBO_ZERO);
+void IrBuilder::EmitCacheZero64(IrTemp vaddr) {
+  IrInst inst = MakeBaseInst(IrOp::CACHE_ZERO_64);
   inst.src1 = vaddr;
   block_.insts.push_back(inst);
 }

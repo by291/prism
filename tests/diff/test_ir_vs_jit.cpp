@@ -192,17 +192,17 @@ class MockMmioDevice final : public Device {
 
 IrRuntimeHooks MakeRealIrHooks() {
   IrRuntimeHooks hooks{};
-  hooks.guest_load = [](CpuState& cpu, uint64_t vaddr, MemWidth width, uint64_t pc, uint16_t insns,
-                        uint64_t& out) -> bool {
-    out = prism::HelperLoadSlow(&cpu, vaddr, prism::PackMemArg(width, insns), pc, 0);
+  hooks.guest_load = [](CpuState& cpu, uint64_t vaddr, MemWidth width, uint8_t mem_flags,
+                        uint64_t pc, uint16_t insns, uint64_t& out) -> bool {
+    out = prism::HelperLoadSlow(&cpu, vaddr, prism::PackMemArg(width, insns, mem_flags), pc, 0);
     return !cpu.trap_pending;
   };
-  hooks.guest_store = [](CpuState& cpu, uint64_t vaddr, uint64_t val, MemWidth width, uint64_t pc,
-                         uint16_t insns) -> bool {
-    (void)prism::HelperStoreSlow(&cpu, vaddr, val, prism::PackMemArg(width, insns), pc);
+  hooks.guest_store = [](CpuState& cpu, uint64_t vaddr, uint64_t val, MemWidth width,
+                         uint8_t mem_flags, uint64_t pc, uint16_t insns) -> bool {
+    (void)prism::HelperStoreSlow(&cpu, vaddr, val, prism::PackMemArg(width, insns, mem_flags), pc);
     return !cpu.trap_pending;
   };
-  hooks.cbo_zero = [](CpuState& cpu, uint64_t vaddr, uint16_t insns, uint64_t pc) -> bool {
+  hooks.cache_zero_64 = [](CpuState& cpu, uint64_t vaddr, uint16_t insns, uint64_t pc) -> bool {
     (void)prism::HelperCboZero(&cpu, vaddr, insns, pc, 0);
     return !cpu.trap_pending;
   };

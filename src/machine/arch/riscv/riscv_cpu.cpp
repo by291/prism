@@ -64,20 +64,22 @@ uint32_t LoadLe32(std::span<const uint8_t> data) noexcept {
 const IrRuntimeHooks& SharedRiscvIrHooks() {
   static const IrRuntimeHooks kHooks = []() {
     IrRuntimeHooks h{};
-    h.guest_load = [](CpuState& cpu, Addr vaddr, MemWidth width, Addr pc, uint16_t insns,
-                      uint64_t& out) -> bool {
-      out = HelperLoadSlow(&cpu, vaddr, PackMemArg(width, insns), pc, 0);
+    h.guest_load = [](CpuState& cpu, Addr vaddr, MemWidth width, uint8_t mem_flags, Addr pc,
+                      uint16_t insns, uint64_t& out) -> bool {
+      out = HelperLoadSlow(&cpu, vaddr, PackMemArg(width, insns, mem_flags), pc, 0);
       return !cpu.HasPendingExit();
     };
-    h.guest_store = [](CpuState& cpu, Addr vaddr, uint64_t val, MemWidth width, Addr pc,
-                       uint16_t insns) -> bool {
-      (void)HelperStoreSlow(&cpu, vaddr, val, PackMemArg(width, insns), pc);
+    h.guest_store = [](CpuState& cpu, Addr vaddr, uint64_t val, MemWidth width, uint8_t mem_flags,
+                       Addr pc, uint16_t insns) -> bool {
+      (void)HelperStoreSlow(&cpu, vaddr, val, PackMemArg(width, insns, mem_flags), pc);
       return !cpu.HasPendingExit();
     };
-    h.cbo_zero = [](CpuState& cpu, Addr vaddr, uint16_t insns, Addr pc) -> bool {
+    h.cache_zero_64 = [](CpuState& cpu, Addr vaddr, uint16_t insns, Addr pc) -> bool {
       (void)HelperCboZero(&cpu, vaddr, insns, pc, 0);
       return !cpu.HasPendingExit();
     };
+    h.unbound_load_fault_code = static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT);
+    h.unbound_store_fault_code = static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT);
     return h;
   }();
   return kHooks;

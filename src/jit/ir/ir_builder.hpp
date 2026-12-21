@@ -66,7 +66,7 @@ class IrBuilder {
   // SoftTLB-backed guest memory accesses (`mem_flags` forwarded to slow path).
   IrTemp EmitGuestLoad(MemWidth width, IrTemp vaddr, uint8_t mem_flags = 0U);
   void EmitGuestStore(MemWidth width, IrTemp vaddr, IrTemp val, uint8_t mem_flags = 0U);
-  void EmitCboZero(IrTemp vaddr);
+  void EmitCacheZero64(IrTemp vaddr);
 
   // Intra-block forward conditional branch. Returns the instruction index of
   // the emitted `BranchCond` so callers can later call `patch_branch_target`.

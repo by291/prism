@@ -205,7 +205,7 @@ inline constexpr uint64_t kSatpModeSv57 = 10;
 
 // Pure architectural mutation domains returned by `CsrBank` write APIs.
 // Layer 0 (`core`) reports only which architectural domains mutated; Layer 2
-// `ApplyCsrChanges` (`src/runtime/runtime_helpers.cpp`) translates these bits
+// `ApplyCsrChanges` (`src/core/arch/riscv/runtime_helpers.cpp`) translates these bits
 // into SoftTLB, vaddr-TB/JumpCache, and execution-slice actions.
 namespace csr_change {
 

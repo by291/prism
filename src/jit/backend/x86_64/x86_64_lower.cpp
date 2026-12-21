@@ -1339,7 +1339,7 @@ void EmitBitmanipAndExtInst(EmitCtx& ctx, const IrInst& inst) {
 }
 
 // Lowers inline SoftTLB guest memory operations (`GUEST_LOAD`, `GUEST_STORE`,
-// `CBO_ZERO`) and records their out-of-line slow-path stubs for emission at the
+// `CACHE_ZERO_64`) and records their out-of-line slow-path stubs for emission at the
 // tail of the Translation Block.
 void EmitMemoryInst(EmitCtx& ctx, size_t idx, const IrInst& inst) {
   x86::Assembler& a = ctx.a;
@@ -1411,20 +1411,20 @@ void EmitMemoryInst(EmitCtx& ctx, size_t idx, const IrInst& inst) {
       return;
     }
 
-    case IrOp::CBO_ZERO: {
+    case IrOp::CACHE_ZERO_64: {
       const Label slow_label = a.newLabel();
       const Label resume_label = a.newLabel();
       const x86::Gpq host_ptr = EmitSoftTlbFastPath(ctx, inst, /*is_store=*/true, slow_label);
 
       // `EmitSoftTlbFastPath` returns `r11 = host_addend + (vaddr & ~63)`; clear
       // the 64-byte cache block with 4 baseline-SSE2 unaligned 16-byte stores.
-      ctx.Check(a.pxor(x86::xmm0, x86::xmm0), "pxor cbo_zero");
-      ctx.Check(a.movups(x86::xmmword_ptr(host_ptr, 0), x86::xmm0), "movups cbo_zero 0");
-      ctx.Check(a.movups(x86::xmmword_ptr(host_ptr, 16), x86::xmm0), "movups cbo_zero 16");
-      ctx.Check(a.movups(x86::xmmword_ptr(host_ptr, 32), x86::xmm0), "movups cbo_zero 32");
-      ctx.Check(a.movups(x86::xmmword_ptr(host_ptr, 48), x86::xmm0), "movups cbo_zero 48");
+      ctx.Check(a.pxor(x86::xmm0, x86::xmm0), "pxor cache_zero_64");
+      ctx.Check(a.movups(x86::xmmword_ptr(host_ptr, 0), x86::xmm0), "movups cache_zero_64 0");
+      ctx.Check(a.movups(x86::xmmword_ptr(host_ptr, 16), x86::xmm0), "movups cache_zero_64 16");
+      ctx.Check(a.movups(x86::xmmword_ptr(host_ptr, 32), x86::xmm0), "movups cache_zero_64 32");
+      ctx.Check(a.movups(x86::xmmword_ptr(host_ptr, 48), x86::xmm0), "movups cache_zero_64 48");
 
-      ctx.Check(a.bind(resume_label), "bind cbo_zero_resume");
+      ctx.Check(a.bind(resume_label), "bind cache_zero_64_resume");
       ctx.mem_slow_stubs.push_back(MemSlowStub{idx, inst, slow_label, resume_label});
       return;
     }
@@ -1683,7 +1683,7 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
 
     case IrOp::GUEST_LOAD:
     case IrOp::GUEST_STORE:
-    case IrOp::CBO_ZERO:
+    case IrOp::CACHE_ZERO_64:
       EmitMemoryInst(ctx, idx, inst);
       return;
 

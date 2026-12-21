@@ -97,17 +97,19 @@ struct A64DiffEnv {
 
   IrRuntimeHooks Hooks() const {
     IrRuntimeHooks h{};
-    h.guest_load = [fn = helpers.load_slow](CpuState& c, Addr vaddr, prism::MemWidth w, Addr pc,
-                                            uint16_t insns, uint64_t& val_out) {
-      val_out = fn(&c, vaddr, prism::PackMemArg(w, insns), pc, 0ULL);
+    h.guest_load = [fn = helpers.load_slow](CpuState& c, Addr vaddr, prism::MemWidth w,
+                                            uint8_t mem_flags, Addr pc, uint16_t insns,
+                                            uint64_t& val_out) {
+      val_out = fn(&c, vaddr, prism::PackMemArg(w, insns, mem_flags), pc, 0ULL);
       return !c.trap_pending && !c.debug_exit_pending;
     };
     h.guest_store = [fn = helpers.store_slow](CpuState& c, Addr vaddr, uint64_t val,
-                                              prism::MemWidth w, Addr pc, uint16_t insns) {
-      fn(&c, vaddr, val, prism::PackMemArg(w, insns), pc);
+                                              prism::MemWidth w, uint8_t mem_flags, Addr pc,
+                                              uint16_t insns) {
+      fn(&c, vaddr, val, prism::PackMemArg(w, insns, mem_flags), pc);
       return !c.trap_pending && !c.debug_exit_pending;
     };
-    h.cbo_zero = [fn = helpers.dc_zva](CpuState& c, Addr vaddr, uint16_t insns, Addr pc) {
+    h.cache_zero_64 = [fn = helpers.dc_zva](CpuState& c, Addr vaddr, uint16_t insns, Addr pc) {
       fn(&c, vaddr, insns, pc, 0ULL);
       return !c.trap_pending && !c.debug_exit_pending;
     };

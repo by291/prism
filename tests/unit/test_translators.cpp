@@ -508,13 +508,15 @@ TEST(TranslatorExtTest, Rv64iLoadsStoresAluWOpsAndFence) {
   int load_count = 0;
 
   IrRuntimeHooks hooks{};
-  hooks.guest_load = [&](CpuState&, Addr vaddr, MemWidth, Addr, uint16_t, uint64_t& out) -> bool {
+  hooks.guest_load = [&](CpuState&, Addr vaddr, MemWidth, uint8_t, Addr, uint16_t,
+                         uint64_t& out) -> bool {
     last_load_addr = vaddr;
     ++load_count;
     out = mem_slot;
     return true;
   };
-  hooks.guest_store = [&](CpuState&, Addr vaddr, uint64_t val, MemWidth w, Addr, uint16_t) -> bool {
+  hooks.guest_store = [&](CpuState&, Addr vaddr, uint64_t val, MemWidth w, uint8_t, Addr,
+                          uint16_t) -> bool {
     last_store_addr = vaddr;
     last_store_width = w;
     mem_slot = val;
@@ -1211,11 +1213,13 @@ TEST(TranslatorExtTest, Rv64fdNativeLoadStoreFmvFsgnjUnboxAndFsLifecycle) {
   {
     uint32_t stored_word = 0;
     IrRuntimeHooks mem_hooks{};
-    mem_hooks.guest_load = [](CpuState&, Addr, MemWidth, Addr, uint16_t, uint64_t& out) -> bool {
+    mem_hooks.guest_load = [](CpuState&, Addr, MemWidth, uint8_t, Addr, uint16_t,
+                              uint64_t& out) -> bool {
       out = 0x3F80'0000ULL;
       return true;
     };
-    mem_hooks.guest_store = [&](CpuState&, Addr, uint64_t val, MemWidth, Addr, uint16_t) -> bool {
+    mem_hooks.guest_store = [&](CpuState&, Addr, uint64_t val, MemWidth, uint8_t, Addr,
+                                uint16_t) -> bool {
       stored_word = static_cast<uint32_t>(val);
       return true;
     };
@@ -1263,12 +1267,12 @@ TEST(TranslatorExtTest, Rv64fdNativeLoadStoreFmvFsgnjUnboxAndFsLifecycle) {
     env.csrs = &csrs;
     cpu.machine_ptr = &env;
 
-    // Faulting `FLW` and `FLD` (no guest_load hook -> raises `LOAD_ACCESS_FAULT`):
+    // Faulting `FLW` and `FLD` (no guest_load hook -> raises arch-neutral code `0`):
     // `FS` must stay `Clean` for both single- and double-precision faulting loads.
     EXPECT_EQ(translate_run(EncodeI(0, 10, 2U, 0, 0x07U), cpu, 1U, false, IrRuntimeHooks{}),
               TransStatus::END_BLOCK);
     EXPECT_TRUE(cpu.trap_pending);
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT));
+    EXPECT_EQ(cpu.pending_trap.code, 0ULL);
     EXPECT_EQ(csrs.FsState(), 1U);
 
     cpu.trap_pending = false;
@@ -1276,14 +1280,15 @@ TEST(TranslatorExtTest, Rv64fdNativeLoadStoreFmvFsgnjUnboxAndFsLifecycle) {
     EXPECT_EQ(translate_run(EncodeI(0, 10, 3U, 0, 0x07U), cpu, 1U, false, IrRuntimeHooks{}),
               TransStatus::END_BLOCK);
     EXPECT_TRUE(cpu.trap_pending);
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT));
+    EXPECT_EQ(cpu.pending_trap.code, 0ULL);
     EXPECT_EQ(csrs.FsState(), 1U);
 
     // Succeeding `FLW`: transitions `FS -> Dirty` (`FsState() == 2`).
     cpu.trap_pending = false;
     cpu.pending_trap = {};
     IrRuntimeHooks ok_load{};
-    ok_load.guest_load = [](CpuState&, Addr, MemWidth, Addr, uint16_t, uint64_t& out) -> bool {
+    ok_load.guest_load = [](CpuState&, Addr, MemWidth, uint8_t, Addr, uint16_t,
+                            uint64_t& out) -> bool {
       out = 0x4040'0000ULL;
       return true;
     };
@@ -1493,7 +1498,7 @@ TEST(TranslatorExtTest, ZicondAndCmoTranslateAndSpecializeCboz) {
   EXPECT_EQ(run_zicond(CzeroNez(3, 1, 2), 0x1234'5678ULL, 99ULL), 0ULL);
 
   // 2. `cbo.zero`: `cboz_enabled == false` emits `EXIT_TRAP` (IllegalInstruction),
-  //    whereas `cboz_enabled == true` emits `IrOp::CBO_ZERO` and continues TB.
+  //    whereas `cboz_enabled == true` emits `IrOp::CACHE_ZERO_64` and continues TB.
   const DecodedInst cbo_zero = prism::DecodeInstruction(CboZero(5), isa);
   ASSERT_EQ(cbo_zero.op, RvOpcode::CBO_ZERO);
   {
@@ -1523,7 +1528,7 @@ TEST(TranslatorExtTest, ZicondAndCmoTranslateAndSpecializeCboz) {
     EXPECT_EQ(prism::TranslateInstruction(ctx, cbo_zero), prism::TransStatus::CONTINUE);
     bool found_cbo_zero = false;
     for (const prism::IrInst& ii : ir.Block().insts) {
-      if (ii.op == prism::IrOp::CBO_ZERO) {
+      if (ii.op == prism::IrOp::CACHE_ZERO_64) {
         found_cbo_zero = true;
       }
     }

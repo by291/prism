@@ -27,7 +27,7 @@
 //                   `imm = uint8_t(mem_flags)`, `guest_pc`, `insns_so_far`
 // - `GUEST_STORE`:  `src1 = vaddr`, `src2 = val`, `subop = uint8_t(MemWidth)`,
 //                   `imm = uint8_t(mem_flags)`, `guest_pc`, `insns_so_far`
-// - `CBO_ZERO`:     `src1 = vaddr`, `guest_pc`, `insns_so_far`
+// - `CACHE_ZERO_64`: `src1 = vaddr`, `guest_pc`, `insns_so_far`
 // - `BRANCH_COND`:  `src1`, `src2`, `subop = uint8_t(CondCode)`,
 //                   `imm = target IR instruction index` (strictly forward:
 //                   `current_idx < imm < block.insts.size()`)

@@ -533,8 +533,8 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
         // trap or helper inspection sees exact state. After the call, preserve
         // read-only GPR and `arch_u64` caches when the helper promises
         // `PRESERVES_GPR` (e.g., pure FP/SIMD helpers), while invalidating both
-        // `vreg_lo` and `vreg_hi`. Helpers that write `arch_u64` (e.g., AArch64
-        // `FCMP`/`FCMPE` writing `kNzcv`) use `CLOBBER_ALL`.
+        // `vreg_lo` and `vreg_hi`. Helpers that write an IR-cached `arch_u64`
+        // slot must use `CLOBBER_ALL`.
         flush_dirty();
         s.out_insts.push_back(inst);
         if (static_cast<CallHelperEffect>(inst.subop) == CallHelperEffect::PRESERVES_GPR) {
