@@ -3078,6 +3078,324 @@ TEST(VirtioAsyncDispatcherTest, CapacityWatcherRedrainAndStaleResetGenDrop) {
   }
 }
 
+TEST(AsyncIoPoolTest, UnregisterCapacityWatcherDoesNotBlockOnSiblingWatcher) {
+  AsyncIoPool pool(/*num_workers=*/2U, /*max_queue_depth=*/1U);
+
+  std::promise<void> watcher_a_entered;
+  auto watcher_a_entered_fut = watcher_a_entered.get_future();
+  std::atomic<bool> watcher_a_signaled{false};
+  std::promise<void> release_watcher_a;
+  auto release_watcher_a_fut = release_watcher_a.get_future().share();
+  std::atomic<uint32_t> watcher_b_calls{0U};
+
+  const uint64_t watcher_a = pool.RegisterCapacityWatcher([&]() {
+    if (!watcher_a_signaled.exchange(true, std::memory_order_acq_rel)) {
+      watcher_a_entered.set_value();
+    }
+    release_watcher_a_fut.wait();
+  });
+  const uint64_t watcher_b = pool.RegisterCapacityWatcher(
+      [&]() { watcher_b_calls.fetch_add(1U, std::memory_order_relaxed); });
+  ASSERT_NE(watcher_a, 0ULL);
+  ASSERT_NE(watcher_b, 0ULL);
+
+  // Occupy both workers and fill the 1-slot queue so `TryReserve()` arms backpressure.
+  std::promise<void> blocker1_started;
+  std::promise<void> blocker2_started;
+  std::promise<void> release_blockers;
+  auto release_blockers_fut = release_blockers.get_future().share();
+
+  ASSERT_TRUE(pool.TrySubmit([&]() {
+    blocker1_started.set_value();
+    release_blockers_fut.wait();
+  }));
+  ASSERT_EQ(blocker1_started.get_future().wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  ASSERT_TRUE(pool.TrySubmit([&]() {
+    blocker2_started.set_value();
+    release_blockers_fut.wait();
+  }));
+  ASSERT_EQ(blocker2_started.get_future().wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  ASSERT_TRUE(pool.TrySubmit([]() {}));
+  EXPECT_FALSE(pool.TryReserve());
+
+  // Release both blockers so a worker pops the queued item and blocks inside `watcher_a`.
+  release_blockers.set_value();
+  ASSERT_EQ(watcher_a_entered_fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+  // Unregistering sibling `watcher_b` must return immediately while `watcher_a` is blocked.
+  std::promise<void> unreg_b_done;
+  auto unreg_b_done_fut = unreg_b_done.get_future();
+  std::thread unreg_b_thread([&]() {
+    pool.UnregisterCapacityWatcher(watcher_b);
+    unreg_b_done.set_value();
+  });
+  EXPECT_EQ(unreg_b_done_fut.wait_for(std::chrono::milliseconds(500)), std::future_status::ready);
+
+  // Unregistering `watcher_a` itself must block until `release_watcher_a` is signaled.
+  std::promise<void> unreg_a_done;
+  auto unreg_a_done_fut = unreg_a_done.get_future();
+  std::thread unreg_a_thread([&]() {
+    pool.UnregisterCapacityWatcher(watcher_a);
+    unreg_a_done.set_value();
+  });
+  prism::test::SleepMs(30);
+  EXPECT_EQ(unreg_a_done_fut.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+
+  release_watcher_a.set_value();
+  EXPECT_EQ(unreg_b_done_fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_EQ(unreg_a_done_fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  unreg_b_thread.join();
+  unreg_a_thread.join();
+
+  // Unknown and already-unregistered watcher IDs must return cleanly.
+  pool.UnregisterCapacityWatcher(0ULL);
+  pool.UnregisterCapacityWatcher(watcher_b);
+  pool.UnregisterCapacityWatcher(999999ULL);
+
+  pool.Shutdown();
+}
+
+TEST(VirtioAsyncDispatcherTest, BackpressureDekkerRecheckAndStaleResetWatcherDrop) {
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  constexpr size_t kDramSize = 128ULL * 1024ULL;
+
+  class DispatcherTestBackend final : public VirtioDeviceBackend {
+   public:
+    using PrepareHook = std::function<VirtioAsyncDispatcher::PrepareResult(
+        uint32_t, const VirtqChain&, VirtioTransportAccess&, uint64_t,
+        std::function<void(prism::AsyncTask)>)>;
+
+    explicit DispatcherTestBackend(PrepareHook prepare_hook)
+        : prepare_hook_(std::move(prepare_hook)) {}
+
+    ~DispatcherTestBackend() override { dispatcher_.Detach(); }
+
+    void Attach(AsyncIoPool* pool, prism::VirtioTransport* transport) {
+      dispatcher_.Attach(pool, transport,
+                         [this](uint32_t queue_idx, VirtioTransportAccess& access) {
+                           DrainQueue(queue_idx, access);
+                         });
+    }
+
+    VirtioAsyncDispatcher& Dispatcher() noexcept { return dispatcher_; }
+
+    uint32_t DeviceId() const noexcept override { return 99U; }
+    uint64_t DeviceFeatures() const noexcept override { return 0ULL; }
+    std::span<const VirtqueueConfig> QueueConfigs() const noexcept override { return queues_; }
+    uint64_t ReadConfig(uint64_t, uint8_t) const override { return 0ULL; }
+
+    void OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& transport) override {
+      DrainQueue(queue_idx, transport);
+    }
+
+    void OnReset() override { (void)dispatcher_.BeginReset(); }
+    void DrainAsync() override { dispatcher_.Drain(); }
+
+   private:
+    void DrainQueue(uint32_t queue_idx, VirtioTransportAccess& transport) {
+      dispatcher_.DrainQueue(
+          queue_idx, transport,
+          [this, queue_idx](const VirtqChain& chain, VirtioTransportAccess& access, uint64_t gen,
+                            auto&& submit) {
+            return prepare_hook_(queue_idx, chain, access, gen,
+                                 [&](prism::AsyncTask task) { submit(std::move(task)); });
+          });
+    }
+
+    std::array<VirtqueueConfig, 1> queues_ = {{VirtqueueConfig{.max_size = 16U}}};
+    PrepareHook prepare_hook_;
+    VirtioAsyncDispatcher dispatcher_{1U};
+  };
+
+  // Subtest A: Dekker store-before-recheck high-contention stress across 200
+  // batches on a 2-worker, 1-slot pool (zero lost wakeups).
+  {
+    AddressSpace bus(kDramBase, kDramSize);
+    Plic plic;
+    plic.Write(1ULL * 4ULL, 4, 1ULL);
+    plic.Write(kPlicSEnableBase, 4, 1ULL << 1);
+    plic.Write(kPlicSThreshold, 4, 0ULL);
+
+    DispatcherTestBackend* backend = nullptr;
+    auto backend_ptr = std::make_unique<DispatcherTestBackend>(
+        [&](uint32_t queue_idx, const VirtqChain& chain, VirtioTransportAccess& /*access*/,
+            uint64_t gen,
+            std::function<void(prism::AsyncTask)> submit) -> VirtioAsyncDispatcher::PrepareResult {
+          const uint64_t dst_addr = chain.descs[0].addr;
+          const uint16_t head_idx = chain.head_idx;
+          const uint8_t marker = static_cast<uint8_t>(head_idx);
+          submit(prism::AsyncTask([backend, gen, queue_idx, head_idx, dst_addr, marker]() {
+            backend->Dispatcher().CompleteOnTransport(
+                gen, queue_idx, head_idx, [&](VirtioTransportAccess& access) -> uint32_t {
+                  return access.DmaWrite(dst_addr, &marker, 1U) ? 1U : 0U;
+                });
+          }));
+          return VirtioAsyncDispatcher::PrepareResult{
+              .outcome = VirtioAsyncDispatcher::PrepareOutcome::SUBMIT,
+              .inline_bytes_written = 0U,
+          };
+        });
+    backend = backend_ptr.get();
+    VirtioMmioDevice dev(bus, plic, 1U, std::move(backend_ptr));
+
+    AsyncIoPool pool(/*num_workers=*/2U, /*max_queue_depth=*/1U);
+    backend->Attach(&pool, &dev.Transport());
+
+    constexpr uint32_t kQueueSize = 16U;
+    constexpr uint32_t kIterations = 200U;
+    constexpr uint32_t kBatchSize = 4U;
+    constexpr uint64_t kQ0Desc = kDramBase + 0x0000ULL;
+    constexpr uint64_t kQ0Avail = kDramBase + 0x1000ULL;
+    constexpr uint64_t kQ0Used = kDramBase + 0x2000ULL;
+    constexpr uint64_t kBufBase = kDramBase + 0x3000ULL;
+
+    SetupVirtioV2Queue(dev, kQueueSize, kQ0Desc, kQ0Avail, kQ0Used, 0U);
+    uint8_t* const avail_idx_ptr = bus.DramHostPtr(kQ0Avail + 2ULL, 2U);
+    uint8_t* const used_idx_ptr = bus.DramHostPtr(kQ0Used + 2ULL, 2U);
+    ASSERT_NE(avail_idx_ptr, nullptr);
+    ASSERT_NE(used_idx_ptr, nullptr);
+
+    uint16_t posted = 0U;
+    bool ring_wait_ok = true;
+    std::thread producer([&]() {
+      for (uint32_t iter = 0U; iter < kIterations; ++iter) {
+        ring_wait_ok = prism::test::WaitUntil([&]() {
+          const uint16_t used_idx = prism::test::AtomicLoadU16Acquire(used_idx_ptr);
+          return static_cast<uint16_t>(posted - used_idx) + kBatchSize <= kQueueSize;
+        });
+        if (!ring_wait_ok) {
+          return;
+        }
+
+        for (uint32_t j = 0U; j < kBatchSize; ++j) {
+          const uint16_t slot = static_cast<uint16_t>(posted % kQueueSize);
+          WriteVirtqDesc(bus, kQ0Desc, slot, kBufBase + static_cast<uint64_t>(slot) * 16ULL, 1U,
+                         kVirtqDescFlagWrite, 0U);
+          WriteDramU16(bus, kQ0Avail + 4ULL + static_cast<uint64_t>(slot) * 2ULL, slot);
+          ++posted;
+          std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t*>(avail_idx_ptr))
+              .store(posted, std::memory_order_release);
+          dev.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
+        }
+      }
+    });
+    producer.join();
+
+    ASSERT_TRUE(ring_wait_ok);
+    constexpr uint16_t kTotalChains = static_cast<uint16_t>(kIterations * kBatchSize);
+    EXPECT_EQ(posted, kTotalChains);
+    ASSERT_TRUE(prism::test::WaitUntil(
+        [&]() { return prism::test::AtomicLoadU16Acquire(used_idx_ptr) == kTotalChains; },
+        std::chrono::seconds(5)));
+
+    backend->Attach(nullptr, nullptr);
+    pool.Shutdown();
+  }
+
+  // Subtest B: A capacity watcher that captured `gen0` before `BeginReset()`
+  // must drop its re-drain inside `WithLockedAccess` even when `pending_redrain_`
+  // is re-armed for `gen1` and pool capacity is available.
+  {
+    AddressSpace bus(kDramBase, kDramSize);
+    Plic plic;
+    std::atomic<uint32_t> prepare_calls{0U};
+
+    auto backend_ptr = std::make_unique<DispatcherTestBackend>(
+        [&](uint32_t /*queue_idx*/, const VirtqChain& /*chain*/, VirtioTransportAccess& /*access*/,
+            uint64_t /*gen*/,
+            std::function<void(prism::AsyncTask)>) -> VirtioAsyncDispatcher::PrepareResult {
+          prepare_calls.fetch_add(1U, std::memory_order_acq_rel);
+          return VirtioAsyncDispatcher::PrepareResult{
+              .outcome = VirtioAsyncDispatcher::PrepareOutcome::COMPLETED_INLINE,
+              .inline_bytes_written = 0U,
+          };
+        });
+    DispatcherTestBackend* backend = backend_ptr.get();
+    VirtioMmioDevice dev(bus, plic, 1U, std::move(backend_ptr));
+
+    AsyncIoPool pool(/*num_workers=*/1U, /*max_queue_depth=*/1U);
+    backend->Attach(&pool, &dev.Transport());
+
+    constexpr uint64_t kQ0Desc = kDramBase + 0x0000ULL;
+    constexpr uint64_t kQ0Avail = kDramBase + 0x1000ULL;
+    constexpr uint64_t kQ0Used = kDramBase + 0x2000ULL;
+    constexpr uint64_t kBuf0 = kDramBase + 0x3000ULL;
+
+    SetupVirtioV2Queue(dev, 8U, kQ0Desc, kQ0Avail, kQ0Used, 0U);
+    WriteVirtqDesc(bus, kQ0Desc, 0U, kBuf0, 1U, kVirtqDescFlagWrite, 0U);
+    WriteDramU16(bus, kQ0Avail + 4ULL, 0U);
+    WriteDramU16(bus, kQ0Avail + 2ULL, 1U);
+
+    // Saturate the 1-worker, 1-slot pool and arm `pending_redrain_[0]` at `gen0`.
+    std::promise<void> blocker_started;
+    std::promise<void> release_blocker;
+    std::promise<void> blocker_finished;
+    std::promise<void> watcher1_finished;
+    std::promise<void> release_queued_item;
+
+    ASSERT_TRUE(pool.TrySubmit([&]() {
+      blocker_started.set_value();
+      release_blocker.get_future().wait();
+      blocker_finished.set_value();
+    }));
+    ASSERT_EQ(blocker_started.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    ASSERT_TRUE(pool.TrySubmit([&]() {
+      // Runs strictly after watcher #1 returns and before watcher #2 fires.
+      watcher1_finished.set_value();
+      release_queued_item.get_future().wait();
+    }));
+    EXPECT_FALSE(pool.TryReserve());
+
+    dev.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
+    EXPECT_EQ(prepare_calls.load(std::memory_order_acquire), 0U);
+
+    // Hold `VirtioTransport::mu_` while releasing the blocker so watcher #1
+    // captures `gen0`, sees `pending_redrain_[0] == true`, and blocks on `mu_`.
+    std::promise<void> transport_locked;
+    std::promise<void> allow_reset_and_unlock;
+    std::thread lock_holder([&]() {
+      dev.Transport().WithLockedAccess([&](VirtioTransportAccess& access) {
+        transport_locked.set_value();
+        allow_reset_and_unlock.get_future().wait();
+
+        // Advance `reset_gen_` to `gen1`, re-arm `pending_redrain_[0]` under
+        // temporary backpressure, then free the slot before unlocking `mu_`.
+        backend->OnReset();
+        ASSERT_TRUE(pool.TryReserve());
+        backend->OnQueueNotify(0U, access);
+        pool.CancelReservation();
+      });
+    });
+
+    ASSERT_EQ(transport_locked.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    release_blocker.set_value();
+    ASSERT_EQ(blocker_finished.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    prism::test::SleepMs(50);
+
+    allow_reset_and_unlock.set_value();
+    lock_holder.join();
+
+    ASSERT_EQ(watcher1_finished.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(prepare_calls.load(std::memory_order_acquire), 0U);
+    EXPECT_EQ(ReadDramU16(bus, kQ0Used + 2ULL), 0U);
+
+    // Releasing the parked task lets the fresh `gen1` watcher #2 drain cleanly.
+    release_queued_item.set_value();
+    ASSERT_TRUE(prism::test::WaitUntil(
+        [&]() { return prepare_calls.load(std::memory_order_acquire) == 1U; },
+        std::chrono::seconds(5)));
+
+    backend->Attach(nullptr, nullptr);
+    pool.Shutdown();
+  }
+}
+
 TEST(VirtioBlkAsyncTest, FlushBarrierResetWithQueuedWritesWakesWithoutDeadlock) {
   constexpr uint64_t kDramBase = 0x8000'0000ULL;
   AddressSpace bus(kDramBase, 128ULL * 1024ULL);

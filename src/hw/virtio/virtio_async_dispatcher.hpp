@@ -119,8 +119,15 @@ class VirtioAsyncDispatcher {
       // ring so backpressure leaves unpopped chains intact for automatic re-drain
       // instead of dropping chains or running blocking I/O under `VirtioTransport::mu_`.
       if (!pool_->TryReserve()) {
-        pending_redrain_[queue_idx].store(true, std::memory_order_release);
-        break;
+        // Dekker store-before-recheck against `AsyncIoPool::WorkerLoop()` /
+        // `CancelReservation()`: publish `pending_redrain_` with `seq_cst` before
+        // probing `TryReserve()` a second time so a concurrent slot release either
+        // makes the second probe succeed or observes `pending_redrain_ == true`.
+        pending_redrain_[queue_idx].store(true, std::memory_order_seq_cst);
+        if (!pool_->TryReserve()) {
+          break;
+        }
+        pending_redrain_[queue_idx].store(false, std::memory_order_release);
       }
 
       if (!transport.PopAvail(queue_idx, scratch_chain_)) {

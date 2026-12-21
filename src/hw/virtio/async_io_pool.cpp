@@ -112,7 +112,7 @@ uint64_t AsyncIoPool::RegisterCapacityWatcher(std::function<void()> on_capacity)
 
   std::lock_guard<std::mutex> lock(mu_);
   const uint64_t id = next_watcher_id_++;
-  capacity_watchers_.emplace(id, std::move(on_capacity));
+  capacity_watchers_.emplace(id, CapacityWatcherEntry{.callback = std::move(on_capacity)});
   return id;
 }
 
@@ -121,12 +121,27 @@ void AsyncIoPool::UnregisterCapacityWatcher(uint64_t watcher_id) {
     return;
   }
 
+  // Declared before `lock` so any captured callable state is destroyed strictly
+  // outside the leaf lock `mu_`.
+  std::function<void()> dropped_cb;
   std::unique_lock<std::mutex> lock(mu_);
-  capacity_watchers_.erase(watcher_id);
+  auto it = capacity_watchers_.find(watcher_id);
+  if (it == capacity_watchers_.end()) {
+    return;
+  }
 
-  // Wait for any in-flight capacity watcher callbacks running on worker threads
-  // so the caller can safely destroy its backend immediately upon return.
-  watcher_cv_.wait(lock, [this]() { return active_watcher_calls_ == 0U; });
+  it->second.removed = true;
+  dropped_cb = std::move(it->second.callback);
+  if (it->second.in_flight == 0U) {
+    capacity_watchers_.erase(it);
+    return;
+  }
+
+  // Wait strictly for in-flight invocations of `watcher_id` so the caller can
+  // safely destroy its backend without blocking behind unrelated slow watchers.
+  watcher_cv_.wait(lock, [this, watcher_id]() {
+    return capacity_watchers_.find(watcher_id) == capacity_watchers_.end();
+  });
 }
 
 void AsyncIoPool::Shutdown() {
@@ -159,31 +174,53 @@ void AsyncIoPool::ReleaseActiveTask() noexcept {
 }
 
 void AsyncIoPool::NotifyCapacityWatchers() {
-  std::vector<std::function<void()>> snapshot;
+  std::vector<uint64_t> watcher_ids;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (stopping_ || capacity_watchers_.empty()) {
       return;
     }
 
-    snapshot.reserve(capacity_watchers_.size());
-    for (const auto& [id, cb] : capacity_watchers_) {
-      (void)id;
-      snapshot.push_back(cb);
+    watcher_ids.reserve(capacity_watchers_.size());
+    for (const auto& [id, entry] : capacity_watchers_) {
+      if (!entry.removed) {
+        watcher_ids.push_back(id);
+      }
     }
-    ++active_watcher_calls_;
   }
 
-  for (const auto& cb : snapshot) {
+  // Track `in_flight` strictly around each individual callback invocation (never
+  // across the whole snapshot) so unregistering sibling watcher B never blocks
+  // behind unrelated slow watcher A regardless of map iteration order.
+  for (const uint64_t id : watcher_ids) {
+    std::function<void()> cb;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stopping_) {
+        break;
+      }
+      auto it = capacity_watchers_.find(id);
+      if (it == capacity_watchers_.end() || it->second.removed) {
+        continue;
+      }
+      cb = it->second.callback;
+      ++it->second.in_flight;
+    }
+
     cb();
-  }
 
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    assert(active_watcher_calls_ > 0U);
-    --active_watcher_calls_;
-    if (active_watcher_calls_ == 0U) {
-      watcher_cv_.notify_all();
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto it = capacity_watchers_.find(id);
+      assert(it != capacity_watchers_.end());
+      if (it != capacity_watchers_.end()) {
+        assert(it->second.in_flight > 0U);
+        --it->second.in_flight;
+        if (it->second.in_flight == 0U && it->second.removed) {
+          capacity_watchers_.erase(it);
+          watcher_cv_.notify_all();
+        }
+      }
     }
   }
 }

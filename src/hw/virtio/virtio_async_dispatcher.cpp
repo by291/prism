@@ -44,6 +44,9 @@ void VirtioAsyncDispatcher::Attach(
   // `AsyncIoPool` while this backend has `in_flight_ == 0`, freeing any slot
   // wakes every queue with `pending_redrain_` armed.
   capacity_watcher_id_ = pool_->RegisterCapacityWatcher([this]() {
+    // Capture `reset_gen_` before scanning `pending_redrain_` so a concurrent
+    // `BeginReset()` invalidates this wakeup before we acquire `VirtioTransport::mu_`.
+    const uint64_t gen = reset_gen_.load(std::memory_order_acquire);
     bool any_pending = false;
     for (size_t q = 0U; q < num_queues_; ++q) {
       if (pending_redrain_[q].load(std::memory_order_acquire)) {
@@ -55,8 +58,8 @@ void VirtioAsyncDispatcher::Attach(
       return;
     }
 
-    transport_->WithLockedAccess([this](VirtioTransportAccess& access) {
-      if (!redrain_queue_fn_) {
+    transport_->WithLockedAccess([this, gen](VirtioTransportAccess& access) {
+      if (!redrain_queue_fn_ || reset_gen_.load(std::memory_order_acquire) != gen) {
         return;
       }
       for (size_t q = 0U; q < num_queues_; ++q) {

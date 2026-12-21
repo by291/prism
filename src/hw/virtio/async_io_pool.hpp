@@ -191,9 +191,9 @@ class AsyncIoPool {
   // frees up after a `TryReserve()` backpressure event. Returns a non-zero ID.
   uint64_t RegisterCapacityWatcher(std::function<void()> on_capacity);
 
-  // Removes a previously registered capacity watcher and blocks until any
-  // currently executing watcher callbacks have returned (guaranteeing safe
-  // backend destruction without use-after-free).
+  // Removes a previously registered capacity watcher and blocks strictly until
+  // any currently executing invocations of `watcher_id` have returned
+  // (guaranteeing safe backend destruction without stalling on sibling watchers).
   void UnregisterCapacityWatcher(uint64_t watcher_id);
 
   // Returns `true` iff any reserved, queued, or currently executing task exists.
@@ -225,9 +225,14 @@ class AsyncIoPool {
   bool capacity_notify_pending_ = false;
   bool stopping_ = false;
 
+  struct CapacityWatcherEntry {
+    std::function<void()> callback;
+    size_t in_flight = 0U;
+    bool removed = false;
+  };
+
   uint64_t next_watcher_id_ = 1ULL;
-  std::unordered_map<uint64_t, std::function<void()>> capacity_watchers_;
-  size_t active_watcher_calls_ = 0U;
+  std::unordered_map<uint64_t, CapacityWatcherEntry> capacity_watchers_;
 
   std::atomic<size_t> active_tasks_{0U};
   std::vector<std::thread> workers_;
