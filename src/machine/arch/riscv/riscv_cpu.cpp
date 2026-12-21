@@ -31,36 +31,6 @@ static_assert(RvPrivBankIndex(PrivMode::USER) == kPrivBankUser &&
 
 namespace {
 
-void StoreLe64(uint64_t val, std::vector<uint8_t>& out) {
-  out.resize(8U);
-  for (size_t i = 0; i < 8U; ++i) {
-    out[i] = static_cast<uint8_t>((val >> (i * 8U)) & 0xFFULL);
-  }
-}
-
-void StoreLe32(uint32_t val, std::vector<uint8_t>& out) {
-  out.resize(4U);
-  for (size_t i = 0; i < 4U; ++i) {
-    out[i] = static_cast<uint8_t>((val >> (i * 8U)) & 0xFFU);
-  }
-}
-
-uint64_t LoadLe64(std::span<const uint8_t> data) noexcept {
-  uint64_t val = 0;
-  for (size_t i = 0; i < 8U; ++i) {
-    val |= static_cast<uint64_t>(data[i]) << (i * 8U);
-  }
-  return val;
-}
-
-uint32_t LoadLe32(std::span<const uint8_t> data) noexcept {
-  uint32_t val = 0;
-  for (size_t i = 0; i < 4U; ++i) {
-    val |= static_cast<uint32_t>(data[i]) << (i * 8U);
-  }
-  return val;
-}
-
 const IrRuntimeHooks& SharedRiscvIrHooks() {
   static const IrRuntimeHooks kHooks = []() {
     IrRuntimeHooks h{};
@@ -495,149 +465,11 @@ std::unordered_map<std::string, std::string> RiscvCpu::BuildGdbTargetXmlMap() co
 }
 
 bool RiscvCpu::ReadGdbReg(const CpuContext& ctx, uint32_t regnum, std::vector<uint8_t>& out) const {
-  if (regnum < kGdbRegCountGpr) {
-    StoreLe64(ctx.cpu.gpr[regnum], out);
-    return true;
-  }
-
-  if (regnum == kGdbRegPc) {
-    StoreLe64(ctx.cpu.pc, out);
-    return true;
-  }
-
-  if (regnum >= kGdbRegFprBase && regnum < kGdbRegFprBase + kGdbRegCountFpr) {
-    if (!gdb_schema_isa_.Has(IsaExt::F)) {
-      return false;
-    }
-    // On heterogeneous boards (e.g., FU540 E51 Hart 0 without F/D), return 0
-    // for Target-XML-advertised FPRs so `info all-registers` never fails.
-    const uint64_t raw =
-        csrs_.Isa().Has(IsaExt::F) ? ctx.cpu.vreg_lo[regnum - kGdbRegFprBase] : 0ULL;
-    if (gdb_schema_isa_.Has(IsaExt::D)) {
-      StoreLe64(raw, out);
-    } else {
-      StoreLe32(static_cast<uint32_t>(raw), out);
-    }
-    return true;
-  }
-
-  if (regnum == kGdbRegPriv) {
-    StoreLe64(static_cast<uint64_t>(csrs_.Priv()), out);
-    return true;
-  }
-
-  if (regnum > kGdbRegCsrBase && regnum < kGdbRegCsrBase + CsrBank::kCsrSpaceSize) {
-    const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
-    const CsrResult res = csrs_.DebugRead(addr, ctx.cpu);
-    if (!res.ok) {
-      // Unavailable-as-zero for CSRs advertised in the shared Target XML
-      // (e.g., S-mode or FP CSRs queried while focused on Hart 0 E51).
-      if (gdb_csr_addrs_.contains(addr)) {
-        StoreLe64(0ULL, out);
-        return true;
-      }
-      return false;
-    }
-    StoreLe64(res.value, out);
-    return true;
-  }
-
-  return false;
+  return ReadRiscvGdbReg(ctx, csrs_, gdb_schema_isa_, gdb_csr_addrs_, regnum, out);
 }
 
 bool RiscvCpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const uint8_t> data) {
-  if (regnum == 0U) {
-    return data.size() == 8U;  // `x0` is architecturally hardwired to zero.
-  }
-
-  if (regnum < kGdbRegCountGpr) {
-    if (data.size() != 8U) {
-      return false;
-    }
-    ctx.cpu.gpr[regnum] = LoadLe64(data);
-    return true;
-  }
-
-  if (regnum == kGdbRegPc) {
-    if (data.size() != 8U) {
-      return false;
-    }
-    ctx.cpu.pc = LoadLe64(data);
-    env_.wfi_requested = false;
-    return true;
-  }
-
-  if (regnum >= kGdbRegFprBase && regnum < kGdbRegFprBase + kGdbRegCountFpr) {
-    if (!gdb_schema_isa_.Has(IsaExt::F) || !csrs_.Isa().Has(IsaExt::F)) {
-      return false;
-    }
-
-    const size_t idx = regnum - kGdbRegFprBase;
-    if (gdb_schema_isa_.Has(IsaExt::D)) {
-      if (data.size() != 8U) {
-        return false;
-      }
-      ctx.cpu.vreg_lo[idx] = LoadLe64(data);
-    } else {
-      if (data.size() != 4U) {
-        return false;
-      }
-      // NaN-box single-precision writes into 64-bit FPR storage.
-      ctx.cpu.vreg_lo[idx] = 0xFFFF'FFFF'0000'0000ULL | static_cast<uint64_t>(LoadLe32(data));
-    }
-
-    if (csrs_.MarkFsDirty() && ctx.engine != nullptr) {
-      ctx.engine->FlushVaddr(ctx);
-    }
-    return true;
-  }
-
-  if (regnum == kGdbRegPriv) {
-    if (data.size() != 8U) {
-      return false;
-    }
-
-    const uint64_t val = LoadLe64(data);
-    if (val != static_cast<uint64_t>(PrivMode::USER) &&
-        val != static_cast<uint64_t>(PrivMode::SUPERVISOR) &&
-        val != static_cast<uint64_t>(PrivMode::MACHINE)) {
-      return false;
-    }
-    if (val == static_cast<uint64_t>(PrivMode::SUPERVISOR) && !csrs_.Isa().HasSupervisor()) {
-      return false;
-    }
-    if (val == static_cast<uint64_t>(PrivMode::USER) && !csrs_.Isa().HasUser()) {
-      return false;
-    }
-
-    csrs_.SetPriv(static_cast<PrivMode>(val));
-    mmu_.SyncActiveTlb(ctx.cpu, csrs_);
-    if (ctx.engine != nullptr) {
-      ctx.engine->SyncPriv(ctx, RvPrivBankIndex(csrs_.Priv()));
-    }
-    return true;
-  }
-
-  if (regnum > kGdbRegCsrBase && regnum < kGdbRegCsrBase + CsrBank::kCsrSpaceSize) {
-    if (data.size() != 8U) {
-      return false;
-    }
-
-    const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
-    const CsrWriteResult wr = csrs_.DebugWriteWithChanges(addr, ctx.cpu, LoadLe64(data));
-    if (!wr.ok) {
-      return false;
-    }
-
-    ApplyCsrChanges(wr.changes, ctx.cpu, csrs_, &mmu_, &ctx.tlb, [&ctx]() {
-      if (ctx.engine != nullptr) {
-        ctx.engine->FlushVaddr(ctx);
-      }
-    });
-    return true;
-  }
-
-  return false;
+  return WriteRiscvGdbReg(ctx, csrs_, mmu_, env_, gdb_schema_isa_, regnum, data);
 }
 
 bool RiscvCpu::DebugReadMemory(const CpuContext& ctx, Addr vaddr, size_t len,

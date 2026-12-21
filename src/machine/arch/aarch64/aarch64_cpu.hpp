@@ -13,8 +13,9 @@
 //     `A64TbSpecFlags` specialization (`PrepareTbFetch` / `TranslateBlock`).
 //   - EL1/EL0 exception delivery, board-driven IRQ injection, Generic Timer
 //     deadline reporting, and optional PSCI / GICv3 callbacks.
-//   - AArch64 GDB remote protocol core register contract (`X0..X30`, `SP`,
-//     `PC`, 32-bit `CPSR`, `V0..V31`, `FPSR`, `FPCR`).
+//   - AArch64 GDB Target XML and register serialization (`0..86` delegated to
+//     `a64_gdb.{hpp,cpp}`: `X0..X30`, `SP`, `PC`, 32-bit `CPSR`, `V0..V31`,
+//     `FPSR`, `FPCR`, and EL1/EL0 debugging system registers).
 // =============================================================================
 
 #include <atomic>
@@ -35,6 +36,7 @@
 #include "core/arch/aarch64/a64_sysregs.hpp"
 #include "core/types.hpp"
 #include "jit/frontend/aarch64/a64_translator.hpp"
+#include "machine/arch/aarch64/a64_gdb.hpp"
 #include "machine/arch_cpu.hpp"
 
 namespace prism {
@@ -45,17 +47,16 @@ class SoftTlb;
 // Concrete AArch64 (ARMv8.0-A + LSE + PAN + CRC32) implementation of `ArchCpu`.
 class Aarch64Cpu final : public ArchCpu {
  public:
-  // AArch64 GDB register numbers (matching standard `org.gnu.gdb.aarch64.*` +
-  // `org.prism.aarch64.sysregs` EL1/EL0 debugging system registers).
-  static constexpr uint32_t kGdbRegCountCore = 34U;  // X0..X30 (0..30), SP (31), PC (32), CPSR (33)
-  static constexpr uint32_t kGdbRegSp = 31U;
-  static constexpr uint32_t kGdbRegPc = 32U;
-  static constexpr uint32_t kGdbRegCpsr = 33U;
-  static constexpr uint32_t kGdbRegV0 = 34U;
-  static constexpr uint32_t kGdbRegFpsr = 66U;
-  static constexpr uint32_t kGdbRegFpcr = 67U;
-  static constexpr uint32_t kGdbRegSysBase = 68U;
-  static constexpr uint32_t kGdbRegSysCount = 19U;
+  // AArch64 GDB register number aliases (canonical definitions in `a64_gdb.hpp`).
+  static constexpr uint32_t kGdbRegCountCore = kA64GdbRegCountCore;
+  static constexpr uint32_t kGdbRegSp = kA64GdbRegSp;
+  static constexpr uint32_t kGdbRegPc = kA64GdbRegPc;
+  static constexpr uint32_t kGdbRegCpsr = kA64GdbRegCpsr;
+  static constexpr uint32_t kGdbRegV0 = kA64GdbRegV0;
+  static constexpr uint32_t kGdbRegFpsr = kA64GdbRegFpsr;
+  static constexpr uint32_t kGdbRegFpcr = kA64GdbRegFpcr;
+  static constexpr uint32_t kGdbRegSysBase = kA64GdbRegSysBase;
+  static constexpr uint32_t kGdbRegSysCount = kA64GdbRegSysCount;
 
   Aarch64Cpu(AddressSpace& bus, SoftTlb& tlb, uint32_t cpu_id,
              std::function<void(uint64_t)> on_code_page_write = {}, bool smp_mode = false,
@@ -148,11 +149,11 @@ class Aarch64Cpu final : public ArchCpu {
   }
 
   std::unordered_map<std::string, std::string> BuildGdbTargetXmlMap() const override;
-  uint32_t GdbCoreRegCount() const noexcept override { return kGdbRegCountCore; }
+  uint32_t GdbCoreRegCount() const noexcept override { return kA64GdbRegCountCore; }
   size_t GdbCoreRegByteSize(uint32_t regnum) const noexcept override {
-    return (regnum == kGdbRegCpsr) ? 4U : 8U;
+    return A64GdbCoreRegByteSize(regnum);
   }
-  uint32_t GdbPcRegNum() const noexcept override { return kGdbRegPc; }
+  uint32_t GdbPcRegNum() const noexcept override { return kA64GdbRegPc; }
   bool ReadGdbReg(const CpuContext& ctx, uint32_t regnum, std::vector<uint8_t>& out) const override;
   bool WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const uint8_t> data) override;
   bool DebugReadMemory(const CpuContext& ctx, Addr vaddr, size_t len,

@@ -14,9 +14,9 @@ Enforces four architectural invariants across every `.hpp` and `.cpp` under
                      (disjoint); `jit/ir/` and `jit/backend/` never include
                      `core/arch/*`; sibling `jit/frontend/<arch>/` trees stay
                      isolated
-       - `debug/`:   arch-neutral `debug/` (`disassembler`, `gdb_rsp`,
-                     `gdb_stub`, `gdb_target`) never includes `core/arch/*`
-                     (only `gdb_target_xml.*` may)
+       - `debug/`:   100% arch-neutral; no file under `src/debug/` may include
+                     `core/arch/*` (all per-arch GDB Target XML & register
+                     modules live under `machine/arch/<arch>/`)
        - `hw/`:      may include `host/fs/*` and pure abstract host contracts
                      only (never concrete `host/io/`, `UserNetBackend`, `Vnc*`,
                      or `HostAudioBackend`)
@@ -86,15 +86,6 @@ HW_ALLOWED_HOST_HEADERS = frozenset(
         "host/audio/audio_backend.hpp",
         "host/display/display_backend.hpp",
         "host/net/net_backend.hpp",
-    }
-)
-
-# Only these `debug/` files may include `core/arch/*` (for arch-specific GDB
-# Target XML generation). All core RSP/stub/disassembler files stay arch-neutral.
-DEBUG_ARCH_ALLOWED_FILES = frozenset(
-    {
-        "debug/gdb_target_xml.hpp",
-        "debug/gdb_target_xml.cpp",
     }
 )
 
@@ -309,14 +300,13 @@ def check_intra_module_hygiene(
                 f"{raw_syntax} from arch-neutral jit/{from_sub}/"
             )
 
-    # 3. `debug/` arch neutrality: RSP, stub, disassembler, and `gdb_target.hpp`
-    #    must not include `core/arch/*`; only `gdb_target_xml.*` may.
+    # 3. `debug/` arch neutrality: every file under `src/debug/` is arch-neutral
+    #    and must never include `core/arch/*`.
     if from_dir == "debug" and target_rel.startswith("core/arch/"):
-        if rel_posix not in DEBUG_ARCH_ALLOWED_FILES:
-            violations.append(
-                f"{display_path}:{line_no}: forbidden arch-specific include "
-                f"{raw_syntax} from arch-neutral debug/ file"
-            )
+        violations.append(
+            f"{display_path}:{line_no}: forbidden arch-specific include "
+            f"{raw_syntax} from arch-neutral debug/ file"
+        )
 
     # 4. `hw/` -> `host/` contract boundary: only `host/fs/*` and pure abstract
     #    backend interfaces are permitted; concrete host implementations are not.

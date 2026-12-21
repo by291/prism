@@ -1,18 +1,38 @@
 // =============================================================================
-// debug/gdb_target_xml.cpp — Static-CSR-Driven GDB Target XML Description
+// machine/arch/riscv/riscv_gdb.cpp — RISC-V RV64 GDB Target XML & Register Bank
 // =============================================================================
 
-#include "debug/gdb_target_xml.hpp"
+#include "machine/arch/riscv/riscv_gdb.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
 #include <fmt/format.h>
 
 #include "core/arch/riscv/csr.hpp"
+#include "core/arch/riscv/mmu.hpp"
+#include "core/arch/riscv/runtime_helpers.hpp"
+#include "core/arch/riscv/rv_defs.hpp"
+#include "core/endian.hpp"
+#include "machine/cpu_context.hpp"
+#include "machine/execution_engine.hpp"
 
 namespace prism {
+namespace {
+
+void WriteLe64(uint64_t val, std::vector<uint8_t>& out) {
+  out.resize(8U);
+  StoreLe64(out.data(), val);
+}
+
+void WriteLe32(uint32_t val, std::vector<uint8_t>& out) {
+  out.resize(4U);
+  StoreLe32(out.data(), val);
+}
+
+}  // namespace
 
 std::vector<GdbCsrEntry> BuildDefaultGdbCsrList(const IsaConfig& isa) {
   const std::span<const CsrMeta> builtins = CsrBank::BuiltinCsrs();
@@ -137,6 +157,156 @@ std::unordered_map<std::string, std::string> BuildGdbTargetXmlMap(
   xml_docs["riscv-64bit-csr.xml"] = std::move(csr_xml);
 
   return xml_docs;
+}
+
+bool ReadRiscvGdbReg(const CpuContext& ctx, const CsrBank& csrs, const IsaConfig& schema_isa,
+                     const std::unordered_set<uint16_t>& schema_csr_addrs, uint32_t regnum,
+                     std::vector<uint8_t>& out) {
+  if (regnum < kGdbRegCountGpr) {
+    WriteLe64(ctx.cpu.gpr[regnum], out);
+    return true;
+  }
+
+  if (regnum == kGdbRegPc) {
+    WriteLe64(ctx.cpu.pc, out);
+    return true;
+  }
+
+  if (regnum >= kGdbRegFprBase && regnum < kGdbRegFprBase + kGdbRegCountFpr) {
+    if (!schema_isa.Has(IsaExt::F)) {
+      return false;
+    }
+    // On heterogeneous boards (e.g., FU540 E51 Hart 0 without F/D), return 0
+    // for Target-XML-advertised FPRs so `info all-registers` never fails.
+    const uint64_t raw =
+        csrs.Isa().Has(IsaExt::F) ? ctx.cpu.vreg_lo[regnum - kGdbRegFprBase] : 0ULL;
+    if (schema_isa.Has(IsaExt::D)) {
+      WriteLe64(raw, out);
+    } else {
+      WriteLe32(static_cast<uint32_t>(raw), out);
+    }
+    return true;
+  }
+
+  if (regnum == kGdbRegPriv) {
+    WriteLe64(static_cast<uint64_t>(csrs.Priv()), out);
+    return true;
+  }
+
+  if (regnum > kGdbRegCsrBase && regnum < kGdbRegCsrBase + CsrBank::kCsrSpaceSize) {
+    const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
+    const CsrResult res = csrs.DebugRead(addr, ctx.cpu);
+    if (!res.ok) {
+      // Unavailable-as-zero for CSRs advertised in the shared Target XML
+      // (e.g., S-mode or FP CSRs queried while focused on Hart 0 E51).
+      if (schema_csr_addrs.contains(addr)) {
+        WriteLe64(0ULL, out);
+        return true;
+      }
+      return false;
+    }
+    WriteLe64(res.value, out);
+    return true;
+  }
+
+  return false;
+}
+
+bool WriteRiscvGdbReg(CpuContext& ctx, CsrBank& csrs, Mmu& mmu, RuntimeEnv& env,
+                      const IsaConfig& schema_isa, uint32_t regnum, std::span<const uint8_t> data) {
+  if (regnum == 0U) {
+    return data.size() == 8U;  // `x0` is architecturally hardwired to zero.
+  }
+
+  if (regnum < kGdbRegCountGpr) {
+    if (data.size() != 8U) {
+      return false;
+    }
+    ctx.cpu.gpr[regnum] = LoadLe64(data.data());
+    return true;
+  }
+
+  if (regnum == kGdbRegPc) {
+    if (data.size() != 8U) {
+      return false;
+    }
+    ctx.cpu.pc = LoadLe64(data.data());
+    env.wfi_requested = false;
+    return true;
+  }
+
+  if (regnum >= kGdbRegFprBase && regnum < kGdbRegFprBase + kGdbRegCountFpr) {
+    if (!schema_isa.Has(IsaExt::F) || !csrs.Isa().Has(IsaExt::F)) {
+      return false;
+    }
+
+    const size_t idx = regnum - kGdbRegFprBase;
+    if (schema_isa.Has(IsaExt::D)) {
+      if (data.size() != 8U) {
+        return false;
+      }
+      ctx.cpu.vreg_lo[idx] = LoadLe64(data.data());
+    } else {
+      if (data.size() != 4U) {
+        return false;
+      }
+      // NaN-box single-precision writes into 64-bit FPR storage.
+      ctx.cpu.vreg_lo[idx] =
+          0xFFFF'FFFF'0000'0000ULL | static_cast<uint64_t>(LoadLe32(data.data()));
+    }
+
+    if (csrs.MarkFsDirty() && ctx.engine != nullptr) {
+      ctx.engine->FlushVaddr(ctx);
+    }
+    return true;
+  }
+
+  if (regnum == kGdbRegPriv) {
+    if (data.size() != 8U) {
+      return false;
+    }
+
+    const uint64_t val = LoadLe64(data.data());
+    if (val != static_cast<uint64_t>(PrivMode::USER) &&
+        val != static_cast<uint64_t>(PrivMode::SUPERVISOR) &&
+        val != static_cast<uint64_t>(PrivMode::MACHINE)) {
+      return false;
+    }
+    if (val == static_cast<uint64_t>(PrivMode::SUPERVISOR) && !csrs.Isa().HasSupervisor()) {
+      return false;
+    }
+    if (val == static_cast<uint64_t>(PrivMode::USER) && !csrs.Isa().HasUser()) {
+      return false;
+    }
+
+    csrs.SetPriv(static_cast<PrivMode>(val));
+    mmu.SyncActiveTlb(ctx.cpu, csrs);
+    if (ctx.engine != nullptr) {
+      ctx.engine->SyncPriv(ctx, RvPrivBankIndex(csrs.Priv()));
+    }
+    return true;
+  }
+
+  if (regnum > kGdbRegCsrBase && regnum < kGdbRegCsrBase + CsrBank::kCsrSpaceSize) {
+    if (data.size() != 8U) {
+      return false;
+    }
+
+    const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
+    const CsrWriteResult wr = csrs.DebugWriteWithChanges(addr, ctx.cpu, LoadLe64(data.data()));
+    if (!wr.ok) {
+      return false;
+    }
+
+    ApplyCsrChanges(wr.changes, ctx.cpu, csrs, &mmu, &ctx.tlb, [&ctx]() {
+      if (ctx.engine != nullptr) {
+        ctx.engine->FlushVaddr(ctx);
+      }
+    });
+    return true;
+  }
+
+  return false;
 }
 
 }  // namespace prism

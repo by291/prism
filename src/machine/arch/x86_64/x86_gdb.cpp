@@ -21,6 +21,7 @@
 #include "core/arch/x86_64/x86_runtime_helpers.hpp"
 #include "core/arch/x86_64/x86_sysregs.hpp"
 #include "core/cpu/softfp_f80.hpp"
+#include "core/endian.hpp"
 #include "jit/backend/tb_types.hpp"
 #include "machine/cpu_context.hpp"
 #include "machine/execution_engine.hpp"
@@ -62,34 +63,14 @@ constexpr std::array<std::string_view, kX86GdbRegSysCount> kGdbSysRegNames = {
 
 constexpr uint16_t kX86FopMask = 0x07FFU;
 
-void StoreLe64(uint64_t val, std::vector<uint8_t>& out) {
+void WriteLe64(uint64_t val, std::vector<uint8_t>& out) {
   out.resize(8U);
-  for (size_t i = 0U; i < 8U; ++i) {
-    out[i] = static_cast<uint8_t>((val >> (i * 8U)) & 0xFFULL);
-  }
+  StoreLe64(out.data(), val);
 }
 
-void StoreLe32(uint32_t val, std::vector<uint8_t>& out) {
+void WriteLe32(uint32_t val, std::vector<uint8_t>& out) {
   out.resize(4U);
-  for (size_t i = 0U; i < 4U; ++i) {
-    out[i] = static_cast<uint8_t>((val >> (i * 8U)) & 0xFFU);
-  }
-}
-
-uint64_t LoadLe64(std::span<const uint8_t> data) noexcept {
-  uint64_t val = 0ULL;
-  for (size_t i = 0U; i < 8U; ++i) {
-    val |= static_cast<uint64_t>(data[i]) << (i * 8U);
-  }
-  return val;
-}
-
-uint32_t LoadLe32(std::span<const uint8_t> data) noexcept {
-  uint32_t val = 0U;
-  for (size_t i = 0U; i < 4U; ++i) {
-    val |= static_cast<uint32_t>(data[i]) << (i * 8U);
-  }
-  return val;
+  StoreLe32(out.data(), val);
 }
 
 uint8_t ActivePrivBankFor(const X86SysRegBank& sysregs) noexcept {
@@ -295,59 +276,56 @@ size_t X86GdbCoreRegByteSize(uint32_t regnum) noexcept {
 bool ReadX86GdbReg(const CpuContext& ctx, const X86SysRegBank& sysregs, const X86RuntimeEnv& env,
                    uint32_t regnum, std::vector<uint8_t>& out) {
   if (regnum < 16U) {
-    StoreLe64(ctx.cpu.gpr[static_cast<size_t>(kGdbToX86Gpr[regnum])], out);
+    WriteLe64(ctx.cpu.gpr[static_cast<size_t>(kGdbToX86Gpr[regnum])], out);
     return true;
   }
   if (regnum == kX86GdbRegRip) {
-    StoreLe64(ctx.cpu.pc, out);
+    WriteLe64(ctx.cpu.pc, out);
     return true;
   }
   if (regnum == kX86GdbRegEflags) {
-    StoreLe32(static_cast<uint32_t>(ReadMaterializedRflags(ctx.cpu)), out);
+    WriteLe32(static_cast<uint32_t>(ReadMaterializedRflags(ctx.cpu)), out);
     return true;
   }
   if (regnum >= kX86GdbRegSegBase && regnum < kX86GdbRegSegBase + kGdbToX86Seg.size()) {
     const X86Seg seg = kGdbToX86Seg[regnum - kX86GdbRegSegBase];
-    StoreLe32(sysregs.Seg(seg).selector, out);
+    WriteLe32(sysregs.Seg(seg).selector, out);
     return true;
   }
   if (regnum >= kX86GdbRegStBase && regnum < kX86GdbRegStBase + 8U) {
     const X86FpuState& fpu = sysregs.Fpu();
     const softfp::Float80& st = fpu.ConstSt(static_cast<uint8_t>(regnum - kX86GdbRegStBase));
     out.resize(10U);
-    for (size_t i = 0U; i < 8U; ++i) {
-      out[i] = static_cast<uint8_t>((st.mant >> (i * 8U)) & 0xFFULL);
-    }
-    out[8] = static_cast<uint8_t>(st.sign_exp & 0xFFU);
-    out[9] = static_cast<uint8_t>((st.sign_exp >> 8U) & 0xFFU);
+    StoreLe64(out.data(), st.mant);
+    StoreLe16(out.data() + 8U, st.sign_exp);
     return true;
   }
   if (regnum >= kX86GdbRegFctrl && regnum <= kX86GdbRegFop) {
     const X86FpuState& fpu = sysregs.Fpu();
     switch (regnum) {
       case kX86GdbRegFctrl:
-        StoreLe32(fpu.fcw, out);
+        WriteLe32(fpu.fcw, out);
         return true;
       case kX86GdbRegFstat:
-        StoreLe32(fpu.fsw, out);
+        WriteLe32(fpu.fsw, out);
         return true;
       case kX86GdbRegFtag:
-        StoreLe32(fpu.FullTagWord(), out);
+        WriteLe32(fpu.FullTagWord(), out);
         return true;
       case kX86GdbRegFiseg:
-        StoreLe32(fpu.fcs, out);
+        WriteLe32(fpu.fcs, out);
         return true;
       case kX86GdbRegFioff:
-        StoreLe32(static_cast<uint32_t>(fpu.fip & 0xFFFF'FFFFULL), out);
+        WriteLe32(static_cast<uint32_t>(fpu.fip & 0xFFFF'FFFFULL), out);
         return true;
       case kX86GdbRegFoseg:
-        StoreLe32(fpu.fds, out);
+        WriteLe32(fpu.fds, out);
         return true;
       case kX86GdbRegFooff:
-        StoreLe32(static_cast<uint32_t>(fpu.fdp & 0xFFFF'FFFFULL), out);
+        WriteLe32(static_cast<uint32_t>(fpu.fdp & 0xFFFF'FFFFULL), out);
         return true;
       case kX86GdbRegFop:
-        StoreLe32(fpu.fop & kX86FopMask, out);
+        WriteLe32(fpu.fop & kX86FopMask, out);
         return true;
       default:
         return false;
@@ -355,25 +333,21 @@ bool ReadX86GdbReg(const CpuContext& ctx, const X86SysRegBank& sysregs, const X8
   }
   if (regnum >= kX86GdbRegXmmBase && regnum < kX86GdbRegXmmBase + 16U) {
     const uint32_t idx = regnum - kX86GdbRegXmmBase;
-    const uint64_t lo = ctx.cpu.vreg_lo[idx];
-    const uint64_t hi = ctx.cpu.vreg_hi[idx];
     out.resize(16U);
-    for (size_t i = 0U; i < 8U; ++i) {
-      out[i] = static_cast<uint8_t>((lo >> (i * 8U)) & 0xFFULL);
-      out[8U + i] = static_cast<uint8_t>((hi >> (i * 8U)) & 0xFFULL);
-    }
+    StoreLe64(out.data(), ctx.cpu.vreg_lo[idx]);
+    StoreLe64(out.data() + 8U, ctx.cpu.vreg_hi[idx]);
     return true;
   }
   if (regnum == kX86GdbRegMxcsr) {
-    StoreLe32(static_cast<uint32_t>(X86Mxcsr(ctx.cpu) & kX86MxcsrValidMask), out);
+    WriteLe32(static_cast<uint32_t>(X86Mxcsr(ctx.cpu) & kX86MxcsrValidMask), out);
     return true;
   }
   if (regnum == kX86GdbRegFsBase) {
-    StoreLe64(X86FsBase(ctx.cpu), out);
+    WriteLe64(X86FsBase(ctx.cpu), out);
     return true;
   }
   if (regnum == kX86GdbRegGsBase) {
-    StoreLe64(X86GsBase(ctx.cpu), out);
+    WriteLe64(X86GsBase(ctx.cpu), out);
     return true;
   }
   if (regnum >= kX86GdbRegSysBase && regnum < kX86GdbRegSysBase + kX86GdbRegSysCount) {
@@ -432,7 +406,7 @@ bool ReadX86GdbReg(const CpuContext& ctx, const X86SysRegBank& sysregs, const X8
       default:
         return false;
     }
-    StoreLe64(val, out);
+    WriteLe64(val, out);
     return true;
   }
   return false;
@@ -444,14 +418,14 @@ bool WriteX86GdbReg(CpuContext& ctx, X86SysRegBank& sysregs, X86Mmu& mmu, uint32
     if (data.size() != 8U) {
       return false;
     }
-    ctx.cpu.gpr[static_cast<size_t>(kGdbToX86Gpr[regnum])] = LoadLe64(data);
+    ctx.cpu.gpr[static_cast<size_t>(kGdbToX86Gpr[regnum])] = LoadLe64(data.data());
     return true;
   }
   if (regnum == kX86GdbRegRip) {
     if (data.size() != 8U) {
       return false;
     }
-    ctx.cpu.pc = LoadLe64(data);
+    ctx.cpu.pc = LoadLe64(data.data());
     ctx.cpu.next_pc = ctx.cpu.pc;
     return true;
   }
@@ -460,7 +434,7 @@ bool WriteX86GdbReg(CpuContext& ctx, X86SysRegBank& sysregs, X86Mmu& mmu, uint32
       return false;
     }
     const uint64_t old_rflags = X86Rflags(ctx.cpu);
-    const uint64_t next_low = static_cast<uint64_t>(LoadLe32(data));
+    const uint64_t next_low = static_cast<uint64_t>(LoadLe32(data.data()));
     const uint64_t next_rflags = ((old_rflags & ~0xFFFF'FFFFULL) | next_low) | kX86RflagsReserved1;
     X86Rflags(ctx.cpu) = next_rflags;
     X86CcOpSlot(ctx.cpu) = static_cast<uint64_t>(X86CcOp::EFLAGS);
@@ -475,7 +449,7 @@ bool WriteX86GdbReg(CpuContext& ctx, X86SysRegBank& sysregs, X86Mmu& mmu, uint32
       return false;
     }
     const X86Seg seg = kGdbToX86Seg[regnum - kX86GdbRegSegBase];
-    const uint16_t sel = static_cast<uint16_t>(LoadLe32(data) & 0xFFFFU);
+    const uint16_t sel = static_cast<uint16_t>(LoadLe32(data.data()) & 0xFFFFU);
     X86SegDesc desc = sysregs.Seg(seg);
 
     // True 16-bit Real Mode (`CR0.PE == 0`): update `base = selector << 4` and,
@@ -526,9 +500,8 @@ bool WriteX86GdbReg(CpuContext& ctx, X86SysRegBank& sysregs, X86Mmu& mmu, uint32
     X86FpuState& fpu = sysregs.Fpu();
     const uint8_t phys = fpu.PhysIndex(static_cast<uint8_t>(regnum - kX86GdbRegStBase));
     softfp::Float80 v{};
-    v.mant = LoadLe64(data.subspan(0U, 8U));
-    v.sign_exp = static_cast<uint16_t>(data[8]) |
-                 static_cast<uint16_t>(static_cast<uint16_t>(data[9]) << 8U);
+    v.mant = LoadLe64(data.data());
+    v.sign_exp = LoadLe16(data.data() + 8U);
     fpu.st_phys[phys] = v;
     // Mark slot non-empty unconditionally so standalone `P` writes of `+0.0`
     // and `-0.0` behave identically (`G` restores `ftag` afterward at reg 34).
@@ -539,7 +512,7 @@ bool WriteX86GdbReg(CpuContext& ctx, X86SysRegBank& sysregs, X86Mmu& mmu, uint32
     if (data.size() != 4U) {
       return false;
     }
-    const uint32_t raw = LoadLe32(data);
+    const uint32_t raw = LoadLe32(data.data());
     X86FpuState& fpu = sysregs.Fpu();
     switch (regnum) {
       case kX86GdbRegFctrl:
@@ -575,22 +548,22 @@ bool WriteX86GdbReg(CpuContext& ctx, X86SysRegBank& sysregs, X86Mmu& mmu, uint32
       return false;
     }
     const uint32_t idx = regnum - kX86GdbRegXmmBase;
-    ctx.cpu.vreg_lo[idx] = LoadLe64(data.subspan(0U, 8U));
-    ctx.cpu.vreg_hi[idx] = LoadLe64(data.subspan(8U, 8U));
+    ctx.cpu.vreg_lo[idx] = LoadLe64(data.data());
+    ctx.cpu.vreg_hi[idx] = LoadLe64(data.data() + 8U);
     return true;
   }
   if (regnum == kX86GdbRegMxcsr) {
     if (data.size() != 4U) {
       return false;
     }
-    X86Mxcsr(ctx.cpu) = static_cast<uint64_t>(LoadLe32(data) & kX86MxcsrValidMask);
+    X86Mxcsr(ctx.cpu) = static_cast<uint64_t>(LoadLe32(data.data()) & kX86MxcsrValidMask);
     return true;
   }
   if (regnum == kX86GdbRegFsBase) {
     if (data.size() != 8U) {
       return false;
     }
-    const uint64_t val = LoadLe64(data);
+    const uint64_t val = LoadLe64(data.data());
     if (!IsCanonicalX86Addr(val)) {
       return false;
     }
@@ -601,7 +574,7 @@ bool WriteX86GdbReg(CpuContext& ctx, X86SysRegBank& sysregs, X86Mmu& mmu, uint32
     if (data.size() != 8U) {
       return false;
     }
-    const uint64_t val = LoadLe64(data);
+    const uint64_t val = LoadLe64(data.data());
     if (!IsCanonicalX86Addr(val)) {
       return false;
     }
@@ -612,7 +585,7 @@ bool WriteX86GdbReg(CpuContext& ctx, X86SysRegBank& sysregs, X86Mmu& mmu, uint32
     if (data.size() != 8U) {
       return false;
     }
-    const uint64_t val = LoadLe64(data);
+    const uint64_t val = LoadLe64(data.data());
     uint32_t change_flags = x86_sysreg_change::kNone;
 
     switch (regnum) {

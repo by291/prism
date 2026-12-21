@@ -12,7 +12,8 @@
 //   - Instruction-fetch translation with `0x...FFE` straddle handling, SMP
 //     code-page marking order, and `TbSpecFlags` specialization.
 //   - RISC-V GDB register layout (`x0..x31`, `pc`, `f0..f31`, `priv`, CSRs)
-//     and Target XML generation (including heterogeneous E51/U54 schema sharing).
+//     and Target XML generation delegated to `riscv_gdb.{hpp,cpp}` (including
+//     heterogeneous E51/U54 schema sharing).
 //   - Lock-free WFI wake bitmask encoding (`kRiscvWfiWake*`) shared with
 //     RISC-V boards (`VirtBoard`, `SifiveUBoard`).
 // =============================================================================
@@ -32,8 +33,8 @@
 #include "core/arch/riscv/mmu.hpp"
 #include "core/arch/riscv/runtime_helpers.hpp"
 #include "core/types.hpp"
-#include "debug/gdb_target_xml.hpp"
 #include "jit/frontend/riscv/translator.hpp"
+#include "machine/arch/riscv/riscv_gdb.hpp"
 #include "machine/arch_cpu.hpp"
 
 namespace prism {

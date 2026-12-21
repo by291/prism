@@ -41,7 +41,6 @@ class MultiArchIncludeDagTest(unittest.TestCase):
                     '#include "jit/ir/ir_block.hpp"\n'
                 ),
                 "debug/gdb_stub.cpp": '#include "core/types.hpp"\n',
-                "debug/gdb_target_xml.cpp": '#include "core/arch/riscv/csr.hpp"\n',
                 "hw/intc/clint.hpp": '#include "core/types.hpp"\n',
                 "machine/arch_cpu.hpp": '#include "core/cpu/cpu_state.hpp"\n',
                 "machine/machine.cpp": '#include "machine/arch_cpu.hpp"\n',
@@ -53,6 +52,7 @@ class MultiArchIncludeDagTest(unittest.TestCase):
                     '#include "core/arch/riscv/csr.hpp"\n'
                     '#include "jit/frontend/riscv/translator.hpp"\n'
                 ),
+                "machine/arch/riscv/riscv_gdb.cpp": '#include "core/arch/riscv/csr.hpp"\n',
                 "machine/boards/virt/virt_board.hpp": '#include "hw/intc/clint.hpp"\n',
             }
         )
@@ -94,10 +94,11 @@ class MultiArchIncludeDagTest(unittest.TestCase):
             {
                 "core/arch/riscv/csr.hpp": "#pragma once\n",
                 "debug/gdb_stub.cpp": '#include "core/arch/riscv/csr.hpp"\n',
+                "debug/gdb_target_xml.cpp": '#include "core/arch/riscv/csr.hpp"\n',
             }
         )
-        self.assertEqual(len(violations), 1)
-        self.assertIn("arch-neutral debug/ file", violations[0])
+        self.assertEqual(len(violations), 2)
+        self.assertTrue(all("arch-neutral debug/ file" in v for v in violations))
 
     def test_forbids_generic_machine_and_cross_arch_machine_includes(self) -> None:
         violations = self._run_on_tree(

@@ -24,9 +24,11 @@ add_library(prism_machine STATIC
   accel/accel_execution_engine.cpp
   accel/hypervisor_irq_controller.cpp
 
-  # Guest architecture CPU plugins (`ArchCpu` implementations).
+  # Guest architecture CPU plugins (`ArchCpu` implementations) & GDB modules.
+  arch/aarch64/a64_gdb.cpp
   arch/aarch64/aarch64_cpu.cpp
   arch/riscv/riscv_cpu.cpp
+  arch/riscv/riscv_gdb.cpp
   arch/x86_64/x86_cpu.cpp
   arch/x86_64/x86_gdb.cpp
 
