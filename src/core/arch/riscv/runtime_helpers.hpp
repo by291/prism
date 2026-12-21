@@ -29,6 +29,7 @@
 #include <mutex>
 #include <vector>
 
+#include "core/cpu/exclusive_reservation.hpp"
 #include "core/cpu/jit_helpers.hpp"
 #include "core/cpu/watchpoint.hpp"
 #include "core/types.hpp"
@@ -64,6 +65,9 @@ struct RuntimeEnv {
   // the initiating hart zeros its own `CpuState::exec_budget` without TLS globals.
   const std::atomic<bool>* stop_requested = nullptr;
   bool wfi_requested = false;
+
+  // Cold LR/SC exclusive monitor metadata paired with `CpuState::reservation_valid`.
+  ExclusiveReservation reservation{};
 
   // Read-only pointer to active host GDB watchpoints (mutated strictly at global
   // safepoints) plus per-hart pre-access watchpoint metadata (paired with

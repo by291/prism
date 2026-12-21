@@ -420,6 +420,8 @@ void RiscvCpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool is_w
     env_.gdb_watch_info = {};
   }
 
+  env_.reservation.Clear(ctx.cpu);
+
   // Standard RISC-V M-mode boot ABI: `a0 = hartid`, `a1 = dtb_paddr`,
   // `a2 = fw_dynamic_info`.
   ctx.cpu.pc = boot.entry_pc;

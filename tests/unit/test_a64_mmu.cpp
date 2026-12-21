@@ -339,10 +339,23 @@ TEST(A64MmuTest, AtomicsAndExclusivesUseSoftTlbFastPathOnNonCodePages) {
   uint64_t st = 1ULL;
   ASSERT_TRUE(mmu.LoadExclusive(cpu, sysregs, data_addr, 8U, lo, hi, &amo_mu));
   EXPECT_EQ(lo, 80ULL);
-  EXPECT_EQ(cpu.reservation_paddr, data_addr);
+  EXPECT_TRUE(cpu.reservation_valid);
+  EXPECT_EQ(mmu.Reservation().paddr, data_addr);
   ASSERT_TRUE(mmu.StoreExclusive(cpu, sysregs, data_addr, 8U, 99ULL, 0ULL, st, &amo_mu));
   EXPECT_EQ(st, 0ULL);
+  EXPECT_FALSE(cpu.reservation_valid);
   EXPECT_EQ(smc_notified, 0ULL);
+
+  // `ClearExclusive` disarms both `cpu.reservation_valid` and `mmu.Reservation()`,
+  // causing a subsequent `StoreExclusive` to fail cleanly (`status == 1`).
+  ASSERT_TRUE(mmu.LoadExclusive(cpu, sysregs, data_addr, 8U, lo, hi, &amo_mu));
+  EXPECT_TRUE(cpu.reservation_valid);
+  mmu.ClearExclusive(cpu);
+  EXPECT_FALSE(cpu.reservation_valid);
+  EXPECT_EQ(mmu.Reservation().paddr, 0ULL);
+  st = 0ULL;
+  ASSERT_TRUE(mmu.StoreExclusive(cpu, sysregs, data_addr, 8U, 123ULL, 0ULL, st, &amo_mu));
+  EXPECT_EQ(st, 1ULL);
 
   uint64_t final_val = 0ULL;
   ASSERT_TRUE(bus.ReadPhys(data_addr, 8U, final_val));

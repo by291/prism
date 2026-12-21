@@ -372,7 +372,8 @@ bool Aarch64Cpu::ConsumePendingPowerOn(CpuContext& ctx) {
 
 void Aarch64Cpu::ResetToBoot(CpuContext& ctx, const CpuBootParams& boot, bool /*is_warm_reboot*/) {
   sysregs_.Reset();
-  mmu_.FlushAllTlb();
+  mmu_.Reset();
+  mmu_.ClearExclusive(ctx.cpu);
   pending_irq_.store(false, std::memory_order_release);
   pending_fiq_.store(false, std::memory_order_release);
   pending_power_on_.store(false, std::memory_order_release);

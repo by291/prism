@@ -95,14 +95,14 @@ struct CpuState {
   uint64_t instret = 0;               // Total retired guest instructions
   uint64_t cpu_id = 0;                // Logical CPU index (`0..num_cpus-1`; RV64 `mhartid`)
 
-  bool reservation_valid = false;     // Active LR/SC or LDAXR/STLXR exclusive monitor flag
-  uint64_t reservation_paddr = 0;     // Physical address reserved by exclusive load
-  uint64_t reservation_value = 0;     // Value atomically loaded for CAS verification
-  uint8_t reservation_size = 0;       // Width in bytes (`4` or `8`) of active reservation
+  // Hot exclusive-monitor armed flag checked inline by JIT store fast paths
+  // and cleared on trap/return boundaries; cold metadata (`paddr`, `value_lo`,
+  // `value_hi`, `size`) lives in `ExclusiveReservation` inside per-arch state.
+  bool reservation_valid = false;
 
-  bool trap_pending = false;          // Set by slow-path/helper on synchronous architectural trap
-  bool debug_exit_pending = false;    // Set by helper on host GDB pre-access watchpoint hit
-  TrapCause pending_trap{};           // Trap cause/tval handed off to dispatcher
+  bool trap_pending = false;        // Set by slow-path/helper on synchronous architectural trap
+  bool debug_exit_pending = false;  // Set by helper on host GDB pre-access watchpoint hit
+  TrapCause pending_trap{};         // Trap cause/tval handed off to dispatcher
 
   // Returns `true` when either a synchronous architectural trap or a host
   // debugger watchpoint stop requires immediate exit from the active IR/JIT block.
@@ -123,13 +123,12 @@ struct CpuState {
   uint64_t fpr[kNumFprs]{};          // FP / SIMD low 64-bit lanes (`f0..f31` on RV64; `V0..V31` lo)
   uint32_t fcsr = 0;                 // RV64 FP control/status: `frm[7:5] | fflags[4:0]`
 
-  // Extended SIMD/flag/exclusive state appended after RV64 fields so existing
+  // Extended SIMD/flag state appended after RV64 fields so existing
   // JIT `offsetof` values stay stable while keeping `sizeof(CpuState) <= 4096`.
-  uint64_t vreg_hi[kNumFprs]{};       // High 64 bits of 128-bit vector regs `V0..V31`
-  uint64_t nzcv = 0;                  // Hot condition flags (AArch64 NZCV bits [31:28]; others 0)
-  uint32_t fpcr = 0;                  // AArch64 floating-point control register
-  uint32_t fpsr = 0;                  // AArch64 floating-point status register
-  uint64_t reservation_value_hi = 0;  // High 64 bits for 128-bit `LDXP`/`STXP` exclusives
+  uint64_t vreg_hi[kNumFprs]{};  // High 64 bits of 128-bit vector regs `V0..V31`
+  uint64_t nzcv = 0;             // Hot condition flags (AArch64 NZCV bits [31:28]; others 0)
+  uint32_t fpcr = 0;             // AArch64 floating-point control register
+  uint32_t fpsr = 0;             // AArch64 floating-point status register
 
   // Arch-neutral bank of hot 64-bit per-ISA control/TLS/shadow registers
   // (e.g. AArch64 `PSTATE`, `TPIDR*`, `SP_EL0` via `a64_slot::*`; x86_64
@@ -154,7 +153,6 @@ static_assert(offsetof(CpuState, fpr) % 8 == 0 && offsetof(CpuState, fcsr) % 4 =
               "CpuState::fpr and fcsr must remain naturally aligned for JIT addressing");
 static_assert(offsetof(CpuState, vreg_hi) % 8 == 0 && offsetof(CpuState, nzcv) % 8 == 0 &&
                   offsetof(CpuState, fpcr) % 4 == 0 && offsetof(CpuState, fpsr) % 4 == 0 &&
-                  offsetof(CpuState, reservation_value_hi) % 8 == 0 &&
                   offsetof(CpuState, arch_u64) % 8 == 0,
               "Extended CpuState fields must remain naturally aligned for JIT addressing");
 static_assert(sizeof(CpuState) <= 4096,

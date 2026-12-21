@@ -32,6 +32,7 @@
 #include "core/arch/aarch64/a64_page_table_walker.hpp"
 #include "core/arch/aarch64/a64_sysregs.hpp"
 #include "core/cpu/cpu_state.hpp"
+#include "core/cpu/exclusive_reservation.hpp"
 #include "core/cpu/watchpoint.hpp"
 #include "core/mmu/block_range_filter.hpp"
 #include "core/mmu/soft_tlb.hpp"
@@ -69,6 +70,9 @@ class A64Mmu {
  public:
   A64Mmu(AddressSpace& bus, SoftTlb& tlb, std::function<void(uint64_t)> on_code_page_write = {},
          bool smp_mode = false);
+
+  // Resets TLB state, block filters, and cached exclusive monitor metadata.
+  void Reset() noexcept;
 
   // Selects the active `SoftTlb` bank matching `(SCTLR_EL1.M, EL, PAN)` and
   // updates `cpu.tlb_ptr` in O(1).
@@ -150,6 +154,12 @@ class A64Mmu {
                       uint64_t lo_val, uint64_t hi_val, uint64_t& status_out,
                       std::mutex* mmio_amo_mutex, WatchpointHit* watch_hit_out = nullptr) noexcept;
 
+  // Clears the local exclusive monitor (`CLREX` / CPU reset).
+  void ClearExclusive(CpuState& cpu) noexcept;
+
+  // Read-only view of the local exclusive monitor metadata (for tests/diagnostics).
+  [[nodiscard]] const ExclusiveReservation& Reservation() const noexcept { return reservation_; }
+
   // `FEAT_LSE` atomic RMW (`LDADD*`/`SWP*`, `size` in `{1, 2, 4, 8}`).
   bool AtomicLseRmw(CpuState& cpu, const A64SysRegBank& sysregs, Addr vaddr, uint8_t size,
                     A64LseOp op, uint64_t operand, uint64_t& old_val_out,
@@ -200,6 +210,7 @@ class A64Mmu {
   // even while Linux maps kernel RAM & text with 2 MiB / 1 GiB blocks.
   BlockRangeFilter block_filter_lo_{};
   BlockRangeFilter block_filter_hi_{};
+  ExclusiveReservation reservation_{};
 
   const std::vector<Watchpoint>* watchpoints_ = nullptr;
   bool suppress_watchpoints_once_ = false;

@@ -89,6 +89,15 @@ void A64Mmu::SyncActiveTlb(CpuState& cpu, const A64SysRegBank& sysregs) noexcept
   cpu.tlb_ptr = tlb_.Data();
 }
 
+void A64Mmu::Reset() noexcept {
+  FlushAllTlb();
+  reservation_ = {};
+}
+
+void A64Mmu::ClearExclusive(CpuState& cpu) noexcept {
+  reservation_.Clear(cpu);
+}
+
 void A64Mmu::FlushAllTlb() noexcept {
   tlb_.FlushAll();
   block_filter_lo_.Clear();
@@ -1068,11 +1077,7 @@ bool A64Mmu::LoadExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr vad
     }
   }
 
-  cpu.reservation_valid = true;
-  cpu.reservation_paddr = paddr;
-  cpu.reservation_value = lo_out;
-  cpu.reservation_value_hi = hi_out;
-  cpu.reservation_size = size;
+  reservation_.Set(cpu, paddr, size, lo_out, hi_out);
   return true;
 }
 
@@ -1085,7 +1090,7 @@ bool A64Mmu::StoreExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr va
     return false;
   }
   if ((size > 1U) && ((vaddr & (size - 1U)) != 0ULL)) {
-    cpu.reservation_valid = false;
+    reservation_.Clear(cpu);
     RaiseAlignmentFault(cpu, vaddr, /*is_write=*/true);
     return false;
   }
@@ -1100,7 +1105,7 @@ bool A64Mmu::StoreExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr va
     A64WalkResult walk{};
     if (!TranslateDataBytePage(cpu, sysregs, vaddr, A64AccessType::STORE, false, false, true,
                                walk)) {
-      cpu.reservation_valid = false;
+      reservation_.Clear(cpu);
       RaiseDataFault(cpu, walk, vaddr);
       return false;
     }
@@ -1112,11 +1117,10 @@ bool A64Mmu::StoreExclusive(CpuState& cpu, const A64SysRegBank& sysregs, Addr va
     dram = bus_.DramHostPtr(paddr, size);
   }
 
-  const bool res_match =
-      cpu.reservation_valid && (cpu.reservation_paddr == paddr) && (cpu.reservation_size == size);
-  const uint64_t expected_lo = cpu.reservation_value;
-  const uint64_t expected_hi = cpu.reservation_value_hi;
-  cpu.reservation_valid = false;
+  const bool res_match = reservation_.Matches(cpu, paddr, size);
+  const uint64_t expected_lo = reservation_.value_lo;
+  const uint64_t expected_hi = reservation_.value_hi;
+  reservation_.Clear(cpu);
 
   if (!res_match) {
     status_out = 1ULL;

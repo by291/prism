@@ -591,7 +591,7 @@ uint64_t HelperA64Sys(CpuState* cpu, uint64_t sys_key, uint64_t val, uint64_t in
 
   // `CLREX` (`op0=0, op1=3, CRn=3, CRm=*, op2=2`): clear local exclusive monitor.
   if (op0 == 0U && op1 == 3U && crn == 3U && op2 == 2U) {
-    cpu->reservation_valid = false;
+    env->mmu->ClearExclusive(*cpu);
     return 0ULL;
   }
 

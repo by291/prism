@@ -51,10 +51,11 @@ uint64_t RaiseTrap(CpuState* cpu, const TrapCause& trap, uint64_t pc,
     cpu->pending_trap = trap;
     cpu->pc = pc;
     cpu->instret += insns_so_far;
-    cpu->reservation_valid = false;
-    cpu->reservation_paddr = 0;
-    cpu->reservation_value = 0;
-    cpu->reservation_size = 0;
+    if (RuntimeEnv* env = GetEnv(cpu); env != nullptr) {
+      env->reservation.Clear(*cpu);
+    } else {
+      cpu->reservation_valid = false;
+    }
   }
   return 0;
 }
@@ -96,16 +97,14 @@ bool CheckDataWatchOrTrigger(CpuState* cpu, RuntimeEnv* env, Addr vaddr, uint64_
   return false;
 }
 
-void InvalidateReservationIfOverlapping(CpuState& cpu, uint64_t paddr, uint64_t len) noexcept {
+void InvalidateReservationIfOverlapping(CpuState& cpu, RuntimeEnv& env, uint64_t paddr,
+                                        uint64_t len) noexcept {
   if (!cpu.reservation_valid) {
     return;
   }
-  const uint64_t res_base = cpu.reservation_paddr & ~uint64_t{7};
+  const uint64_t res_base = env.reservation.paddr & ~uint64_t{7};
   if (RangesOverlap(paddr, len, res_base, 8ULL)) {
-    cpu.reservation_valid = false;
-    cpu.reservation_paddr = 0;
-    cpu.reservation_value = 0;
-    cpu.reservation_size = 0;
+    env.reservation.Clear(cpu);
   }
 }
 
@@ -355,10 +354,10 @@ uint64_t HelperStoreSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
   // any overlapping LR/SC reservation without repeating Sv39 translation.
   if (phys_out != nullptr) {
     if (phys_info.len1 > 0U) {
-      InvalidateReservationIfOverlapping(*cpu, phys_info.paddr1, phys_info.len1);
+      InvalidateReservationIfOverlapping(*cpu, *env, phys_info.paddr1, phys_info.len1);
     }
     if (phys_info.len2 > 0U) {
-      InvalidateReservationIfOverlapping(*cpu, phys_info.paddr2, phys_info.len2);
+      InvalidateReservationIfOverlapping(*cpu, *env, phys_info.paddr2, phys_info.len2);
     }
   }
 
@@ -545,7 +544,7 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
       ret_val = old64;
     }
 
-    InvalidateReservationIfOverlapping(*cpu, paddr, size);
+    InvalidateReservationIfOverlapping(*cpu, *env, paddr, size);
     // Full fence before checking `IsCodePage` matches `HandleStoreTlbAndSmc`
     // under the C++20 memory model for Dekker SMP SMC coherence.
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -599,7 +598,7 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     mmio_lock.unlock();
   }
 
-  InvalidateReservationIfOverlapping(*cpu, paddr, size);
+  InvalidateReservationIfOverlapping(*cpu, *env, paddr, size);
   SyncAfterSlowStore(*cpu, *env);
   return ret_val;
 }
@@ -676,10 +675,7 @@ uint64_t HelperLr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     }
   }
 
-  cpu->reservation_valid = true;
-  cpu->reservation_paddr = paddr;
-  cpu->reservation_value = raw;
-  cpu->reservation_size = size;
+  env->reservation.Set(*cpu, paddr, size, raw);
   return NormalizeLoadValue(width, raw);
 }
 
@@ -733,13 +729,9 @@ uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     }
   }
 
-  const bool reserved = cpu->reservation_valid && (cpu->reservation_paddr == paddr) &&
-                        (cpu->reservation_size == size);
-  const uint64_t expected_val = cpu->reservation_value;
-  cpu->reservation_valid = false;
-  cpu->reservation_paddr = 0;
-  cpu->reservation_value = 0;
-  cpu->reservation_size = 0;
+  const bool reserved = env->reservation.Matches(*cpu, paddr, size);
+  const uint64_t expected_val = env->reservation.value_lo;
+  env->reservation.Clear(*cpu);
 
   if (!reserved) {
     return 1ULL;
@@ -1005,7 +997,7 @@ uint64_t HelperCboZero(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uin
   }
 
   // Invalidate any overlapping local LR/SC reservation on the zeroed 64-byte block.
-  InvalidateReservationIfOverlapping(*cpu, paddr_base, csr::kCacheBlockSize);
+  InvalidateReservationIfOverlapping(*cpu, *env, paddr_base, csr::kCacheBlockSize);
   return 0;
 }
 

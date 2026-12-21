@@ -2420,10 +2420,7 @@ TEST(GdbWatchpointTest, WatchpointSetsDebugExitPendingWithoutTouchingTrapOrReser
     cpu.trap_pending = false;
     cpu.debug_exit_pending = false;
     cpu.pending_trap = kSentinelTrap;
-    cpu.reservation_valid = true;
-    cpu.reservation_paddr = kDramBase + 0x3000ULL;
-    cpu.reservation_value = 0xABCDULL;
-    cpu.reservation_size = 8U;
+    env.reservation.Set(cpu, kDramBase + 0x3000ULL, 8U, 0xABCDULL);
     return cpu;
   };
 
@@ -2435,9 +2432,9 @@ TEST(GdbWatchpointTest, WatchpointSetsDebugExitPendingWithoutTouchingTrapOrReser
     EXPECT_EQ(cpu.pending_trap.code, kSentinelTrap.code);
     EXPECT_EQ(cpu.pending_trap.tval, kSentinelTrap.tval);
     EXPECT_TRUE(cpu.reservation_valid);
-    EXPECT_EQ(cpu.reservation_paddr, kDramBase + 0x3000ULL);
-    EXPECT_EQ(cpu.reservation_value, 0xABCDULL);
-    EXPECT_EQ(cpu.reservation_size, 8U);
+    EXPECT_EQ(env.reservation.paddr, kDramBase + 0x3000ULL);
+    EXPECT_EQ(env.reservation.value_lo, 0xABCDULL);
+    EXPECT_EQ(env.reservation.size, 8U);
     EXPECT_EQ(cpu.pc, kTestPc);
     EXPECT_EQ(cpu.instret, expected_instret);
     EXPECT_EQ(env.gdb_watch_info.type, prism::WatchpointType::ACCESS);
@@ -2593,8 +2590,7 @@ TEST(GdbWatchpointTest, WatchpointSetsDebugExitPendingWithoutTouchingTrapOrReser
       hart.cpu.trap_pending = false;
       hart.cpu.debug_exit_pending = false;
       hart.cpu.pending_trap = kSentinelTrap;
-      hart.cpu.reservation_valid = true;
-      hart.cpu.reservation_paddr = kDramBase + 0x3000ULL;
+      rv.Env().reservation.Set(hart.cpu, kDramBase + 0x3000ULL, 8U, 0xABCDULL);
     };
 
     init_hart();

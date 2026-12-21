@@ -234,7 +234,6 @@ TEST(CsrTrapTest, DelegatedEcallAndSretTransition) {
   cpu.priv = PrivMode::SUPERVISOR;
   cpu.pc = 0x80000124ULL;
   cpu.reservation_valid = true;
-  cpu.reservation_paddr = 0x80004000ULL;
 
   prism::TakeTrap(cpu, csrs, TrapCause::Exception(ExceptionCode::ENVIRONMENT_CALL_FROM_S));
 

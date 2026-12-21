@@ -14,6 +14,7 @@
 #include "core/arch/riscv/trap.hpp"
 #include "core/arch/x86_64/x86_defs.hpp"
 #include "core/cpu/cpu_state.hpp"
+#include "core/cpu/exclusive_reservation.hpp"
 #include "core/endian.hpp"
 #include "core/stats.hpp"
 #include "core/status.hpp"
@@ -236,7 +237,6 @@ TEST(CpuStateTest, StandardLayoutForJitOffsets) {
   EXPECT_EQ(offsetof(prism::CpuState, exec_budget) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, instret) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, cpu_id) % 8, 0U);
-  EXPECT_EQ(offsetof(prism::CpuState, reservation_paddr) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, pending_trap) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, tlb_ptr) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, jump_cache_ptr) % 8, 0U);
@@ -698,6 +698,50 @@ TEST(CoreTest, EndianLoadStoreAndAppendHelpers) {
       0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U,  // BE64
   };
   EXPECT_EQ(appended_be, kExpectedBe);
+}
+
+TEST(CoreTest, ExclusiveReservationLifecycleAndFastPathInvalidation) {
+  prism::CpuState cpu{};
+  prism::ExclusiveReservation res{};
+
+  constexpr uint64_t kPa = 0x8000'4000ULL;
+  constexpr uint64_t kLo = 0x1122'3344'5566'7788ULL;
+  constexpr uint64_t kHi = 0x99AA'BBCC'DDEE'FF00ULL;
+
+  // Initially disarmed.
+  EXPECT_FALSE(cpu.reservation_valid);
+  EXPECT_FALSE(res.Matches(cpu, kPa, 8U));
+
+  // `Set` arms `cpu.reservation_valid` and records all metadata.
+  res.Set(cpu, kPa, 8U, kLo, kHi);
+  EXPECT_TRUE(cpu.reservation_valid);
+  EXPECT_EQ(res.paddr, kPa);
+  EXPECT_EQ(res.value_lo, kLo);
+  EXPECT_EQ(res.value_hi, kHi);
+  EXPECT_EQ(res.size, 8U);
+  EXPECT_TRUE(res.Matches(cpu, kPa, 8U));
+
+  // Mismatching address or width must not match.
+  EXPECT_FALSE(res.Matches(cpu, kPa + 8ULL, 8U));
+  EXPECT_FALSE(res.Matches(cpu, kPa, 4U));
+  EXPECT_FALSE(res.Matches(cpu, kPa, 16U));
+
+  // Fast-path invalidation (e.g., trap/ERET/MRET clearing only `cpu.reservation_valid`)
+  // immediately invalidates `Matches` even while `res.paddr` still equals `kPa`.
+  cpu.reservation_valid = false;
+  EXPECT_EQ(res.paddr, kPa);
+  EXPECT_FALSE(res.Matches(cpu, kPa, 8U));
+
+  // Re-arming and calling `Clear` zeroes metadata and disarms `cpu.reservation_valid`.
+  res.Set(cpu, kPa, 16U, kLo, kHi);
+  EXPECT_TRUE(res.Matches(cpu, kPa, 16U));
+  res.Clear(cpu);
+  EXPECT_FALSE(cpu.reservation_valid);
+  EXPECT_EQ(res.paddr, 0ULL);
+  EXPECT_EQ(res.value_lo, 0ULL);
+  EXPECT_EQ(res.value_hi, 0ULL);
+  EXPECT_EQ(res.size, 0U);
+  EXPECT_FALSE(res.Matches(cpu, kPa, 16U));
 }
 
 }  // namespace

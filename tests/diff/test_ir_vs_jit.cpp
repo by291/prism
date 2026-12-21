@@ -10,7 +10,7 @@
 //   - All 32 guest GPRs (`cpu.gpr[0..31]`), FPRs (`cpu.fpr[0..31]`), `fcsr`,
 //     `cpu.pc`, `cpu.priv`, `cpu.instret`
 //   - Trap state (`cpu.trap_pending`, `cpu.pending_trap`)
-//   - Atomic reservation state (`reservation_valid`, `reservation_paddr`)
+//   - Atomic reservation state (`reservation_valid`, `env.reservation.paddr`)
 //   - Entire guest DRAM contents
 // =============================================================================
 
@@ -289,8 +289,8 @@ void AssertStatesIdentical(const ExecEnv& ir_env, const ExecEnv& jit_env, const 
       << context << " pending_trap.tval";
   EXPECT_EQ(jit_env.cpu.reservation_valid, ir_env.cpu.reservation_valid)
       << context << " reservation_valid";
-  EXPECT_EQ(jit_env.cpu.reservation_paddr, ir_env.cpu.reservation_paddr)
-      << context << " reservation_paddr";
+  EXPECT_EQ(jit_env.env.reservation.paddr, ir_env.env.reservation.paddr)
+      << context << " reservation.paddr";
 
   const uint8_t* ir_dram = ir_env.bus.DramHostPtr(kDramBase, kDramSize);
   const uint8_t* jit_dram = jit_env.bus.DramHostPtr(kDramBase, kDramSize);

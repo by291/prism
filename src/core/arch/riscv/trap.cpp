@@ -59,7 +59,6 @@ std::optional<TrapCause> PickHighestPriorityIrq(uint64_t irq_mask) noexcept {
 void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap) {
   // Architectural state cleanup on trap boundary (RISC-V Spec §8.2).
   cpu.reservation_valid = false;
-  cpu.reservation_paddr = 0;
   cpu.trap_pending = false;
 
   const uint64_t pc_mask = csrs.Isa().IalignMask();
@@ -140,7 +139,6 @@ bool ExecMret(CpuState& cpu, CsrBank& csrs) {
   cpu.pc = csrs.mepc_ & csrs.Isa().IalignMask();
   cpu.priv = next_priv;
   cpu.reservation_valid = false;
-  cpu.reservation_paddr = 0;
   return true;
 }
 
@@ -169,7 +167,6 @@ bool ExecSret(CpuState& cpu, CsrBank& csrs) {
   cpu.pc = csrs.sepc_ & csrs.Isa().IalignMask();
   cpu.priv = next_priv;
   cpu.reservation_valid = false;
-  cpu.reservation_paddr = 0;
   return true;
 }
 
