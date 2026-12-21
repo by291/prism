@@ -29,6 +29,7 @@
 #include <mutex>
 #include <vector>
 
+#include "core/arch/riscv/rv_defs.hpp"
 #include "core/cpu/exclusive_reservation.hpp"
 #include "core/cpu/jit_helpers.hpp"
 #include "core/cpu/watchpoint.hpp"

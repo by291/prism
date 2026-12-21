@@ -1,10 +1,10 @@
 #pragma once
 
 // =============================================================================
-// core/types.hpp — Fundamental Guest Architecture, Address, and Privilege Types
+// core/types.hpp — Fundamental Guest Architecture, Address, and Memory-Width Types
 // =============================================================================
 //
-// Shared architectural primitives used across the core, JIT, debug, hardware,
+// Shared arch-neutral primitives used across the core, JIT, debug, hardware,
 // and machine layers:
 //   - `GuestArch` / `HostArch`: target guest and native host ISA identifiers.
 //   - `Addr` / `RegIdx`: 64-bit guest addresses and 5-bit GPR indices (0..31).
@@ -12,8 +12,6 @@
 //   - Page geometry constants (`kPageShift`, `kPageSize`, `kPageMask`,
 //     `kStraddlePageOffset`) for 4 KiB base pages and universal
 //     `kTbSpecFlagStraddle` bit in `TbKey::flags`.
-//   - `PrivMode` & `AiaMode`: compact architectural enums kept in Layer 0 so
-//     board/device configs remain free of `core/arch/*` dependencies.
 //   - `MemWidth`, `MemWidthName`, `MemWidthBytes`, `Sext32`, and
 //     `NormalizeLoadValue`: shared guest memory access width and sign-extension
 //     contracts kept in Layer 0 (`core`) so runtime helpers never depend on IR.
@@ -92,25 +90,6 @@ inline constexpr uint64_t kStraddlePageOffset = kPageSize - 2ULL;
 // branching.
 inline constexpr uint32_t kTbSpecFlagStraddle = uint32_t{1} << 31;
 
-// RISC-V privilege levels (Privileged Architecture Spec §1.2).
-// Values match the 2-bit architectural encoding stored in `mstatus.MPP` and
-// `sstatus.SPP`; encoding `2` is reserved by the specification.
-enum class PrivMode : uint8_t {
-  USER = 0,
-  SUPERVISOR = 1,
-  MACHINE = 3,
-};
-
-// RISC-V Advanced Interrupt Architecture (AIA) platform interrupt controller
-// mode (`--aia none|aplic|aplic-imsic`). Kept in Layer 0 `core/types.hpp` so
-// platform configs and interrupt controller abstractions do not depend on
-// `core/arch/riscv/*`.
-enum class AiaMode : uint8_t {
-  NONE = 0,         // Traditional SiFive PLIC.
-  APLIC = 1,        // Dual-domain M/S APLIC in Direct Delivery mode.
-  APLIC_IMSIC = 2,  // Dual-domain M/S APLIC (MSI mode) + per-hart M/S IMSIC + MSI-X.
-};
-
 // Native host ISA targeted by a `JitBackend`, `JitTrampoline`, or `Disassembler`.
 enum class HostArch : uint8_t {
   ARM64 = 0,
@@ -118,7 +97,7 @@ enum class HostArch : uint8_t {
 };
 
 // Guest memory access width and sign-extension rule shared across `IrOp`
-// (`GUEST_LOAD`/`GUEST_STORE`), JIT emitters, and `src/runtime/` C-ABI helpers.
+// (`GUEST_LOAD`/`GUEST_STORE`), JIT emitters, and `core/arch/*` C-ABI helpers.
 enum class MemWidth : uint8_t {
   I8 = 0,   // 1-byte load sign-extended to 64 bits (or 1-byte store).
   U8 = 1,   // 1-byte load zero-extended to 64 bits (or 1-byte store).
@@ -197,7 +176,7 @@ constexpr uint64_t NormalizeLoadValue(MemWidth width, uint64_t raw) noexcept {
   return raw;
 }
 
-// Returns `true` iff `size` is a valid RISC-V / MMIO scalar bus access width
+// Returns `true` iff `size` is a valid scalar guest / MMIO bus access width
 // (`1`, `2`, `4`, or `8` bytes).
 constexpr bool IsValidAccessSize(uint8_t size) noexcept {
   return size == 1U || size == 2U || size == 4U || size == 8U;
@@ -224,20 +203,6 @@ constexpr bool RangesOverlap(uint64_t a_start, uint64_t a_len, uint64_t b_start,
     return false;
   }
   return (a_start < b_start) ? ((b_start - a_start) < a_len) : ((a_start - b_start) < b_len);
-}
-
-// Human-readable label for trace logs and diagnostic dumps.
-constexpr std::string_view PrivModeName(PrivMode mode) noexcept {
-  switch (mode) {
-    case PrivMode::USER:
-      return "U";
-    case PrivMode::SUPERVISOR:
-      return "S";
-    case PrivMode::MACHINE:
-      return "M";
-  }
-
-  return "?";
 }
 
 }  // namespace prism

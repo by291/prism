@@ -14,6 +14,7 @@
 #include <fmt/format.h>
 #include <spdlog/logger.h>
 
+#include "core/arch/riscv/rv_defs.hpp"
 #include "core/arch/riscv/tb_spec_flags.hpp"
 #include "core/arch/riscv/trap.hpp"
 #include "core/mmu/address_space.hpp"
@@ -22,6 +23,12 @@
 #include "machine/execution_engine.hpp"
 
 namespace prism {
+
+static_assert(RvPrivBankIndex(PrivMode::USER) == kPrivBankUser &&
+                  RvPrivBankIndex(PrivMode::SUPERVISOR) == kPrivBankSupervisor &&
+                  RvPrivBankIndex(PrivMode::MACHINE) == kPrivBankMachine,
+              "RvPrivBankIndex must match jit/backend/tb_types.hpp kPrivBank* indices");
+
 namespace {
 
 void StoreLe64(uint64_t val, std::vector<uint8_t>& out) {
@@ -98,7 +105,7 @@ RiscvCpu::RiscvCpu(const IsaConfig& isa, AddressSpace& bus, SoftTlb& tlb,
 }
 
 uint8_t RiscvCpu::ActivePrivBank(const CpuState&) const noexcept {
-  return PrivBankIndex(csrs_.Priv());
+  return RvPrivBankIndex(csrs_.Priv());
 }
 
 std::string_view RiscvCpu::PrivModeLabel(const CpuState&) const noexcept {
@@ -122,7 +129,7 @@ void RiscvCpu::BindRuntimeHooks(CpuContext& ctx, const CpuRuntimeHooks& hooks) {
   env_.on_flush_spec_vaddr = hooks.on_flush_spec_vaddr;
   env_.on_flush_vaddr_page = hooks.on_flush_vaddr_page;
   if (hooks.on_priv_change) {
-    env_.on_priv_change = [cb = hooks.on_priv_change](PrivMode priv) { cb(PrivBankIndex(priv)); };
+    env_.on_priv_change = [cb = hooks.on_priv_change](PrivMode priv) { cb(RvPrivBankIndex(priv)); };
   } else {
     env_.on_priv_change = {};
   }
@@ -324,7 +331,7 @@ void RiscvCpu::DeliverPendingTrap(CpuContext& ctx, const TrapCause& trap, bool t
   if (new_priv != old_priv || new_trans != old_trans) {
     mmu_.SyncActiveTlb(ctx.cpu, csrs_);
     if (new_priv != old_priv && ctx.engine != nullptr) {
-      ctx.engine->SyncPriv(ctx, PrivBankIndex(new_priv));
+      ctx.engine->SyncPriv(ctx, RvPrivBankIndex(new_priv));
     }
   }
 }
@@ -604,7 +611,7 @@ bool RiscvCpu::WriteGdbReg(CpuContext& ctx, uint32_t regnum, std::span<const uin
     csrs_.SetPriv(static_cast<PrivMode>(val));
     mmu_.SyncActiveTlb(ctx.cpu, csrs_);
     if (ctx.engine != nullptr) {
-      ctx.engine->SyncPriv(ctx, PrivBankIndex(csrs_.Priv()));
+      ctx.engine->SyncPriv(ctx, RvPrivBankIndex(csrs_.Priv()));
     }
     return true;
   }

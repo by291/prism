@@ -10,18 +10,16 @@
 
 namespace prism {
 
-AiaController::AiaController(AiaMode mode, uint32_t num_harts, std::function<void()> on_irq_wake,
-                             AiaControllerConfig cfg)
-    : mode_(mode),
-      cfg_(cfg),
-      imsic_(
-          (mode == AiaMode::APLIC_IMSIC)
-              ? std::make_unique<Imsic>(num_harts, on_irq_wake, cfg.imsic_m_base, cfg.imsic_s_base)
-              : nullptr),
-      s_aplic_(/*is_root=*/false, /*msi_supported=*/mode == AiaMode::APLIC_IMSIC, num_harts,
-               cfg.num_sources, cfg.imsic_m_base, cfg.imsic_s_base),
-      m_aplic_(/*is_root=*/true, /*msi_supported=*/mode == AiaMode::APLIC_IMSIC, num_harts,
-               cfg.num_sources, cfg.imsic_m_base, cfg.imsic_s_base) {
+AiaController::AiaController(bool enable_imsic, uint32_t num_harts,
+                             std::function<void()> on_irq_wake, AiaControllerConfig cfg)
+    : cfg_(cfg),
+      imsic_(enable_imsic ? std::make_unique<Imsic>(num_harts, on_irq_wake, cfg.imsic_m_base,
+                                                    cfg.imsic_s_base)
+                          : nullptr),
+      s_aplic_(/*is_root=*/false, /*msi_supported=*/enable_imsic, num_harts, cfg.num_sources,
+               cfg.imsic_m_base, cfg.imsic_s_base),
+      m_aplic_(/*is_root=*/true, /*msi_supported=*/enable_imsic, num_harts, cfg.num_sources,
+               cfg.imsic_m_base, cfg.imsic_s_base) {
   m_aplic_.SetChildDomain(&s_aplic_);
   s_aplic_.SetParentDomain(&m_aplic_);
 

@@ -55,17 +55,6 @@ constexpr size_t JumpCacheIndex(uint64_t vaddr) noexcept {
   return static_cast<size_t>((vaddr >> 1) & kJumpCacheIndexMask);
 }
 
-// Maps RISC-V `PrivMode` (`U=0`, `S=1`, `M=3`) onto dense bank `[0..2]`.
-constexpr uint8_t PrivBankIndex(PrivMode priv) noexcept {
-  if (priv == PrivMode::USER) {
-    return kPrivBankUser;
-  }
-  if (priv == PrivMode::SUPERVISOR) {
-    return kPrivBankSupervisor;
-  }
-  return kPrivBankMachine;
-}
-
 // Direct-mapped indirect-branch cache entry read inline by JIT `ExitIndirect`.
 struct alignas(16) JumpCacheEntry {
   uint64_t vaddr = kInvalidJumpVaddr;

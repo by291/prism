@@ -676,7 +676,8 @@ TEST(PciMsixTest, CapabilityTablePbaMaskingAndVirtioPerQueueMsixIntoImsic) {
   ASSERT_TRUE(bus_res.IsOk());
   AddressSpace& bus = bus_res.Value();
 
-  AiaController aia(vm::AiaMode::APLIC_IMSIC, /*num_harts=*/2U);
+  AiaController aia(/*enable_imsic=*/true, /*num_harts=*/2U);
+  EXPECT_TRUE(aia.ImsicEnabled());
   ASSERT_TRUE(aia.RegisterMmio(bus).IsOk());
 
   ImsicCsrTarget* h1 = aia.HartImsicTarget(1U);

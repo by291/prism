@@ -50,7 +50,7 @@ std::unique_ptr<PlatformIrqController> MakeIrqController(virt_map::AiaMode mode,
   if (mode == virt_map::AiaMode::NONE) {
     return std::make_unique<Plic>(num_harts, std::function<void()>{}, virt_map::kPlicNumSources);
   }
-  return std::make_unique<AiaController>(mode, num_harts);
+  return std::make_unique<AiaController>(mode == virt_map::AiaMode::APLIC_IMSIC, num_harts);
 }
 
 }  // namespace

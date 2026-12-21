@@ -161,10 +161,6 @@ class TbCache {
     return prism::JumpCacheIndex(vaddr);
   }
 
-  static constexpr uint8_t PrivBankIndex(PrivMode priv) noexcept {
-    return prism::PrivBankIndex(priv);
-  }
-
  private:
   CodeCache& code_cache_;
   JitBackend& backend_;

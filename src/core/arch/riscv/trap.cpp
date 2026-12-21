@@ -8,6 +8,7 @@
 
 #include "core/arch/riscv/csr.hpp"
 #include "core/arch/riscv/isa_config.hpp"
+#include "core/arch/riscv/rv_defs.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/types.hpp"
 
@@ -83,7 +84,7 @@ void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap) {
 
   if (delegated) {
     csrs.sepc_ = cpu.pc & pc_mask;
-    csrs.scause_ = trap.EncodedCause();
+    csrs.scause_ = RiscvEncodeCause(trap);
     csrs.stval_ = trap.is_interrupt ? 0ULL : trap.tval;
 
     // Update `sstatus` view inside `mstatus`: `SPP = prev_priv`, `SPIE = SIE`, `SIE = 0`.
@@ -99,7 +100,7 @@ void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap) {
   }
 
   csrs.mepc_ = cpu.pc & pc_mask;
-  csrs.mcause_ = trap.EncodedCause();
+  csrs.mcause_ = RiscvEncodeCause(trap);
   csrs.mtval_ = trap.is_interrupt ? 0ULL : trap.tval;
 
   // Update `mstatus`: `MPP = prev_priv`, `MPIE = MIE`, `MIE = 0`.

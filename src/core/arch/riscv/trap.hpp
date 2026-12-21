@@ -5,9 +5,9 @@
 // =============================================================================
 //
 // Defines RISC-V exception/interrupt cause encodings (`ExceptionCode`,
-// `InterruptCode`) and declares the architectural trap entry/return and
-// interrupt arbitration routines (`TakeTrap`, `ExecMret`, `ExecSret`,
-// `CheckPendingInterrupt`).
+// `InterruptCode`, `RiscvEncodeCause`) and declares the architectural trap
+// entry/return and interrupt arbitration routines (`TakeTrap`, `ExecMret`,
+// `ExecSret`, `CheckPendingInterrupt`).
 //
 // The arch-neutral POD `TrapCause` itself lives in `core/cpu/cpu_state.hpp` so
 // `CpuState` stays completely decoupled from RISC-V trap definitions.
@@ -51,6 +51,12 @@ enum class InterruptCode : uint64_t {
   SUPERVISOR_EXTERNAL = 9,
   MACHINE_EXTERNAL = 11,
 };
+
+// Encodes an RV64 `mcause` / `scause` register value from `trap`: bit 63
+// indicates an asynchronous interrupt, and bits [62:0] carry the cause code.
+constexpr uint64_t RiscvEncodeCause(const TrapCause& trap) noexcept {
+  return (trap.is_interrupt ? (uint64_t{1} << 63) : 0ULL) | trap.code;
+}
 
 // Delivers a synchronous exception or asynchronous interrupt to M-mode or S-mode
 // (honoring `medeleg`/`mideleg`, updating `mepc`/`sepc`, `mcause`/`scause`,

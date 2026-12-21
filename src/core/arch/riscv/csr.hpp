@@ -41,6 +41,7 @@
 #include "core/arch/riscv/aia_interface.hpp"
 #include "core/arch/riscv/isa_config.hpp"
 #include "core/arch/riscv/pmp_unit.hpp"
+#include "core/arch/riscv/rv_defs.hpp"
 #include "core/arch/riscv/trigger_unit.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/status.hpp"

@@ -56,12 +56,6 @@ struct TrapCause {
   static constexpr TrapCause Interrupt(Enum irq) noexcept {
     return TrapCause{true, static_cast<uint64_t>(irq), 0};
   }
-
-  // Encodes the RV64 `mcause` / `scause` register value: bit 63 indicates an
-  // interrupt, and bits [62:0] carry the exception or interrupt code.
-  constexpr uint64_t EncodedCause() const noexcept {
-    return (is_interrupt ? (uint64_t{1} << 63) : 0ULL) | code;
-  }
 };
 
 static_assert(std::is_standard_layout_v<TrapCause>,

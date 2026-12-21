@@ -22,7 +22,6 @@ using prism::AiaController;
 using prism::Aplic;
 using prism::Imsic;
 using prism::ImsicCsrTarget;
-using prism::virt_map::AiaMode;
 
 TEST(ImsicTest, MmioDoorbellsIndirectRegsThresholdAndAtomicClaim) {
   std::atomic<int> wakes{0};
@@ -135,8 +134,9 @@ TEST(AplicTest, DirectModeLevelEdgeDelegationIdcAndPeek) {
   AddressSpace& bus = bus_res.Value();
 
   std::atomic<int> wakes{0};
-  AiaController aia(AiaMode::APLIC, /*num_harts=*/2U,
+  AiaController aia(/*enable_imsic=*/false, /*num_harts=*/2U,
                     [&] { wakes.fetch_add(1, std::memory_order_relaxed); });
+  EXPECT_FALSE(aia.ImsicEnabled());
   ASSERT_TRUE(aia.RegisterMmio(bus).IsOk());
 
   constexpr uint64_t kM = prism::virt_map::kAplicMBase;
@@ -218,7 +218,8 @@ TEST(AplicTest, MsiModeAddrCfgFormulaLockGenmsiAndLevelEoi) {
   ASSERT_TRUE(bus_res.IsOk());
   AddressSpace& bus = bus_res.Value();
 
-  AiaController aia(AiaMode::APLIC_IMSIC, /*num_harts=*/2U);
+  AiaController aia(/*enable_imsic=*/true, /*num_harts=*/2U);
+  EXPECT_TRUE(aia.ImsicEnabled());
   ASSERT_TRUE(aia.RegisterMmio(bus).IsOk());
 
   ImsicCsrTarget* h0 = aia.HartImsicTarget(0U);

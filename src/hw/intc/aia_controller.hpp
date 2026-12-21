@@ -4,13 +4,13 @@
 // hw/intc/aia_controller.hpp — Composite RISC-V AIA Platform Controller
 // =============================================================================
 //
-// Implements `PlatformIrqController` for QEMU `virt` RISC-V AIA modes:
-//   - `AiaMode::APLIC`:       `M-APLIC` (`0x0C00_0000`) + `S-APLIC`
-//                             (`0x0D00_0000`) in Direct Delivery mode.
-//   - `AiaMode::APLIC_IMSIC`: `M-APLIC` + `S-APLIC` (MSI mode) + per-hart
-//                             `M-IMSIC` (`0x2400_0000`) & `S-IMSIC`
-//                             (`0x2800_0000`) with dedicated `WriteMsi()`
-//                             routing for PCIe/VirtIO-PCI MSI-X.
+// Implements `PlatformIrqController` for QEMU `virt` RISC-V AIA configurations:
+//   - `enable_imsic == false`: `M-APLIC` (`0x0C00_0000`) + `S-APLIC`
+//                              (`0x0D00_0000`) in Direct Delivery mode.
+//   - `enable_imsic == true`:  `M-APLIC` + `S-APLIC` (MSI mode) + per-hart
+//                              `M-IMSIC` (`0x2400_0000`) & `S-IMSIC`
+//                              (`0x2800_0000`) with dedicated `WriteMsi()`
+//                              routing for PCIe/VirtIO-PCI MSI-X.
 // =============================================================================
 
 #include <cstdint>
@@ -38,14 +38,14 @@ struct AiaControllerConfig {
 // Composite dual-domain APLIC + optional IMSIC controller implementing `PlatformIrqController`.
 class AiaController final : public PlatformIrqController {
  public:
-  AiaController(AiaMode mode, uint32_t num_harts, std::function<void()> on_irq_wake = {},
+  AiaController(bool enable_imsic, uint32_t num_harts, std::function<void()> on_irq_wake = {},
                 AiaControllerConfig cfg = {});
   ~AiaController() override = default;
 
   AiaController(const AiaController&) = delete;
   AiaController& operator=(const AiaController&) = delete;
 
-  AiaMode Mode() const noexcept { return mode_; }
+  bool ImsicEnabled() const noexcept { return imsic_ != nullptr; }
   Aplic& MAplic() noexcept { return m_aplic_; }
   Aplic& SAplic() noexcept { return s_aplic_; }
   Imsic* ImsicDev() noexcept { return imsic_.get(); }
@@ -60,7 +60,6 @@ class AiaController final : public PlatformIrqController {
   void Reset() override;
 
  private:
-  AiaMode mode_ = AiaMode::APLIC;
   AiaControllerConfig cfg_{};
   std::unique_ptr<Imsic> imsic_;
   Aplic s_aplic_;

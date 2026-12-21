@@ -40,6 +40,14 @@ enum class VirtioTransportMode : uint8_t {
   MMIO = 1,
 };
 
+// RISC-V Advanced Interrupt Architecture (AIA) platform interrupt controller
+// mode (`--aia none|aplic|aplic-imsic`).
+enum class AiaMode : uint8_t {
+  NONE = 0,         // Traditional SiFive PLIC.
+  APLIC = 1,        // Dual-domain M/S APLIC in Direct Delivery mode.
+  APLIC_IMSIC = 2,  // Dual-domain M/S APLIC (MSI mode) + per-hart M/S IMSIC + MSI-X.
+};
+
 // Canonical CLI name for `kind`.
 constexpr std::string_view BoardKindName(BoardKind kind) noexcept {
   switch (kind) {

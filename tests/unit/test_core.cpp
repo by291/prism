@@ -317,6 +317,12 @@ TEST(TrapCauseTest, RiscvSpecCodesAndEncoding) {
   EXPECT_EQ(static_cast<uint64_t>(prism::PrivMode::USER), 0U);
   EXPECT_EQ(static_cast<uint64_t>(prism::PrivMode::SUPERVISOR), 1U);
   EXPECT_EQ(static_cast<uint64_t>(prism::PrivMode::MACHINE), 3U);
+  EXPECT_EQ(prism::PrivModeName(prism::PrivMode::USER), "U");
+  EXPECT_EQ(prism::PrivModeName(prism::PrivMode::SUPERVISOR), "S");
+  EXPECT_EQ(prism::PrivModeName(prism::PrivMode::MACHINE), "M");
+  EXPECT_EQ(prism::RvPrivBankIndex(prism::PrivMode::USER), 0U);
+  EXPECT_EQ(prism::RvPrivBankIndex(prism::PrivMode::SUPERVISOR), 1U);
+  EXPECT_EQ(prism::RvPrivBankIndex(prism::PrivMode::MACHINE), 2U);
 
   EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::ILLEGAL_INSTRUCTION), 2U);
   EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::ENVIRONMENT_CALL_FROM_U), 8U);
@@ -338,13 +344,13 @@ TEST(TrapCauseTest, RiscvSpecCodesAndEncoding) {
   EXPECT_FALSE(exc.is_interrupt);
   EXPECT_EQ(exc.code, 13ULL);
   EXPECT_EQ(exc.tval, 0xdeadbeefULL);
-  EXPECT_EQ(exc.EncodedCause(), 13ULL);
+  EXPECT_EQ(prism::RiscvEncodeCause(exc), 13ULL);
 
   const auto irq = prism::TrapCause::Interrupt(prism::InterruptCode::SUPERVISOR_TIMER);
   EXPECT_TRUE(irq.is_interrupt);
   EXPECT_EQ(irq.code, 5ULL);
   EXPECT_EQ(irq.tval, 0ULL);
-  EXPECT_EQ(irq.EncodedCause(), (1ULL << 63) | 5ULL);
+  EXPECT_EQ(prism::RiscvEncodeCause(irq), (1ULL << 63) | 5ULL);
 }
 
 TEST(ExecStatsTest, DefaultZeroedAndHitRate) {

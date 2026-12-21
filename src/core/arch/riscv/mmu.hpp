@@ -39,6 +39,7 @@
 #include "core/arch/riscv/csr.hpp"
 #include "core/arch/riscv/guest_memory_inspector.hpp"
 #include "core/arch/riscv/page_table_walker.hpp"
+#include "core/arch/riscv/rv_defs.hpp"
 #include "core/arch/riscv/trap.hpp"
 #include "core/cpu/cpu_state.hpp"
 #include "core/cpu/watchpoint.hpp"

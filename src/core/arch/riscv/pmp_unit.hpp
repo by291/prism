@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "core/arch/riscv/rv_defs.hpp"
 #include "core/types.hpp"
 
 namespace prism {
