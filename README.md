@@ -28,7 +28,7 @@
 Requires a C++20 compiler, CMake >= 3.24, Ninja, Python 3, `pkg-config`, and `vcpkg` (`VCPKG_ROOT` set).
 
 ```bash
-# Build and run all 639 unit & IR-vs-JIT differential tests
+# Build and run all 641 unit & IR-vs-JIT differential tests
 cmake --preset default
 cmake --build --preset default --parallel
 ctest --preset default --output-on-failure -j 8

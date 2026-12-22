@@ -140,6 +140,7 @@ add_subdirectory(src)
 # Keep `prism` at the top-level binary directory (`build/prism`) to match
 # `scripts/linux_tools/` and developer workflows.
 add_executable(prism
+  src/cli.cpp
   src/main.cpp
 )
 target_link_libraries(prism PRIVATE

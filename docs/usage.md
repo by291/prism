@@ -20,7 +20,7 @@ For automated end-to-end `pytest` suites (`riscv-tests`, `xv6-riscv`, Linux, HVF
 cmake --preset default
 cmake --build --preset default --parallel
 
-# Run all layered CTest binaries (639 unit & IR-vs-JIT differential tests)
+# Run all layered CTest binaries (641 unit & IR-vs-JIT differential tests)
 ctest --preset default --output-on-failure -j 8
 ```
 

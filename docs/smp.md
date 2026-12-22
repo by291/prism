@@ -110,7 +110,7 @@ Both `--smp 1` and `--smp N` (for JIT/IR across RV64 `WFI`, AArch64 `WFI`, and `
 
 ## 5. Global Lock-Ordering & Concurrency Reference
 
-Every mutex in `prism` obeys a strict partial order enforced across all 639 unit/stress tests (with `--preset tsan` available for ThreadSanitizer verification):
+Every mutex in `prism` obeys a strict partial order enforced across all 641 unit/stress tests (with `--preset tsan` available for ThreadSanitizer verification):
 
 | Subsystem | Strict Lock Order (Outer → Inner) | Key Invariants |
 |---|---|---|

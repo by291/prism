@@ -6,11 +6,11 @@ This document describes `prism` `0.2.0`'s 6-module / 4-layer architecture, autom
 
 ## 1. Strict 6-Module / 4-Layer Architecture & Header Hygiene
 
-`prism` organizes `src/` into **6 cohesive domain modules** mapped 1:1 to 6 CMake static libraries across 4 library layers plus a thin CLI entrypoint (`src/main.cpp`), ensuring lower layers remain independently testable, fast to compile, easy to navigate, and structurally free of circular dependencies or leaking third-party/OS headers. Release version metadata (`0.2.0`) is generated at CMake configure time from `src/core/version.hpp.in` into `prism/version.hpp` (`kVersionString`, `kVersionMajor`, `kVersionMinor`, `kVersionPatch`).
+`prism` organizes `src/` into **6 cohesive domain modules** mapped 1:1 to 6 CMake static libraries across 4 library layers plus a thin CLI layer (`src/cli.{hpp,cpp}` + `src/main.cpp`), ensuring lower layers remain independently testable, fast to compile, easy to navigate, and structurally free of circular dependencies or leaking third-party/OS headers. Release version metadata (`0.2.0`) is generated at CMake configure time from `src/core/version.hpp.in` into `prism/version.hpp` (`kVersionString`, `kVersionMajor`, `kVersionMinor`, `kVersionPatch`).
 
 ```mermaid
 flowchart TD
-    L4["Layer 4 (CLI): src/main.cpp -> prism (--arch riscv64|aarch64|x86_64 --exec jit|ir-interp|hvf|kvm)"]
+    L4["Layer 4 (CLI): src/cli.{hpp,cpp} + src/main.cpp -> prism (--arch riscv64|aarch64|x86_64 --exec jit|ir-interp|hvf|kvm)"]
     L3["Layer 3: machine -> prism_machine<br/>(Machine, HostIoSession, PlatformBoard, BoardDescriptor/BoardFactory, ArchCpu, CpuContext,<br/>ExecutionEngine, SmpCoordinator, HostConsole, GdbSessionController, accel/, boot/{fdt,acpi,elf},<br/>arch/{riscv,aarch64,x86_64}/{*_cpu,*_gdb}, boards/{virt,sifive_u,arm_virt,x86_q35}/)"]
     L2["Layer 2: hw -> prism_hw<br/>(intc/{riscv_irq_controller,clint,plic,aplic,imsic,aia_controller,gicv3*,x86_apic},<br/>pci/, virtio/, sifive/, x86/, misc/{uart16550,pl011,goldfish_rtc,pl031,system_counter,rtc_alarm_timer,serial_fifo_core})"]
     L1J["Layer 1: jit -> prism_jit<br/>(ir/ [84 ops], frontend/{riscv,aarch64,x86_64}/, backend/{arm64,x86_64}/)"]
@@ -34,14 +34,14 @@ flowchart TD
 
 ### Automated Enforcement (`scripts/check_include_dag.py`)
 
-Run `python3 scripts/check_include_dag.py --verbose` locally to verify architectural invariants across all **428** source files and **3,034** `#include` directives. The checker strips comments and raw string literals, resolves relative includes, and enforces four gates:
+Run `python3 scripts/check_include_dag.py --verbose` locally to verify architectural invariants across all **430** source files and **3,043** `#include` directives. The checker strips comments and raw string literals, resolves relative includes, and enforces four gates:
 
 1. **Explicit Top-Level Module Allowlist (`ALLOWED_EDGES`):** Every top-level directory under `src/` must be registered; unregistered directories fail the gate.
    - **Layer 0:** `core -> {}`
    - **Layer 1:** `debug -> {core}`, `host -> {core}`, `jit -> {core}`
    - **Layer 2:** `hw -> {core, host}`
    - **Layer 3:** `machine -> {core, debug, host, hw, jit}`
-   - **Layer 4:** `. (src/main.cpp) -> {core, host, machine}` (observed: `host, machine`)
+   - **Layer 4:** `. (src/cli.{hpp,cpp}, src/main.cpp) -> {core, host, machine}`
 2. **Intra-Module Layering & Multi-Arch Isolation Gates:**
    - **`core/`:** strictly one-way root base ← `cpu/` ← `mmu/` ← `arch/<arch>/`. Generic `core/` never includes `core/arch/*`, and sibling `core/arch/{riscv,aarch64,x86_64}/` trees never include each other.
    - **`jit/`:** `ir/` ← `frontend/<arch>/` and `ir/` ← `backend/` (`frontend/` and `backend/` stay disjoint). `jit/ir/` and `jit/backend/` never include `core/arch/*`, and sibling `jit/frontend/{riscv,aarch64,x86_64}/` trees stay isolated.
@@ -204,7 +204,7 @@ All 11 dependencies are pinned via `vcpkg.json`'s `builtin-baseline` (zero custo
 
 ### Modular CMake Targets & 6 Layered Test Executables
 
-Root `CMakeLists.txt` (`project(prism VERSION 0.2.0 LANGUAGES CXX)`), `src/CMakeLists.txt`, 6 per-module `src/<module>/CMakeLists.txt` files (`C++20`, `-Wall -Wextra -Wpedantic`, optional `-DPRISM_WARNINGS_AS_ERRORS=ON`), and `tests/CMakeLists.txt` build 6 layered CTest binaries (**639** unit & differential tests):
+Root `CMakeLists.txt` (`project(prism VERSION 0.2.0 LANGUAGES CXX)`), `src/CMakeLists.txt`, 6 per-module `src/<module>/CMakeLists.txt` files (`C++20`, `-Wall -Wextra -Wpedantic`, optional `-DPRISM_WARNINGS_AS_ERRORS=ON`), and `tests/CMakeLists.txt` build 6 layered CTest binaries (**641** unit & differential tests):
 
 | Test Executable | Test Files | Architectural Layer Scope |
 |---|---|---|
@@ -212,7 +212,7 @@ Root `CMakeLists.txt` (`project(prism VERSION 0.2.0 LANGUAGES CXX)`), `src/CMake
 | `prism_mmu_tests` | `test_a64_mmu`, `test_mmu_tlb`, `test_x86_mmu` | Layer 0–2: RV64 Sv39/48/57, ARMv8 VMSAv8-64 & `x86_64` 4-level walkers, `SoftTlb`, `BlockRangeFilter`, multi-segment `AlignedDramBuffer`, `IoPortSpace`, MMIO routing |
 | `prism_jit_tests` | `test_a64_frontend`, `test_x86_decoder`, `test_x86_trans_int`, `test_x86_trans_fp_simd`, `test_x86_trans_sys`, `test_ir`, `test_decoder`, `test_translators`, `test_translator_tb`, `test_reg_alloc`, `test_jit_runtime`, `test_chaining`, `test_shared_tb_store` | Layer 1: 84-op Flat SSA IR, generated RV64 & A64 decoders, split `x86_64` decoder/int/FP+SIMD/sys frontend & flag-liveness tests, linear-scan RegAlloc, ARM64/`x86_64` backends, TB chaining, SMP store |
 | `prism_hw_host_tests` | `test_aia`, `test_arm_hw`, `test_audio`, `test_devices_async_io`, `test_devices_intc_timer`, `test_devices_uart_rtc_bus`, `test_devices_virtio`, `test_display`, `test_hvf`, `test_kvm`, `test_net`, `test_pci`, `test_sifive_u`, `test_virtio_fs_dax_async`, `test_virtio_fs_ops`, `test_x86_hw` | Layer 1–2: AIA/IMSIC, GICv3/ITS/PL011/PL031, `X86ApicController` & Q35 I/O port peripherals, PCIe/MSI-X/VirtIO, SiFive FU540, shared timers/UART/RTC/bus, FUSE/DAX, VNC, audio, `libslirp`, HVF, KVM |
-| `prism_machine_tests` | `test_a64_baremetal`, `test_arm_virt_machine`, `test_fdt_boot`, `test_gdb_aarch64`, `test_gdb_riscv`, `test_gdb_rsp`, `test_gdb_x86`, `test_machine_config_board`, `test_machine_elf`, `test_machine_runtime_smp`, `test_smp`, `test_x86_baremetal_int`, `test_x86_baremetal_sys_fp`, `test_x86_q35_apic_acpi`, `test_x86_q35_platform`, `test_x86_q35_smp_virtio` | Layer 3: Boot/FDT/ACPI, split RV64/AArch64/`x86_64`/RSP GDB tests, `Machine`, `HostIoSession`, `BoardDescriptor`, `VirtBoard`, `SifiveUBoard`, `ArmVirtBoard`, `X86Q35Board`, HVF/KVM SMP2 bare-metal, SMP |
+| `prism_machine_tests` | `test_a64_baremetal`, `test_arm_virt_machine`, `test_cli`, `test_fdt_boot`, `test_gdb_aarch64`, `test_gdb_riscv`, `test_gdb_rsp`, `test_gdb_x86`, `test_machine_config_board`, `test_machine_elf`, `test_machine_runtime_smp`, `test_smp`, `test_x86_baremetal_int`, `test_x86_baremetal_sys_fp`, `test_x86_q35_apic_acpi`, `test_x86_q35_platform`, `test_x86_q35_smp_virtio` | Layer 3–4: CLI parsing, Boot/FDT/ACPI, split RV64/AArch64/`x86_64`/RSP GDB tests, `Machine`, `HostIoSession`, `BoardDescriptor`, `VirtBoard`, `SifiveUBoard`, `ArmVirtBoard`, `X86Q35Board`, HVF/KVM SMP2 bare-metal, SMP |
 | `prism_diff_tests` | `tests/diff/test_a64_ir_vs_jit.cpp`, `tests/diff/test_ir_vs_jit.cpp`, `tests/diff/test_x86_diff_int.cpp`, `tests/diff/test_x86_diff_fp_simd.cpp`, `tests/diff/test_x86_diff_sys.cpp` | Differential IR interpreter vs native JIT parity (RV64, AArch64 & split `x86_64` int/FP+SIMD/sys) |
 
 ### System Tests, Presets & Local Verification

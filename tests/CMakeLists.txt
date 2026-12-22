@@ -122,8 +122,10 @@ prism_add_unit_test_target(prism_machine_tests
   NO_STRICT_ALIASING
   SIGN_HYPERVISOR
   SOURCES
+    ../src/cli.cpp
     unit/test_a64_baremetal.cpp
     unit/test_arm_virt_machine.cpp
+    unit/test_cli.cpp
     unit/test_fdt_boot.cpp
     unit/test_gdb_aarch64.cpp
     unit/test_gdb_riscv.cpp
@@ -139,6 +141,7 @@ prism_add_unit_test_target(prism_machine_tests
     unit/test_x86_q35_platform.cpp
     unit/test_x86_q35_smp_virtio.cpp
   LIBS
+    CLI11::CLI11
     prism_machine
     prism_debug
     prism_hw
