@@ -217,6 +217,6 @@ Root `CMakeLists.txt` (`project(prism VERSION 0.2.0 LANGUAGES CXX)`), `src/CMake
 
 ### System Tests, Presets & Local Verification
 
-- **System integration harness (`tests/system/`):** Shared runner helpers in `tests/system/helpers.py` drive end-to-end pytest suites (`test_linux_boot.py`, `test_arm64_linux_boot.py`, `test_x86_64_linux_boot.py`, `test_arm64_hvf.py`, `test_arm64_kvm.py`, `test_gdb_stub.py`, `test_riscv_tests.py`, `test_xv6.py`, `test_xv6_smp.py`, and `benchmark_qemu.py`).
+- **System integration harness (`tests/system/`) & unified benchmarks (`scripts/bench.py`):** Shared runner helpers in `tests/system/helpers.py` and `tests/system/gdb_helpers.py` drive marker-tagged pytest suites (`test_riscv_{linux_boot,virtio,sifive_u}.py`, `test_arm64_{linux_boot,accel}.py`, `test_x86_64_linux_boot.py`, `test_gdb_{riscv,aarch64,x86_64}.py`, `test_riscv_tests.py`, `test_xv6.py`, `test_xv6_smp.py`), while `scripts/bench.py` unifies Linux 6.12, freestanding `compute_bench`, `xv6`, and standalone ELF benchmarks with JSON `--save`/`--compare` baselines.
 - **4 CMake presets (`CMakePresets.json`):** `default` (`RelWithDebInfo`), `debug` (`Debug`), `asan-ubsan` (ASan + UBSan with `-D__SANITIZER_DISABLE_CONTAINER_OVERFLOW__`), `tsan` (ThreadSanitizer).
 - **Static & format gates:** `clang-format --dry-run --Werror`, `python3 scripts/check_include_dag.py --verbose`, `scripts/gen_rv64_decoder.py --validate-only`, `scripts/gen_a64_decoder.py --validate-only`, and `python3 -m unittest discover -s tests/scripts`.

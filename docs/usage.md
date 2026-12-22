@@ -113,14 +113,18 @@ make run ARCH=x86_64 DESKTOP=1 VNC=5900,password=prism DISPLAY_RES=1024x768
 # Test audio inside the desktop terminal: speaker-test -t sine -f 440 -l 1
 ```
 
-### Head-to-Head Benchmarks vs. QEMU
+### Head-to-Head Benchmarks vs. QEMU (`scripts/bench.py`)
+
+All benchmark suites (`linux`, `compute`, `xv6`, `elf`) live under `./scripts/bench.py` with JSON baseline persistence (`--save` / `--compare` under `build/bench-baselines/`):
 
 ```bash
 make bench ARCH=riscv64 RUNS=3                        # RV64 JIT vs QEMU TCG
 make bench ARCH=aarch64 EXEC=jit RUNS=3               # ARM64 JIT vs QEMU TCG
 make bench ARCH=aarch64 EXEC=auto RUNS=3              # macOS HVF / Linux KVM vs QEMU -accel hvf/kvm
-make bench ARCH=x86_64 RUNS=3                         # x86_64 JIT vs QEMU TCG
-make bench-compute                                    # bare-metal RV64 compute_bench vs QEMU
+make bench ARCH=x86_64 RUNS=3 SAVE=x86-base           # save JSON baseline to build/bench-baselines/x86-base.json
+make bench ARCH=x86_64 RUNS=3 COMPARE=x86-base        # diff current run against saved baseline
+make bench-compute                                    # freestanding RV64 compute_bench vs QEMU
+XV6_DIR=/tmp/prism-workloads/xv6-riscv make bench-xv6 # xv6-riscv benchmark vs QEMU (VirtIO-MMIO)
 ```
 
 ### Interactive TTY Shortcuts
