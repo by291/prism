@@ -1,18 +1,30 @@
-# Interrupt Controllers & MSI Routing (`CLINT`, `PLIC`, RISC-V AIA, `GICv3` & `ITS`)
+# Interrupt Controllers & MSI Routing (`CLINT`, `PLIC`, AIA, `GICv3`/`ITS`, `X86ApicController`)
 
-This document specifies `prism`'s Layer 2 interrupt-controller abstraction (`src/hw/intc/`) and its six concrete implementations spanning both `riscv64` and `aarch64`: `Clint`, `Plic`, RISC-V AIA (`Aplic`, `Imsic`, `AiaController`), ARM `Gicv3` with `Gicv3Its` (LPIs & PCIe MSI-X), and Layer 3's `HypervisorIrqController` bridging peripherals onto in-kernel `hv_gic` (GICv2m) and KVM (`VGIC_V3 + VGIC_ITS`).
+This document specifies `prism` `0.2.0`'s Layer 2 interrupt-controller hierarchy (`src/hw/intc/`) spanning all **3** architectures (`riscv64`, `aarch64`, and `x86_64`): `PlatformIrqController`, `RiscvIrqController` (`Plic` and `AiaController` over `Aplic` + `Imsic`), `Clint`, ARM `Gicv3` + `Gicv3Its` (LPIs & PCIe MSI-X), `X86ApicController` (24-pin IOAPIC + per-CPU xAPIC + Intel MSI/MSI-X + timers + IPI/`INIT-SIPI-SIPI`), and Layer 3's `HypervisorIrqController` bridging peripherals onto in-kernel `hv_gic` (GICv2m) and KVM (`VGIC_V3 + VGIC_ITS`).
 
 ---
 
-## 1. Unified `PlatformIrqController` Contract (`src/hw/intc/irq_controller.hpp`)
+## 1. Unified `PlatformIrqController` & `RiscvIrqController` Hierarchy
 
-All platform peripherals (`Uart16550`, `Pl011`, `SifiveUart`, `GoldfishRtc`, `Pl031`, `CadenceGem`, `SifiveQspi`, `SifiveGpio`, `SifivePwm`, `SifivePdma`, `VirtioMmioDevice`, and `PciHostBridge`) depend strictly on `PlatformIrqController`:
+### `PlatformIrqController` (`src/hw/intc/irq_controller.hpp`)
+
+All platform peripherals (`Uart16550`, `Pl011`, `SifiveUart`, `GoldfishRtc`, `Pl031`, `X86CmosRtc`, `CadenceGem`, `SifiveQspi`, `SifiveGpio`, `SifivePwm`, `SifivePdma`, `VirtioMmioDevice`, and `PciHostBridge`) depend strictly on the arch-neutral `PlatformIrqController` contract:
 
 - **`RegisterMmio(AddressSpace& bus)`:** Mounts controller MMIO apertures (no-op on `HypervisorIrqController`, where the host hypervisor owns GIC IPA windows).
-- **`SetIrq(uint32_t irq, bool level)`:** Asserts or deasserts a wired interrupt line (`1..95` on RV64 `virt`, `1..53` on `sifive_u`, full SPI INTID `32..255` on ARM64 `virt`).
-- **`WriteMsi(uint64_t addr, uint32_t data, uint32_t requester_id = 0)`:** Posted MSI/MSI-X sink wired into `PciHostBridge::SetMsiWriteWithIdSink` (`requester_id = slot << 3`). Default no-op on non-MSI controllers (`Plic`, Direct-mode `Aplic`); routes to `Imsic::WriteMsi`, `Gicv3::WriteMsi` → `Gicv3Its`, or `HypervisorIrqController::WriteMsi`.
-- **`SetIrqWakeCallback(std::function<void()>)`:** Fires strictly **outside** controller mutexes on `false → true` pending transitions to wake WFI CPUs (default no-op on `HypervisorIrqController`).
+- **`SetIrq(uint32_t irq, bool level)`:** Asserts or deasserts a wired interrupt line (`1..95` on RV64 `virt`, `1..53` on `sifive_u`, full SPI INTID `32..255` on ARM64 `virt`, IOAPIC GSI `0..23` on `x86_64 q35`).
+- **`WriteMsi(uint64_t addr, uint32_t data, uint32_t requester_id = 0)`:** Posted MSI/MSI-X sink wired into `PciHostBridge::SetMsiWriteWithIdSink` (`requester_id = slot << 3`). Default no-op on non-MSI controllers (`Plic`, Direct-mode `Aplic`); routes to `Imsic::WriteMsi`, `Gicv3::WriteMsi` → `Gicv3Its`, `X86ApicController::WriteMsi`, or `HypervisorIrqController::WriteMsi`.
+- **`SetIrqWakeCallback(std::function<void()>)`:** Fires strictly **outside** controller mutexes on wake transitions to wake halted/WFI CPUs (default no-op on `HypervisorIrqController`).
 - **`Reset()`:** Clears all pending/active/enable state cleanly on warm reboot.
+
+### `RiscvIrqController` (`src/hw/intc/riscv_irq_controller.hpp`)
+
+Split off `PlatformIrqController` in `0.2.0` so non-RISC-V controllers (`Gicv3`, `X86ApicController`, `HypervisorIrqController`) carry zero unused RISC-V virtual slots:
+
+- **`MeipPending(hart_id)` / `SeipPending(hart_id)`:** Lock-free per-hart M-mode and S-mode external interrupt lines.
+- **`HartImsicTarget(hart_id)`:** Returns `ImsicCsrTarget*` when IMSIC is active (`--aia aplic-imsic`), else `nullptr`.
+- **`AsPlic()`:** Returns `this` iff the active controller is a legacy `Plic`, else `nullptr`.
+
+Implemented by `Plic` (`--aia none`) and `AiaController` (`--aia aplic` / `--aia aplic-imsic`), hosted polymorphically by `VirtBoard`.
 
 ---
 
@@ -22,13 +34,11 @@ All platform peripherals (`Uart16550`, `Pl011`, `SifiveUart`, `GoldfishRtc`, `Pl
 
 - **Base & Size:** `0x0200'0000`, `64 KiB` (`10 MHz` on QEMU `virt`, `1 MHz` `rtcclk` on `sifive_u`).
 - **Registers:** `msip[h]` (`+0x0000 + 4*h`, bit 0 only), `mtimecmp[h]` (`+0x4000 + 8*h`, resets to `UINT64_MAX`), and `mtime` (`+0xBFF8`). Supports 1/2/4/8-byte aligned and unaligned little-endian slicing.
-- **Dual Timing Modes:**
-  - *Instruction-driven* (bare-metal / `xv6`): `AdvanceTicks` / `AdvanceTo` advance `mtime_`.
-  - *Wall-clock* (OpenSBI / Linux): `Mtime()` returns `mtime_.load(acquire) + WallClockTicks()` using overflow-safe 64-bit arithmetic (no `__int128`).
-- **Concurrency:** `Mtime`, `Mtimecmp`, `MtipPending` (short-circuiting on `UINT64_MAX`), and `MsipPending` are lock-free `acquire` loads. `wall_clock_epoch_ns_` is immutable once configured; `Reset()` and guest `mtime` writes rebase wall-clock time via a single atomic `mtime_.store(target - WallClockTicks(), release)` (zero two-field torn reads). `on_ipi_wake_(h)` fires strictly outside `Clint::mu_`.
+- **Shared `SystemCounter` (`src/hw/misc/system_counter.{hpp,cpp}`):** Composes `SystemCounter` for both instruction-driven deterministic ticks (bare-metal / `xv6`) and overflow-safe wall-clock `steady_clock` mode (OpenSBI / Linux). `Mtime`, `Mtimecmp`, `MtipPending` (short-circuiting on `UINT64_MAX`), and `MsipPending` are lock-free `acquire` loads; `Reset()` and guest `mtime` writes rebase wall-clock time via a single atomic store with an immutable epoch. `on_ipi_wake_(h)` fires strictly outside `Clint::mu_`.
 
 ### `Plic` (`src/hw/intc/plic.{hpp,cpp}`)
 
+Inherits `Device` and `RiscvIrqController`:
 - **Registers (32-bit aligned):** Priority (`+0x000000`), pending bitmap (`+0x001000`), per-context enable (`+0x002000 + ctx*0x80`), priority threshold (`+0x200000 + ctx*0x1000`), and claim/complete (`+0x200004 + ctx*0x1000`).
 - **Level-Triggered Gateway:** `SetIrq(irq, true)` sets `level_words_` and latches `pending_words_` iff unclaimed; `Claim` picks highest priority (`> threshold`, lowest ID tie-break), clears pending, and marks claimed; `Complete` (ignored if disabled for `ctx` per PLIC Spec §8) clears claimed and re-latches pending if `level_words_` remains asserted. `Peek()` returns the highest pending IRQ without mutating state.
 - **Configurable Layouts (`PlicContextLayout`):**
@@ -40,7 +50,7 @@ All platform peripherals (`Uart16550`, `Pl011`, `SifiveUart`, `GoldfishRtc`, `Pl
 
 ## 3. RISC-V AIA (`Smaia`/`Ssaia`, `Aplic`, `Imsic`, `AiaController`)
 
-Enabled on RV64 `virt` via `--aia aplic` (Direct Delivery mode) or `--aia aplic-imsic` (MSI Delivery mode + PCIe MSI-X).
+Enabled on RV64 `virt` via `--aia aplic` (Direct Delivery mode) or `--aia aplic-imsic` (MSI Delivery mode + PCIe MSI-X). `AiaController` (`src/hw/intc/aia_controller.{hpp,cpp}`) implements `RiscvIrqController` and takes an explicit arch-neutral `bool enable_imsic` constructor parameter (`AiaController(bool enable_imsic, uint32_t num_harts, on_irq_wake, cfg)`) — keeping `hw/intc/` free of `AiaMode`.
 
 ### CPU Interface (`src/core/arch/riscv/aia_interface.hpp`, `csr.{hpp,cpp}`)
 
@@ -60,8 +70,8 @@ Enabled on RV64 `virt` via `--aia aplic` (Direct Delivery mode) or `--aia aplic-
 - **Dual-Domain Hierarchy:** Root `M-APLIC` (`0x0C00'0000`, `32 KiB`, `96` sources) delegates sources `1..96` to child `S-APLIC` (`0x0D00'0000`, `32 KiB`).
 - **Registers:** `domaincfg` (`0x0000`: top byte `0x80`, `IE` bit 8, `DM` bit 2), `sourcecfg[1..96]` (`0x0004..0x0180`: `D` bit 10 delegation, `SM ∈ {0=INACTIVE, 1=DETACHED, 4=EDGE1, 5=EDGE0, 6=LEVEL1, 7=LEVEL0}`), `mmsiaddrcfg/h` & `smsiaddrcfg/h` (`0x1BC0..0x1BCC`: 44-bit Base PPN, `LHXW`/`HHXW`/`LHXS`/`HHXS`, lock bit `L=1`), `setip*`/`in_clrip*`/`setie*`/`clrie*`/`setipnum_{le,be}` (`0x1C00..0x2004`), `genmsi` (`0x3000`), `target[1..96]` (`0x3004..0x3180`), and per-CPU IDC (`0x4000 + 0x20*h`: `idelivery`, `iforce`, `ithreshold`, `topi`, `claimi` with side-effect-free `Peek()`).
 - **Direct vs. MSI Delivery:**
-  - `--aia aplic` (`DM = 0`): delivers through IDC (`topi`/`claimi`) to CPU `MEIP`/`SEIP`.
-  - `--aia aplic-imsic` (`DM = 1`): routes wired IRQs and `genmsi` via `msiaddrcfg` onto `Imsic::WriteMsi`, supporting level-triggered EOI re-delivery via `setipnum_le`. `M-APLIC` publishes S-mode MSI address config via a lock-free `std::atomic<uint64_t>` so `S-APLIC` never locks `M-APLIC`.
+  - `enable_imsic == false` (`--aia aplic`, `DM = 0`): delivers through IDC (`topi`/`claimi`) to CPU `MEIP`/`SEIP`.
+  - `enable_imsic == true` (`--aia aplic-imsic`, `DM = 1`): routes wired IRQs and `genmsi` via `msiaddrcfg` onto `Imsic::WriteMsi`, supporting level-triggered EOI re-delivery via `setipnum_le`. `M-APLIC` publishes S-mode MSI address config via a lock-free `std::atomic<uint64_t>` so `S-APLIC` never locks `M-APLIC`.
 - **Lock Order:** Strict one-way `M-Aplic::mu_ → S-Aplic::mu_`, both released **before** invoking `msi_write_sink_` (`Imsic::WriteMsi`) and `on_irq_wake_`.
 
 ---
@@ -112,7 +122,39 @@ Owned by `Gicv3` at `0x0808'0000` (`128 KiB`, `GITS_TRANSLATER` at `+0x10040`). 
 
 ---
 
-## 5. In-Kernel Hypervisor GIC Bridge (`HypervisorIrqController`)
+## 5. `x86_64` `X86ApicController` (`src/hw/intc/x86_apic.{hpp,cpp}`)
+
+Single-lock (`mutable std::mutex mu_`) `PlatformIrqController` combining the 24-pin I/O APIC, per-CPU Local APIC (`xAPIC`) banks, Intel PCIe MSI/MSI-X sink, Local APIC timers, and IPI/`INIT-SIPI-SIPI` delivery with zero cross-object lock ordering hazards.
+
+### 24-Pin I/O APIC (`0xFEC0'0000`, `4 KiB`)
+
+- **Indirect MMIO (`IoapicView`):** `IOREGSEL` (`+0x00`) and `IOWIN` (`+0x10`) exposing `IOAPICID` (`0x00`), `IOAPICVER` (`0x01` = `0x0017'0011`: version `0x11`, 24 pins `0..23`), `IOAPICARB` (`0x02`), and `IOREDTBL[0..23]` (`0x10..0x3F`).
+- **Delivery semantics (`SetIrq(gsi, level)`):** Edge-triggered entries fire on rising edge (`!prev_level && level`). Level-triggered entries set `Remote IRR` (bit 14, RO) when delivered (`Fixed`/`Lowest-Priority`), suppress re-delivery while set, and clear + re-trigger on matching LAPIC `EOI` if the pin remains asserted. Peripherals supply normalized logical levels independent of `IOREDTBL` polarity.
+
+### Per-CPU xAPIC Banks (`0xFEE0'0000`, `4 KiB`) & `X86ApicTarget`
+
+- Exposed per CPU to `X86SysRegBank`, `X86Mmu`, and `X86Trap` via `CpuApicTarget(cpu_id)` implementing Layer 0 `X86ApicTarget` (`src/core/arch/x86_64/x86_apic_interface.hpp`), plus a fallback `LapicView` MMIO `Device` at `0xFEE0'0000` routing to CPU 0.
+- **Registers:** `APIC_ID` (`+0x020`), `APIC_VERSION` (`+0x030` = `0x0005'0014`), `TPR` (`+0x080`), `APR` (`+0x090`), `PPR` (`+0x0A0`), `EOI` (`+0x0B0`), `LDR` (`+0x0D0`), `DFR` (`+0x0E0`, reset `0xFFFF'FFFF`), `SVR` (`+0x0F0`, reset `0x00FF`, bit 8 software enable), `ISR`/`TMR`/`IRR` (`+0x100`/`+0x180`/`+0x200`, 256-bit vectors; `0..15` reserved), `ESR` (`+0x280`), `ICR_LO`/`ICR_HI` (`+0x300`/`+0x310`), 6 `LVT` entries (`+0x320..+0x370`), `TIMER_ICR`/`CCR`/`DCR` (`+0x380`/`+0x390`/`+0x3E0`, divisors `2/4/8/16/32/64/128/1`), and `IA32_APIC_BASE` (`BSP` bit 8, `Enable` bit 11).
+- **Side-effect-free inspection:** `PeekIoapic`, `PeekLapic`, and `X86ApicTarget::PeekMmio` read register state without clearing/mutating counters or latching side effects (safe for GDB memory inspection).
+
+### Intel PCIe MSI/MSI-X Sink (`WriteMsi`, `0xFEE0'0000..0xFEEF'FFFF`)
+
+- Validates writes fall inside `[0xFEE0'0000, 0xFEF0'0000)` (silently dropping out-of-aperture writes).
+- Decodes `dest_id = (addr >> 12) & 0xFF`, `is_logical = (addr >> 2) & 1`, `redir_hint = (addr >> 3) & 1`, `vector = data & 0xFF`, and `delivery_mode = (data >> 8) & 7`. Honors `DM` directly for compatibility with Linux logical Fixed MSIs (`RH=0, DM=1`); when `RH=1` on a `Fixed` message, redirects to `Lowest-Priority` (single enabled target with lowest `PPR`).
+
+### LAPIC Timer Modes, IPIs & `INIT-SIPI-SIPI`
+
+- **Timer modes:** Supports **One-Shot**, **Periodic** (overflow-safe phase-preserving advance past `now_ticks`), and **`IA32_TSC_DEADLINE`** (`ReadTscDeadline`/`WriteTscDeadline`), all driven by the `1,000 MHz` `SystemCounter` callback (`counter_now_fn_`, always sampled outside `mu_`) via `PollTimers(cpu_id, now_ticks)` / `SyncCpuTimer(cpu_id)`.
+- **Destination matching & shorthands:** Supports physical APIC ID and logical (flat/cluster) destination matching, plus all 4 `ICR` shorthands: no shorthand (`0`), self (`1`), all including self (`2`), and all excluding self (`3`). Delivery modes: `Fixed` (`0`), `Lowest-Priority` (`1`), `NMI` (`4`), `INIT` (`5`), and `SIPI` (`6`).
+- **Out-of-lock `INIT-SIPI-SIPI` & lock-free wake polls:**
+  - `INIT` resets target LAPIC state (preserving `apic_id` and `IA32_APIC_BASE`, clearing `SVR[8]`, timers, NMIs, and `wake_pending_`) and ignores legacy 82489DX level-deassert cycles.
+  - External callbacks are captured into `PendingEvents` under `mu_` and executed strictly **outside** `mu_` in order: `on_init_cb_` / `on_sipi_cb_` strictly **before** `irq_wake_cb_`, so AP power-state transitions (`X86Cpu::RequestInit()` / `RequestSipi(vector)`) are visible before sleeping vCPUs wake.
+  - Lock-free atomic queries `HasPendingWake(cpu_id)`, `HasPendingNmiAtomic(cpu_id)`, and `TimerDeadline(cpu_id)` let `X86Q35Board::HasPendingWfiIrq` and `SmpCoordinator` poll sleeping/halted vCPUs without acquiring `mu_`.
+- **Lock order:** peripheral mutex → `X86ApicController::mu_` (leaf).
+
+---
+
+## 6. In-Kernel Hypervisor GIC Bridge (`HypervisorIrqController`)
 
 Under `--exec hvf` and `--exec kvm`, `ArmVirtBoard` binds all platform peripherals and `VirtioBoardHost` onto `HypervisorIrqController` (`src/machine/accel/hypervisor_irq_controller.{hpp,cpp}`) instead of userspace `Gicv3`:
 
