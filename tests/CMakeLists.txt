@@ -73,7 +73,10 @@ prism_add_unit_test_target(prism_mmu_tests
 prism_add_unit_test_target(prism_jit_tests
   SOURCES
     unit/test_a64_frontend.cpp
-    unit/test_x86_frontend.cpp
+    unit/test_x86_decoder.cpp
+    unit/test_x86_trans_int.cpp
+    unit/test_x86_trans_fp_simd.cpp
+    unit/test_x86_trans_sys.cpp
     unit/test_ir.cpp
     unit/test_decoder.cpp
     unit/test_translators.cpp
@@ -122,8 +125,11 @@ prism_add_unit_test_target(prism_machine_tests
     unit/test_machine_components.cpp
     unit/test_machine_elf.cpp
     unit/test_smp.cpp
-    unit/test_x86_baremetal.cpp
-    unit/test_x86_q35.cpp
+    unit/test_x86_baremetal_int.cpp
+    unit/test_x86_baremetal_sys_fp.cpp
+    unit/test_x86_q35_apic_acpi.cpp
+    unit/test_x86_q35_platform.cpp
+    unit/test_x86_q35_smp_virtio.cpp
   LIBS
     prism_machine
     prism_debug
@@ -140,7 +146,9 @@ prism_add_unit_test_target(prism_diff_tests
   SOURCES
     diff/test_a64_ir_vs_jit.cpp
     diff/test_ir_vs_jit.cpp
-    diff/test_x86_ir_vs_jit.cpp
+    diff/test_x86_diff_int.cpp
+    diff/test_x86_diff_fp_simd.cpp
+    diff/test_x86_diff_sys.cpp
   LIBS
     prism_machine
     prism_debug
