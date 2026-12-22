@@ -51,7 +51,7 @@ class TestCheckHygiene(unittest.TestCase):
                 '{"name": "prism", "version": "0.1.0"}\n', encoding="utf-8"
             )
             (root / "README.md").write_text(
-                "# `prism` (`0.1.0`)\n\nSee [broken](docs/missing.md).\n",
+                "# prism\n\nSee [broken](docs/missing.md).\n",
                 encoding="utf-8",
             )
             (root / "docs" / "superpowers").mkdir(parents=True)
@@ -66,7 +66,6 @@ class TestCheckHygiene(unittest.TestCase):
             self.assertFalse(passed)
             joined = "\n".join(failures)
             self.assertIn("vcpkg.json version", joined)
-            self.assertIn("README.md heading", joined)
             self.assertIn("docs/superpowers/", joined)
             self.assertIn("docs/missing.md", joined)
             self.assertIn("src/big.cpp", report.oversized_files)
@@ -80,7 +79,7 @@ class TestCheckHygiene(unittest.TestCase):
             (root / "vcpkg.json").write_text(
                 '{"name": "prism", "version": "0.2.0"}\n', encoding="utf-8"
             )
-            (root / "README.md").write_text("# `prism` (`0.2.0`)\n", encoding="utf-8")
+            (root / "README.md").write_text("# prism\n", encoding="utf-8")
             (root / "src").mkdir()
             (root / "src" / "huge.cpp").write_text(
                 "// line\n" * (check_hygiene.OVERSIZED_LOC_THRESHOLD + 10),

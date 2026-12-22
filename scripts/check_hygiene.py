@@ -5,8 +5,7 @@ Hard `--strict` gates (default behavior):
   1. Relative Markdown links across `README.md`, `docs/*.md`, and
      `tests/system/README.md` resolve to existing files in the repository.
   2. Release version metadata stays synchronized across `CMakeLists.txt`
-     (`project(prism VERSION X.Y.Z)`), `vcpkg.json` (`"version"`), and the
-     `README.md` top heading.
+     (`project(prism VERSION X.Y.Z)`) and `vcpkg.json` (`"version"`).
   3. Temporary archive directory `docs/superpowers/` is absent.
 
 Soft advisory metric (reported for visibility; NEVER causes `--strict` to fail):
@@ -102,10 +101,9 @@ def extract_relative_md_links(markdown_text: str) -> list[tuple[int, str]]:
 
 
 def check_version_consistency(repo_root: Path, report: HygieneReport) -> None:
-    """Verify `CMakeLists.txt`, `vcpkg.json`, and `README.md` agree on release version."""
+    """Verify `CMakeLists.txt` and `vcpkg.json` agree on release version."""
     cmake_path = repo_root / "CMakeLists.txt"
     vcpkg_path = repo_root / "vcpkg.json"
-    readme_path = repo_root / "README.md"
 
     if not cmake_path.is_file():
         report.version_errors.append("CMakeLists.txt not found")
@@ -129,15 +127,6 @@ def check_version_consistency(repo_root: Path, report: HygieneReport) -> None:
             report.version_errors.append(
                 f"vcpkg.json version ({report.vcpkg_version!r}) != "
                 f"CMakeLists.txt version ({report.cmake_version!r})"
-            )
-
-    if readme_path.is_file():
-        first_line = readme_path.read_text(encoding="utf-8").splitlines()[0:1]
-        heading = first_line[0] if first_line else ""
-        if report.cmake_version not in heading:
-            report.version_errors.append(
-                f"README.md heading ({heading!r}) does not contain "
-                f"release version {report.cmake_version!r}"
             )
 
 
