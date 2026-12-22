@@ -22,7 +22,7 @@ For the shared arch-neutral `CpuState`, 4-bank `SoftTlb`, and `AddressSpace` sub
 
 ### RV64FD Floating-Point (`src/jit/frontend/riscv/trans_{rvf,rvd}.cpp`, `src/core/arch/riscv/fp_helpers.cpp`)
 
-- **Coverage:** 30 RV64F + 32 RV64D + 4 RV64C FP (`C.FLD`, `C.FSD`, `C.FLDSP`, `C.FSDSP`) = **66 instructions**. `CpuState` stores `uint64_t fpr[32]` (`f0` is normal read/write) and `uint32_t fcsr` (`frm[7:5] | fflags[4:0]`).
+- **Coverage:** 30 RV64F + 32 RV64D + 4 RV64C FP (`C.FLD`, `C.FSD`, `C.FLDSP`, `C.FSDSP`) = **66 instructions**. `CpuState` stores `uint64_t vreg_lo[32]` (`f0` is normal read/write) and `uint32_t fcsr` (`frm[7:5] | fflags[4:0]`).
 - **Hybrid lowering:**
   - *Native IR* (zero helper calls in `FS == Dirty` steady state): FP loads/stores (`FLW`/`FLD`/`FSW`/`FSD`/`C.FLD*`/`C.FSD*`), integer/FP bit moves (`FMV.X.*`/`FMV.*.X`), and sign injections (`FSGNJ{,N,X}.{S,D}` with branchless 64-bit NaN-unboxing).
   - *C-ABI helpers* (`HelperFpArith`, `HelperFpFma`, `HelperFpCmp`, `HelperFpCvt`, `HelperFpMarkDirty`) marked `CallHelperEffect::PRESERVES_GPR` so `IrOptimizer` keeps GPR caches warm across FP calls.
@@ -66,9 +66,9 @@ Using atomic `write_if_changed`, it generates three headers under `${CMAKE_CURRE
 
 ## 3. Static `CsrBank`, `csr_change::*`, `PmpUnit` & `TriggerUnit`
 
-### Static `.rodata` `CsrBank` (`src/core/arch/riscv/csr.{hpp,cpp}`)
+### Static `.rodata` `CsrBank` (`src/core/arch/riscv/csr.{hpp,cpp}`, `csr_table.cpp`)
 
-- All **72 built-in RV64 CSRs** (6 U, 16 S, 50 M) reside in one process-wide `constexpr std::array<StaticCsrEntry, 72> kBuiltinCsrTable` using plain function pointers, indexed by a `consteval`-validated 4 KiB `.rodata` `std::array<int8_t, 4096> kBuiltinCsrIndex`.
+- All **72 built-in RV64 CSRs** (6 U, 16 S, 50 M) reside in one process-wide `constexpr` `kBuiltinCsrTable` (`72`-entry `.rodata` table in `csr_table.cpp`) using plain function pointers, indexed by a `consteval`-validated 4 KiB `.rodata` `kBuiltinCsrIndex` (`csr_internal.hpp` shares internal table access).
 - Achieves **zero per-CPU heap allocations** in production (`static_assert(sizeof(CsrBank) < 2048U)`). An optional `RegisterCsr(CsrDescriptor)` dynamic overlay (`custom_descriptors_`, empty by default) takes precedence at the same 12-bit address.
 - **RISC-V AIA (`Smaia` / `Ssaia`):** Implements `mvien` (`0x308`), `mvip` (`0x309`), `miselect` (`0x350`), `mireg` (`0x351`), `mtopei` (`0x35C`), `mtopi` (`0xFB0`), `siselect` (`0x150`), `sireg` (`0x151`), `stopei` (`0x15C`), and `stopi` (`0xDB0`). Even `iprio` selectors `0x30..0x3E` return RO-0 (odd selectors trap `IllegalInstruction`); IMSIC selectors `0x70..0xFE` delegate to Layer 0 `ImsicCsrTarget` (trapping illegal instruction when no IMSIC is attached); `mtopei`/`stopei` execute single-operation atomic `AccessTopei` (`csrrw` claims highest pending EIID atomically while `csrrs`/`csrrc` with `rs1 == x0` reads without claiming, and `DebugRead` is strictly side-effect-free).
 - `sstatus`, `sie`, and `sip` are live masked views over `mstatus`, `mie`/`mvien`, and `EffectiveMip() & mideleg` plus `mvien`-enabled virtual S-mode interrupts (`mvip`). `EffectiveMip()` dynamically ORs `STIP` (bit 5, short-circuiting on `stimecmp == UINT64_MAX`) and live IMSIC `MEIP`/`SEIP` lines, while `SoftwareMip()` / `SoftwareSip()` expose pure software latches so `CSRRS`/`CSRRC` RMW never latches hardware external IRQ lines (Priv Spec §3.1.9).
@@ -130,6 +130,6 @@ Using atomic `write_if_changed`, it generates three headers under `${CMAKE_CURRE
 - **Hardware A/D CAS & cross-page store atomicity:** Final `[paddr, paddr + len)` PMP checks run *before* `CommitAdUpdate`. `CommitAdUpdate` checks S-mode PMP `W` on `pte_addr`, updates `A`/`D` via an atomic CAS loop (retrying the full walk if non-`A`/`D` bits changed concurrently), and emits a `seq_cst` fence before checking `IsCodePage(pte_addr)` in SMP mode. Cross-page `Mmu::Store` validates **both** `walk1` and `walk2` (including PMP + `IsPhysMapped` on both payloads and both PTEs) before committing either A/D bit or any payload byte — guaranteeing zero partial mutation on a page-2 fault (`tval == vaddr2`).
 - **`Zicboz` & `Zicbom` (64-byte blocks):**
   - Privilege gating follows CMO Spec §2.4 via `menvcfg` / `senvcfg` (`CBZE`, `CBCFE`, `CBIE`).
-  - `cbo.zero` uses `TbSpecFlags::cboz_enabled` + `IrOp::CBO_ZERO` (inline SoftTLB fast path + `HelperCboZero` / `Mmu::CboZero`, rejecting register MMIO with `STORE_AMO_ACCESS_FAULT` while supporting opt-in DAX BAR4 zeroing, zeroing via 8× relaxed atomic 8-byte stores, and invalidating overlapping LR/SC reservations).
+  - `cbo.zero` uses `TbSpecFlags::cboz_enabled` + `IrOp::CACHE_ZERO_64` (inline SoftTLB fast path + `HelperCboZero` / `Mmu::CboZero`, rejecting register MMIO with `STORE_AMO_ACCESS_FAULT` while supporting opt-in DAX BAR4 zeroing, zeroing via 8× relaxed atomic 8-byte stores, and invalidating overlapping LR/SC reservations).
   - `cbo.{clean,flush,inval}` invoke `HelperCboM` → `PageTableWalker::CheckCboM` (pure permission/mapping check with `require_write = true` only for `CBIE == 11` `cbo.inval`; never mutates memory, `SoftTlb`, or PTE `A`/`D`; reports `STORE_AMO_*_FAULT` with `tval = vaddr`).
 - **`sfence.vma` scoping (`HelperSfenceVma`):** Inspects `rs1` and `rs2` to distinguish full paged flush (`rs1 == 0 && rs2 == 0`), ASID-scoped non-global flush (`rs1 == 0 && rs2 != 0`), and single-page `Svnapot`-aware flush (`rs1 != 0`).

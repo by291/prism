@@ -1,8 +1,8 @@
 # Floating-Point Architecture: Pure-C++20 `prism::softfp` & HardFloat Fast Paths
 
-This document specifies `prism`'s floating-point architecture shared across both `riscv64` and `aarch64`: the zero-dependency Layer 0 pure-C++20 IEEE 754-2008 SoftFP core (`src/core/cpu/softfp.{hpp,cpp}`), per-architecture `softfp::Policy` parameterization, exact `AFTER_ROUNDING` vs. `BEFORE_ROUNDING` tininess detection, O(1) exact `FpDiv`/`FpSqrt` algorithms, and the QEMU-style host-FPU HardFloat fast paths in `src/core/arch/riscv/fp_helpers.cpp` and `src/core/arch/aarch64/a64_fp_helpers.cpp`.
+This document specifies `prism`'s floating-point architecture shared across `riscv64`, `aarch64`, and `x86_64`: the zero-dependency Layer 0 pure-C++20 IEEE 754-2008 SoftFP core (`src/core/cpu/softfp.{hpp,cpp}`, plus 80-bit `Float80` for x87), per-architecture `softfp::Policy` parameterization, exact `AFTER_ROUNDING` vs. `BEFORE_ROUNDING` tininess detection, O(1) exact `FpDiv`/`FpSqrt` algorithms, and the QEMU-style host-FPU HardFloat fast paths in `src/core/arch/riscv/fp_helpers.cpp`, `src/core/arch/aarch64/a64_fp_helpers.cpp`, `src/core/arch/aarch64/a64_simd_fp.cpp`, `src/core/arch/x86_64/x86_sse_fp_helpers.cpp`, and `src/core/arch/x86_64/x86_x87_helpers.cpp`.
 
-For architecture-specific instruction coverage and CSR/`FPCR` trapping rules, see [docs/riscv.md](riscv.md) and [docs/aarch64.md](aarch64.md).
+For architecture-specific instruction coverage and CSR/`FPCR`/`MXCSR` trapping rules, see [docs/riscv.md](riscv.md), [docs/aarch64.md](aarch64.md), and [docs/x86_64.md](x86_64.md).
 
 ---
 
@@ -12,12 +12,16 @@ For architecture-specific instruction coverage and CSR/`FPCR` trapping rules, se
 flowchart TD
     RV["src/core/arch/riscv/fp_helpers.cpp<br/>RV64FD HardFloat fast path +<br/>NaN-boxing + fcsr.fflags adapter"]
     A64["src/core/arch/aarch64/a64_fp_helpers.cpp<br/>ARMv8 HardFloat fast path +<br/>FPCR/FPSR + Min/Max/Recp/CRC32 adapter"]
-    SIMD["src/core/arch/aarch64/a64_simd_helpers.cpp<br/>128-bit ASIMD / NEON FP lanes"]
-    CORE["src/core/cpu/softfp.{hpp,cpp}<br/>Zero-dependency Layer 0 pure-C++20 IEEE 754-2008 SoftFP<br/>(f16 / f32 / f64, U128 FMA, O(1) Div/Sqrt, Int/Fixed-Point)"]
+    SIMD["src/core/arch/aarch64/a64_simd_fp.cpp<br/>128-bit ASIMD / NEON FP lanes"]
+    X86SSE["src/core/arch/x86_64/x86_sse_fp_helpers.cpp<br/>x86_64 SSE/SSE2/SSE4.1 FP + MXCSR + CRC32"]
+    X86X87["src/core/arch/x86_64/x86_x87_helpers.cpp<br/>80-bit x87 architectural core (Float80)"]
+    CORE["src/core/cpu/softfp.{hpp,cpp}<br/>Zero-dependency Layer 0 pure-C++20 IEEE 754-2008 SoftFP<br/>(f16 / f32 / f64 / Float80, U128 FMA, O(1) Div/Sqrt, Int/Fixed-Point)"]
 
     SIMD --> A64
     RV --> CORE
     A64 --> CORE
+    X86SSE --> CORE
+    X86X87 --> CORE
 ```
 
 ### Design Invariants

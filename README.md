@@ -1,6 +1,6 @@
-# `prism`
+# `prism` (`0.2.0`)
 
-`prism` is a C++20 full-system multi-architecture emulator and hardware-accelerated VMM supporting **`riscv64`** (`virt`, `sifive_u`), **`aarch64`** (`virt`), and **`x86_64`** (`q35`) on macOS ARM64, Linux ARM64, and Linux `x86_64`.
+`prism` is a C++20 full-system multi-architecture emulator and hardware-accelerated VMM supporting **`riscv64`** (`virt`, `sifive_u`), **`aarch64`** (`virt`), and **`x86_64`** (`q35`) on macOS ARM64, Linux ARM64, and Linux `x86_64`. Run `prism --version` (or `-V`) to print `prism 0.2.0`.
 
 ## Highlights
 
@@ -28,7 +28,7 @@
 Requires a C++20 compiler, CMake >= 3.24, Ninja, Python 3, `pkg-config`, and `vcpkg` (`VCPKG_ROOT` set).
 
 ```bash
-# Build and run all 600 unit & IR-vs-JIT differential tests
+# Build and run all 639 unit & IR-vs-JIT differential tests
 cmake --preset default
 cmake --build --preset default --parallel
 ctest --preset default --output-on-failure -j 8
@@ -48,7 +48,7 @@ See [docs/usage.md](docs/usage.md) for all presets, static checks, Q35/HVF/KVM/S
 
 ## Architecture
 
-`src/` is structured into **6 static libraries across 4 strict layers** (`core` <- `jit`/`host`/`debug` <- `hw` <- `machine` <- `main.cpp`), enforced by `scripts/check_include_dag.py` with zero circular dependencies and strict third-party header hygiene. See [docs/architecture.md](docs/architecture.md) for the full module diagram, ABI contracts, and lifecycle.
+`src/` is structured into **6 static libraries across 4 strict layers** (`core` <- `jit`/`host`/`debug` <- `hw` <- `machine` <- `main.cpp`), enforced by `scripts/check_include_dag.py` with zero circular dependencies, a 100% arch-neutral `debug/` library (zero exemptions), and strict third-party header hygiene. See [docs/architecture.md](docs/architecture.md) for the full module diagram, ABI contracts, and lifecycle.
 
 ## Documentation
 
@@ -59,12 +59,13 @@ See [docs/usage.md](docs/usage.md) for all presets, static checks, Q35/HVF/KVM/S
 | [docs/softfp.md](docs/softfp.md) | Zero-dependency pure-C++20 IEEE 754-2008 `prism::softfp` core (plus 80-bit `Float80` x87), `Policy` & flag mapping, `AFTER_ROUNDING` vs. `BEFORE_ROUNDING` tininess, O(1) `FpDiv`/`FpSqrt`, and HardFloat fast paths |
 | [docs/riscv.md](docs/riscv.md) | `riscv64` ISA matrix, `rv64_isa.def` (209) codegen & RVC, RV64FD FP, static 72-entry `CsrBank`, `PmpUnit`, `TriggerUnit` (`Sdtrig`), `Sv39`/`Sv48`/`Sv57` + `Svnapot` + `Svpbmt` + CMO MMU |
 | [docs/aarch64.md](docs/aarch64.md) | `aarch64` ARMv8.0-A + `FEAT_LSE` + `FEAT_PAN` + `FEAT_CRC32` + SoftFP/HardFloat + 128-bit ASIMD/NEON, `a64_isa.def` (149) codegen, sysregs/traps, VMSAv8-64 Stage-1 MMU |
-| [docs/jit.md](docs/jit.md) | 86-op `ir_ops.def` flat SSA IR, 4-pass optimizer & verifier, linear-scan `RegAlloc`, ARM64 & SysV `x86_64` backends, W^X `CodeCache`, RV64/AArch64/`x86_64` frontend optimizations |
+| [docs/x86_64.md](docs/x86_64.md) | `x86_64` `x86-64-v2` guest architecture, Real/Protected/Long Mode bring-up, 80-bit x87 / MMX / SSE4.2, lazy flags, 4-level paging, Q35 ACPI/xAPIC/IOAPIC, and guest `#DB` |
+| [docs/jit.md](docs/jit.md) | 84-op `ir_ops.def` flat SSA IR, 4-pass optimizer & verifier, linear-scan `RegAlloc`, ARM64 & SysV `x86_64` backends, W^X `CodeCache`, RV64/AArch64/`x86_64` frontend optimizations |
 | [docs/virtualization.md](docs/virtualization.md) | Platform-neutral `HypervisorVm` / `AccelExecutionEngine`, macOS Apple Silicon HVF (`hv_gic` + GICv2m), Linux ARM64 KVM (`VGIC_V3 + ITS`, in-kernel PSCI, 2 MiB THP) |
 | [docs/smp.md](docs/smp.md) | Multi-arch `TbKey`, `PhysTbIndex`, `LocalVaddrCache` & sparse `JumpCache`, `SharedTbStore`, Dekker SMC shootdown, `SmpCoordinator`, RV64 HSM / AArch64 PSCI & `TLBI *IS` / `x86_64` `INIT-SIPI-SIPI` & LAPIC IPIs, WFI/`HLT` & lock hierarchy |
 | [docs/interrupts.md](docs/interrupts.md) | `PlatformIrqController`, `Clint`, `Plic`, RISC-V AIA (`Aplic` & `Imsic`), ARM `Gicv3` (`GICD`/`GICR`/`ICC_*_EL1`), `Gicv3Its` (LPIs), `X86ApicController`, and `HypervisorIrqController` |
 | [docs/boards.md](docs/boards.md) | `PlatformBoard`, `FdtBuilder` / `AcpiBuilder` & boot ABIs, physical memory/IRQ/FDT/ACPI maps, `PSCI 1.1`, and SoC peripherals for RV64 `virt`, ARM64 `virt`, `x86_64` `q35`, and SiFive `sifive_u` |
 | [docs/virtio.md](docs/virtio.md) | Shared `VirtioBoardHost`, PCIe ECAM + MSI-X, unified `VirtioTransport` (PCI & MMIO), `AsyncIoPool`, `blk`/`rng`/`console`/`net` (`libslirp`), `gpu`/`input` (VNC), and `snd` |
 | [docs/virtio-fs.md](docs/virtio-fs.md) | VirtIO-fs multi-queue, PCI BAR4 DAX shared memory window, embedded sandboxed FUSE v7.31 server, ABI translation, and persistent Alpine rootfs/desktop workflows |
-| [docs/debugging.md](docs/debugging.md) | Multi-arch all-stop GDB RSP stub (`riscv64`, `aarch64`, `i386:x86-64`), Target XML & sysregs, breakpoints & pre/post-access watchpoints (`Sdtrig`, MMU-OFF, `#PF` priority, HVF/KVM hardware debug), and Capstone disassembly |
+| [docs/debugging.md](docs/debugging.md) | 100% arch-neutral `prism_debug` all-stop GDB RSP stub (`riscv64`, `aarch64`, `i386:x86-64`), Target XML & sysregs, breakpoints & pre/post-access watchpoints, guest hardware debug (`Sdtrig`, `#DB`, ARMv8 Debug Exceptions), HVF/KVM debug, and Capstone disassembly |
 | [tests/system/README.md](tests/system/README.md) | Running `riscv-tests`, `xv6-riscv`, RISC-V, ARM64 & `x86_64` Linux 6.12 suites (JIT, HVF, KVM), multi-arch GDB system tests, and `benchmark_qemu.py` |

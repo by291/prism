@@ -20,7 +20,7 @@ For automated end-to-end `pytest` suites (`riscv-tests`, `xv6-riscv`, Linux, HVF
 cmake --preset default
 cmake --build --preset default --parallel
 
-# Run all 6 layered CTest binaries (600 unit & IR-vs-JIT differential tests)
+# Run all layered CTest binaries (639 unit & IR-vs-JIT differential tests)
 ctest --preset default --output-on-failure -j 8
 ```
 
@@ -121,8 +121,17 @@ Inside interactive TTY mode:
 ## 3. Direct CLI & GDB Examples
 
 ```bash
+# Print release version and exit 0 (outputs `prism 0.2.0`)
+./build/prism --version   # or -V
+
 # Run a bare-metal / riscv-tests ELF with HTIF exit detection (riscv64 only)
 ./build/prism --kernel path/to/rv64ui-p-add --htif --stats
+
+# User-mode networking (`--net none|user`) with repeatable `--hostfwd <spec>`
+# Passing `--hostfwd` implicitly enables `--net user` (cannot be combined with explicit `--net none`).
+./build/prism --arch x86_64 -M q35 \
+  --kernel tmp/linux-x86_64/Image --initrd tmp/linux-x86_64/initramfs.cpio.gz \
+  --net user --hostfwd tcp::8080-:80 --hostfwd tcp:127.0.0.1:2222-:22 --ram-mb 256 --smp 2
 
 # Direct x86_64 Q35 Linux 6.12 boot with VirtIO-blk, VirtIO-fs (BAR4 DAX), and SMP 4
 ./build/prism --arch x86_64 -M q35 \
@@ -143,8 +152,10 @@ gdb -ex "target remote :1234"
 ```
 
 Useful debugging & inspection flags:
+- `--version` / `-V` (prints `prism 0.2.0` and exits `0`)
+- `--net none|user` and repeatable `--hostfwd tcp:[bind_addr]:<host_port>-[guest_ip]:<guest_port>` (`--hostfwd` implicitly enables `--net user`; combining with explicit `--net none` or passing legacy inline `hostfwd=` inside `--net` is rejected)
 - `--trace tb,trap,irq` (or `--trace all`)
 - `--dump-ir`, `--dump-asm`
-- `--stats`, `--inline-stats`
+- `--stats`, `--inline-stats` (reports `guest_insns`, `wall_sec`, `mips`, `tbs_compiled`, `tlb_hits`, `tlb_misses`, `direct_chains_installed`, `indirect_cache_hits`, `code_cache_flushes`, `page_invalidations`, or hypervisor exit counters under HVF/KVM)
 - `--dtb-dump <path>` (`riscv64` / `aarch64`)
 - `--exec ir-interp`

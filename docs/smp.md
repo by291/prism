@@ -46,7 +46,7 @@ One unified engine eliminates single-CPU vs. SMP drift with zero virtual dispatc
 
 ## 2. SMP Shared `CodeCache` & Parallel Compilation (`SharedTbStore`)
 
-- `--smp 1` runs on the calling thread with private caches; `--smp 2..8` spawns worker threads for CPUs `1..N-1` sharing one `SharedTbStore` (`64 MiB` default in `Machine::kSmpCodeCacheBytes`, `128 MiB` `SharedTbStore::kDefaultCapacityBytes`, fitting ARM64's `±128 MiB` `B` range).
+- `--smp 1` runs on the calling thread with private caches; `--smp 2..8` spawns worker threads for CPUs `1..N-1` sharing one `SharedTbStore` (`SharedTbStore::kDefaultCapacityBytes = 64 MiB`, fitting well within ARM64's `±128 MiB` `B` range).
 - **Lock-free parallel compilation:** Each CPU owns a private translator and `JitBackend` (with private `CompileScratch`) and runs translation + `CompileToBuffer` completely outside `SharedTbStore::mu_`, after marking its code page(s) and snapshotting `(flush_gen_, smc_write_seq_)`.
 - **Short lock-install (`EmitAndInsert`):** Briefly locks `mu_` to reject stale compiles (`RETRY_STALE`), deduplicate peer compiles (`HIT_EXISTING`), materialize into `CodeCache` (or return `CACHE_FULL`), insert into `phys_index_`, and mark `AddressSpace::kSharedCodePageBit` (bit `31`, isolated from per-CPU bits `0..30`).
 - **Cache-line separation & zero UAF on SMC:** Read-mostly `flush_gen_`, `smc_write_seq_`, `page_inv_gen_` occupy a dedicated `alignas(64)` cache line. `SharedTbStore::InvalidatePhysPage(paddr)` always bumps `smc_write_seq_` (even when 0 TBs match, rejecting concurrent stale compiles), atomically unchains edges via `PatchU32Atomic`, marks victims `invalidated` (`release`), clears `kSharedCodePageBit`, and **preserves `tbs_` and `code_cache_` memory** until a global safepoint `FlushAll()`.
@@ -75,17 +75,17 @@ Compiling CPU (CPU A)                         Storing CPU (CPU B)
 
 ## 4. `SmpCoordinator`: Safepoints, Power States, Broadcasts & WFI
 
-### Deadlock-Free Safepoint Barrier (`RunAtSafepoint`, `WfiSafepointGuard`, `RunOnParkedCpu`)
+### Deadlock-Free Safepoint Barrier (`RunAtSafepoint`, `IdleSafepointGuard`, `RunOnParkedCpu`)
 
 Shared by `SharedTbStore` exhaustion resets (`RequestSharedFlush`), AArch64 inner-shareable broadcasts, and multi-CPU GDB all-stop pauses:
 - **Zero lock nesting:** `safepoint_mu_`, `wake_mu_`, `SharedTbStore::mu_`, and `HvfVm/KvmVm::vcpu_mu_` are strictly disjoint (never nested).
-- **Participant states:** Running CPUs poll `SafepointRequested()` and park in `CheckSafepoint()`. Sleeping WFI CPUs and powered-off CPUs wrap `wake_mu_` in RAII `WfiSafepointGuard` / `PoweredOffSafepointGuard` (calling `EnterWfiSafepoint()` *before* locking `wake_mu_` and `LeaveWfiSafepoint()` *after* unlocking `wake_mu_`), so idle/offline CPUs already count as parked without the leader touching `wake_mu_`. Exiting workers run `CpuExitGuard` (`OnThreadStop()` strictly before `MarkCpuExited()`).
+- **Participant states:** Running CPUs poll `SafepointRequested()` and park in `CheckSafepoint()`. Both sleeping WFI CPUs and powered-off CPUs wrap `wake_mu_` in the unified RAII `IdleSafepointGuard` (calling `EnterWfiSafepoint()` *before* locking `wake_mu_` and `LeaveWfiSafepoint()` *after* unlocking `wake_mu_`), so idle/offline CPUs already count as parked without the leader touching `wake_mu_`. Exiting workers run `CpuExitGuard` (`OnThreadStop()` strictly before `MarkCpuExited()`).
 - **Leader execution:** Releases `safepoint_mu_` before calling `KickRunningCpus()` (`hv_vm_->KickAllVcpus()` on HVF/KVM), waits until `parked_cpus_ >= total_active_cpus_`, **unlocks `safepoint_mu_` while `action()` runs** (keeping `safepoint_requested_ = true` so siblings remain frozen while blocking GDB sessions never stall WFI/offline transitions), then clears `safepoint_requested_`, wakes followers, and (when `wake_wfi_after == true`) bumps `wfi_wake_epoch_` and calls `NotifyWakeAll()` outside `safepoint_mu_`.
 - **Owning-thread parked-CPU dispatch (`ScopedCpuThreadBind` + `RunOnParkedCpu`):** Tracks `thread_local t_bound_cpu_id`. When GDB steps a sibling HVF/KVM vCPU (which is thread-affine), `RunOnParkedCpu(target_cpu, task)` runs `task` inline if already on `target_cpu`'s thread, or dispatches `parked_task_` via `safepoint_cv_` onto `target_cpu`'s parked thread (`WaitSafepointRelease` executes `(*task)()` outside `safepoint_mu_` while all other CPUs stay parked).
 
 ### Secondary CPU Power-State (`WaitWhilePoweredOff`), Multi-Arch SMP Bring-Up & Broadcasts
 
-All three architectures share `SmpCoordinator::WaitWhilePoweredOff(ctx)` (under `PoweredOffSafepointGuard` + `wake_cv_`) for secondary CPU bring-up across `--smp 1..8`:
+All three architectures share `SmpCoordinator::WaitWhilePoweredOff(ctx)` (under `IdleSafepointGuard` + `wake_cv_`) for secondary CPU bring-up across `--smp 1..8`:
 
 - **RISC-V (`riscv64` OpenSBI HSM):** Secondary harts boot in OpenSBI firmware and park in `WFI` until the primary hart invokes SBI HSM `HART_START` via CLINT/IMSIC MSIP IPIs.
 - **AArch64 (`aarch64` PSCI 1.1 & Inner-Shareable Broadcasts):**
@@ -102,7 +102,7 @@ All three architectures share `SmpCoordinator::WaitWhilePoweredOff(ctx)` (under 
 ### Unified WFI / `HLT` Idle Scheduling (`HandleWfiIdle`)
 
 Both `--smp 1` and `--smp N` (for JIT/IR across RV64 `WFI`, AArch64 `WFI`, and `x86_64` `HLT`; skipped under HVF/KVM where the host hypervisor handles guest `WFI` directly) share `wake_mu_` + `wake_cv_` + per-CPU `cpu_next_timer_[kMaxCpus]`:
-- Snapshots `SnapshotWfiWakeMask(cpu_timer_deadline)` (incorporating per-CPU LAPIC timer deadlines on `x86_64`) and `wfi_wake_epoch_` before entering `WfiSafepointGuard` so the `wake_cv_` predicate inspects only lock-free board atomics (`PlatformBoard::HasPendingWfiIrq`).
+- Snapshots `SnapshotWfiWakeMask(cpu_timer_deadline)` (incorporating per-CPU LAPIC timer deadlines on `x86_64`) and `wfi_wake_epoch_` before entering `IdleSafepointGuard` so the `wake_cv_` predicate inspects only lock-free board atomics (`PlatformBoard::HasPendingWfiIrq`).
 - **All CPUs parked (`sleeping_cpus_ == num_cpus`):** Halts cleanly if no timer or external wake source (`stdin`, GDB, async VirtIO, active audio stream) exists; sleeps bounded real time (`[50 µs, 2 ms]`, or `10 ms` untimed) in wall-clock mode (Linux); or monotonically fast-forwards `board.AdvanceTimerTo(min_timer)` in instruction-tick mode (`xv6`/bare-metal).
 - **Sibling CPU active (`sleeping_cpus_ < num_cpus`):** In wall-clock mode, waits on *this CPU's own* `next_timer` (`[50 µs, 2 ms]`) so short Linux SMP timers (`hrtimer`, RCU) never oversleep.
 
@@ -110,7 +110,7 @@ Both `--smp 1` and `--smp N` (for JIT/IR across RV64 `WFI`, AArch64 `WFI`, and `
 
 ## 5. Global Lock-Ordering & Concurrency Reference
 
-Every mutex in `prism` obeys a strict partial order enforced across all 600 unit/stress tests (with `--preset tsan` available for ThreadSanitizer verification):
+Every mutex in `prism` obeys a strict partial order enforced across all 639 unit/stress tests (with `--preset tsan` available for ThreadSanitizer verification):
 
 | Subsystem | Strict Lock Order (Outer → Inner) | Key Invariants |
 |---|---|---|
@@ -118,7 +118,7 @@ Every mutex in `prism` obeys a strict partial order enforced across all 600 unit
 | **Platform MMIO & Interrupts** | `Uart16550::mu_` / `Pl011::mu_` / `SifiveUart::mu_` / `GoldfishRtc::mu_` / `Pl031::mu_` / `X86CmosRtc::mu_` / `X86AcpiPm::mu_` → `PlatformIrqController`<br>`M-Aplic::mu_` → `S-Aplic::mu_` (never nested with `Imsic::File::mu_`)<br>`Gicv3::mu_` / `X86ApicController::mu_` (leaf; `Gicv3Its` holds no mutex) | `Plic::mu_`, `Imsic::File::mu_`, `Gicv3::mu_`, and `X86ApicController::mu_` are leaf locks; `tx_callback_`, RTC timer schedule/cancel, `timer_poll_cb_`, `counter_now_fn_`, `on_init_cb_`, `on_sipi_cb_`, `msi_write_sink_`, and `on_irq_wake_` run strictly outside locks |
 | **PCIe & MSI-X** | `PciHostBridge::config_mu_` → `{PciHostBridge::bar_mu_, PciDevice::msix_mu_, PciHostBridge::irq_mu_}`<br>`VirtioTransport::mu_` → `PciDevice::msix_mu_` (released before `WriteMsi`) → `{Imsic::File::mu_, Gicv3::mu_, X86ApicController::mu_}`<br>`VirtioTransport::mu_` → `PciHostBridge::irq_mu_` → `PlatformIrqController` | `bar_mu_` is a pure leaf lock released *before* `PciDevice::Bar{Read,Peek,Write,ZeroBlock}()`; `msix_mu_` released *before* `WriteMsi` |
 | **VirtIO & Async I/O** | `VirtioTransport::mu_` → `{PlatformIrqController, CpuContext::smc_mu, AsyncIoPool::mu_, VirtioAsyncDispatcher::mu_, VirtioBlkBackend::flush_mu_, UserNetBackend::tx_mu_ → IoEventLoop::task_mu_}` | Never reversed; `VirtioAsyncDispatcher::mu_` and `VirtioBlkBackend::flush_mu_` never nested; `ResetAndDrain` drops `VirtioTransport::mu_` before `DrainAsync()`; blocking host syscalls never run under `VirtioTransport::mu_` |
-| **Display & Audio** | `VirtioTransport::mu_` → `VncServer::fb_mu_` → `IoEventLoop::task_mu_`<br>`VirtioTransport::mu_` → `HostAudioBackend::post_mu_` → `IoEventLoop::task_mu_`<br>CoreAudio RT: `ca_mu_` → `post_mu_` → `task_mu_` | `VncServer::cb_mu_` leaf copied before invoking callbacks on `IoEventLoop`; CoreAudio RT thread never touches `VirtioTransport::mu_`; `IoEventLoop` completions acquire `VirtioTransport::mu_` → `irq_ctrl` |
+| **Display & Audio** | `VirtioTransport::mu_` → `VncServer::fb_mu_` → `IoEventLoop::task_mu_`<br>`VirtioTransport::mu_` → `HostAudioBackend::post_mu_` → `IoEventLoop::task_mu_`<br>CoreAudio RT: `ca_mu_` → `post_mu_` → `task_mu_` | `VncServer::cb_mu_` leaf copied before invoking callbacks on `IoEventLoop`; `CoreAudioOutput::SetWakeCallback()` swaps `std::shared_ptr<const WakeCallback>` under `ca_mu_` (allocating/freeing targets strictly outside lock) so the RT callback only bumps a refcount; CoreAudio RT thread never touches `VirtioTransport::mu_`; `IoEventLoop` completions acquire `VirtioTransport::mu_` → `irq_ctrl` |
 | **Cadence GEM (`sifive_u`)** | `CadenceGem::mu_` → `UserNetBackend::tx_mu_` → `IoEventLoop::task_mu_`<br>`CadenceGem::mu_` → `PlatformIrqController` | `Reset()` never calls `net_backend_->Reset()` while `IoEventLoop` is running |
 | **Host Event Loop** | `IoEventLoop::lifecycle_mu_` → `IoEventLoop::task_mu_` → `SyncOp::mu` | Never held across user callbacks or `io_thread_.join()`; `Post()` takes only `task_mu_` (non-blocking) |
 | **Sandboxed FUSE & DAX** | `FuseServer::inode_mu_` → `FuseHandleTable::mu_` → `DaxWindow::mu_` | Never reversed; data/handle opcodes and `HandleOpendir` never hold `inode_mu_`; `::close(fd)`, `::mmap`/`::munmap`/`::msync`, and DAX reads/writes run outside locks (DAX SHM uses shared lock on `DaxWindow::mu_` and never touches `VirtioTransport::mu_`) |

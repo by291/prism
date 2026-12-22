@@ -7,7 +7,7 @@ Automated Python `pytest` suites verifying `prism` end-to-end across **`riscv64`
 - Upstream ARM64 Linux 6.12 LTS (`test_arm64_linux_boot.py` on JIT/IR, `test_arm64_hvf.py` on macOS Apple Silicon HVF, and `test_arm64_kvm.py` on Linux ARM64 `/dev/kvm`, covering SMP4, GICv3+ITS / GICv2m MSI-X, PL011/PL031, VirtIO-blk/rng/console/net/fs, warm reboot, `--no-reboot`, and hardware-accelerated GDB)
 - Upstream `x86_64` Linux 6.12 LTS (`test_x86_64_linux_boot.py` on Q35 JIT, covering SMP4 `INIT-SIPI-SIPI`, LAPIC/IOAPIC + PCIe MSI-X, VirtIO-blk/rng/console (`hvc0` `SIGWINCH` + `Ctrl+C`), VirtIO-net DHCP/HTTP/`hostfwd`, VirtIO-fs PCIe BAR4 DAX multi-queue, VirtIO-GPU/VNC + VirtIO-input + VirtIO-snd WAV, ICH9 `0x0CF9` warm reboot, ACPI S5 poweroff, and `--no-reboot`)
 - Multi-CPU `riscv64-elf-gdb`, `aarch64-elf-gdb`, and `i386:x86-64` (`gdb` / `x86_64-elf-gdb`) remote debugging (`test_gdb_stub.py`: Target XML, canonical registers, x87/SSE/sysregs, breakpoints, pre-/post-access watchpoints, SMP, `Ctrl-C`, and detach)
-- Head-to-head benchmarks against `qemu-system-riscv64`, `qemu-system-aarch64`, and `qemu-system-x86_64` (`JIT` vs `TCG`, `HVF` vs `-accel hvf`, `KVM` vs `-accel kvm`)
+- Head-to-head benchmarks against `qemu-system-riscv64`, `qemu-system-aarch64`, and `qemu-system-x86_64` (`JIT` vs `TCG`, `HVF` vs `-accel hvf`, `KVM` vs `-accel kvm`), sharing TCP, RFB/VNC, Linux input-event, and HTTP `hostfwd` helpers via `tests/system/helpers.py`
 
 ## 1. Build `prism` and Python Virtual Environment Setup
 
@@ -130,6 +130,6 @@ XV6_DIR=/tmp/prism-workloads/xv6-riscv .venv/bin/python tests/system/benchmark_q
 
 Options:
 - `--workload {compute,usertests,usertests-q,boot}` (default: `usertests`)
-- `--inline-stats` to opt into emitting inline JIT SoftTLB / `JumpCache` hit counters (off by default for un-instrumented timing)
+- `--inline-stats` to opt into emitting inline JIT SoftTLB / `JumpCache` hit counters (off by default for un-instrumented timing; `--stats` reports `direct_chains_installed`)
 - `--elf <path>` to benchmark a standalone HTIF ELF under `prism --stats`
 - `--timeout <seconds>` (default: `900`)

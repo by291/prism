@@ -14,18 +14,18 @@ For the shared arch-neutral `CpuState`, 4-bank `SoftTlb`, and `AddressSpace` sub
 
 - **Base A64:** Integer DP-Imm / DP-Reg, bitfields (`UBFM`/`SBFM`/`BFM`/`EXTR`), shifts, divide, conditional select/compare, PC-relative (`ADR`/`ADRP`), branches (`B`/`BL`/`B.cond`/`CBZ`/`TBZ`/`BR`/`BLR`/`RET`), scalar loads/stores (unscaled, pre/post-index, unsigned offset, register offset, `LDTR`/`STTR`, `LDAR`/`STLR`, `LDP`/`STP`/`LDPSW`/`LDNP`/`STNP`), system/barrier/cache ops (`MRS`/`MSR`, `SVC`/`HVC`/`SMC`/`BRK`/`ERET`, `WFI`/`WFE`/`SEV`/`YIELD`/`NOP`, `ISB`/`DSB`/`DMB`, `DC ZVA`, `IC`/`TLBI`/`AT`).
 - **`FEAT_LSE`:** Large System Extensions atomics (`CAS`/`CASP`, `SWP`, `LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN` with acquire/release variants) alongside ARMv8.0 load/store exclusives (`LDXR`/`STXR`/`LDAXR`/`STLXR`/`LDXP`/`STXP`/`CLREX`).
-- **`FEAT_PAN`:** Privileged Access Never (`PSTATE.PAN`, `SCTLR_EL1.SPAN`, `MSR PAN, #imm`), mapped O(1) onto `SoftTlb` banks `SUPERVISOR` (`PAN=1`) vs `SUPERVISOR_SUM` (`PAN=0`) with zero TB invalidation.
+- **`FEAT_PAN`:** Privileged Access Never (`PSTATE.PAN`, `SCTLR_EL1.SPAN`, `MSR PAN, #imm`), mapped O(1) onto `SoftTlb` banks `KERNEL` (`PAN=1`) vs `KERNEL_USER_ACCESS` (`PAN=0`) with zero TB invalidation.
 - **`FEAT_CRC32`:** IEEE (`CRC32{B,H,W,X}`) and Castagnoli (`CRC32C{B,H,W,X}`) instructions (verified against live Linux `ext4` superblock checksums).
 - **Deterministic ARMv8 Scalar SoftFP + HardFloat Fast Path (`a64_fp_helpers.{hpp,cpp}`, see [docs/softfp.md](softfp.md)):** Thin ARMv8 adapter over the shared Layer 0 pure-C++20 `prism::softfp` core (`src/core/cpu/softfp.{hpp,cpp}`), configured with `TininessMode::BEFORE_ROUNDING`, `NanToIntPolicy::RETURN_ZERO`, `FPCR.DN` NaN payload propagation, `FPCR.FZ` flush-to-zero (`IDC`/`UFC`), all 5 rounding modes (`FPCR.RMode` + `TIE_AWAY`), half-precision `f16` ↔ `f32`/`f64`, O(1) exact `Div`/`Sqrt`, and single-rounding 128-bit FMA (`FMADD`/`FMSUB`/`FNMADD`/`FNMSUB`). When `FPCR.RMode == RN`, `FPCR.FZ == 0`, and sticky `FPSR.IXC` is already set, `A64F{32,64}{Add,Sub,Mul,Mulx,Div,Sqrt,Fma}` execute natively on the host FPU (`~1.3–1.5 ns/op` on Apple Silicon) while enforcing `IsStrictlyAboveMinNormal(res)` on `Mul`/`Mulx`/`Div`/`Fma` so subnormal/NaN/Inf/overflow/exact-`min_normal`-underflow boundaries fall back to `prism::softfp` without dropping `UFC`/`OFC`/`DZC`/`IOC`.
-- **128-Bit ASIMD / NEON (`a64_simd_helpers.{hpp,cpp}`):** Full 128-bit vector register file (`V0..V31` split across `cpu.fpr[32]` low 64 bits and `cpu.vreg_hi[32]` high 64 bits) covering scalar/vector integer, logical, shift, compare, table lookup (`TBL`/`TBX`), permute (`ZIP`/`UZP`/`TRN`/`EXT`/`DUP`/`INS`/`UMOV`/`SMOV`), floating-point, and single/multi-structure loads & stores (`LD1`–`LD4`, `ST1`–`ST4`, `LDR Q`/`STR Q`).
+- **128-Bit ASIMD / NEON (`a64_simd_helpers.hpp`, `a64_simd_fp.cpp`, `a64_simd_int.cpp`):** Full 128-bit vector register file (`V0..V31` split across `cpu.vreg_lo[32]` low 64 bits and `cpu.vreg_hi[32]` high 64 bits) covering scalar/vector integer, logical, shift, compare, table lookup (`TBL`/`TBX`), permute (`ZIP`/`UZP`/`TRN`/`EXT`/`DUP`/`INS`/`UMOV`/`SMOV`), floating-point, and single/multi-structure loads & stores (`LD1`–`LD4`, `ST1`–`ST4`, `LDR Q`/`STR Q`).
 
 ### File Inventory
 
 | Directory | Files | Responsibility |
 |---|---|---|
-| `src/core/arch/aarch64/` | `a64_defs.hpp`, `a64_gic_interface.hpp`, `a64_sysregs.{hpp,cpp}`, `a64_trap.{hpp,cpp}`, `a64_page_table_walker.{hpp,cpp}`, `a64_mmu.{hpp,cpp}`, `a64_fp_helpers.{hpp,cpp}`, `a64_simd_helpers.{hpp,cpp}`, `a64_runtime_helpers.{hpp,cpp}` | Architectural definitions, GIC `ICC_*_EL1` interface, EL1/EL0 sysregs, exception vectoring, VMSAv8-64 walker & MMU, ARMv8 SoftFP, 128-bit ASIMD, C-ABI helpers |
+| `src/core/arch/aarch64/` | `a64_defs.hpp`, `a64_debug_unit.{hpp,cpp}`, `a64_gic_interface.hpp`, `a64_sysregs.{hpp,cpp}`, `a64_trap.{hpp,cpp}`, `a64_page_table_walker.{hpp,cpp}`, `a64_mmu.{hpp,cpp}`, `a64_fp_helpers.{hpp,cpp}`, `a64_simd_helpers.hpp`, `a64_simd_internal.hpp`, `a64_simd_fp.cpp`, `a64_simd_int.cpp`, `a64_runtime_helpers.{hpp,cpp}` | Architectural definitions, ARMv8 debug unit, GIC `ICC_*_EL1` interface, EL1/EL0 sysregs, exception vectoring, VMSAv8-64 walker & MMU, ARMv8 SoftFP, split 128-bit ASIMD FP/integer helpers, C-ABI helpers |
 | `src/jit/frontend/aarch64/` | `a64_isa.def`, `a64_decoder.{hpp,cpp}`, `a64_translator.{hpp,cpp}`, `a64_translator_internal.hpp`, `trans_a64_{dp_imm,dp_reg,branch,ldst,sys,fp_simd}.cpp` | Declarative 149-encoding A64 table, 16-bucket `op0` decoder, modular A64 → Flat SSA IR translators |
-| `src/machine/arch/aarch64/` | `aarch64_cpu.{hpp,cpp}` | `ArchCpu` plugin, power-off/PSCI handoff state, GDB core/FPU/sysreg target XML & register accessors |
+| `src/machine/arch/aarch64/` | `aarch64_cpu.{hpp,cpp}`, `a64_gdb.{hpp,cpp}` | `ArchCpu` plugin, power-off/PSCI handoff state, GDB core/FPU/sysreg target XML & register accessors |
 
 ---
 
@@ -62,7 +62,7 @@ For the shared arch-neutral `CpuState`, 4-bank `SoftTlb`, and `AddressSpace` sub
 | `10` | `pcrel` | VA-page-independent TB anchored on `cpu.pc_page_base` (enabled in EL0 when `SCTLR_EL1.M == 1` and no breakpoints are active) |
 | `[23:16]` | `isa_profile` | Board per-CPU ISA profile |
 
-`PSTATE.PAN` is intentionally **excluded** from `A64TbSpecFlags` because `SoftTlb` bank switching (`SUPERVISOR` ↔ `SUPERVISOR_SUM`) handles `PAN` in O(1) with zero TB flushes.
+`PSTATE.PAN` is intentionally **excluded** from `A64TbSpecFlags` because `SoftTlb` bank switching (`KERNEL` ↔ `KERNEL_USER_ACCESS`) handles `PAN` in O(1) with zero TB flushes.
 
 `A64SysRegBank::WriteSysReg` returns a pure architectural `a64_sysreg_change::*` bitmask consumed by `HelperA64Msr` (`a64_runtime_helpers.cpp`):
 - `kTlbFlushAll (1<<0)`: full paged `SoftTlb` + vaddr flush (`SCTLR_EL1.M`, `TCR_EL1` global geometry, `MAIR_EL1`).
@@ -72,6 +72,7 @@ For the shared arch-neutral `CpuState`, 4-bank `SoftTlb`, and `AddressSpace` sub
 - `kTimerChanged (1<<4)` & `kIrqStateChanged (1<<5)`: zero `cpu.exec_budget` to return promptly for IRQ/timer evaluation (also triggered on `ICC_*_EL1` and `DAIF` unmasks).
 - `kTlbFlushTtbr0 (1<<6)`: low-half-only `SoftTlb::FlushLowHalf()` + `LocalVaddrCache::FlushLowHalfNonGlobal()` (`TTBR0_EL1` or `TTBR0`-only `TCR_EL1` / `EPD0` / `SW_TTBR0_PAN` writes).
 - `kSpecFlagsChangedUser (1<<7)`: EL0-only spec flush (`CPACR_EL1.FPEN` `0b01 ↔ 0b11` lazy FP save/restore, flushing only the `USER` vaddr bank without breaking the EL1 slice).
+- `kDebug (1<<8)`: debug sysreg write (`MDSCR_EL1`, `OSLAR_EL1`, `OSDLR_EL1`, `DBGBVR/BCR/WVR/WCR 0..3`); flushes ALL `SoftTlb` banks (including `TlbBank::BARE`), vaddr cache, and exits slice (see [docs/debugging.md](debugging.md)).
 
 ### Exception Vectoring (`a64_trap.{hpp,cpp}`)
 

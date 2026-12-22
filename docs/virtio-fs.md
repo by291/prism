@@ -1,6 +1,6 @@
 # VirtIO-fs: Multi-Queue, DAX Shared Memory Window & Sandboxed FUSE v7.31 Server
 
-`prism` provides native host-to-guest directory sharing compatible with upstream Linux `virtiofs` (`CONFIG_VIRTIO_FS=m`) across both `riscv64` and `aarch64` guests via an embedded, zero-external-dependency C++20 FUSE v7.31 server (`src/host/fs/`) paired with `VirtioFsBackend` (`src/hw/virtio/virtio_fs.{hpp,cpp}`). No host `libfuse`, `macFUSE`, or external `virtiofsd` daemon is required.
+`prism` provides native host-to-guest directory sharing compatible with upstream Linux `virtiofs` (`CONFIG_VIRTIO_FS=m`) across `riscv64`, `aarch64`, and `x86_64` (`q35`) guests via an embedded, zero-external-dependency C++20 FUSE v7.31 server (`src/host/fs/`) paired with `VirtioFsBackend` (`src/hw/virtio/virtio_fs.{hpp,cpp}`). No host `libfuse`, `macFUSE`, or external `virtiofsd` daemon is required.
 
 ---
 
@@ -50,7 +50,7 @@ When mounted over VirtIO-PCI (`--virtio-fs-dax-mb > 0`), `VirtioPciDevice` autom
 | **`SandboxInodeTable`** | `sandbox_inode_table.{hpp,cpp}` | O(1) sandboxed inode and directory-entry table backed by three `ankerl::unordered_dense::map`s (`inodes_`, `host_ino_to_nodeid_`, transparent-lookup `child_to_nodeid_`) |
 | **`FuseHandleTable`** | `fuse_handle_table.{hpp,cpp}` | Independently locked open file handles (`OwnedFd`), immutable directory snapshot handles, RAII `HandleSlotReservation`, and `reset_gen_` epoch tracking |
 | **`DaxWindow`** | `dax_window.{hpp,cpp}` | Leaf `shared_mutex` host `mmap` window manager for `FUSE_SETUPMAPPING` / `FUSE_REMOVEMAPPING` |
-| **`FuseServer`** | `fuse_server.{hpp,cpp}` | FUSE v7.31 opcode dispatcher (`INIT`, `LOOKUP`, `GETATTR`, `SETATTR`, `OPEN`, `CREATE`, `READ`, `WRITE`, `FSYNC`, `FLUSH`, `RELEASE`, `OPENDIR`, `READDIR`, `READDIRPLUS`, `RELEASEDIR`, `FSYNCDIR`, `SYNCFS`, `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`/`RENAME2`, `SYMLINK`, `READLINK`, `LINK`, `MKNOD`, `ACCESS`, `STATFS`, `FALLOCATE`, `SETUPMAPPING`, `REMOVEMAPPING`, `FORGET`/`BATCH_FORGET`, `DESTROY`) |
+| **`FuseServer`** | `fuse_server.{hpp,cpp}`, `fuse_ops_io.cpp`, `fuse_ops_meta.cpp` | FUSE v7.31 opcode dispatcher (`INIT`, `LOOKUP`, `GETATTR`, `SETATTR`, `OPEN`, `CREATE`, `READ`, `WRITE`, `FSYNC`, `FLUSH`, `RELEASE`, `OPENDIR`, `READDIR`, `READDIRPLUS`, `RELEASEDIR`, `FSYNCDIR`, `SYNCFS`, `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`/`RENAME2`, `SYMLINK`, `READLINK`, `LINK`, `MKNOD`, `ACCESS`, `STATFS`, `FALLOCATE`, `SETUPMAPPING`, `REMOVEMAPPING`, `FORGET`/`BATCH_FORGET`, `DESTROY`) |
 
 ### `FUSE_INIT` Negotiated Parameters
 
