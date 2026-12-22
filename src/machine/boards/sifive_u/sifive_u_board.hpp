@@ -63,6 +63,10 @@ class CsrBank;
 // SiFive HiFive Unleashed (`sifive_u` / FU540-C000) hardware platform board.
 class SifiveUBoard final : public PlatformBoard {
  public:
+  // Declarative board metadata & board-owned option validator.
+  static const BoardDescriptor& Descriptor() noexcept;
+  static Status ValidateConfig(const MachineConfig& cfg);
+
   // Creates a complete SiFive FU540 board from `cfg` and loads configured
   // ELF64 or OpenSBI + Linux + initrd boot images into DRAM.
   static Result<std::unique_ptr<SifiveUBoard>> Create(const PlatformBoardConfig& cfg);

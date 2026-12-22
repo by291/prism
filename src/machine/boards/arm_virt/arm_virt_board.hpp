@@ -43,6 +43,10 @@ namespace prism {
 // QEMU `virt`-compatible ARM64 hardware platform board.
 class ArmVirtBoard final : public PlatformBoard {
  public:
+  // Declarative board metadata & board-owned option validator.
+  static const BoardDescriptor& Descriptor() noexcept;
+  static Status ValidateConfig(const MachineConfig& cfg);
+
   static Result<std::unique_ptr<ArmVirtBoard>> Create(const PlatformBoardConfig& cfg);
   ~ArmVirtBoard() override;
 

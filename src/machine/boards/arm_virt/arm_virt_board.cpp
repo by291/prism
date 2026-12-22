@@ -4,6 +4,7 @@
 
 #include "machine/boards/arm_virt/arm_virt_board.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +49,54 @@ ArmVirtBoard::ArmVirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg)
       dtb_dump_path_(cfg.dtb_dump_path) {}
 
 ArmVirtBoard::~ArmVirtBoard() = default;
+
+const BoardDescriptor& ArmVirtBoard::Descriptor() noexcept {
+  static constexpr std::array<MachineConfig::ExecMode, 4> kExecModes{
+      MachineConfig::ExecMode::JIT,
+      MachineConfig::ExecMode::IR_INTERP,
+      MachineConfig::ExecMode::HVF,
+      MachineConfig::ExecMode::KVM,
+  };
+  static constexpr std::array<VirtioTransportMode, 2> kVirtioTransports{
+      VirtioTransportMode::PCI,
+      VirtioTransportMode::MMIO,
+  };
+  static const BoardDescriptor kDesc{
+      .arch = GuestArch::AARCH64,
+      .kind = BoardKind::VIRT,
+      .name = "virt",
+      .min_cpus = 1U,
+      .max_cpus = kMaxCpus,
+      .default_cpus = 1U,
+      .exec_modes = kExecModes,
+      .virtio_transports = kVirtioTransports,
+      .validate_fn = &ArmVirtBoard::ValidateConfig,
+      .create_fn = [](const PlatformBoardConfig& cfg) -> Result<std::unique_ptr<PlatformBoard>> {
+        auto res = ArmVirtBoard::Create(cfg);
+        if (!res.IsOk()) {
+          return res.GetStatus();
+        }
+        return std::unique_ptr<PlatformBoard>(std::move(res).Value());
+      },
+  };
+  return kDesc;
+}
+
+Status ArmVirtBoard::ValidateConfig(const MachineConfig& cfg) {
+  if (cfg.runtime.enable_htif) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "aarch64 virt: --htif is only supported on riscv64");
+  }
+  if (!cfg.boot.bios_path.empty()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "aarch64 virt: --bios is not supported on this board");
+  }
+  if (cfg.platform.aia_mode != AiaMode::NONE) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "aarch64 virt: --aia is not supported on this board");
+  }
+  return Status::Ok();
+}
 
 Result<std::unique_ptr<ArmVirtBoard>> ArmVirtBoard::Create(const PlatformBoardConfig& cfg) {
   if (cfg.num_cpus == 0U || cfg.num_cpus > kMaxCpus) {

@@ -3038,16 +3038,24 @@ TEST(MachineComponentsTest, DeferredPostAccessDebugReplayInIrInterpAndJit) {
 }
 
 TEST(MachineComponentsTest, BoardDescriptorLookupAndValidationRules) {
-  // 1. Valid `(GuestArch, BoardKind)` descriptors exist with non-null factory hooks.
+  using ExecMode = prism::MachineConfig::ExecMode;
+  using Transport = prism::VirtioTransportMode;
+
+  // 1. Valid `(GuestArch, BoardKind)` descriptors exist with non-null
+  //    board-owned validation and factory hooks.
   const prism::BoardDescriptor* rv_virt =
       prism::FindBoardDescriptor(prism::GuestArch::RISCV64, prism::BoardKind::VIRT);
   ASSERT_NE(rv_virt, nullptr);
   EXPECT_EQ(rv_virt->name, "virt");
   EXPECT_EQ(rv_virt->default_cpus, 1U);
-  EXPECT_TRUE(rv_virt->supports_htif);
-  EXPECT_TRUE(rv_virt->supports_aia);
-  EXPECT_TRUE(rv_virt->supports_bios);
-  EXPECT_TRUE(rv_virt->supports_dtb);
+  EXPECT_TRUE(rv_virt->SupportsExecMode(ExecMode::JIT));
+  EXPECT_TRUE(rv_virt->SupportsExecMode(ExecMode::IR_INTERP));
+  EXPECT_FALSE(rv_virt->SupportsExecMode(ExecMode::HVF));
+  EXPECT_FALSE(rv_virt->SupportsExecMode(ExecMode::KVM));
+  EXPECT_TRUE(rv_virt->SupportsVirtio());
+  EXPECT_TRUE(rv_virt->SupportsVirtioTransport(Transport::PCI));
+  EXPECT_TRUE(rv_virt->SupportsVirtioTransport(Transport::MMIO));
+  EXPECT_NE(rv_virt->validate_fn, nullptr);
   EXPECT_NE(rv_virt->create_fn, nullptr);
 
   const prism::BoardDescriptor* rv_fu540 =
@@ -3057,39 +3065,41 @@ TEST(MachineComponentsTest, BoardDescriptorLookupAndValidationRules) {
   EXPECT_EQ(rv_fu540->min_cpus, 2U);
   EXPECT_EQ(rv_fu540->max_cpus, 5U);
   EXPECT_EQ(rv_fu540->default_cpus, 2U);
-  EXPECT_FALSE(rv_fu540->supports_pci_virtio);
-  EXPECT_FALSE(rv_fu540->supports_mmio_virtio);
-  EXPECT_FALSE(rv_fu540->supports_virtio_console);
-  EXPECT_FALSE(rv_fu540->supports_virtio_gpu);
-  EXPECT_FALSE(rv_fu540->supports_virtio_fs);
-  EXPECT_FALSE(rv_fu540->supports_virtio_snd);
-  EXPECT_TRUE(rv_fu540->supports_htif);
-  EXPECT_TRUE(rv_fu540->supports_bios);
-  EXPECT_TRUE(rv_fu540->supports_dtb);
+  EXPECT_TRUE(rv_fu540->SupportsExecMode(ExecMode::JIT));
+  EXPECT_TRUE(rv_fu540->SupportsExecMode(ExecMode::IR_INTERP));
+  EXPECT_FALSE(rv_fu540->SupportsExecMode(ExecMode::HVF));
+  EXPECT_FALSE(rv_fu540->SupportsVirtio());
+  EXPECT_FALSE(rv_fu540->SupportsVirtioTransport(Transport::PCI));
+  EXPECT_FALSE(rv_fu540->SupportsVirtioTransport(Transport::MMIO));
+  EXPECT_NE(rv_fu540->validate_fn, nullptr);
   EXPECT_NE(rv_fu540->create_fn, nullptr);
 
   const prism::BoardDescriptor* arm_virt =
       prism::FindBoardDescriptor(prism::GuestArch::AARCH64, prism::BoardKind::VIRT);
   ASSERT_NE(arm_virt, nullptr);
   EXPECT_EQ(arm_virt->name, "virt");
-  EXPECT_FALSE(arm_virt->supports_htif);
-  EXPECT_FALSE(arm_virt->supports_bios);
-  EXPECT_TRUE(arm_virt->supports_dtb);
-  EXPECT_TRUE(arm_virt->supports_hvf);
-  EXPECT_TRUE(arm_virt->supports_kvm);
+  EXPECT_TRUE(arm_virt->SupportsExecMode(ExecMode::JIT));
+  EXPECT_TRUE(arm_virt->SupportsExecMode(ExecMode::IR_INTERP));
+  EXPECT_TRUE(arm_virt->SupportsExecMode(ExecMode::HVF));
+  EXPECT_TRUE(arm_virt->SupportsExecMode(ExecMode::KVM));
+  EXPECT_TRUE(arm_virt->SupportsVirtio());
+  EXPECT_TRUE(arm_virt->SupportsVirtioTransport(Transport::PCI));
+  EXPECT_TRUE(arm_virt->SupportsVirtioTransport(Transport::MMIO));
+  EXPECT_NE(arm_virt->validate_fn, nullptr);
   EXPECT_NE(arm_virt->create_fn, nullptr);
 
   const prism::BoardDescriptor* x86_q35 =
       prism::FindBoardDescriptor(prism::GuestArch::X86_64, prism::BoardKind::Q35);
   ASSERT_NE(x86_q35, nullptr);
   EXPECT_EQ(x86_q35->name, "q35");
-  EXPECT_TRUE(x86_q35->supports_pci_virtio);
-  EXPECT_FALSE(x86_q35->supports_mmio_virtio);
-  EXPECT_FALSE(x86_q35->supports_htif);
-  EXPECT_FALSE(x86_q35->supports_bios);
-  EXPECT_FALSE(x86_q35->supports_dtb);
-  EXPECT_FALSE(x86_q35->supports_hvf);
-  EXPECT_FALSE(x86_q35->supports_kvm);
+  EXPECT_TRUE(x86_q35->SupportsExecMode(ExecMode::JIT));
+  EXPECT_TRUE(x86_q35->SupportsExecMode(ExecMode::IR_INTERP));
+  EXPECT_FALSE(x86_q35->SupportsExecMode(ExecMode::HVF));
+  EXPECT_FALSE(x86_q35->SupportsExecMode(ExecMode::KVM));
+  EXPECT_TRUE(x86_q35->SupportsVirtio());
+  EXPECT_TRUE(x86_q35->SupportsVirtioTransport(Transport::PCI));
+  EXPECT_FALSE(x86_q35->SupportsVirtioTransport(Transport::MMIO));
+  EXPECT_NE(x86_q35->validate_fn, nullptr);
   EXPECT_NE(x86_q35->create_fn, nullptr);
 
   // Invalid pairs return `nullptr`.
@@ -3101,7 +3111,8 @@ TEST(MachineComponentsTest, BoardDescriptorLookupAndValidationRules) {
   EXPECT_EQ(prism::FindBoardDescriptor(prism::GuestArch::AARCH64, prism::BoardKind::SIFIVE_U),
             nullptr);
 
-  // 2. Reject `enable_htif = true` on non-HTIF boards (`aarch64 virt`, `x86_64 q35`).
+  // 2. Board-owned validators reject board-incompatible options (`--htif`,
+  //    `--bios`, `--dtb-dump`, `--aia`).
   auto expect_invalid = [](const prism::MachineConfig& cfg) {
     const prism::Status st = prism::ValidateBoardConfig(cfg);
     EXPECT_FALSE(st.IsOk());
@@ -3120,6 +3131,18 @@ TEST(MachineComponentsTest, BoardDescriptorLookupAndValidationRules) {
   x86_htif.runtime.enable_htif = true;
   expect_invalid(x86_htif);
 
+  prism::MachineConfig x86_dtb{};
+  x86_dtb.platform.arch = prism::GuestArch::X86_64;
+  x86_dtb.platform.board_kind = prism::BoardKind::Q35;
+  x86_dtb.boot.dtb_dump_path = "/tmp/q35.dtb";
+  expect_invalid(x86_dtb);
+
+  prism::MachineConfig x86_mmio{};
+  x86_mmio.platform.arch = prism::GuestArch::X86_64;
+  x86_mmio.platform.board_kind = prism::BoardKind::Q35;
+  x86_mmio.platform.virtio_transport = Transport::MMIO;
+  expect_invalid(x86_mmio);
+
   // 3. `sifive_u` rejects explicit `virtio_transport`, `ConsoleMode::VIRTIO`,
   //    `vnc`, `shares`, `audio`, and `aia`, while allowing `AUTO`/`UART` and `std::nullopt`.
   prism::MachineConfig fu_base{};
@@ -3134,26 +3157,33 @@ TEST(MachineComponentsTest, BoardDescriptorLookupAndValidationRules) {
   EXPECT_TRUE(prism::ValidateBoardConfig(fu_uart).IsOk());
 
   auto fu_vt_pci = fu_base;
-  fu_vt_pci.platform.virtio_transport = prism::VirtioTransportMode::PCI;
+  fu_vt_pci.platform.virtio_transport = Transport::PCI;
   expect_invalid(fu_vt_pci);
 
   auto fu_con_virtio = fu_base;
   fu_con_virtio.platform.console_mode = prism::MachineConfig::ConsoleMode::VIRTIO;
   expect_invalid(fu_con_virtio);
 
+  auto fu_share = fu_base;
+  fu_share.platform.shares.push_back(prism::ShareConfig{.host_path = "/tmp", .tag = "host"});
+  expect_invalid(fu_share);
+
+  auto fu_aia = fu_base;
+  fu_aia.platform.aia_mode = prism::AiaMode::APLIC;
+  expect_invalid(fu_aia);
+
   // 4. `EffectiveVirtioTransport()` and `EffectiveVirtioFsDaxMb()` single-point defaults.
   prism::MachineConfig jit_cfg{};
   jit_cfg.platform.arch = prism::GuestArch::AARCH64;
   jit_cfg.platform.board_kind = prism::BoardKind::VIRT;
-  jit_cfg.platform.exec_mode = prism::MachineConfig::ExecMode::JIT;
-  EXPECT_EQ(jit_cfg.platform.EffectiveVirtioTransport(), prism::VirtioTransportMode::PCI);
+  jit_cfg.platform.exec_mode = ExecMode::JIT;
+  EXPECT_EQ(jit_cfg.platform.EffectiveVirtioTransport(), Transport::PCI);
   EXPECT_EQ(jit_cfg.platform.EffectiveVirtioFsDaxMb(), prism::kVirtioFsDefaultDaxMb);
 
-  jit_cfg.platform.virtio_transport = prism::VirtioTransportMode::MMIO;
-  EXPECT_EQ(jit_cfg.platform.EffectiveVirtioTransport(), prism::VirtioTransportMode::MMIO);
+  jit_cfg.platform.virtio_transport = Transport::MMIO;
+  EXPECT_EQ(jit_cfg.platform.EffectiveVirtioTransport(), Transport::MMIO);
 
-  for (auto accel_mode :
-       {prism::MachineConfig::ExecMode::HVF, prism::MachineConfig::ExecMode::KVM}) {
+  for (auto accel_mode : {ExecMode::HVF, ExecMode::KVM}) {
     prism::MachineConfig accel_cfg{};
     accel_cfg.platform.arch = prism::GuestArch::AARCH64;
     accel_cfg.platform.board_kind = prism::BoardKind::VIRT;

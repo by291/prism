@@ -64,6 +64,10 @@ using VirtBootInfo = PlatformBootInfo;
 // and MMIO devices.
 class VirtBoard final : public PlatformBoard {
  public:
+  // Declarative board metadata & board-owned option validator.
+  static const BoardDescriptor& Descriptor() noexcept;
+  static Status ValidateConfig(const MachineConfig& cfg);
+
   // Builds a complete QEMU `virt` board from `cfg`, attaches configured VirtIO
   // devices, and loads the configured ELF64 or OpenSBI + Linux boot images.
   static Result<std::unique_ptr<VirtBoard>> Create(const PlatformBoardConfig& cfg);

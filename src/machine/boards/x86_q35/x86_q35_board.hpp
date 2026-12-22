@@ -58,6 +58,10 @@ class X86Cpu;
 // QEMU `q35`-compatible x86_64 hardware platform board.
 class X86Q35Board final : public PlatformBoard {
  public:
+  // Declarative board metadata & board-owned option validator.
+  static const BoardDescriptor& Descriptor() noexcept;
+  static Status ValidateConfig(const MachineConfig& cfg);
+
   static Result<std::unique_ptr<X86Q35Board>> Create(const PlatformBoardConfig& cfg);
   ~X86Q35Board() override;
 

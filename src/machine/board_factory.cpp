@@ -7,15 +7,12 @@
 #include <array>
 #include <memory>
 #include <string_view>
-#include <utility>
 
-#include "core/arch/riscv/isa_config.hpp"
 #include "host/audio/audio_config.hpp"
 #include "machine/accel/hypervisor_irq_controller.hpp"
 #include "machine/boards/arm_virt/arm_virt_board.hpp"
 #include "machine/boards/arm_virt/arm_virt_map.hpp"
 #include "machine/boards/sifive_u/sifive_u_board.hpp"
-#include "machine/boards/sifive_u/sifive_u_map.hpp"
 #include "machine/boards/virt/virt_board.hpp"
 #include "machine/boards/x86_q35/x86_q35_board.hpp"
 #include "machine/machine_config.hpp"
@@ -24,109 +21,23 @@
 namespace prism {
 namespace {
 
-template <typename BoardT>
-Result<std::unique_ptr<PlatformBoard>> CreateConcreteBoard(const PlatformBoardConfig& cfg) {
-  auto res = BoardT::Create(cfg);
-  if (!res.IsOk()) {
-    return res.GetStatus();
-  }
-  return std::unique_ptr<PlatformBoard>(std::move(res).Value());
+// Single registry indexing each board's self-owned `BoardDescriptor`.
+const std::array<const BoardDescriptor*, 4>& RegisteredBoards() noexcept {
+  static const std::array<const BoardDescriptor*, 4> kBoards{
+      &VirtBoard::Descriptor(),
+      &SifiveUBoard::Descriptor(),
+      &ArmVirtBoard::Descriptor(),
+      &X86Q35Board::Descriptor(),
+  };
+  return kBoards;
 }
-
-// Single authoritative registry of supported `(GuestArch, BoardKind)` boards.
-constexpr std::array<BoardDescriptor, 4> kBoardDescriptors{{
-    BoardDescriptor{
-        .arch = GuestArch::RISCV64,
-        .kind = BoardKind::VIRT,
-        .name = "virt",
-        .min_cpus = 1U,
-        .max_cpus = kMaxCpus,
-        .default_cpus = 1U,
-        .supports_pci_virtio = true,
-        .supports_mmio_virtio = true,
-        .supports_virtio_console = true,
-        .supports_virtio_gpu = true,
-        .supports_virtio_fs = true,
-        .supports_virtio_snd = true,
-        .supports_aia = true,
-        .supports_bios = true,
-        .supports_dtb = true,
-        .supports_htif = true,
-        .supports_hvf = false,
-        .supports_kvm = false,
-        .create_fn = &CreateConcreteBoard<VirtBoard>,
-    },
-    BoardDescriptor{
-        .arch = GuestArch::RISCV64,
-        .kind = BoardKind::SIFIVE_U,
-        .name = "sifive_u",
-        .min_cpus = sifive_u_map::kMinHarts,
-        .max_cpus = sifive_u_map::kMaxHarts,
-        .default_cpus = sifive_u_map::kDefaultHarts,
-        .supports_pci_virtio = false,
-        .supports_mmio_virtio = false,
-        .supports_virtio_console = false,
-        .supports_virtio_gpu = false,
-        .supports_virtio_fs = false,
-        .supports_virtio_snd = false,
-        .supports_aia = false,
-        .supports_bios = true,
-        .supports_dtb = true,
-        .supports_htif = true,
-        .supports_hvf = false,
-        .supports_kvm = false,
-        .create_fn = &CreateConcreteBoard<SifiveUBoard>,
-    },
-    BoardDescriptor{
-        .arch = GuestArch::AARCH64,
-        .kind = BoardKind::VIRT,
-        .name = "virt",
-        .min_cpus = 1U,
-        .max_cpus = kMaxCpus,
-        .default_cpus = 1U,
-        .supports_pci_virtio = true,
-        .supports_mmio_virtio = true,
-        .supports_virtio_console = true,
-        .supports_virtio_gpu = true,
-        .supports_virtio_fs = true,
-        .supports_virtio_snd = true,
-        .supports_aia = false,
-        .supports_bios = false,
-        .supports_dtb = true,
-        .supports_htif = false,
-        .supports_hvf = true,
-        .supports_kvm = true,
-        .create_fn = &CreateConcreteBoard<ArmVirtBoard>,
-    },
-    BoardDescriptor{
-        .arch = GuestArch::X86_64,
-        .kind = BoardKind::Q35,
-        .name = "q35",
-        .min_cpus = 1U,
-        .max_cpus = kMaxCpus,
-        .default_cpus = 1U,
-        .supports_pci_virtio = true,
-        .supports_mmio_virtio = false,
-        .supports_virtio_console = true,
-        .supports_virtio_gpu = true,
-        .supports_virtio_fs = true,
-        .supports_virtio_snd = true,
-        .supports_aia = false,
-        .supports_bios = false,
-        .supports_dtb = false,
-        .supports_htif = false,
-        .supports_hvf = false,
-        .supports_kvm = false,
-        .create_fn = &CreateConcreteBoard<X86Q35Board>,
-    },
-}};
 
 }  // namespace
 
 const BoardDescriptor* FindBoardDescriptor(GuestArch arch, BoardKind kind) noexcept {
-  for (const BoardDescriptor& desc : kBoardDescriptors) {
-    if (desc.arch == arch && desc.kind == kind) {
-      return &desc;
+  for (const BoardDescriptor* desc : RegisteredBoards()) {
+    if (desc != nullptr && desc->arch == arch && desc->kind == kind) {
+      return desc;
     }
   }
   return nullptr;
@@ -145,8 +56,7 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
   const bool is_hw_accel = is_hvf || is_kvm;
   const std::string_view exec_name = is_kvm ? "kvm" : "hvf";
 
-  // Resolve the declarative descriptor first so unsupported arch/board pairs
-  // fail cleanly before checking per-board capabilities.
+  // 1. Resolve the board descriptor for `(arch, kind)`.
   const BoardDescriptor* desc = FindBoardDescriptor(cfg.platform.arch, cfg.platform.board_kind);
   if (desc == nullptr) {
     if (is_hw_accel) {
@@ -160,13 +70,18 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
                           GuestArchName(cfg.platform.arch));
   }
 
-  if (is_hw_accel) {
-    const bool accel_supported = is_kvm ? desc->supports_kvm : desc->supports_hvf;
-    if (!accel_supported) {
+  // 2. Validate execution mode and hardware-hypervisor invariants.
+  if (!desc->SupportsExecMode(cfg.platform.exec_mode)) {
+    if (is_hw_accel) {
       return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
                             "--exec {} is only supported with --arch aarch64 --machine virt",
                             exec_name);
     }
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "{} {}: unsupported execution mode",
+                          GuestArchName(cfg.platform.arch), desc->name);
+  }
+
+  if (is_hw_accel) {
     if (cfg.runtime.enable_htif) {
       return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "--exec {} does not support --htif",
                             exec_name);
@@ -188,11 +103,7 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
     }
   }
 
-  if (cfg.runtime.enable_htif && !desc->supports_htif) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "{} {}: --htif is only supported on riscv64",
-                          GuestArchName(cfg.platform.arch), desc->name);
-  }
-
+  // 3. Validate universal CPU topology bounds.
   if (cfg.platform.num_cpus < desc->min_cpus || cfg.platform.num_cpus > desc->max_cpus) {
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
                           "{} {}: --smp must be in range {}..{} (got {})",
@@ -200,76 +111,47 @@ Status ValidateBoardConfig(const MachineConfig& cfg) {
                           desc->max_cpus, cfg.platform.num_cpus);
   }
 
-  if (!cfg.boot.bios_path.empty() && !desc->supports_bios) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "{} {}: --bios is not supported on this board",
-                          GuestArchName(cfg.platform.arch), desc->name);
-  }
-
-  if (!cfg.boot.dtb_dump_path.empty() && !desc->supports_dtb) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "{} {}: --dtb-dump is not supported on this board",
-                          GuestArchName(cfg.platform.arch), desc->name);
-  }
-
-  if (cfg.platform.aia_mode != AiaMode::NONE && !desc->supports_aia) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "{} {}: --aia is not supported on this board",
-                          GuestArchName(cfg.platform.arch), desc->name);
-  }
-
-  if (cfg.platform.vnc.has_value() && !desc->supports_virtio_gpu) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "{}: --vnc (VirtIO-GPU/Input) is not supported on this board",
-                          desc->name);
-  }
-
-  if (!cfg.platform.shares.empty() && !desc->supports_virtio_fs) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "{}: --share (VirtIO-fs) is not supported on this board", desc->name);
-  }
-
-  if (cfg.platform.audio.kind != AudioBackendKind::NONE && !desc->supports_virtio_snd) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "{}: --audio (VirtIO-snd) is not supported on this board", desc->name);
-  }
-
-  if (cfg.platform.console_mode == MachineConfig::ConsoleMode::VIRTIO &&
-      !desc->supports_virtio_console) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "{}: --console virtio is not supported on this board", desc->name);
-  }
-
-  if (cfg.platform.virtio_transport.has_value()) {
-    if (!desc->supports_pci_virtio && !desc->supports_mmio_virtio) {
+  // 4. Validate VirtIO bus availability & transport selection.
+  if (!desc->SupportsVirtio()) {
+    if (cfg.platform.vnc.has_value()) {
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "{}: --vnc (VirtIO-GPU/Input) is not supported on this board",
+                            desc->name);
+    }
+    if (!cfg.platform.shares.empty()) {
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "{}: --share (VirtIO-fs) is not supported on this board", desc->name);
+    }
+    if (cfg.platform.audio.kind != AudioBackendKind::NONE) {
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "{}: --audio (VirtIO-snd) is not supported on this board", desc->name);
+    }
+    if (cfg.platform.console_mode == MachineConfig::ConsoleMode::VIRTIO) {
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "{}: --console virtio is not supported on this board", desc->name);
+    }
+    if (cfg.platform.virtio_transport.has_value()) {
       return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
                             "{}: --virtio-transport is not supported on this board", desc->name);
     }
+  } else if (cfg.platform.virtio_transport.has_value()) {
     const VirtioTransportMode vt = *cfg.platform.virtio_transport;
-    if (vt == VirtioTransportMode::PCI && !desc->supports_pci_virtio) {
+    if (!desc->SupportsVirtioTransport(vt)) {
+      if (vt == VirtioTransportMode::MMIO) {
+        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                              "{}: --virtio-transport mmio is not supported (use pci)", desc->name);
+      }
       return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
                             "{}: --virtio-transport pci is not supported on this board",
                             desc->name);
     }
-    if (vt == VirtioTransportMode::MMIO && !desc->supports_mmio_virtio) {
-      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                            "{}: --virtio-transport mmio is not supported (use pci)", desc->name);
-    }
   }
 
-  // Validate RV64 ISA string upfront so invalid or unimplemented extensions
-  // (e.g. `V`) fail fast before creating host sockets/VNC/audio backends.
-  if (cfg.platform.arch == GuestArch::RISCV64) {
-    const std::string_view isa_text =
-        cfg.platform.isa_str.empty() ? kDefaultRiscv64Isa : std::string_view(cfg.platform.isa_str);
-    auto isa_res = IsaConfig::Parse(isa_text);
-    if (!isa_res.IsOk()) {
-      return isa_res.GetStatus();
-    }
-    if (isa_res.Value().UnimplementedMask() != 0ULL) {
-      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                            "Machine: unimplemented RV64 ISA extension(s) requested: {}",
-                            isa_res.Value().FormatUnimplemented());
+  // 5. Delegate board- and architecture-specific options (e.g. `--bios`,
+  //    `--dtb-dump`, `--aia`, `--htif`, `--isa`) to the board's own validator.
+  if (desc->validate_fn != nullptr) {
+    if (Status st = desc->validate_fn(cfg); !st.IsOk()) {
+      return st;
     }
   }
 

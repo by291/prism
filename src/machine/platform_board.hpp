@@ -27,6 +27,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,6 +35,7 @@
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "host/fs/share_config.hpp"
+#include "machine/machine_config.hpp"
 #include "machine/platform_config.hpp"
 
 namespace prism {
@@ -204,6 +206,64 @@ class PlatformBoard {
 
  protected:
   PlatformBoard() = default;
+};
+
+// Board-specific configuration validator (owns board-unique boot/arch options
+// such as `--bios`, `--dtb-dump`, `--aia`, `--htif`, and `--isa`).
+using ValidateBoardFn = Status (*)(const MachineConfig&);
+
+// Factory function constructing a concrete `PlatformBoard`.
+using CreateBoardFn = Result<std::unique_ptr<PlatformBoard>> (*)(const PlatformBoardConfig&);
+
+// Minimal, arch-neutral, device-agnostic board metadata & lifecycle descriptor
+// (modeled after QEMU's `MachineClass`).
+//
+// Each concrete board (`VirtBoard`, `SifiveUBoard`, `ArmVirtBoard`,
+// `X86Q35Board`) defines its own static `Descriptor()` inside its own board
+// translation unit. Generic validation checks ONLY universal platform axes
+// (CPU topology, supported execution engines, and VirtIO bus availability) and
+// delegates all board- or arch-specific options to `validate_fn` — so adding
+// new VirtIO peripherals, accelerators, or board-specific CLI flags never
+// modifies `BoardDescriptor`.
+struct BoardDescriptor {
+  GuestArch arch = GuestArch::RISCV64;
+  BoardKind kind = BoardKind::VIRT;
+  std::string_view name;
+
+  // CPU topology bounds (`--smp`).
+  uint32_t min_cpus = 1U;
+  uint32_t max_cpus = kMaxCpus;
+  uint32_t default_cpus = 1U;
+
+  // Supported execution modes (`--exec`) and VirtIO bus transports
+  // (`--virtio-transport`). An empty `virtio_transports` span indicates that
+  // the board does not host `VirtioBoardHost` (no VirtIO peripherals).
+  std::span<const MachineConfig::ExecMode> exec_modes;
+  std::span<const VirtioTransportMode> virtio_transports;
+
+  // Board-owned validation hook and factory callback.
+  ValidateBoardFn validate_fn = nullptr;
+  CreateBoardFn create_fn = nullptr;
+
+  constexpr bool SupportsExecMode(MachineConfig::ExecMode mode) const noexcept {
+    for (MachineConfig::ExecMode m : exec_modes) {
+      if (m == mode) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  constexpr bool SupportsVirtio() const noexcept { return !virtio_transports.empty(); }
+
+  constexpr bool SupportsVirtioTransport(VirtioTransportMode mode) const noexcept {
+    for (VirtioTransportMode vt : virtio_transports) {
+      if (vt == mode) {
+        return true;
+      }
+    }
+    return false;
+  }
 };
 
 }  // namespace prism

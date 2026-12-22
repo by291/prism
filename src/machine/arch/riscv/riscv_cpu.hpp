@@ -147,4 +147,8 @@ class RiscvCpu final : public ArchCpu {
 bool PollRiscvHtifTohost(const AddressSpace& bus, std::optional<Addr> tohost_addr,
                          int& exit_code_out) noexcept;
 
+// Validates a RISC-V `--isa` profile string (falling back to
+// `kDefaultRiscv64Isa` when empty) and rejects any unimplemented extensions.
+Status ValidateRiscvIsaProfile(std::string_view isa_str);
+
 }  // namespace prism

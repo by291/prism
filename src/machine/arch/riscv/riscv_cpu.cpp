@@ -22,6 +22,7 @@
 #include "jit/backend/tb_types.hpp"
 #include "machine/cpu_context.hpp"
 #include "machine/execution_engine.hpp"
+#include "machine/platform_config.hpp"
 
 namespace prism {
 
@@ -506,7 +507,8 @@ bool PollRiscvHtifTohost(const AddressSpace& bus, std::optional<Addr> tohost_add
   }
 
   uint64_t tohost = 0ULL;
-  if ((reinterpret_cast<uintptr_t>(ptr) & 7ULL) == 0ULL) {
+  if ((reinterpret_cast<uintptr_t>(ptr) & (std::atomic_ref<uint64_t>::required_alignment - 1U)) ==
+      0U) {
     tohost = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ptr))
                  .load(std::memory_order_acquire);
   } else {
@@ -524,6 +526,20 @@ bool PollRiscvHtifTohost(const AddressSpace& bus, std::optional<Addr> tohost_add
     exit_code_out = (raw_code != 0) ? raw_code : 1;
   }
   return true;
+}
+
+Status ValidateRiscvIsaProfile(std::string_view isa_str) {
+  const std::string_view isa_text = isa_str.empty() ? kDefaultRiscv64Isa : isa_str;
+  auto isa_res = IsaConfig::Parse(isa_text);
+  if (!isa_res.IsOk()) {
+    return isa_res.GetStatus();
+  }
+  if (isa_res.Value().UnimplementedMask() != 0ULL) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "Machine: unimplemented RV64 ISA extension(s) requested: {}",
+                          isa_res.Value().FormatUnimplemented());
+  }
+  return Status::Ok();
 }
 
 }  // namespace prism

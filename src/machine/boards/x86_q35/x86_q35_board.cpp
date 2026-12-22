@@ -51,6 +51,55 @@ X86Q35Board::~X86Q35Board() {
   }
 }
 
+const BoardDescriptor& X86Q35Board::Descriptor() noexcept {
+  static constexpr std::array<MachineConfig::ExecMode, 2> kExecModes{
+      MachineConfig::ExecMode::JIT,
+      MachineConfig::ExecMode::IR_INTERP,
+  };
+  static constexpr std::array<VirtioTransportMode, 1> kVirtioTransports{
+      VirtioTransportMode::PCI,
+  };
+  static const BoardDescriptor kDesc{
+      .arch = GuestArch::X86_64,
+      .kind = BoardKind::Q35,
+      .name = "q35",
+      .min_cpus = 1U,
+      .max_cpus = kMaxCpus,
+      .default_cpus = 1U,
+      .exec_modes = kExecModes,
+      .virtio_transports = kVirtioTransports,
+      .validate_fn = &X86Q35Board::ValidateConfig,
+      .create_fn = [](const PlatformBoardConfig& cfg) -> Result<std::unique_ptr<PlatformBoard>> {
+        auto res = X86Q35Board::Create(cfg);
+        if (!res.IsOk()) {
+          return res.GetStatus();
+        }
+        return std::unique_ptr<PlatformBoard>(std::move(res).Value());
+      },
+  };
+  return kDesc;
+}
+
+Status X86Q35Board::ValidateConfig(const MachineConfig& cfg) {
+  if (cfg.runtime.enable_htif) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "x86_64 q35: --htif is only supported on riscv64");
+  }
+  if (!cfg.boot.bios_path.empty()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "x86_64 q35: --bios is not supported on this board");
+  }
+  if (!cfg.boot.dtb_dump_path.empty()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "x86_64 q35: --dtb-dump is not supported on this board");
+  }
+  if (cfg.platform.aia_mode != AiaMode::NONE) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "x86_64 q35: --aia is not supported on this board");
+  }
+  return Status::Ok();
+}
+
 Result<std::unique_ptr<X86Q35Board>> X86Q35Board::Create(const PlatformBoardConfig& cfg) {
   if (cfg.num_cpus == 0U || cfg.num_cpus > kMaxCpus) {
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,

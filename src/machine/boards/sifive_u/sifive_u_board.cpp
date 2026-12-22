@@ -4,6 +4,7 @@
 
 #include "machine/boards/sifive_u/sifive_u_board.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -50,6 +51,40 @@ IsaConfig BuildU54Isa(const IsaConfig& base_isa) {
 }
 
 }  // namespace
+
+const BoardDescriptor& SifiveUBoard::Descriptor() noexcept {
+  static constexpr std::array<MachineConfig::ExecMode, 2> kExecModes{
+      MachineConfig::ExecMode::JIT,
+      MachineConfig::ExecMode::IR_INTERP,
+  };
+  static const BoardDescriptor kDesc{
+      .arch = GuestArch::RISCV64,
+      .kind = BoardKind::SIFIVE_U,
+      .name = "sifive_u",
+      .min_cpus = sifive_u_map::kMinHarts,
+      .max_cpus = sifive_u_map::kMaxHarts,
+      .default_cpus = sifive_u_map::kDefaultHarts,
+      .exec_modes = kExecModes,
+      .virtio_transports = {},
+      .validate_fn = &SifiveUBoard::ValidateConfig,
+      .create_fn = [](const PlatformBoardConfig& cfg) -> Result<std::unique_ptr<PlatformBoard>> {
+        auto res = SifiveUBoard::Create(cfg);
+        if (!res.IsOk()) {
+          return res.GetStatus();
+        }
+        return std::unique_ptr<PlatformBoard>(std::move(res).Value());
+      },
+  };
+  return kDesc;
+}
+
+Status SifiveUBoard::ValidateConfig(const MachineConfig& cfg) {
+  if (cfg.platform.aia_mode != AiaMode::NONE) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "riscv64 sifive_u: --aia is not supported on this board");
+  }
+  return ValidateRiscvIsaProfile(cfg.platform.isa_str);
+}
 
 SifiveUBoard::SifiveUBoard(AddressSpace bus, const PlatformBoardConfig& cfg, IsaConfig e51_isa,
                            IsaConfig u54_isa, std::unique_ptr<SdSpiCard> sd_card)

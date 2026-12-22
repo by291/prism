@@ -58,6 +58,40 @@ VirtBoard::VirtBoard(AddressSpace bus, const PlatformBoardConfig& cfg, IsaConfig
 
 VirtBoard::~VirtBoard() = default;
 
+const BoardDescriptor& VirtBoard::Descriptor() noexcept {
+  static constexpr std::array<MachineConfig::ExecMode, 2> kExecModes{
+      MachineConfig::ExecMode::JIT,
+      MachineConfig::ExecMode::IR_INTERP,
+  };
+  static constexpr std::array<VirtioTransportMode, 2> kVirtioTransports{
+      VirtioTransportMode::PCI,
+      VirtioTransportMode::MMIO,
+  };
+  static const BoardDescriptor kDesc{
+      .arch = GuestArch::RISCV64,
+      .kind = BoardKind::VIRT,
+      .name = "virt",
+      .min_cpus = 1U,
+      .max_cpus = kMaxCpus,
+      .default_cpus = 1U,
+      .exec_modes = kExecModes,
+      .virtio_transports = kVirtioTransports,
+      .validate_fn = &VirtBoard::ValidateConfig,
+      .create_fn = [](const PlatformBoardConfig& cfg) -> Result<std::unique_ptr<PlatformBoard>> {
+        auto res = VirtBoard::Create(cfg);
+        if (!res.IsOk()) {
+          return res.GetStatus();
+        }
+        return std::unique_ptr<PlatformBoard>(std::move(res).Value());
+      },
+  };
+  return kDesc;
+}
+
+Status VirtBoard::ValidateConfig(const MachineConfig& cfg) {
+  return ValidateRiscvIsaProfile(cfg.platform.isa_str);
+}
+
 virt_map::PcieHostFdtDesc VirtBoard::PcieHostDesc() const noexcept {
   const ::prism::PcieHostDesc desc = virtio_host_->PcieDesc();
   return virt_map::PcieHostFdtDesc{
