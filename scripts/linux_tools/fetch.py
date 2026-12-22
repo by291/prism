@@ -34,6 +34,19 @@ from .env import (
     get_arch_profile,
     normalize_arch,
 )
+from .fetch_utils import (
+    FetchError,
+    compute_inputs_digest,
+    extract_apk_multistream,
+    extract_apkindex_from_tar_gz,
+    fetch_url,
+    parse_minirootfs_release,
+    read_stamp_fields,
+    sha256_file,
+    stamp_matches,
+    verify_elf64,
+    write_stamp_fields,
+)
 from .images import (
     DESKTOP_PACKAGES,
     build_desktop_ext4,
@@ -95,14 +108,15 @@ ALPINE_PACKAGES = (
 
 _KERNEL_PKG_RE = re.compile(r"^linux-image-6\.12\.[0-9]+(?:\+deb[0-9]+)?-riscv64$")
 
-_ALPINE_METADATA_PATTERNS = (
-    ".SIGN.*",
-    ".PKGINFO",
-    ".pre-install",
-    ".post-install",
-    ".pre-upgrade",
-    ".post-upgrade",
-    ".trigger",
+_LINUX_TOOLS_DIR = Path(__file__).resolve().parent
+_BASE_SCRIPT_FILES = (
+    _LINUX_TOOLS_DIR / "fetch.py",
+    _LINUX_TOOLS_DIR / "fetch_utils.py",
+    _LINUX_TOOLS_DIR / "modules.py",
+)
+_IMAGE_SCRIPT_FILES = (
+    *_BASE_SCRIPT_FILES,
+    _LINUX_TOOLS_DIR / "images.py",
 )
 
 _INITRAMFS_DIRS = (
@@ -147,15 +161,8 @@ def parse_apkindex(index_text: str, wanted: tuple[str, ...]) -> dict[str, str]:
 
 def parse_minirootfs_filename(yaml_text: str) -> str:
     """Extract the `alpine-minirootfs-*.tar.gz` filename from `latest-releases.yaml`."""
-    for line in yaml_text.splitlines():
-        stripped = line.strip()
-        if (
-            stripped.startswith("file:")
-            and "alpine-minirootfs-" in stripped
-            and stripped.endswith(".tar.gz")
-        ):
-            return stripped.split(":", 1)[1].strip()
-    raise RuntimeError("alpine-minirootfs tarball not found in latest-releases.yaml")
+    filename, _digest = parse_minirootfs_release(yaml_text, require_sha256=False)
+    return filename
 
 
 def parse_debian_kernel_package(index_text: str) -> str:
@@ -201,19 +208,13 @@ def parse_debian_kernel_package(index_text: str) -> str:
 
 
 def _download(url: str, dest: Path) -> None:
-    """Atomically download `url` to `dest` via `curl` with retries."""
-    part = dest.with_name(dest.name + ".part")
-    subprocess.run(["curl", "-fSL", "--retry", "3", "-o", str(part), url], check=True)
-    os.replace(part, dest)
+    """Atomically download `url` to `dest` via portable `curl` with retries."""
+    fetch_url(url, dest)
 
 
 def _extract_apk(apk: Path, dest_dir: Path) -> None:
-    """Extract an Alpine APK (concatenated gzip streams may emit harmless tar warnings)."""
-    subprocess.run(
-        ["tar", "-xzf", str(apk), "-C", str(dest_dir)],
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
+    """Safely extract a multi-stream gzip Alpine APK without leaking control metadata."""
+    extract_apk_multistream(apk, dest_dir, allow_dev_nodes=False)
 
 
 def _extract_deb(deb: Path, dest_dir: Path, scratch_dir: Path) -> None:
@@ -270,8 +271,11 @@ def _pack_initramfs(root_dir: Path, out_gz: Path) -> None:
         gz.write(cpio.stdout)
 
 
-def _extract_alpine_busybox(bb_apk: Path, work_dir: Path, dst: Path) -> None:
-    """Extract the static BusyBox binary from Alpine `busybox-static` APK."""
+def _extract_alpine_busybox(
+    bb_apk: Path, work_dir: Path, dst: Path, *, arch: str
+) -> None:
+    """Extract and ELF64-verify the static BusyBox binary from Alpine `busybox-static`."""
+    profile = get_arch_profile(arch)
     bb_stage = work_dir / "busybox_stage"
     if bb_stage.exists():
         shutil.rmtree(bb_stage)
@@ -281,9 +285,30 @@ def _extract_alpine_busybox(bb_apk: Path, work_dir: Path, dst: Path) -> None:
     if not bb_src.is_file():
         bb_src = bb_stage / "bin" / "busybox"
     if not bb_src.is_file():
-        raise RuntimeError(f"busybox binary not found in {bb_apk}")
+        raise FetchError(f"busybox binary not found in {bb_apk}")
+    verify_elf64(
+        bb_src,
+        expect_machine=profile.elf_machine,
+        arch_label=profile.name,
+        forbid_interp=True,
+    )
     shutil.copyfile(bb_src, dst)
     dst.chmod(0o755)
+
+
+def _find_cached_apks(apks_dir: Path) -> dict[str, Path] | None:
+    """Return cached APK paths for all `ALPINE_PACKAGES`, or `None` if any is missing."""
+    resolved: dict[str, Path] = {}
+    for pkg in ALPINE_PACKAGES:
+        matches = sorted(
+            apks_dir.glob(f"{pkg}-[0-9]*.apk"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if not matches:
+            return None
+        resolved[pkg] = matches[0]
+    return resolved
 
 
 def _resolve_apks(
@@ -295,36 +320,28 @@ def _resolve_apks(
     force: bool,
 ) -> dict[str, Path]:
     """Download or locate cached Alpine APKs for every required package."""
-    resolved: dict[str, Path] = {}
-
     if rebuild_initramfs and not force:
         print(f"==> Rebuilding Alpine initramfs offline from cached APKs in {apks_dir}")
-        for pkg in ALPINE_PACKAGES:
-            matches = sorted(
-                apks_dir.glob(f"{pkg}-[0-9]*.apk"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            if not matches:
-                raise RuntimeError(
-                    f"cached APK for '{pkg}' not found in {apks_dir} "
-                    "(run without --rebuild-initramfs to download)"
-                )
-            print(f"  -> Using cached {matches[0].name}")
-            resolved[pkg] = matches[0]
-        return resolved
+        cached = _find_cached_apks(apks_dir)
+        if cached is None:
+            for pkg in ALPINE_PACKAGES:
+                if not list(apks_dir.glob(f"{pkg}-[0-9]*.apk")):
+                    raise FetchError(
+                        f"cached APK for '{pkg}' not found in {apks_dir} "
+                        "(run without --rebuild-initramfs to download)"
+                    )
+        assert cached is not None
+        for path in cached.values():
+            print(f"  -> Using cached {path.name}")
+        return cached
 
     print(f"==> Fetching Alpine APKINDEX from {repo_url}")
     index_tar = work_dir / "APKINDEX.tar.gz"
     _download(f"{repo_url}/APKINDEX.tar.gz", index_tar)
-    subprocess.run(
-        ["tar", "-xzf", str(index_tar), "-C", str(work_dir), "APKINDEX"], check=True
-    )
-    filenames = parse_apkindex(
-        (work_dir / "APKINDEX").read_text(encoding="utf-8", errors="replace"),
-        ALPINE_PACKAGES,
-    )
+    index_text = extract_apkindex_from_tar_gz(index_tar)
+    filenames = parse_apkindex(index_text, ALPINE_PACKAGES)
 
+    resolved: dict[str, Path] = {}
     for pkg, filename in filenames.items():
         dest = apks_dir / filename
         if force or not dest.is_file():
@@ -345,7 +362,7 @@ def _resolve_minirootfs_tar(
     branch: str,
     force: bool,
 ) -> Path:
-    """Download or locate the cached official Alpine minirootfs tarball."""
+    """Download, SHA-256 verify, and cache the official Alpine minirootfs tarball."""
     releases_url = f"{mirror.rstrip('/')}/{branch}/releases/{arch}"
     print(
         f"==> Resolving official Alpine {branch} ({arch}) minirootfs from {releases_url}"
@@ -353,8 +370,9 @@ def _resolve_minirootfs_tar(
     latest_yaml = work_dir / "latest-releases.yaml"
     if not latest_yaml.is_file():
         _download(f"{releases_url}/latest-releases.yaml", latest_yaml)
-    tar_name = parse_minirootfs_filename(
-        latest_yaml.read_text(encoding="utf-8", errors="replace")
+    tar_name, expected_sha256 = parse_minirootfs_release(
+        latest_yaml.read_text(encoding="utf-8", errors="replace"),
+        require_sha256=True,
     )
 
     minirootfs_tar = apks_dir / tar_name
@@ -363,6 +381,14 @@ def _resolve_minirootfs_tar(
         _download(f"{releases_url}/{tar_name}", minirootfs_tar)
     else:
         print(f"  -> Using cached {tar_name}")
+
+    got_sha256 = sha256_file(minirootfs_tar)
+    if got_sha256 != expected_sha256:
+        minirootfs_tar.unlink(missing_ok=True)
+        raise FetchError(
+            f"SHA-256 mismatch for {tar_name}: got {got_sha256}, expected {expected_sha256}"
+        )
+    print(f"  -> SHA-256 verified ({got_sha256[:16]}...)")
     return minirootfs_tar
 
 
@@ -412,19 +438,17 @@ def _finalize_initramfs(
     apks: dict[str, Path],
     work_dir: Path,
     out_gz: Path,
+    *,
+    arch: str,
 ) -> None:
     """Populate BusyBox, userland APKs, guest init scripts, and pack `cpio.gz`."""
     print(f"==> Assembling {out_gz.name}")
     _extract_alpine_busybox(
-        apks["busybox-static"], work_dir, initramfs_root / "bin" / "busybox"
+        apks["busybox-static"], work_dir, initramfs_root / "bin" / "busybox", arch=arch
     )
     for pkg, apk_path in apks.items():
         if pkg not in ("linux-lts", "busybox-static"):
             _extract_apk(apk_path, initramfs_root)
-
-    for pattern in _ALPINE_METADATA_PATTERNS:
-        for meta in initramfs_root.glob(pattern):
-            meta.unlink(missing_ok=True)
 
     init_assets = ASSETS_DIR / "initramfs"
     for rel in ("init", "etc/udhcpc.script"):
@@ -443,7 +467,7 @@ def _init_initramfs_skeleton(initramfs_root: Path) -> None:
 
 
 def _assemble_alpine_kernel_and_initramfs(
-    apks: dict[str, Path], work_dir: Path, out_dir: Path
+    apks: dict[str, Path], work_dir: Path, out_dir: Path, *, arch: str
 ) -> Path:
     """Extract Alpine `Image`, indexed VirtIO modules, BusyBox, and `initramfs.cpio.gz`."""
     print("==> Extracting Alpine linux-lts kernel Image and resolving modules")
@@ -455,7 +479,7 @@ def _assemble_alpine_kernel_and_initramfs(
     _extract_apk(apks["linux-lts"], kernel_stage)
     vmlinuz = kernel_stage / "boot" / "vmlinuz-lts"
     if not vmlinuz.is_file():
-        raise RuntimeError(
+        raise FetchError(
             f"failed to extract boot/vmlinuz-lts from {apks['linux-lts']}"
         )
     # Alpine ships `vmlinuz-lts` as gzipped `Image.gz`, EFI zboot `zimg`,
@@ -473,7 +497,9 @@ def _assemble_alpine_kernel_and_initramfs(
         f"under /lib/modules/{kver}"
     )
 
-    _finalize_initramfs(initramfs_root, apks, work_dir, out_dir / "initramfs.cpio.gz")
+    _finalize_initramfs(
+        initramfs_root, apks, work_dir, out_dir / "initramfs.cpio.gz", arch=arch
+    )
     return initramfs_root
 
 
@@ -498,7 +524,7 @@ def _assemble_sifive_kernel_and_initramfs(
         boot_dir.glob("vmlinux-6.12.*")
     )
     if not kernel_candidates:
-        raise RuntimeError(f"failed to locate boot/vmlinuz-6.12.* inside {kernel_deb}")
+        raise FetchError(f"failed to locate boot/vmlinuz-6.12.* inside {kernel_deb}")
     _decompress_or_copy(kernel_candidates[0], out_dir / "Image-sifive")
 
     modules_dir = locate_modules_version_dir(kernel_stage)
@@ -512,8 +538,80 @@ def _assemble_sifive_kernel_and_initramfs(
     )
 
     _finalize_initramfs(
-        initramfs_root, apks, work_dir, out_dir / "initramfs-sifive.cpio.gz"
+        initramfs_root,
+        apks,
+        work_dir,
+        out_dir / "initramfs-sifive.cpio.gz",
+        arch="riscv64",
     )
+
+
+def _compute_base_stamp(arch: str, branch: str) -> dict[str, str]:
+    """Compute content-hash stamp covering Alpine base Image + initramfs inputs."""
+    digest = compute_inputs_digest(
+        "prism-base-v1",
+        kv={
+            "arch": arch,
+            "branch": branch,
+            "packages": ",".join(ALPINE_PACKAGES),
+            "modules": ",".join(ROOT_KERNEL_MODULES),
+        },
+        files=_BASE_SCRIPT_FILES,
+        dirs=(ASSETS_DIR / "initramfs",),
+    )
+    return {"branch": branch, "digest": digest}
+
+
+def _compute_rootfs_stamp(
+    arch: str, branch: str, rootfs_mb: int, base_digest: str
+) -> dict[str, str]:
+    digest = compute_inputs_digest(
+        "prism-rootfs-v1",
+        kv={
+            "arch": arch,
+            "branch": branch,
+            "rootfs_mb": str(rootfs_mb),
+            "base_digest": base_digest,
+        },
+        files=_IMAGE_SCRIPT_FILES,
+        dirs=(ASSETS_DIR / "rootfs",),
+    )
+    return {"branch": branch, "digest": digest}
+
+
+def _compute_desktop_stamp(
+    arch: str, branch: str, desktop_mb: int, base_digest: str
+) -> dict[str, str]:
+    digest = compute_inputs_digest(
+        "prism-desktop-v1",
+        kv={
+            "arch": arch,
+            "branch": branch,
+            "desktop_mb": str(desktop_mb),
+            "desktop_pkgs": ",".join(DESKTOP_PACKAGES),
+            "base_digest": base_digest,
+        },
+        files=_IMAGE_SCRIPT_FILES,
+        dirs=(ASSETS_DIR / "rootfs", ASSETS_DIR / "desktop"),
+    )
+    return {"branch": branch, "digest": digest}
+
+
+def _compute_sifive_stamp(
+    branch: str, debian_suite: str, base_digest: str
+) -> dict[str, str]:
+    digest = compute_inputs_digest(
+        "prism-sifive-v1",
+        kv={
+            "branch": branch,
+            "debian_suite": debian_suite,
+            "modules": ",".join(SIFIVE_KERNEL_MODULES),
+            "base_digest": base_digest,
+        },
+        files=_BASE_SCRIPT_FILES,
+        dirs=(ASSETS_DIR / "initramfs",),
+    )
+    return {"branch": branch, "debian_suite": debian_suite, "digest": digest}
 
 
 def run_fetch(
@@ -544,33 +642,47 @@ def run_fetch(
     if out_dir is None:
         out_dir = default_linux_dir(prefer_existing=False, arch=arch)
 
-    required_tools = ["tar", "cpio"]
-    if not rebuild_initramfs:
-        required_tools.append("curl")
-    if sifive:
-        required_tools.append("ar")
-    for tool in required_tools:
-        if not shutil.which(tool):
-            print(f"error: required tool '{tool}' not found in PATH.", file=sys.stderr)
-            return 1
+    base_stamp_path = out_dir / ".prism-base.stamp"
+    rootfs_stamp_path = out_dir / ".prism-rootfs.stamp"
+    desktop_stamp_path = out_dir / ".prism-desktop.stamp"
+    sifive_stamp_path = out_dir / ".prism-sifive.stamp"
 
-    base_ready = all(
+    expected_base = _compute_base_stamp(arch, branch)
+    expected_rootfs = _compute_rootfs_stamp(arch, branch, rootfs_mb, expected_base["digest"])
+    expected_desktop = _compute_desktop_stamp(
+        arch, branch, desktop_mb, expected_base["digest"]
+    )
+    expected_sifive = _compute_sifive_stamp(branch, debian_suite, expected_base["digest"])
+
+    base_files_ready = all(
         (out_dir / f).is_file() for f in ("Image", "initramfs.cpio.gz", "disk.ext4")
     )
-    sifive_ready = all(
+    sifive_files_ready = all(
         (out_dir / f).is_file()
         for f in ("Image-sifive", "initramfs-sifive.cpio.gz")
     )
+
+    base_up_to_date = base_files_ready and stamp_matches(base_stamp_path, expected_base)
+    rootfs_up_to_date = (out_dir / "rootfs.ext4").is_file() and stamp_matches(
+        rootfs_stamp_path, expected_rootfs
+    )
+    desktop_up_to_date = (out_dir / "desktop.ext4").is_file() and stamp_matches(
+        desktop_stamp_path, expected_desktop
+    )
+    sifive_up_to_date = sifive_files_ready and stamp_matches(
+        sifive_stamp_path, expected_sifive
+    )
+
     if (
         not force
         and not rebuild_initramfs
-        and base_ready
-        and (not rootfs or (out_dir / "rootfs.ext4").is_file())
-        and (not desktop or (out_dir / "desktop.ext4").is_file())
-        and (not sifive or sifive_ready)
+        and base_up_to_date
+        and (not rootfs or rootfs_up_to_date)
+        and (not desktop or desktop_up_to_date)
+        and (not sifive or sifive_up_to_date)
     ):
         print(
-            f"==> Linux artifacts already present in {out_dir} "
+            f"==> Linux artifacts up to date in {out_dir} "
             "(pass --rebuild-initramfs or --force to rebuild)."
         )
         return 0
@@ -582,6 +694,26 @@ def run_fetch(
     if sifive:
         debs_dir.mkdir(parents=True, exist_ok=True)
 
+    # When assets/scripts changed on the same Alpine branch and all APKs are
+    # already cached locally, rebuild offline without hitting the network.
+    prev_base = read_stamp_fields(base_stamp_path)
+    same_branch = not prev_base or prev_base.get("branch") == branch
+    offline_apks = (
+        not force
+        and same_branch
+        and (rebuild_initramfs or _find_cached_apks(apks_dir) is not None)
+    )
+
+    required_tools = ["cpio"]
+    if not offline_apks or rootfs or desktop:
+        required_tools.append("curl")
+    if sifive:
+        required_tools.extend(["ar", "tar"])
+    for tool in dict.fromkeys(required_tools):
+        if not shutil.which(tool):
+            print(f"error: required tool '{tool}' not found in PATH.", file=sys.stderr)
+            return 1
+
     repo_url = f"{mirror.rstrip('/')}/{branch}/main/{arch}"
 
     with tempfile.TemporaryDirectory(prefix="prism-fetch-linux.") as td:
@@ -590,15 +722,17 @@ def run_fetch(
             apks_dir,
             work_dir,
             repo_url,
-            rebuild_initramfs=rebuild_initramfs,
+            rebuild_initramfs=offline_apks,
             force=force,
         )
-        initramfs_root = _assemble_alpine_kernel_and_initramfs(apks, work_dir, out_dir)
+        initramfs_root = _assemble_alpine_kernel_and_initramfs(
+            apks, work_dir, out_dir, arch=arch
+        )
 
         need_disk = force or not (out_dir / "disk.ext4").is_file()
-        need_rootfs = rootfs and (force or not (out_dir / "rootfs.ext4").is_file())
-        need_desktop = desktop and (force or not (out_dir / "desktop.ext4").is_file())
-        need_sifive = sifive and (force or rebuild_initramfs or not sifive_ready)
+        need_rootfs = rootfs and (force or not rootfs_up_to_date)
+        need_desktop = desktop and (force or not desktop_up_to_date)
+        need_sifive = sifive and (force or rebuild_initramfs or not sifive_up_to_date)
 
         if (
             rebuild_initramfs
@@ -635,6 +769,7 @@ def run_fetch(
                         host_mke2fs=host_mke2fs,
                         bios=bios,
                     )
+                    write_stamp_fields(rootfs_stamp_path, expected_rootfs)
                 if need_desktop:
                     build_desktop_ext4(
                         work_dir,
@@ -648,6 +783,9 @@ def run_fetch(
                         host_mke2fs=host_mke2fs,
                         bios=bios,
                     )
+                    write_stamp_fields(desktop_stamp_path, expected_desktop)
+
+        write_stamp_fields(base_stamp_path, expected_base)
 
         if need_sifive:
             sifive_deb = _resolve_sifive_kernel_deb(
@@ -661,6 +799,7 @@ def run_fetch(
             _assemble_sifive_kernel_and_initramfs(
                 sifive_deb, apks, work_dir, out_dir
             )
+            write_stamp_fields(sifive_stamp_path, expected_sifive)
 
     print("==> Ready:")
     for name in (

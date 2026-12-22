@@ -22,6 +22,7 @@ from .env import (
     get_arch_profile,
     resolve_bios,
 )
+from .fetch_utils import FetchError, resolve_in_sysroot, safe_extract_tar, verify_elf64
 
 # Lightweight X11 + JWM desktop stack installed natively into `desktop.ext4`
 # via Alpine `main` + `community` repositories.
@@ -150,13 +151,23 @@ def _stage_and_format_alpine_image(
     host_mke2fs: str | None,
     bios: Path | None,
 ) -> Path:
-    """Unpack Alpine minirootfs, overlay guest configs, and format an ext4 image."""
+    """Unpack Alpine minirootfs safely, verify guest ELF64 arch, overlay configs, and format ext4."""
+    profile = get_arch_profile(arch)
     print(
         f"==> Staging persistent Alpine image ({size_mb} MiB -> {out_dir / image_name})"
     )
     stage = work_dir / stage_subdir
     stage.mkdir()
-    subprocess.run(["tar", "-xzf", str(minirootfs_tar), "-C", str(stage)], check=True)
+    safe_extract_tar(minirootfs_tar, stage, allow_dev_nodes=False)
+    for rel_bin in ("/bin/busybox", "/sbin/apk"):
+        resolved_bin = resolve_in_sysroot(stage, rel_bin)
+        if resolved_bin is None:
+            raise FetchError(f"Mandatory binary {rel_bin} missing from {minirootfs_tar}")
+        verify_elf64(
+            resolved_bin,
+            expect_machine=profile.elf_machine,
+            arch_label=profile.name,
+        )
     for sub in ("lib/modules", "etc/init.d", "mnt/host", "run", "dev/pts", "var/log"):
         (stage / sub).mkdir(parents=True, exist_ok=True)
     (stage / "tmp").chmod(0o1777)
