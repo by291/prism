@@ -227,6 +227,49 @@ class SystemHelpersTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             _run_roundtrip(b"WRONG_REPLY_boot1\n", "CUSTOM_REPLY", 9000)
 
+    def test_gdb_helpers_rsp_roundtrip_and_tiny_elf_builders(self) -> None:
+        import tempfile
+        import gdb_helpers
+
+        self.assertEqual(gdb_helpers.rsp_packet("?"), b"$?#3f")
+        self.assertEqual(gdb_helpers.rsp_packet("OK"), b"$OK#9a")
+
+        with tempfile.TemporaryDirectory() as td:
+            a64_elf = gdb_helpers.build_tiny_aarch64_elf(Path(td) / "a64.elf")
+            x86_elf = gdb_helpers.build_tiny_x86_64_elf(Path(td) / "x86.elf")
+            a64_bytes = a64_elf.read_bytes()
+            x86_bytes = x86_elf.read_bytes()
+            self.assertEqual(a64_bytes[:4], b"\x7fELF")
+            self.assertEqual(struct.unpack_from("<H", a64_bytes, 18)[0], 183)
+            self.assertEqual(x86_bytes[:4], b"\x7fELF")
+            self.assertEqual(struct.unpack_from("<H", x86_bytes, 18)[0], 62)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            seen: list[bytes] = []
+
+            def _stub() -> None:
+                conn, _ = srv.accept()
+                with conn:
+                    seen.append(conn.recv(64))
+                    conn.sendall(b"+$T05#b9")
+                    seen.append(conn.recv(16))
+
+            t = threading.Thread(target=_stub, daemon=True)
+            t.start()
+            sock = gdb_helpers.connect_gdb_rsp(port, timeout=5.0)
+            try:
+                reply = gdb_helpers.rsp_cmd(sock, "?", timeout=5.0)
+            finally:
+                sock.close()
+                t.join(timeout=5.0)
+            self.assertEqual(reply, "T05")
+            self.assertEqual(seen[0], b"$?#3f")
+            self.assertEqual(seen[1], b"+")
+
 
 if __name__ == "__main__":
     unittest.main()
