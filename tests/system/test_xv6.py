@@ -16,6 +16,8 @@ def test_xv6_boot_shell_and_usertests(
     kernel = xv6_dir / "kernel" / "kernel"
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--kernel",
         str(kernel),
         "--drive",

@@ -240,6 +240,8 @@ def test_gdb_stub_xv6_breakpoints_backtrace_regs_stepi_and_detach(
 
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--kernel",
         str(kernel),
         "--drive",
@@ -344,6 +346,8 @@ def test_gdb_stub_xv6_smp3_threads_breakpoints_stepi_and_detach(
 
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--kernel",
         str(kernel),
         "--drive",
@@ -477,6 +481,8 @@ def test_gdb_stub_xv6_smp3_watchpoints_rwatch_and_detach(
 
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--kernel",
         str(kernel),
         "--drive",

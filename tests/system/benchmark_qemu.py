@@ -99,7 +99,7 @@ def run_prism_compute(
     inline_stats: bool,
     timeout: float,
 ) -> RunResult:
-    cmd = [str(prism_bin), "--kernel", str(elf_path), "--stats"]
+    cmd = [str(prism_bin), "--arch", "riscv64", "--kernel", str(elf_path), "--stats"]
     if inline_stats:
         cmd.append("--inline-stats")
 
@@ -200,6 +200,8 @@ def run_prism_xv6(
 
         cmd = [
             str(prism_bin),
+            "--arch",
+            "riscv64",
             "--kernel",
             str(kernel),
             "--drive",
@@ -310,7 +312,7 @@ def run_prism_elf(
     inline_stats: bool,
     timeout: float,
 ) -> RunResult:
-    cmd = [str(prism_bin), "--kernel", str(elf_path), "--htif", "--stats"]
+    cmd = [str(prism_bin), "--arch", "riscv64", "--kernel", str(elf_path), "--htif", "--stats"]
     if inline_stats:
         cmd.append("--inline-stats")
     t_start = time.monotonic()

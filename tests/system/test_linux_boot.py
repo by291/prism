@@ -39,6 +39,8 @@ def test_linux_busybox_ext4_boot_and_poweroff(
 
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -154,6 +156,8 @@ def test_linux_interactive_ctrl_c_resize_and_warm_reboot(
     """Verify SIGWINCH resize sync, Ctrl+C passthrough, warm reboot, and --no-reboot."""
     base_cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -252,6 +256,8 @@ def test_linux_virtio_net_dhcp_outbound_wget_hostfwd_and_warm_reboot(
 
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -360,6 +366,8 @@ def test_linux_virtio_fs_bidirectional_ro_and_warm_reboot(
 
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -510,6 +518,8 @@ def test_linux_persistent_ext4_switch_root_across_warm_reboot(
     # + our `VirtIO-fs` staging share + static BusyBox from the initramfs.
     build_cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -558,6 +568,8 @@ def test_linux_persistent_ext4_switch_root_across_warm_reboot(
     # write a marker file, warm reboot, and confirm the file persists across reboot.
     boot_cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -622,6 +634,8 @@ def test_linux_virtio_mmio_transport_smoke(
 
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -679,6 +693,8 @@ def test_linux_virtio_gpu_input_vnc_framebuffer_and_events(
     vnc_port = pick_free_tcp_port()
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -832,6 +848,8 @@ def test_linux_virtio_snd_alsa_probe_playback_wav_and_warm_reboot(
 
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -955,6 +973,8 @@ def test_linux_aia_aplic_direct_smp_and_warm_reboot(
 
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -1039,6 +1059,8 @@ def test_linux_aia_aplic_imsic_msix_smp_and_warm_reboot(
 
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--bios",
         str(linux_artifacts["bios"]),
         "--kernel",
@@ -1147,6 +1169,8 @@ def test_linux_sifive_u_boot_smp_warm_reboot_and_poweroff(
 
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--machine",
         "sifive_u",
         "--bios",
@@ -1283,6 +1307,8 @@ def test_linux_virtio_fs_dax_multiqueue_msix_and_warm_reboot(
 
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--bios",
         str(sifive_linux_artifacts["bios"]),
         "--kernel",

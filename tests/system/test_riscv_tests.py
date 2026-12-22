@@ -121,6 +121,8 @@ def test_riscv_test_elf(
     proc = subprocess.run(
         [
             str(prism_bin),
+            "--arch",
+            "riscv64",
             "--kernel",
             str(elf_path),
             "--exec",

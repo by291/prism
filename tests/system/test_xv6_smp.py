@@ -16,6 +16,8 @@ def test_xv6_smp3_boot_repeated_quick_and_full_usertests(
     kernel = xv6_dir / "kernel" / "kernel"
     cmd = [
         str(prism_bin),
+        "--arch",
+        "riscv64",
         "--kernel",
         str(kernel),
         "--drive",

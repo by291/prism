@@ -185,9 +185,7 @@ def build_prism_cmd(
     profile = get_arch_profile(arch)
     board = machine if machine is not None else profile.default_machine
     effective_cmdline = cmdline if cmdline is not None else profile.default_cmdline
-    cmd = [str(prism_bin)]
-    if arch != "riscv64":
-        cmd.extend(["--arch", arch])
+    cmd = [str(prism_bin), "--arch", arch]
     if board != profile.default_machine:
         cmd.extend(["--machine", board])
     if bios is not None and profile.needs_bios:

@@ -26,6 +26,7 @@
 #include "host/display/vnc_config.hpp"
 #include "host/fs/share_config.hpp"
 #include "host/net/net_config.hpp"
+#include "host/virt/hypervisor.hpp"
 #include "machine/board_factory.hpp"
 #include "machine/platform_config.hpp"
 #include "prism/version.hpp"
@@ -33,14 +34,23 @@
 namespace prism {
 namespace {
 
+// CLI-only execution mode allowing `--exec auto` resolution without leaking
+// unresolved `auto` into `MachineConfig::ExecMode`.
+enum class CliExecMode : uint8_t {
+  AUTO,
+  JIT,
+  IR_INTERP,
+  HVF,
+  KVM,
+};
+
 // -----------------------------------------------------------------------------
 // Declarative String-to-Enum Mapping Tables (`CLI::CheckedTransformer`)
 // -----------------------------------------------------------------------------
 
 const std::map<std::string, GuestArch> kGuestArchMap{
-    {"riscv64", GuestArch::RISCV64},
-    {"aarch64", GuestArch::AARCH64},
-    {"x86_64", GuestArch::X86_64},
+    {"riscv64", GuestArch::RISCV64}, {"aarch64", GuestArch::AARCH64}, {"arm64", GuestArch::AARCH64},
+    {"x86_64", GuestArch::X86_64},   {"amd64", GuestArch::X86_64},
 };
 
 const std::map<std::string, BoardKind> kBoardKindMap{
@@ -49,11 +59,9 @@ const std::map<std::string, BoardKind> kBoardKindMap{
     {"q35", BoardKind::Q35},
 };
 
-const std::map<std::string, MachineConfig::ExecMode> kExecModeMap{
-    {"jit", MachineConfig::ExecMode::JIT},
-    {"ir-interp", MachineConfig::ExecMode::IR_INTERP},
-    {"hvf", MachineConfig::ExecMode::HVF},
-    {"kvm", MachineConfig::ExecMode::KVM},
+const std::map<std::string, CliExecMode> kExecModeMap{
+    {"auto", CliExecMode::AUTO}, {"jit", CliExecMode::JIT}, {"ir-interp", CliExecMode::IR_INTERP},
+    {"hvf", CliExecMode::HVF},   {"kvm", CliExecMode::KVM},
 };
 
 const std::map<std::string, VirtioTransportMode> kVirtioTransportMap{
@@ -85,6 +93,7 @@ struct RawCliOptions {
   CLI::Option* net_opt = nullptr;
 
   // Staging variables for optional/composite CLI flags.
+  CliExecMode exec_mode = CliExecMode::JIT;
   VirtioTransportMode virtio_transport = VirtioTransportMode::PCI;
   uint32_t virtio_fs_dax_mb = kVirtioFsDefaultDaxMb;
   std::string net_spec = "none";
@@ -151,8 +160,9 @@ void RegisterPlatformOptions(CLI::App& app, MachineConfig& cfg, RawCliOptions& r
   constexpr const char* kGroup = "Platform & Execution";
 
   AddEnumOption(app, "--arch", cfg.platform.arch,
-                "Guest ISA architecture: riscv64 (default), aarch64, or x86_64", kGroup,
-                kGuestArchMap, "{riscv64|aarch64|x86_64} [riscv64]", "riscv64");
+                "Guest ISA architecture (required; aliases: arm64, amd64)", kGroup, kGuestArchMap,
+                "{riscv64|aarch64|x86_64}")
+      ->required();
 
   raw.machine_opt =
       AddEnumOption(app, "-M,--machine", cfg.platform.board_kind,
@@ -176,9 +186,10 @@ void RegisterPlatformOptions(CLI::App& app, MachineConfig& cfg, RawCliOptions& r
                                "Guest ISA / CPU profile string (default: arch-specific)")
                     ->group(kGroup);
 
-  AddEnumOption(app, "--exec", cfg.platform.exec_mode,
-                "Execution mode: jit (default), ir-interp (all arches), hvf or kvm (aarch64 virt)",
-                kGroup, kExecModeMap, "{jit|ir-interp|hvf|kvm} [jit]", "jit");
+  AddEnumOption(app, "--exec", raw.exec_mode,
+                "Execution mode: jit (default), auto (prefer host HVF/KVM when available), "
+                "ir-interp, hvf, or kvm",
+                kGroup, kExecModeMap, "{jit|auto|ir-interp|hvf|kvm} [jit]", "jit");
 
   raw.virtio_transport_opt =
       AddEnumOption(app, "--virtio-transport", raw.virtio_transport,
@@ -291,6 +302,40 @@ void RegisterDebugAndRuntimeOptions(CLI::App& app, MachineConfig& cfg, RawCliOpt
 // Post-Parse Default Resolution & Composite Host-Backend Option Parsing
 // -----------------------------------------------------------------------------
 
+// Resolves `--exec auto` to the host's native hardware accelerator (HVF/KVM)
+// when the selected board supports it and no JIT-only flags were requested;
+// otherwise falls back cleanly to `ExecMode::JIT`.
+MachineConfig::ExecMode ResolveAutoExecMode(const MachineConfig& cfg) {
+  // Any JIT-only inspection, budget, or DAX override requires the software JIT.
+  if (cfg.debug.dump_ir || cfg.debug.dump_asm || cfg.debug.enable_inline_stats ||
+      !cfg.debug.trace_channels.empty() || cfg.runtime.max_insns > 0ULL ||
+      cfg.runtime.enable_htif ||
+      (cfg.platform.virtio_fs_dax_mb.has_value() && *cfg.platform.virtio_fs_dax_mb > 0U)) {
+    return MachineConfig::ExecMode::JIT;
+  }
+
+  const BoardDescriptor* desc = FindBoardDescriptor(cfg.platform.arch, cfg.platform.board_kind);
+  if (desc == nullptr) {
+    return MachineConfig::ExecMode::JIT;
+  }
+
+  const HypervisorCapabilities caps = QueryHostHypervisorCapabilities();
+  if (!caps.available || !caps.in_kernel_gic.supported) {
+    return MachineConfig::ExecMode::JIT;
+  }
+
+  if (caps.backend == HypervisorBackendKind::HVF &&
+      desc->SupportsExecMode(MachineConfig::ExecMode::HVF)) {
+    return MachineConfig::ExecMode::HVF;
+  }
+  if (caps.backend == HypervisorBackendKind::KVM &&
+      desc->SupportsExecMode(MachineConfig::ExecMode::KVM)) {
+    return MachineConfig::ExecMode::KVM;
+  }
+
+  return MachineConfig::ExecMode::JIT;
+}
+
 void ResolveDefaults(const RawCliOptions& raw, MachineConfig& cfg) {
   // Apply per-architecture defaults whenever `-M,--machine` or `--isa` is omitted.
   if (raw.machine_opt->count() == 0U) {
@@ -318,6 +363,26 @@ void ResolveDefaults(const RawCliOptions& raw, MachineConfig& cfg) {
   cfg.debug.gdb_wait = !raw.gdb_nowait;
   if (cfg.debug.enable_inline_stats) {
     cfg.debug.print_stats = true;
+  }
+
+  // Resolve CLI execution mode after board/optional flags are populated so
+  // `--exec auto` can inspect board support and JIT-only overrides accurately.
+  switch (raw.exec_mode) {
+    case CliExecMode::AUTO:
+      cfg.platform.exec_mode = ResolveAutoExecMode(cfg);
+      break;
+    case CliExecMode::JIT:
+      cfg.platform.exec_mode = MachineConfig::ExecMode::JIT;
+      break;
+    case CliExecMode::IR_INTERP:
+      cfg.platform.exec_mode = MachineConfig::ExecMode::IR_INTERP;
+      break;
+    case CliExecMode::HVF:
+      cfg.platform.exec_mode = MachineConfig::ExecMode::HVF;
+      break;
+    case CliExecMode::KVM:
+      cfg.platform.exec_mode = MachineConfig::ExecMode::KVM;
+      break;
   }
 }
 
