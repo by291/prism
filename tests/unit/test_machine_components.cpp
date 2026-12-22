@@ -3211,6 +3211,67 @@ TEST(MachineComponentsTest, HostIoSessionLifecycleAndIdempotentStop) {
   ASSERT_NE(session.IoLoop(), nullptr);
   ASSERT_TRUE(session.IoLoop()->Start().IsOk());
 
+  // Verify strict teardown ordering: `ShutdownAsyncIo()` -> `DetachEventLoop()`
+  // (while `io_loop` is still running) -> `io_loop->Stop()` -> `DrainAsyncIo()`.
+  class RecordingBoard final : public prism::PlatformBoard {
+   public:
+    explicit RecordingBoard(prism::AddressSpace bus, prism::IoEventLoop& loop)
+        : bus_(std::move(bus)), loop_(loop) {}
+
+    prism::GuestArch Arch() const noexcept override { return prism::GuestArch::RISCV64; }
+    prism::BoardKind Kind() const noexcept override { return prism::BoardKind::VIRT; }
+    std::string_view Name() const noexcept override { return "recording"; }
+    uint32_t CpuCount() const noexcept override { return 1U; }
+    uint8_t CpuIsaProfile(uint32_t) const noexcept override { return 0U; }
+    uint32_t PrimaryAppCpuId() const noexcept override { return 0U; }
+    std::string_view DefaultBootCmdline() const noexcept override { return ""; }
+    prism::AddressSpace& Bus() noexcept override { return bus_; }
+    const prism::AddressSpace& Bus() const noexcept override { return bus_; }
+    prism::ConsoleDevice* PrimaryConsole() noexcept override { return nullptr; }
+    const prism::ConsoleDevice* PrimaryConsole() const noexcept override { return nullptr; }
+    std::unique_ptr<prism::ArchCpu> CreateArchCpu(uint32_t, prism::SoftTlb&,
+                                                  std::function<void(uint64_t)>, bool) override {
+      return nullptr;
+    }
+    void SyncCpuIrqLines(uint32_t, prism::ArchCpu&) const noexcept override {}
+    uint64_t TimerNow() const noexcept override { return 0ULL; }
+    uint64_t TimerFreqHz() const noexcept override { return 1ULL; }
+    bool TimerIsWallClock() const noexcept override { return false; }
+    void AdvanceTimerTicks(uint64_t) noexcept override {}
+    void AdvanceTimerTo(uint64_t) noexcept override {}
+    bool CpuTimerCompare(uint32_t, uint64_t&) const noexcept override { return false; }
+    bool HasPendingWfiIrq(uint32_t, uint64_t, uint64_t) const noexcept override { return false; }
+    void DetachEventLoop() override {
+      events.push_back(loop_.IsRunning() ? "detach_running" : "detach_stopped");
+    }
+    void ResetDevices() override {}
+    void DrainAsyncIo() override {
+      events.push_back(loop_.IsRunning() ? "drain_running" : "drain_stopped");
+    }
+    void ShutdownAsyncIo() override {
+      events.push_back(loop_.IsRunning() ? "shutdown_running" : "shutdown_stopped");
+    }
+    prism::Status ReloadBootImages() override { return prism::Status::Ok(); }
+    const prism::PlatformBootInfo& BootInfo() const noexcept override { return boot_info_; }
+
+    std::vector<std::string> events;
+
+   private:
+    prism::AddressSpace bus_;
+    prism::IoEventLoop& loop_;
+    prism::PlatformBootInfo boot_info_{};
+  };
+
+  auto bus_res = prism::AddressSpace::Create(prism::virt_map::kDramBase, 4096U);
+  ASSERT_TRUE(bus_res.IsOk()) << bus_res.GetStatus().Message();
+  RecordingBoard board(std::move(bus_res).Value(), *session.IoLoop());
+
+  session.DetachAndStop(&board, /*gdb=*/nullptr, /*drain_async_io=*/true,
+                        /*shutdown_async_io=*/true);
+  EXPECT_FALSE(session.IoLoop()->IsRunning());
+  EXPECT_EQ(board.events,
+            (std::vector<std::string>{"shutdown_running", "detach_running", "drain_stopped"}));
+
   // Repeated `DetachAndStop()` calls (plus destructor teardown) must be safe
   // and deadlock-free even without an attached board or GDB controller.
   session.DetachAndStop(/*board=*/nullptr, /*gdb=*/nullptr, /*drain_async_io=*/false,

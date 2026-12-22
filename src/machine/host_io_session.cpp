@@ -133,18 +133,23 @@ void HostIoSession::DetachWatchers(PlatformBoard* board) {
 
 void HostIoSession::DetachAndStop(PlatformBoard* board, GdbSessionController* gdb,
                                   bool drain_async_io, bool shutdown_async_io) {
-  // 1. In destructor teardown, stop board async VirtIO worker pools strictly
-  //    before clearing timers or destroying `smp_`/`cpus_`/`shared_tb_store_`.
-  if (shutdown_async_io && board != nullptr) {
-    board->ShutdownAsyncIo();
+  // 1. Stop optional board async VirtIO worker pools and detach board timers
+  //    strictly BEFORE detaching host watchers or destroying
+  //    `smp_`/`cpus_`/`shared_tb_store_` so no background callback fires
+  //    during teardown.
+  if (board != nullptr) {
+    if (shutdown_async_io) {
+      board->ShutdownAsyncIo();
+    }
+    board->DetachEventLoop();
   }
 
-  // 2. Detach all active watchers (`gdb_`, `audio_backend_`, `vnc_server_`,
-  //    `user_net_`, `board`, `console_`) before joining the host I/O thread.
+  // 2. Detach all active host watchers (`gdb_`, `audio_backend_`, `vnc_server_`,
+  //    `user_net_`, `console_`) before joining the host I/O thread.
   if (gdb != nullptr) {
     gdb->SyncWatch(false);
   }
-  DetachWatchers(board);
+  DetachWatchers(/*board=*/nullptr);
 
   // 3. Join the host I/O loop thread cleanly, then optionally drain any
   //    in-flight async VirtIO requests (e.g., before warm reboot or TTY restore).
