@@ -30,21 +30,6 @@ constexpr uint8_t kSv39SatpMode = 8U;
 constexpr uint32_t kFu540GpioPullupMask =
     (1U << sifive_u_map::kGpioResetPin) | (1U << sifive_u_map::kGpioPoweroffPin);
 
-Result<size_t> ComputeDramBytes(size_t ram_mb) {
-  if (ram_mb == 0U) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "SifiveUBoard: ram_mb must be greater than 0");
-  }
-
-  constexpr size_t kBytesPerMb = 1024ULL * 1024ULL;
-  if (ram_mb > std::numeric_limits<size_t>::max() / kBytesPerMb) {
-    return Status::Error(ErrorCode::OVERFLOW_ERROR,
-                         "SifiveUBoard: ram_mb overflows host address space");
-  }
-
-  return ram_mb * kBytesPerMb;
-}
-
 IsaConfig BuildE51Isa() {
   // FU540 E51 monitor core: RV64IMAC + Zicsr/Zifencei/Zicntr, M+U only, no MMU.
   IsaConfig e51 = IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr").Value();
@@ -250,7 +235,8 @@ Result<std::unique_ptr<SifiveUBoard>> SifiveUBoard::Create(const PlatformBoardCo
                           base_isa_res.Value().FormatUnimplemented());
   }
 
-  auto dram_bytes_res = ComputeDramBytes(cfg.ram_mb);
+  auto dram_bytes_res =
+      ComputeDramBytes(cfg.ram_mb, std::numeric_limits<uint64_t>::max(), "SifiveUBoard");
   if (!dram_bytes_res.IsOk()) {
     return dram_bytes_res.GetStatus();
   }

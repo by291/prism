@@ -31,20 +31,6 @@ static_assert(virt_map::kMaxHarts <= AddressSpace::kMaxHartBits,
 
 namespace {
 
-Result<size_t> ComputeDramBytes(size_t ram_mb) {
-  if (ram_mb == 0U) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT, "VirtBoard: ram_mb must be greater than 0");
-  }
-
-  constexpr size_t kBytesPerMb = 1024ULL * 1024ULL;
-  if (ram_mb > std::numeric_limits<size_t>::max() / kBytesPerMb) {
-    return Status::Error(ErrorCode::OVERFLOW_ERROR,
-                         "VirtBoard: ram_mb overflows host address space");
-  }
-
-  return ram_mb * kBytesPerMb;
-}
-
 std::unique_ptr<RiscvIrqController> MakeIrqController(virt_map::AiaMode mode, uint32_t num_harts) {
   if (mode == virt_map::AiaMode::NONE) {
     return std::make_unique<Plic>(num_harts, std::function<void()>{}, virt_map::kPlicNumSources);
@@ -232,7 +218,8 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const PlatformBoardConfig& 
     isa.Enable(IsaExt::SSAIA);
   }
 
-  auto dram_bytes_res = ComputeDramBytes(cfg.ram_mb);
+  auto dram_bytes_res =
+      ComputeDramBytes(cfg.ram_mb, std::numeric_limits<uint64_t>::max(), "VirtBoard");
   if (!dram_bytes_res.IsOk()) {
     return dram_bytes_res.GetStatus();
   }

@@ -10,7 +10,10 @@
 // allocating any host sockets, VNC servers, or audio streams.
 // =============================================================================
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string_view>
 
 #include "core/status.hpp"
 #include "core/types.hpp"
@@ -21,6 +24,38 @@ namespace prism {
 
 struct MachineConfig;
 class PlatformIrqController;
+
+// Factory function constructing a concrete `PlatformBoard`.
+using CreateBoardFn = Result<std::unique_ptr<PlatformBoard>> (*)(const PlatformBoardConfig&);
+
+// Declarative capability record describing a supported `(GuestArch, BoardKind)`
+// target. Drives `DefaultCpuCountForBoard()`, `ValidateBoardConfig()`, and
+// `CreateBoard()` from a single authoritative table.
+struct BoardDescriptor {
+  GuestArch arch = GuestArch::RISCV64;
+  BoardKind kind = BoardKind::VIRT;
+  std::string_view name;
+  uint32_t min_cpus = 1U;
+  uint32_t max_cpus = kMaxCpus;
+  uint32_t default_cpus = 1U;
+  bool supports_pci_virtio = false;
+  bool supports_mmio_virtio = false;
+  bool supports_virtio_console = false;
+  bool supports_virtio_gpu = false;
+  bool supports_virtio_fs = false;
+  bool supports_virtio_snd = false;
+  bool supports_aia = false;
+  bool supports_bios = false;
+  bool supports_dtb = false;
+  bool supports_htif = false;
+  bool supports_hvf = false;
+  bool supports_kvm = false;
+  CreateBoardFn create_fn = nullptr;
+};
+
+// Returns the declarative descriptor for `(arch, kind)`, or `nullptr` if the
+// pair is not a supported board topology.
+const BoardDescriptor* FindBoardDescriptor(GuestArch arch, BoardKind kind) noexcept;
 
 // Returns the default SMP CPU count for `(arch, kind)` when `--smp` is omitted
 // (`1` for `virt`, `2` for heterogeneous RISC-V `sifive_u`).

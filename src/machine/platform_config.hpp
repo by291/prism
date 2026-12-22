@@ -11,14 +11,18 @@
 //   - `BoardKind`:               Target hardware platform (`VIRT`, `SIFIVE_U`, `Q35`).
 //   - `DefaultBoardKindForArch`: Per-arch default board when `-M` is omitted.
 //   - `DefaultIsaForArch`:       Per-arch default `--isa` profile when omitted.
+//   - `ComputeDramBytes`:        Shared MiB-to-byte conversion & bounds check.
 //   - `VirtioTransportMode`:     VirtIO bus transport (`PCI`, `MMIO`).
 //   - `AiaMode`:                 Interrupt controller mode (`NONE`, `APLIC`, `APLIC_IMSIC`).
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string_view>
 
+#include "core/status.hpp"
 #include "core/types.hpp"
 
 namespace prism {
@@ -83,6 +87,31 @@ constexpr BoardKind DefaultBoardKindForArch(GuestArch arch) noexcept {
 // Returns the default `--isa` profile string for `arch` when `--isa` is omitted.
 constexpr std::string_view DefaultIsaForArch(GuestArch arch) noexcept {
   return (arch == GuestArch::RISCV64) ? kDefaultRiscv64Isa : std::string_view{};
+}
+
+// Validates `ram_mb` and converts MiB to bytes while guarding against zero,
+// `size_t` multiplication overflow, and `max_dram_bytes`.
+inline Result<size_t> ComputeDramBytes(size_t ram_mb, uint64_t max_dram_bytes,
+                                       std::string_view board_name) {
+  if (ram_mb == 0U) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "{}: ram_mb must be greater than 0",
+                          board_name);
+  }
+
+  constexpr size_t kBytesPerMb = 1024ULL * 1024ULL;
+  if (ram_mb > std::numeric_limits<size_t>::max() / kBytesPerMb) {
+    return Status::Errorf(ErrorCode::OVERFLOW_ERROR, "{}: ram_mb overflows host address space",
+                          board_name);
+  }
+
+  const size_t dram_bytes = ram_mb * kBytesPerMb;
+  if (static_cast<uint64_t>(dram_bytes) > max_dram_bytes) {
+    return Status::Errorf(ErrorCode::OUT_OF_RANGE,
+                          "{}: ram_mb {} ({} bytes) exceeds maximum DRAM size ({} bytes)",
+                          board_name, ram_mb, dram_bytes, max_dram_bytes);
+  }
+
+  return dram_bytes;
 }
 
 }  // namespace prism

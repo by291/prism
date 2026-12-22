@@ -239,16 +239,8 @@ Status Machine::InitHostBackends() {
   }
 
   // 2. Optionally initialize the RFB 3.8 VNC display server (`--vnc`).
-  if (!cfg_.platform.vnc_listen.empty()) {
-    auto vnc_cfg_res = ParseVncOption(cfg_.platform.vnc_listen);
-    if (!vnc_cfg_res.IsOk()) {
-      return vnc_cfg_res.GetStatus();
-    }
-
-    VncConfig vnc_cfg = vnc_cfg_res.Value();
-    vnc_cfg.width = cfg_.platform.display_width;
-    vnc_cfg.height = cfg_.platform.display_height;
-
+  if (cfg_.platform.vnc.has_value()) {
+    const VncConfig& vnc_cfg = *cfg_.platform.vnc;
     auto vnc_res = VncServer::Create(vnc_cfg);
     if (!vnc_res.IsOk()) {
       return vnc_res.GetStatus();
@@ -259,23 +251,17 @@ Status Machine::InitHostBackends() {
   }
 
   // 3. Optionally initialize the host audio backend (`--audio`).
-  if (!cfg_.platform.audio_spec.empty()) {
-    auto audio_cfg_res = ParseAudioOption(cfg_.platform.audio_spec);
-    if (!audio_cfg_res.IsOk()) {
-      return audio_cfg_res.GetStatus();
+  if (cfg_.platform.audio.kind != AudioBackendKind::NONE) {
+    auto audio_res = HostAudioBackend::Create(cfg_.platform.audio);
+    if (!audio_res.IsOk()) {
+      return audio_res.GetStatus();
     }
-    if (audio_cfg_res.Value().kind != AudioBackendKind::NONE) {
-      auto audio_res = HostAudioBackend::Create(audio_cfg_res.Value());
-      if (!audio_res.IsOk()) {
-        return audio_res.GetStatus();
-      }
-      audio_backend_ = std::move(audio_res).Value();
-      if (audio_cfg_res.Value().kind == AudioBackendKind::WAV) {
-        logger_->info("[audio] VirtIO-snd enabled (wav -> {})", audio_cfg_res.Value().wav_path);
-      } else {
-        logger_->info("[audio] VirtIO-snd enabled (backend={})",
-                      AudioBackendKindName(audio_backend_->EffectiveKind()));
-      }
+    audio_backend_ = std::move(audio_res).Value();
+    if (cfg_.platform.audio.kind == AudioBackendKind::WAV) {
+      logger_->info("[audio] VirtIO-snd enabled (wav -> {})", cfg_.platform.audio.wav_path);
+    } else {
+      logger_->info("[audio] VirtIO-snd enabled (backend={})",
+                    AudioBackendKindName(audio_backend_->EffectiveKind()));
     }
   }
 
@@ -308,7 +294,7 @@ Status Machine::InitPlatform() {
   board_cfg.ram_mb = cfg_.platform.ram_mb;
   board_cfg.num_cpus = cfg_.platform.num_cpus;
   board_cfg.isa_str = cfg_.platform.isa_str;
-  board_cfg.virtio_transport = cfg_.platform.virtio_transport;
+  board_cfg.virtio_transport = cfg_.platform.EffectiveVirtioTransport();
   board_cfg.aia_mode = cfg_.platform.aia_mode;
   board_cfg.bios_path = cfg_.boot.bios_path;
   board_cfg.kernel_path = cfg_.boot.kernel_path;
@@ -324,7 +310,7 @@ Status Machine::InitPlatform() {
   board_cfg.audio_sink = audio_backend_.get();
   board_cfg.shares = cfg_.platform.shares;
   board_cfg.virtio_fs_queues = cfg_.platform.virtio_fs_queues;
-  board_cfg.virtio_fs_dax_mb = use_accel ? 0U : cfg_.platform.virtio_fs_dax_mb;
+  board_cfg.virtio_fs_dax_mb = cfg_.platform.EffectiveVirtioFsDaxMb();
   board_cfg.external_irq_ctrl = hv_irq_ctrl_.get();
   board_cfg.uart_tx_callback = cfg_.runtime.uart_tx_callback;
   board_cfg.on_poweroff = [this](int exit_code) {

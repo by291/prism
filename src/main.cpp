@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -28,7 +29,10 @@ int main(int argc, char** argv) {
   std::string aia_mode = "none";
   std::string console_mode = "auto";
   std::string net_spec = "none";
+  std::string vnc_spec;
   std::string display_spec = "1024x768";
+  std::string audio_spec = "none";
+  uint32_t virtio_fs_dax_mb = prism::kVirtioFsDefaultDaxMb;
   std::vector<std::string> hostfwd_specs;
   std::vector<std::string> share_specs;
 
@@ -97,16 +101,16 @@ int main(int argc, char** argv) {
                  "Request virtqueues per VirtIO-fs share (0 = auto match --smp up to 4, max 16)")
       ->default_val(0);
   auto* virtio_fs_dax_opt = app.add_option(
-      "--virtio-fs-dax-mb", cfg.platform.virtio_fs_dax_mb,
+      "--virtio-fs-dax-mb", virtio_fs_dax_mb,
       "VirtIO-fs PCI DAX cache window size in MiB per share (0 = disable, power of two 2..1024)");
   virtio_fs_dax_opt->default_val(prism::kVirtioFsDefaultDaxMb);
-  app.add_option("--vnc", cfg.platform.vnc_listen,
+  app.add_option("--vnc", vnc_spec,
                  "Enable VNC (RFB 3.8) display server with VirtIO-GPU & VirtIO-Input on "
                  "<port|host:port>[,password=<pwd>] (0 = ephemeral port)");
   app.add_option("--display", display_spec,
                  "Initial VirtIO-GPU framebuffer resolution <W>x<H> (default: 1024x768)")
       ->default_val("1024x768");
-  app.add_option("--audio", cfg.platform.audio_spec,
+  app.add_option("--audio", audio_spec,
                  "Enable VirtIO-snd audio backend: none (default), auto, coreaudio, null, or "
                  "wav:<path>")
       ->default_val("none");
@@ -171,24 +175,22 @@ int main(int argc, char** argv) {
         prism::DefaultCpuCountForBoard(cfg.platform.arch, cfg.platform.board_kind);
   }
 
-  cfg.platform.virtio_transport_explicit = (virtio_transport_opt->count() > 0U);
-  cfg.platform.console_virtio_explicit = (console_opt->count() > 0U && console_mode == "virtio");
-  cfg.platform.virtio_fs_dax_explicit = (virtio_fs_dax_opt->count() > 0U);
+  if (virtio_transport_opt->count() > 0U) {
+    cfg.platform.virtio_transport = (virtio_transport == "mmio") ? prism::VirtioTransportMode::MMIO
+                                                                 : prism::VirtioTransportMode::PCI;
+  }
+  if (virtio_fs_dax_opt->count() > 0U) {
+    cfg.platform.virtio_fs_dax_mb = virtio_fs_dax_mb;
+  }
 
   if (exec_mode == "ir-interp") {
     cfg.platform.exec_mode = prism::MachineConfig::ExecMode::IR_INTERP;
   } else if (exec_mode == "hvf" || exec_mode == "kvm") {
     cfg.platform.exec_mode = (exec_mode == "kvm") ? prism::MachineConfig::ExecMode::KVM
                                                   : prism::MachineConfig::ExecMode::HVF;
-    if (!cfg.platform.virtio_fs_dax_explicit) {
-      // Standard DMA VirtIO-fs works natively under HVF/KVM; disable BAR4 DAX by default.
-      cfg.platform.virtio_fs_dax_mb = 0U;
-    }
   } else {
     cfg.platform.exec_mode = prism::MachineConfig::ExecMode::JIT;
   }
-  cfg.platform.virtio_transport = (virtio_transport == "mmio") ? prism::VirtioTransportMode::MMIO
-                                                               : prism::VirtioTransportMode::PCI;
   if (aia_mode == "aplic") {
     cfg.platform.aia_mode = prism::AiaMode::APLIC;
   } else if (aia_mode == "aplic-imsic") {
@@ -241,9 +243,10 @@ int main(int argc, char** argv) {
   }
 
   if (!cfg.platform.shares.empty()) {
-    const size_t max_shares = (cfg.platform.virtio_transport == prism::VirtioTransportMode::PCI)
-                                  ? prism::kMaxVirtioFsSharesPci
-                                  : prism::kMaxVirtioFsShares;
+    const size_t max_shares =
+        (cfg.platform.EffectiveVirtioTransport() == prism::VirtioTransportMode::PCI)
+            ? prism::kMaxVirtioFsSharesPci
+            : prism::kMaxVirtioFsShares;
     if (const prism::Status share_st = prism::ValidateShareConfigs(cfg.platform.shares, max_shares);
         !share_st.IsOk()) {
       fmt::print(stderr, "Error: {}\n", share_st.Message());
@@ -251,24 +254,32 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (const prism::Status disp_st = prism::ParseDisplayResolution(
-          display_spec, cfg.platform.display_width, cfg.platform.display_height);
+  uint32_t display_width = prism::VncConfig::kDefaultWidth;
+  uint32_t display_height = prism::VncConfig::kDefaultHeight;
+  if (const prism::Status disp_st =
+          prism::ParseDisplayResolution(display_spec, display_width, display_height);
       !disp_st.IsOk()) {
     fmt::print(stderr, "Error: {}\n", disp_st.Message());
     return 1;
   }
 
-  if (!cfg.platform.vnc_listen.empty()) {
-    if (const auto vnc_res = prism::ParseVncOption(cfg.platform.vnc_listen); !vnc_res.IsOk()) {
+  if (!vnc_spec.empty()) {
+    auto vnc_res = prism::ParseVncOption(vnc_spec);
+    if (!vnc_res.IsOk()) {
       fmt::print(stderr, "Error: {}\n", vnc_res.GetStatus().Message());
       return 1;
     }
+    vnc_res.Value().width = display_width;
+    vnc_res.Value().height = display_height;
+    cfg.platform.vnc = std::move(vnc_res).Value();
   }
 
-  if (const auto audio_res = prism::ParseAudioOption(cfg.platform.audio_spec); !audio_res.IsOk()) {
+  auto audio_res = prism::ParseAudioOption(audio_spec);
+  if (!audio_res.IsOk()) {
     fmt::print(stderr, "Error: {}\n", audio_res.GetStatus().Message());
     return 1;
   }
+  cfg.platform.audio = std::move(audio_res).Value();
 
   auto machine_res = prism::Machine::Create(cfg);
   if (!machine_res.IsOk()) {

@@ -677,11 +677,11 @@ TEST(ArmVirtMachineTest, ValidateBoardConfigRejectsUnsupportedArmVirtFlags) {
   auto full_virtio = base;
   full_virtio.boot.disk_path = "/tmp/disk.img";
   full_virtio.platform.net_mode = MachineConfig::NetMode::USER;
-  full_virtio.platform.vnc_listen = "127.0.0.1:5900";
-  full_virtio.platform.audio_spec = "null";
+  full_virtio.platform.vnc = prism::VncConfig{.bind_host = "127.0.0.1", .port = 5900U};
+  full_virtio.platform.audio = prism::AudioConfig{.kind = prism::AudioBackendKind::NULL_SINK};
   full_virtio.platform.shares.push_back(prism::ShareConfig{.host_path = "/tmp", .tag = "host"});
   full_virtio.platform.console_mode = MachineConfig::ConsoleMode::VIRTIO;
-  full_virtio.platform.virtio_transport_explicit = true;
+  full_virtio.platform.virtio_transport = prism::VirtioTransportMode::PCI;
   EXPECT_TRUE(prism::ValidateBoardConfig(full_virtio).IsOk());
 }
 
@@ -925,7 +925,6 @@ void RunAccelSmp2PsciIsv0MmioTest(MachineConfig::ExecMode exec_mode,
     EXPECT_FALSE(prism::ValidateBoardConfig(bad_insns).IsOk());
 
     auto bad_dax = base;
-    bad_dax.platform.virtio_fs_dax_explicit = true;
     bad_dax.platform.virtio_fs_dax_mb = 64U;
     EXPECT_FALSE(prism::ValidateBoardConfig(bad_dax).IsOk());
   }

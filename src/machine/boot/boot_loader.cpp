@@ -4,13 +4,16 @@
 
 #include "machine/boot/boot_loader.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -27,6 +30,139 @@ constexpr uint64_t AlignUp(uint64_t value, uint64_t align) noexcept {
 
 constexpr uint64_t AlignDown(uint64_t value, uint64_t align) noexcept {
   return value & ~(align - 1ULL);
+}
+
+// Validates that an optional initrd file exists and is non-empty, returning its
+// byte size (`0` when `initrd_path` is empty).
+Result<size_t> ValidateOptionalInitrdSize(const std::string& initrd_path, std::string_view caller) {
+  if (initrd_path.empty()) {
+    return size_t{0U};
+  }
+
+  auto size_res = GetFileSizeBytes(initrd_path);
+  if (!size_res.IsOk()) {
+    return size_res.GetStatus();
+  }
+  if (size_res.Value() == 0U) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "{}: initrd '{}' is empty", caller,
+                          initrd_path);
+  }
+  return size_res.Value();
+}
+
+// Places a region of `size` bytes below `ceiling`, rounded down to `align`,
+// while guaranteeing `[addr, addr + size)` stays strictly within `[floor, ceiling]`.
+Result<Addr> PlaceTopDownRegion(Addr ceiling, Addr floor, uint64_t size, uint64_t align,
+                                std::string_view region_name, std::string_view caller) {
+  if (align == 0ULL || (align & (align - 1ULL)) != 0ULL) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "{}: invalid non-power-of-two alignment {} for {}", caller, align,
+                          region_name);
+  }
+  if (ceiling < floor || size > ceiling - floor) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "{}: {} ({} bytes) does not fit in [0x{:x}, 0x{:x})", caller, region_name,
+                          size, floor, ceiling);
+  }
+
+  const Addr addr = AlignDown(ceiling - size, align);
+  if (addr < floor) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "{}: {} ({} bytes, align 0x{:x}) overlaps lower bound 0x{:x}", caller,
+                          region_name, size, align, floor);
+  }
+  return addr;
+}
+
+// Validates DRAM bounds, reads a non-empty binary image file into guest DRAM at
+// `paddr`, and zero-fills any trailing `.bss` span up to `reserve_bytes`.
+Result<size_t> LoadImageIntoDram(const std::string& path, AddressSpace& bus, Addr paddr,
+                                 uint64_t reserve_bytes, std::string_view region_name,
+                                 std::string_view caller) {
+  auto size_res = GetFileSizeBytes(path);
+  if (!size_res.IsOk()) {
+    return size_res.GetStatus();
+  }
+
+  const size_t file_size = size_res.Value();
+  if (file_size == 0U) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "{}: {} '{}' is empty", caller, region_name,
+                          path);
+  }
+
+  const uint64_t effective_bytes =
+      std::max<uint64_t>(static_cast<uint64_t>(file_size), reserve_bytes);
+  if (effective_bytes > std::numeric_limits<size_t>::max()) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "{}: {} '{}' ({} bytes) exceeds host size limit", caller, region_name,
+                          path, effective_bytes);
+  }
+
+  uint8_t* const dst = bus.DramHostPtr(paddr, static_cast<size_t>(effective_bytes));
+  if (dst == nullptr) {
+    const auto primary = bus.PrimaryDramSegment();
+    if (!primary.has_value()) {
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "{}: address space has no primary DRAM segment", caller);
+    }
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "{}: {} '{}' ({} bytes) at 0x{:x} does not fit in DRAM "
+                          "[0x{:x}, +0x{:x})",
+                          caller, region_name, path, effective_bytes, paddr, primary->base,
+                          primary->size);
+  }
+
+  std::ifstream file(path, std::ios::binary);
+  if (!file.is_open()) {
+    return Status::Errorf(ErrorCode::IO_ERROR, "{}: failed to open {} '{}'", caller, region_name,
+                          path);
+  }
+
+  file.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(file_size));
+  if (!file.good() || static_cast<size_t>(file.gcount()) != file_size) {
+    return Status::Errorf(ErrorCode::IO_ERROR, "{}: short read from {} '{}'", caller, region_name,
+                          path);
+  }
+
+  if (effective_bytes > file_size) {
+    std::memset(dst + file_size, 0, static_cast<size_t>(effective_bytes - file_size));
+  }
+
+  return file_size;
+}
+
+// Copies a finalized DTB into its reserved DRAM slot and optionally writes
+// `--dtb-dump` to disk.
+Status WriteDtbAndOptionalDump(AddressSpace& bus, Addr dtb_addr, uint64_t dtb_slot_bytes,
+                               std::span<const uint8_t> dtb, const std::string& dtb_dump_path,
+                               std::string_view caller) {
+  if (dtb.size() > dtb_slot_bytes) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "{}: finalized DTB exceeds reserved DRAM slot", caller);
+  }
+
+  uint8_t* const dtb_dst = bus.DramHostPtr(dtb_addr, dtb.size());
+  if (dtb_dst == nullptr) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "{}: DTB placement falls outside DRAM",
+                          caller);
+  }
+  std::memcpy(dtb_dst, dtb.data(), dtb.size());
+
+  if (!dtb_dump_path.empty()) {
+    std::ofstream dump(dtb_dump_path, std::ios::binary | std::ios::trunc);
+    if (!dump.is_open()) {
+      return Status::Errorf(ErrorCode::IO_ERROR, "{}: failed to open --dtb-dump '{}'", caller,
+                            dtb_dump_path);
+    }
+    dump.write(reinterpret_cast<const char*>(dtb.data()), static_cast<std::streamsize>(dtb.size()));
+    dump.flush();
+    if (!dump.good()) {
+      return Status::Errorf(ErrorCode::IO_ERROR, "{}: failed to write --dtb-dump '{}'", caller,
+                            dtb_dump_path);
+    }
+  }
+
+  return Status::Ok();
 }
 
 }  // namespace
@@ -62,40 +198,7 @@ Result<size_t> GetFileSizeBytes(const std::string& path) {
 }
 
 Result<size_t> LoadRawBinary(const std::string& path, AddressSpace& bus, Addr paddr) {
-  auto size_res = GetFileSizeBytes(path);
-  if (!size_res.IsOk()) {
-    return size_res.GetStatus();
-  }
-
-  const size_t file_size = size_res.Value();
-  if (file_size == 0U) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "LoadRawBinary: file '{}' is empty", path);
-  }
-
-  uint8_t* const dst = bus.DramHostPtr(paddr, file_size);
-  if (dst == nullptr) {
-    const auto primary = bus.PrimaryDramSegment();
-    if (!primary.has_value()) {
-      return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                           "LoadRawBinary: address space has no primary DRAM segment");
-    }
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "LoadRawBinary: '{}' ({} bytes) at 0x{:x} does not fit in DRAM "
-                          "[0x{:x}, +0x{:x})",
-                          path, file_size, paddr, primary->base, primary->size);
-  }
-
-  std::ifstream file(path, std::ios::binary);
-  if (!file.is_open()) {
-    return Status::Errorf(ErrorCode::IO_ERROR, "LoadRawBinary: failed to open '{}'", path);
-  }
-
-  file.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(file_size));
-  if (!file.good() || static_cast<size_t>(file.gcount()) != file_size) {
-    return Status::Errorf(ErrorCode::IO_ERROR, "LoadRawBinary: short read from '{}'", path);
-  }
-
-  return file_size;
+  return LoadImageIntoDram(path, bus, paddr, /*reserve_bytes=*/0ULL, "image", "LoadRawBinary");
 }
 
 Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, AddressSpace& bus) {
@@ -197,18 +300,11 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
 
   // 3. Measure optional initrd and synthesize a sizing DTB to compute exact
   //    high-DRAM placement without overlap.
-  size_t initrd_size = 0U;
-  if (!req.initrd_path.empty()) {
-    auto initrd_size_res = GetFileSizeBytes(req.initrd_path);
-    if (!initrd_size_res.IsOk()) {
-      return initrd_size_res.GetStatus();
-    }
-    initrd_size = initrd_size_res.Value();
-    if (initrd_size == 0U) {
-      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                            "LoadFirmwareBootImages: initrd '{}' is empty", req.initrd_path);
-    }
+  auto initrd_size_res = ValidateOptionalInitrdSize(req.initrd_path, "LoadFirmwareBootImages");
+  if (!initrd_size_res.IsOk()) {
+    return initrd_size_res.GetStatus();
   }
+  const size_t initrd_size = initrd_size_res.Value();
 
   // Fixed 64-bit placeholder keeps DTB byte size invariant across address calculation.
   const std::optional<std::pair<uint64_t, uint64_t>> sizing_initrd =
@@ -219,6 +315,7 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
     return sizing_dtb_res.GetStatus();
   }
 
+  static_assert(sizeof(FwDynamicInfo) <= kPageSize, "FwDynamicInfo must fit in one 4 KiB page");
   const uint64_t dtb_size = static_cast<uint64_t>(sizing_dtb_res.Value().size());
   const uint64_t dtb_pages = AlignUp(dtb_size, kPageSize);
   const uint64_t dtb_and_info_bytes = dtb_pages + kPageSize;
@@ -230,12 +327,13 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
   // Align DTB to a 2 MiB boundary when RAM >= 4 MiB so Linux early fixmap maps
   // the entire DTB within a single Sv39 megapage.
   const uint64_t dtb_align = (dram_size >= 2ULL * kDtbMegaAlign) ? kDtbMegaAlign : kPageSize;
-  const Addr dtb_addr = AlignDown(dram_end - dtb_and_info_bytes, dtb_align);
-  const Addr fw_info_addr = dtb_addr + dtb_pages;
-  if (dtb_addr < dram_base || fw_info_addr + sizeof(FwDynamicInfo) > dram_end) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "LoadFirmwareBootImages: failed to place DTB inside DRAM");
+  auto dtb_addr_res = PlaceTopDownRegion(dram_end, dram_base, dtb_and_info_bytes, dtb_align, "DTB",
+                                         "LoadFirmwareBootImages");
+  if (!dtb_addr_res.IsOk()) {
+    return dtb_addr_res.GetStatus();
   }
+  const Addr dtb_addr = dtb_addr_res.Value();
+  const Addr fw_info_addr = dtb_addr + dtb_pages;
 
   // 4. Load optional initrd immediately below `dtb_addr` (4 KiB-aligned) and
   //    verify zero overlap with the kernel image.
@@ -243,23 +341,16 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
   Addr top_reserved_start = dtb_addr;
   if (initrd_size > 0U) {
     const uint64_t initrd_bytes = static_cast<uint64_t>(initrd_size);
-    if (dtb_addr < dram_base || initrd_bytes > dtb_addr - dram_base) {
-      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                            "LoadFirmwareBootImages: initrd '{}' ({} bytes) does not fit below DTB "
-                            "at 0x{:x}",
-                            req.initrd_path, initrd_size, dtb_addr);
+    auto initrd_addr_res = PlaceTopDownRegion(dtb_addr, kernel_end, initrd_bytes, kPageSize,
+                                              "initrd", "LoadFirmwareBootImages");
+    if (!initrd_addr_res.IsOk()) {
+      return initrd_addr_res.GetStatus();
     }
-
-    const Addr initrd_start = AlignDown(dtb_addr - initrd_bytes, kPageSize);
+    const Addr initrd_start = initrd_addr_res.Value();
     const Addr initrd_end = initrd_start + initrd_bytes;
-    if (kernel_end > initrd_start) {
-      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                            "LoadFirmwareBootImages: kernel end (0x{:x}) overlaps initrd at "
-                            "0x{:x}; increase --ram-mb",
-                            kernel_end, initrd_start);
-    }
 
-    auto loaded_initrd = LoadRawBinary(req.initrd_path, bus, initrd_start);
+    auto loaded_initrd = LoadImageIntoDram(req.initrd_path, bus, initrd_start, initrd_bytes,
+                                           "initrd", "LoadFirmwareBootImages");
     if (!loaded_initrd.IsOk()) {
       return loaded_initrd.GetStatus();
     }
@@ -281,28 +372,10 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
     return final_dtb_res.GetStatus();
   }
   const std::vector<uint8_t>& dtb = final_dtb_res.Value();
-
-  uint8_t* const dtb_dst = bus.DramHostPtr(dtb_addr, dtb.size());
-  if (dtb_dst == nullptr || dtb.size() > dtb_pages) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "LoadFirmwareBootImages: finalized DTB exceeds reserved DRAM slot");
-  }
-  std::memcpy(dtb_dst, dtb.data(), dtb.size());
-
-  if (!req.dtb_dump_path.empty()) {
-    std::ofstream dump(req.dtb_dump_path, std::ios::binary | std::ios::trunc);
-    if (!dump.is_open()) {
-      return Status::Errorf(ErrorCode::IO_ERROR,
-                            "LoadFirmwareBootImages: failed to open --dtb-dump '{}'",
-                            req.dtb_dump_path);
-    }
-    dump.write(reinterpret_cast<const char*>(dtb.data()), static_cast<std::streamsize>(dtb.size()));
-    dump.flush();
-    if (!dump.good()) {
-      return Status::Errorf(ErrorCode::IO_ERROR,
-                            "LoadFirmwareBootImages: failed to write --dtb-dump '{}'",
-                            req.dtb_dump_path);
-    }
+  if (const Status dtb_st = WriteDtbAndOptionalDump(bus, dtb_addr, dtb_pages, dtb,
+                                                    req.dtb_dump_path, "LoadFirmwareBootImages");
+      !dtb_st.IsOk()) {
+    return dtb_st;
   }
 
   FwDynamicInfo fw_info{};
@@ -424,20 +497,10 @@ Result<Arm64BootLoadResult> LoadArm64BootImages(const Arm64BootLoadRequest& req,
                             req.kernel_path, kernel_start, kernel_end, dram_base, dram_end);
     }
 
-    auto load_res = LoadRawBinary(req.kernel_path, bus, kernel_start);
+    auto load_res = LoadImageIntoDram(req.kernel_path, bus, kernel_start, effective_size, "kernel",
+                                      "LoadArm64BootImages");
     if (!load_res.IsOk()) {
       return load_res.GetStatus();
-    }
-
-    // Zero-fill `.bss` tail between `file_size` and `effective_size`.
-    if (effective_size > file_size) {
-      const size_t bss_bytes = static_cast<size_t>(effective_size - file_size);
-      uint8_t* const bss_ptr = bus.DramHostPtr(kernel_start + file_size, bss_bytes);
-      if (bss_ptr == nullptr) {
-        return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                             "LoadArm64BootImages: kernel .bss tail falls outside DRAM");
-      }
-      std::memset(bss_ptr, 0, bss_bytes);
     }
 
     out.entry_pc = kernel_start;
@@ -446,18 +509,13 @@ Result<Arm64BootLoadResult> LoadArm64BootImages(const Arm64BootLoadRequest& req,
 
   // Synthesize and place FDT v17 + optional initrd if a DTB builder was supplied.
   if (req.build_fdt) {
+    auto initrd_size_res = ValidateOptionalInitrdSize(req.initrd_path, "LoadArm64BootImages");
+    if (!initrd_size_res.IsOk()) {
+      return initrd_size_res.GetStatus();
+    }
+    const size_t initrd_size = initrd_size_res.Value();
     std::optional<std::pair<uint64_t, uint64_t>> dummy_initrd;
-    size_t initrd_size = 0U;
-    if (!req.initrd_path.empty()) {
-      auto sz_res = GetFileSizeBytes(req.initrd_path);
-      if (!sz_res.IsOk()) {
-        return sz_res.GetStatus();
-      }
-      initrd_size = sz_res.Value();
-      if (initrd_size == 0U) {
-        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                              "LoadArm64BootImages: initrd '{}' is empty", req.initrd_path);
-      }
+    if (initrd_size > 0U) {
       dummy_initrd = std::make_pair(dram_base, dram_base + initrd_size);
     }
 
@@ -474,35 +532,25 @@ Result<Arm64BootLoadResult> LoadArm64BootImages(const Arm64BootLoadRequest& req,
         std::min<Addr>(dram_end, dram_base + (Addr{512} * Addr{1024} * Addr{1024}));
     const uint64_t dtb_align =
         (dram_size >= 4ULL * 1024ULL * 1024ULL) ? kDtbMegaAlign : (64ULL * 1024ULL);
-    if (max_dtb_ceiling < dram_base + dtb_reserve) {
-      return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                           "LoadArm64BootImages: DRAM too small to hold DTB");
-    }
-
-    const Addr dtb_addr = AlignDown(max_dtb_ceiling - dtb_reserve, dtb_align);
     const Addr aligned_kernel_end = AlignUp(kernel_end, kPageSize);
-    if (dtb_addr < aligned_kernel_end) {
-      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                            "LoadArm64BootImages: DTB at 0x{:x} overlaps kernel end 0x{:x}",
-                            dtb_addr, aligned_kernel_end);
+    auto dtb_addr_res = PlaceTopDownRegion(max_dtb_ceiling, aligned_kernel_end, dtb_reserve,
+                                           dtb_align, "DTB", "LoadArm64BootImages");
+    if (!dtb_addr_res.IsOk()) {
+      return dtb_addr_res.GetStatus();
     }
+    const Addr dtb_addr = dtb_addr_res.Value();
 
     // Place optional initrd 4 KiB-aligned immediately below the DTB.
     std::optional<std::pair<uint64_t, uint64_t>> final_initrd;
     if (initrd_size > 0U) {
-      const uint64_t initrd_span = AlignUp(initrd_size, kPageSize);
-      if (dtb_addr < dram_base + initrd_span) {
-        return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                             "LoadArm64BootImages: initrd does not fit below DTB");
+      auto initrd_addr_res = PlaceTopDownRegion(dtb_addr, aligned_kernel_end, initrd_size,
+                                                kPageSize, "initrd", "LoadArm64BootImages");
+      if (!initrd_addr_res.IsOk()) {
+        return initrd_addr_res.GetStatus();
       }
-      const Addr initrd_start = AlignDown(dtb_addr - initrd_span, kPageSize);
-      if (initrd_start < aligned_kernel_end) {
-        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                              "LoadArm64BootImages: initrd [0x{:x}, 0x{:x}) overlaps kernel "
-                              "end 0x{:x} (increase --ram)",
-                              initrd_start, initrd_start + initrd_size, aligned_kernel_end);
-      }
-      auto rd_res = LoadRawBinary(req.initrd_path, bus, initrd_start);
+      const Addr initrd_start = initrd_addr_res.Value();
+      auto rd_res = LoadImageIntoDram(req.initrd_path, bus, initrd_start, initrd_size, "initrd",
+                                      "LoadArm64BootImages");
       if (!rd_res.IsOk()) {
         return rd_res.GetStatus();
       }
@@ -516,34 +564,12 @@ Result<Arm64BootLoadResult> LoadArm64BootImages(const Arm64BootLoadRequest& req,
       return final_dtb_res.GetStatus();
     }
     const std::vector<uint8_t>& dtb_bytes = final_dtb_res.Value();
-    if (dtb_bytes.size() > dtb_reserve) {
-      return Status::Error(ErrorCode::INTERNAL_ERROR,
-                           "LoadArm64BootImages: final DTB exceeded reserved DRAM slot");
+    if (const Status dtb_st = WriteDtbAndOptionalDump(bus, dtb_addr, dtb_reserve, dtb_bytes,
+                                                      req.dtb_dump_path, "LoadArm64BootImages");
+        !dtb_st.IsOk()) {
+      return dtb_st;
     }
-
-    uint8_t* const dtb_dst = bus.DramHostPtr(dtb_addr, dtb_bytes.size());
-    if (dtb_dst == nullptr) {
-      return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                           "LoadArm64BootImages: DTB placement falls outside DRAM");
-    }
-    std::memcpy(dtb_dst, dtb_bytes.data(), dtb_bytes.size());
     out.dtb_addr = dtb_addr;
-
-    if (!req.dtb_dump_path.empty()) {
-      std::ofstream dump(req.dtb_dump_path, std::ios::binary | std::ios::trunc);
-      if (!dump.is_open()) {
-        return Status::Errorf(ErrorCode::IO_ERROR,
-                              "LoadArm64BootImages: failed to open --dtb-dump '{}'",
-                              req.dtb_dump_path);
-      }
-      dump.write(reinterpret_cast<const char*>(dtb_bytes.data()),
-                 static_cast<std::streamsize>(dtb_bytes.size()));
-      if (!dump.good()) {
-        return Status::Errorf(ErrorCode::IO_ERROR,
-                              "LoadArm64BootImages: failed to write --dtb-dump '{}'",
-                              req.dtb_dump_path);
-      }
-    }
   }
 
   return out;

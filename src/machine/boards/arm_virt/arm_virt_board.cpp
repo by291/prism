@@ -21,24 +21,6 @@
 #include "machine/host_console.hpp"
 
 namespace prism {
-namespace {
-
-Result<size_t> ComputeDramBytes(size_t ram_mb) {
-  if (ram_mb == 0U) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "ArmVirtBoard: ram_mb must be greater than 0");
-  }
-
-  constexpr size_t kBytesPerMb = 1024ULL * 1024ULL;
-  if (ram_mb > std::numeric_limits<size_t>::max() / kBytesPerMb) {
-    return Status::Error(ErrorCode::OVERFLOW_ERROR,
-                         "ArmVirtBoard: ram_mb overflows host address space");
-  }
-
-  return ram_mb * kBytesPerMb;
-}
-
-}  // namespace
 
 // -----------------------------------------------------------------------------
 // ArmVirtBoard
@@ -74,7 +56,8 @@ Result<std::unique_ptr<ArmVirtBoard>> ArmVirtBoard::Create(const PlatformBoardCo
                           cfg.num_cpus);
   }
 
-  auto dram_bytes_res = ComputeDramBytes(cfg.ram_mb);
+  auto dram_bytes_res =
+      ComputeDramBytes(cfg.ram_mb, std::numeric_limits<uint64_t>::max(), "ArmVirtBoard");
   if (!dram_bytes_res.IsOk()) {
     return dram_bytes_res.GetStatus();
   }

@@ -2297,11 +2297,11 @@ TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
     expect_invalid(bad_aia);
 
     auto bad_vnc = base;
-    bad_vnc.platform.vnc_listen = "5900";
+    bad_vnc.platform.vnc = prism::VncConfig{.port = 5900U};
     expect_invalid(bad_vnc);
 
     auto bad_audio = base;
-    bad_audio.platform.audio_spec = "null";
+    bad_audio.platform.audio = prism::AudioConfig{.kind = prism::AudioBackendKind::NULL_SINK};
     expect_invalid(bad_audio);
 
     auto bad_con = base;
@@ -2309,7 +2309,7 @@ TEST(BoardFactoryTest, CreatesVirtAndSifiveUAndRejectsInvalidOptions) {
     expect_invalid(bad_con);
 
     auto bad_vt = base;
-    bad_vt.platform.virtio_transport_explicit = true;
+    bad_vt.platform.virtio_transport = prism::VirtioTransportMode::PCI;
     expect_invalid(bad_vt);
   }
 
@@ -2378,7 +2378,6 @@ TEST(MachineComponentsTest, X86Q35BoardDefaultsValidationAndBootArgs) {
   valid_ir.platform.exec_mode = prism::MachineConfig::ExecMode::IR_INTERP;
   valid_ir.platform.num_cpus = prism::kMaxCpus;
   valid_ir.platform.virtio_transport = prism::VirtioTransportMode::PCI;
-  valid_ir.platform.virtio_transport_explicit = true;
   EXPECT_TRUE(prism::ValidateBoardConfig(valid_ir).IsOk());
 
   // 3. Disallowed arch/board pairs and feature flags.
@@ -2426,7 +2425,6 @@ TEST(MachineComponentsTest, X86Q35BoardDefaultsValidationAndBootArgs) {
 
   auto with_mmio = base;
   with_mmio.platform.virtio_transport = prism::VirtioTransportMode::MMIO;
-  with_mmio.platform.virtio_transport_explicit = true;
   expect_invalid(with_mmio);
 
   auto with_hvf = base;
@@ -3036,6 +3034,165 @@ TEST(MachineComponentsTest, DeferredPostAccessDebugReplayInIrInterpAndJit) {
   if (prism::HostHasJitBackend()) {
     run_replay_suite(/*use_jit=*/true);
   }
+}
+
+TEST(MachineComponentsTest, BoardDescriptorLookupAndValidationRules) {
+  // 1. Valid `(GuestArch, BoardKind)` descriptors exist with non-null factory hooks.
+  const prism::BoardDescriptor* rv_virt =
+      prism::FindBoardDescriptor(prism::GuestArch::RISCV64, prism::BoardKind::VIRT);
+  ASSERT_NE(rv_virt, nullptr);
+  EXPECT_EQ(rv_virt->name, "virt");
+  EXPECT_EQ(rv_virt->default_cpus, 1U);
+  EXPECT_TRUE(rv_virt->supports_htif);
+  EXPECT_TRUE(rv_virt->supports_aia);
+  EXPECT_TRUE(rv_virt->supports_bios);
+  EXPECT_TRUE(rv_virt->supports_dtb);
+  EXPECT_NE(rv_virt->create_fn, nullptr);
+
+  const prism::BoardDescriptor* rv_fu540 =
+      prism::FindBoardDescriptor(prism::GuestArch::RISCV64, prism::BoardKind::SIFIVE_U);
+  ASSERT_NE(rv_fu540, nullptr);
+  EXPECT_EQ(rv_fu540->name, "sifive_u");
+  EXPECT_EQ(rv_fu540->min_cpus, 2U);
+  EXPECT_EQ(rv_fu540->max_cpus, 5U);
+  EXPECT_EQ(rv_fu540->default_cpus, 2U);
+  EXPECT_FALSE(rv_fu540->supports_pci_virtio);
+  EXPECT_FALSE(rv_fu540->supports_mmio_virtio);
+  EXPECT_FALSE(rv_fu540->supports_virtio_console);
+  EXPECT_FALSE(rv_fu540->supports_virtio_gpu);
+  EXPECT_FALSE(rv_fu540->supports_virtio_fs);
+  EXPECT_FALSE(rv_fu540->supports_virtio_snd);
+  EXPECT_TRUE(rv_fu540->supports_htif);
+  EXPECT_TRUE(rv_fu540->supports_bios);
+  EXPECT_TRUE(rv_fu540->supports_dtb);
+  EXPECT_NE(rv_fu540->create_fn, nullptr);
+
+  const prism::BoardDescriptor* arm_virt =
+      prism::FindBoardDescriptor(prism::GuestArch::AARCH64, prism::BoardKind::VIRT);
+  ASSERT_NE(arm_virt, nullptr);
+  EXPECT_EQ(arm_virt->name, "virt");
+  EXPECT_FALSE(arm_virt->supports_htif);
+  EXPECT_FALSE(arm_virt->supports_bios);
+  EXPECT_TRUE(arm_virt->supports_dtb);
+  EXPECT_TRUE(arm_virt->supports_hvf);
+  EXPECT_TRUE(arm_virt->supports_kvm);
+  EXPECT_NE(arm_virt->create_fn, nullptr);
+
+  const prism::BoardDescriptor* x86_q35 =
+      prism::FindBoardDescriptor(prism::GuestArch::X86_64, prism::BoardKind::Q35);
+  ASSERT_NE(x86_q35, nullptr);
+  EXPECT_EQ(x86_q35->name, "q35");
+  EXPECT_TRUE(x86_q35->supports_pci_virtio);
+  EXPECT_FALSE(x86_q35->supports_mmio_virtio);
+  EXPECT_FALSE(x86_q35->supports_htif);
+  EXPECT_FALSE(x86_q35->supports_bios);
+  EXPECT_FALSE(x86_q35->supports_dtb);
+  EXPECT_FALSE(x86_q35->supports_hvf);
+  EXPECT_FALSE(x86_q35->supports_kvm);
+  EXPECT_NE(x86_q35->create_fn, nullptr);
+
+  // Invalid pairs return `nullptr`.
+  EXPECT_EQ(prism::FindBoardDescriptor(prism::GuestArch::X86_64, prism::BoardKind::VIRT), nullptr);
+  EXPECT_EQ(prism::FindBoardDescriptor(prism::GuestArch::AARCH64, prism::BoardKind::Q35), nullptr);
+  EXPECT_EQ(prism::FindBoardDescriptor(prism::GuestArch::RISCV64, prism::BoardKind::Q35), nullptr);
+  EXPECT_EQ(prism::FindBoardDescriptor(prism::GuestArch::X86_64, prism::BoardKind::SIFIVE_U),
+            nullptr);
+  EXPECT_EQ(prism::FindBoardDescriptor(prism::GuestArch::AARCH64, prism::BoardKind::SIFIVE_U),
+            nullptr);
+
+  // 2. Reject `enable_htif = true` on non-HTIF boards (`aarch64 virt`, `x86_64 q35`).
+  auto expect_invalid = [](const prism::MachineConfig& cfg) {
+    const prism::Status st = prism::ValidateBoardConfig(cfg);
+    EXPECT_FALSE(st.IsOk());
+    EXPECT_EQ(st.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  };
+
+  prism::MachineConfig arm_htif{};
+  arm_htif.platform.arch = prism::GuestArch::AARCH64;
+  arm_htif.platform.board_kind = prism::BoardKind::VIRT;
+  arm_htif.runtime.enable_htif = true;
+  expect_invalid(arm_htif);
+
+  prism::MachineConfig x86_htif{};
+  x86_htif.platform.arch = prism::GuestArch::X86_64;
+  x86_htif.platform.board_kind = prism::BoardKind::Q35;
+  x86_htif.runtime.enable_htif = true;
+  expect_invalid(x86_htif);
+
+  // 3. `sifive_u` rejects explicit `virtio_transport`, `ConsoleMode::VIRTIO`,
+  //    `vnc`, `shares`, `audio`, and `aia`, while allowing `AUTO`/`UART` and `std::nullopt`.
+  prism::MachineConfig fu_base{};
+  fu_base.platform.arch = prism::GuestArch::RISCV64;
+  fu_base.platform.board_kind = prism::BoardKind::SIFIVE_U;
+  fu_base.platform.num_cpus = 2U;
+  fu_base.platform.console_mode = prism::MachineConfig::ConsoleMode::AUTO;
+  EXPECT_TRUE(prism::ValidateBoardConfig(fu_base).IsOk());
+
+  auto fu_uart = fu_base;
+  fu_uart.platform.console_mode = prism::MachineConfig::ConsoleMode::UART;
+  EXPECT_TRUE(prism::ValidateBoardConfig(fu_uart).IsOk());
+
+  auto fu_vt_pci = fu_base;
+  fu_vt_pci.platform.virtio_transport = prism::VirtioTransportMode::PCI;
+  expect_invalid(fu_vt_pci);
+
+  auto fu_con_virtio = fu_base;
+  fu_con_virtio.platform.console_mode = prism::MachineConfig::ConsoleMode::VIRTIO;
+  expect_invalid(fu_con_virtio);
+
+  // 4. `EffectiveVirtioTransport()` and `EffectiveVirtioFsDaxMb()` single-point defaults.
+  prism::MachineConfig jit_cfg{};
+  jit_cfg.platform.arch = prism::GuestArch::AARCH64;
+  jit_cfg.platform.board_kind = prism::BoardKind::VIRT;
+  jit_cfg.platform.exec_mode = prism::MachineConfig::ExecMode::JIT;
+  EXPECT_EQ(jit_cfg.platform.EffectiveVirtioTransport(), prism::VirtioTransportMode::PCI);
+  EXPECT_EQ(jit_cfg.platform.EffectiveVirtioFsDaxMb(), prism::kVirtioFsDefaultDaxMb);
+
+  jit_cfg.platform.virtio_transport = prism::VirtioTransportMode::MMIO;
+  EXPECT_EQ(jit_cfg.platform.EffectiveVirtioTransport(), prism::VirtioTransportMode::MMIO);
+
+  for (auto accel_mode :
+       {prism::MachineConfig::ExecMode::HVF, prism::MachineConfig::ExecMode::KVM}) {
+    prism::MachineConfig accel_cfg{};
+    accel_cfg.platform.arch = prism::GuestArch::AARCH64;
+    accel_cfg.platform.board_kind = prism::BoardKind::VIRT;
+    accel_cfg.platform.exec_mode = accel_mode;
+    EXPECT_FALSE(accel_cfg.platform.virtio_fs_dax_mb.has_value());
+    EXPECT_EQ(accel_cfg.platform.EffectiveVirtioFsDaxMb(), 0U);
+    EXPECT_TRUE(prism::ValidateBoardConfig(accel_cfg).IsOk());
+
+    accel_cfg.platform.virtio_fs_dax_mb = 64U;
+    EXPECT_EQ(accel_cfg.platform.EffectiveVirtioFsDaxMb(), 64U);
+    expect_invalid(accel_cfg);
+
+    accel_cfg.platform.virtio_fs_dax_mb = 0U;
+    EXPECT_TRUE(prism::ValidateBoardConfig(accel_cfg).IsOk());
+  }
+}
+
+TEST(MachineComponentsTest, ComputeDramBytesBoundsAndOverflow) {
+  constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+
+  auto ok_res = prism::ComputeDramBytes(16U, 64ULL * kMiB, "TestBoard");
+  ASSERT_TRUE(ok_res.IsOk()) << ok_res.GetStatus().Message();
+  EXPECT_EQ(ok_res.Value(), 16ULL * kMiB);
+
+  auto exact_res = prism::ComputeDramBytes(64U, 64ULL * kMiB, "TestBoard");
+  ASSERT_TRUE(exact_res.IsOk()) << exact_res.GetStatus().Message();
+  EXPECT_EQ(exact_res.Value(), 64ULL * kMiB);
+
+  auto zero_res = prism::ComputeDramBytes(0U, 64ULL * kMiB, "TestBoard");
+  ASSERT_FALSE(zero_res.IsOk());
+  EXPECT_EQ(zero_res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+
+  auto over_max_res = prism::ComputeDramBytes(65U, 64ULL * kMiB, "TestBoard");
+  ASSERT_FALSE(over_max_res.IsOk());
+  EXPECT_EQ(over_max_res.GetStatus().Code(), prism::ErrorCode::OUT_OF_RANGE);
+
+  auto overflow_res =
+      prism::ComputeDramBytes(std::numeric_limits<size_t>::max(), ~uint64_t{0}, "TestBoard");
+  ASSERT_FALSE(overflow_res.IsOk());
+  EXPECT_EQ(overflow_res.GetStatus().Code(), prism::ErrorCode::OVERFLOW_ERROR);
 }
 
 }  // namespace

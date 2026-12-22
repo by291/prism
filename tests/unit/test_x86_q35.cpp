@@ -3470,7 +3470,7 @@ TEST(X86Q35MachineTest, VirtioPcieMsixDaxAndMultiCpuAffinity) {
     cfg.platform.enable_virtio_rng = true;
     cfg.platform.console_mode = MachineConfig::ConsoleMode::AUTO;
     cfg.platform.net_mode = MachineConfig::NetMode::NONE;
-    cfg.platform.audio_spec = "null";
+    cfg.platform.audio = prism::AudioConfig{.kind = prism::AudioBackendKind::NULL_SINK};
     cfg.platform.shares = {prism::ShareConfig{share_path.string(), "hostshare", false}};
     cfg.platform.virtio_fs_dax_mb = kVirtioFsDaxMb;
     cfg.boot.kernel_path = kernel_path;

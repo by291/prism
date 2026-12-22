@@ -21,23 +21,6 @@
 #include "machine/host_console.hpp"
 
 namespace prism {
-namespace {
-
-Result<size_t> ComputeDramBytes(size_t ram_mb) {
-  if (ram_mb == 0U) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT, "X86Q35Board: ram_mb must be greater than 0");
-  }
-
-  constexpr size_t kBytesPerMb = 1024ULL * 1024ULL;
-  if (ram_mb > std::numeric_limits<size_t>::max() / kBytesPerMb) {
-    return Status::Error(ErrorCode::OVERFLOW_ERROR,
-                         "X86Q35Board: ram_mb overflows host address space");
-  }
-
-  return ram_mb * kBytesPerMb;
-}
-
-}  // namespace
 
 // -----------------------------------------------------------------------------
 // X86Q35Board
@@ -79,7 +62,8 @@ Result<std::unique_ptr<X86Q35Board>> X86Q35Board::Create(const PlatformBoardConf
                          "X86Q35Board: VirtIO-MMIO transport is not supported on q35 (use pci)");
   }
 
-  auto dram_bytes_res = ComputeDramBytes(cfg.ram_mb);
+  auto dram_bytes_res =
+      ComputeDramBytes(cfg.ram_mb, std::numeric_limits<uint64_t>::max(), "X86Q35Board");
   if (!dram_bytes_res.IsOk()) {
     return dram_bytes_res.GetStatus();
   }
