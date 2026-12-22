@@ -67,7 +67,9 @@ struct CoreAudioOutput::Impl {
   std::deque<PendingPcm> ca_waiting_queue_;
   std::deque<CompletedPcm> ca_completed_queue_;
   size_t ca_inflight_bytes_ = 0U;
-  WakeCallback wake_cb_;
+  // Immutable shared wrapper so the RT callback only bumps a refcount under
+  // `ca_mu_` and never allocates or frees a `std::function` target under lock.
+  std::shared_ptr<const WakeCallback> wake_cb_;
 
   void InvokePcmCallbackOnLoop(uint64_t pcm_token, bool ok, uint32_t latency_bytes) {
     if (pcm_cb_) {
@@ -85,7 +87,7 @@ struct CoreAudioOutput::Impl {
     uint64_t enqueued_token = 0ULL;
     size_t enqueued_bytes = 0U;
     size_t slot_idx = kNumCoreAudioBuffers;
-    WakeCallback wake_cb;
+    std::shared_ptr<const WakeCallback> wake_cb;
 
     {
       std::lock_guard<std::mutex> lock(self->ca_mu_);
@@ -164,8 +166,8 @@ struct CoreAudioOutput::Impl {
       }
     }
 
-    if (wake_cb) {
-      wake_cb();
+    if (wake_cb && *wake_cb) {
+      (*wake_cb)();
     }
   }
 
@@ -437,8 +439,15 @@ CoreAudioOutput::~CoreAudioOutput() {
 }
 
 void CoreAudioOutput::SetWakeCallback(WakeCallback cb) {
-  std::lock_guard<std::mutex> lock(impl_->ca_mu_);
-  impl_->wake_cb_ = std::move(cb);
+  // Allocate the replacement target and destroy the previous target strictly
+  // outside `ca_mu_` so CoreAudio's RT callback only bumps a refcount inside
+  // the lock and never contends with heap allocation/free.
+  std::shared_ptr<const WakeCallback> next =
+      cb ? std::make_shared<const WakeCallback>(std::move(cb)) : nullptr;
+  {
+    std::lock_guard<std::mutex> lock(impl_->ca_mu_);
+    impl_->wake_cb_.swap(next);
+  }
 }
 
 void CoreAudioOutput::SetPcmCompleteCallback(PcmCompleteCallback cb) {
