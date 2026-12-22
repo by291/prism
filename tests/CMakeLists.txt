@@ -99,14 +99,18 @@ prism_add_unit_test_target(prism_hw_host_tests
     unit/test_aia.cpp
     unit/test_arm_hw.cpp
     unit/test_audio.cpp
-    unit/test_devices.cpp
+    unit/test_devices_async_io.cpp
+    unit/test_devices_intc_timer.cpp
+    unit/test_devices_uart_rtc_bus.cpp
+    unit/test_devices_virtio.cpp
     unit/test_display.cpp
     unit/test_hvf.cpp
     unit/test_kvm.cpp
     unit/test_net.cpp
     unit/test_pci.cpp
     unit/test_sifive_u.cpp
-    unit/test_virtio_fs.cpp
+    unit/test_virtio_fs_dax_async.cpp
+    unit/test_virtio_fs_ops.cpp
     unit/test_x86_hw.cpp
   LIBS
     prism_hw
@@ -121,9 +125,13 @@ prism_add_unit_test_target(prism_machine_tests
     unit/test_a64_baremetal.cpp
     unit/test_arm_virt_machine.cpp
     unit/test_fdt_boot.cpp
-    unit/test_gdb_stub.cpp
-    unit/test_machine_components.cpp
+    unit/test_gdb_aarch64.cpp
+    unit/test_gdb_riscv.cpp
+    unit/test_gdb_rsp.cpp
+    unit/test_gdb_x86.cpp
+    unit/test_machine_config_board.cpp
     unit/test_machine_elf.cpp
+    unit/test_machine_runtime_smp.cpp
     unit/test_smp.cpp
     unit/test_x86_baremetal_int.cpp
     unit/test_x86_baremetal_sys_fp.cpp
