@@ -42,6 +42,8 @@ add_library(prism_host STATIC
   fs/dax_window.cpp
   fs/fuse_codec.cpp
   fs/fuse_handle_table.cpp
+  fs/fuse_ops_io.cpp
+  fs/fuse_ops_meta.cpp
   fs/fuse_server.cpp
   fs/sandbox_inode_table.cpp
   fs/share_config.cpp
@@ -54,11 +56,14 @@ add_library(prism_host STATIC
   display/vnc_auth.cpp
   display/vnc_config.cpp
   display/vnc_keymap.cpp
+  display/vnc_protocol.cpp
   display/vnc_server.cpp
 
   # Host audio backend (macOS CoreAudio, paced null, WAV capture) and parser.
   audio/audio_config.cpp
+  audio/coreaudio_backend.cpp
   audio/host_audio_backend.cpp
+  audio/wav_audio_backend.cpp
 
   # Platform-neutral host hypervisor contracts and optional native backend.
   virt/hypervisor.cpp
