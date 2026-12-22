@@ -4,12 +4,12 @@
 
 ## Highlights
 
-- **Guest Architectures (`--arch`):**
-  - **`riscv64`** (default): `RV64GC` + Bitmanip (`Zba/Zbb/Zbc/Zbs`) + `Zicond`/`Zicboz`/`Zicbom`/`Zicntr`/`Sstc` + `AIA` (`Smaia`/`Ssaia`) + `Sv39`/`Sv48`/`Sv57` (`Svnapot`, `Svpbmt`), 16-region `PMP`, and `Sdtrig`.
+- **Guest Architectures (`--arch`, required on CLI; aliases `arm64`, `amd64`):**
+  - **`riscv64`**: `RV64GC` + Bitmanip (`Zba/Zbb/Zbc/Zbs`) + `Zicond`/`Zicboz`/`Zicbom`/`Zicntr`/`Sstc` + `AIA` (`Smaia`/`Ssaia`) + `Sv39`/`Sv48`/`Sv57` (`Svnapot`, `Svpbmt`), 16-region `PMP`, and `Sdtrig`.
   - **`aarch64`**: ARMv8.0-A + `FEAT_LSE` + `FEAT_PAN` + `FEAT_CRC32` + 128-bit ASIMD/NEON + VMSAv8-64 4K/16K/64K MMU, `GICv3` + `ITS` LPIs, `PL011`/`PL031`, Generic Timer, and built-in `PSCI 1.1`.
   - **`x86_64`**: `x86-64-v2` (Long Mode + 16/32-bit AP trampoline bring-up) + 80-bit x87 (`softfp::Float80`) + MMX + SSE..SSE4.2 + `POPCNT`/`CMPXCHG16B`/`FSGSBASE`/`SMEP`/`SMAP`/`ERMS`/`RDTSCP`, 4-level paging (`4 KiB`/`2 MiB`/`1 GiB`, `NX`/`WP`/`SMEP`/`SMAP`), per-CPU xAPIC + 24-pin IOAPIC + PCIe MSI-X, and static ACPI v2/v6 tables (`RSDP`/`XSDT`/`FADT`/`MADT`/`MCFG`/`DSDT`).
 - **Execution Engines (`--exec`):**
-  - **`jit`** (default): Flat SSA IR -> optimizer -> linear-scan RegAlloc -> native **ARM64** / **SysV `x86_64`** JIT (`AsmJit`) with 4-bank inline `SoftTLB` and shared SMP `CodeCache` (`0.58x–0.93x` vs. QEMU TCG across RV64/ARM64 Linux 6.12 workloads, with lazy-CC backward flag-liveness + bulk `REP MOVS`/`STOS` on `x86_64`).
+  - **`jit`** (CLI default) & **`auto`** (`Makefile` / `scripts/linux.py` default, selecting host `hvf`/`kvm` when available and falling back to `jit`): Flat SSA IR -> optimizer -> linear-scan RegAlloc -> native **ARM64** / **SysV `x86_64`** JIT (`AsmJit`) with 4-bank inline `SoftTLB` and shared SMP `CodeCache` (`0.58x–0.93x` vs. QEMU TCG across RV64/ARM64 Linux 6.12 workloads, with lazy-CC backward flag-liveness + bulk `REP MOVS`/`STOS` on `x86_64`).
   - **`hvf`** / **`kvm`** (`--arch aarch64 -M virt`): Native hardware virtualization via macOS Apple Silicon `Hypervisor.framework` (`hv_gic` + GICv2m, `0.51x–0.97x` vs. QEMU HVF) and Linux ARM64 `/dev/kvm` (`VGIC_V3 + ITS`, in-kernel PSCI, 2 MiB THP, `0.95x–0.99x` vs. QEMU KVM).
   - **`ir-interp`**: Reference flat-IR interpreter across all 3 architectures for differential verification and debugging.
 - **Debugging & Runtime:** All-stop multi-CPU GDB RSP stub (`riscv64-elf-gdb`, `aarch64-elf-gdb`, and `i386:x86-64` `gdb`/`x86_64-elf-gdb` with full Target XML across JIT/IR/HVF/KVM), `libuv` host I/O loop, interactive TTY console (`Ctrl-A x`), and zero-dependency pure-C++20 IEEE-754 SoftFP (`binary16`/`32`/`64` + 80-bit `Float80`) + HardFloat fast paths.
@@ -18,7 +18,7 @@
 
 | `--arch` | `-M` / `--machine` | `--smp` | Execution Engines | Interrupts & Firmware / Boot | VirtIO 1.2 & Verified Guests |
 |---|---|---|---|---|---|
-| `riscv64` (default) | `virt` (default) | `1..8` | `jit`, `ir-interp` | CLINT + PLIC or AIA (`APLIC`/`IMSIC` MSI-X); OpenSBI + DTB | PCIe MSI-X & MMIO (all 8 classes + BAR4 DAX); Linux 6.12 LTS, `xv6-riscv`, `riscv-tests` |
+| `riscv64` | `virt` (default) | `1..8` | `jit`, `ir-interp` | CLINT + PLIC or AIA (`APLIC`/`IMSIC` MSI-X); OpenSBI + DTB | PCIe MSI-X & MMIO (all 8 classes + BAR4 DAX); Linux 6.12 LTS, `xv6-riscv`, `riscv-tests` |
 | `riscv64` | `sifive_u` | `2..5` (default `2`) | `jit`, `ir-interp` | Heterogeneous E51 + U54, CLINT + 53-source PLIC; OpenSBI + DTB | Cadence GEM Ethernet, QSPI SPI NOR & SD, PWM, GPIO reset; Debian 6.12 LTS |
 | `aarch64` | `virt` (default) | `1..8` | `jit`, `ir-interp`, `hvf`, `kvm` | `GICv3` + `ITS` LPIs (or `hv_gic` + GICv2m); direct `Image` + built-in `PSCI 1.1` + DTB | PCIe MSI-X & MMIO (all 8 classes + BAR4 DAX on JIT/IR); Alpine Linux 6.12 LTS + X11/VNC desktop |
 | `x86_64` | `q35` (default) | `1..8` | `jit`, `ir-interp` | Per-CPU xAPIC + 24-pin IOAPIC + MSI-X, `INIT-SIPI-SIPI`; direct 64-bit `bzImage` / ELF64 + ACPI v2/v6 | PCIe-only MSI-X (all 8 classes + BAR4 DAX), ACPI S5 poweroff, `0x0CF9` reboot; Alpine Linux 6.12 LTS + X11/VNC desktop |
@@ -28,23 +28,22 @@
 Requires a C++20 compiler, CMake >= 3.24, Ninja, Python 3, `pkg-config`, and `vcpkg` (`VCPKG_ROOT` set).
 
 ```bash
-# Build and run all 641 unit & IR-vs-JIT differential tests
-cmake --preset default
-cmake --build --preset default --parallel
-ctest --preset default --output-on-failure -j 8
+# Build, run all 642 CTest + 69 script tests, and verify static hygiene/DAG/format gates
+make build
+make test
+make check
 
-# Boot upstream Alpine Linux 6.12 LTS (RISC-V, ARM64, or x86_64)
-./scripts/linux.py fetch && ./scripts/linux.py run --smp 3
-./scripts/linux.py fetch --arch aarch64 && ./scripts/linux.py run --arch aarch64 --smp 4
-./scripts/linux.py fetch --arch x86_64 && ./scripts/linux.py run --arch x86_64 --smp 4
+# Boot upstream Alpine Linux 6.12 LTS (auto-derives host ARCH and EXEC=auto HVF/KVM)
+make run                              # host ISA (e.g. aarch64 + HVF on Apple Silicon)
+make run ARCH=riscv64 SMP=3           # RISC-V 64 virt
+make run ARCH=x86_64 SMP=4            # x86_64 Q35
 
 # Optional: x86_64 graphical Alpine X11/JWM desktop over VNC + audio, or GDB attach
-./scripts/linux.py fetch --arch x86_64 --desktop
-./scripts/linux.py run --arch x86_64 --desktop --vnc 5900,password=prism --display 1024x768
-./scripts/linux.py run --arch x86_64 --smp 2 --gdb 1234
+make run ARCH=x86_64 DESKTOP=1 VNC=5900,password=prism DISPLAY_RES=1024x768
+make gdb ARCH=x86_64 SMP=2 GDB=1234
 ```
 
-See [docs/usage.md](docs/usage.md) for all presets, static checks, Q35/HVF/KVM/SiFive/AIA/VNC/desktop workflows, QEMU benchmarks, and direct CLI/GDB examples.
+Run `make help` for all targets and knobs, or see [docs/usage.md](docs/usage.md) for CMake presets, static checks, `scripts/linux.py`, Q35/HVF/KVM/SiFive/AIA/VNC/desktop workflows, QEMU benchmarks, and direct CLI/GDB examples.
 
 ## Architecture
 
