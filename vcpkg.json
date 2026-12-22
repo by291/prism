@@ -1,8 +1,8 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "prism",
-  "version": "0.1.0",
-  "description": "Multi-architecture full-system emulator and hardware-accelerated VMM (riscv64 & aarch64)",
+  "version": "0.2.0",
+  "description": "Multi-architecture full-system emulator and hardware-accelerated VMM (riscv64, aarch64 & x86_64)",
   "builtin-baseline": "9a5dfef5d1a0438a7d24856a85bd60f309d355e9",
   "dependencies": [
     "asmjit",

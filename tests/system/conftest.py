@@ -37,7 +37,7 @@ _STATS_INT_FIELDS = {
     "tbs_compiled",
     "tlb_hits",
     "tlb_misses",
-    "direct_chain_hits",
+    "direct_chains_installed",
     "indirect_cache_hits",
     "code_cache_flushes",
     "page_invalidations",

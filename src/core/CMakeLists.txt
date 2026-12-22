@@ -62,8 +62,15 @@ add_library(prism_core STATIC
   arch/x86_64/x86_x87_helpers.cpp
 )
 
+configure_file(
+  ${CMAKE_CURRENT_SOURCE_DIR}/version.hpp.in
+  ${PROJECT_BINARY_DIR}/generated/prism/version.hpp
+  @ONLY
+)
+
 target_include_directories(prism_core PUBLIC
   ${PROJECT_SOURCE_DIR}/src
+  ${PROJECT_BINARY_DIR}/generated
 )
 
 target_link_libraries(prism_core

@@ -12,8 +12,8 @@
 //       * DNS IP:     `10.0.2.3` (forwards UDP :53 to host upstream resolver)
 //   - `HostFwdRule`: `tcp:[bind_addr]:<host_port>-[guest_ip]:<guest_port>`
 //     (supporting `host_port == 0` for ephemeral OS-assigned ports in tests).
-//   - `ParseNetOption()`: supports `none`, `user`, and
-//     `user,hostfwd=...,hostfwd=...` shorthand.
+//   - `ParseNetOption()`: accepts `none` (or empty) and `user`. Port-forward
+//     rules are supplied separately via repeatable `--hostfwd <spec>`.
 // =============================================================================
 
 #include <array>
@@ -64,9 +64,8 @@ struct UserNetConfig {
 // `tcp:[bind_addr]:<host_port>-[guest_ip]:<guest_port>`.
 Result<HostFwdRule> ParseHostFwdRule(std::string_view spec);
 
-// Parses a `--net` CLI value (`none`, `user`, or `user,hostfwd=...,hostfwd=...`).
-// Appends any inline `hostfwd=` rules onto `hostfwds_out`.
-Status ParseNetOption(std::string_view spec, bool& enable_user_net_out,
-                      std::vector<HostFwdRule>& hostfwds_out);
+// Parses a `--net` CLI value (`none` or `user`). Port-forward rules must be
+// supplied via repeatable `--hostfwd <spec>`.
+Status ParseNetOption(std::string_view spec, bool& enable_user_net_out);
 
 }  // namespace prism

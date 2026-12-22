@@ -7,7 +7,7 @@
 // Zero-dependency, thread-safe, deterministic IEEE 754-2008 floating-point
 // arithmetic engine shared across `riscv64` (`core/arch/riscv/fp_helpers.cpp`),
 // `aarch64` (`core/arch/aarch64/a64_fp_helpers.cpp`), and `x86_64`
-// (`core/arch/x86_64/x86_fp_helpers.cpp`):
+// (`core/arch/x86_64/x86_{sse_fp,x87}_helpers.cpp`):
 //   - Single-precision (`f32`), double-precision (`f64`), and half-precision
 //     (`f16` conversion) arithmetic, exact 128-bit single-rounding FMA,
 //     restoring division, digit-by-digit square root, round-to-integral, and

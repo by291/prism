@@ -22,7 +22,7 @@
 //     - `FlushVaddrCache()` increments `VaddrFlushCount()` via `LocalVaddrCache`.
 //     - `InvalidatePhysPage()` and `FlushAll()` clear vaddr entries via
 //       `LocalVaddrCache::ClearEntries()` WITHOUT inflating `VaddrFlushCount()`.
-//     - `Chain()` increments `ChainCount()` and `stats_->direct_chain_hits` only
+//     - `Chain()` increments `ChainCount()` and `stats_->direct_chains_installed` only
 //       when a new or re-targeted patch is actually applied.
 //     - `Insert()` never modifies `stats_->tbs_compiled` (callers count compiles).
 // =============================================================================

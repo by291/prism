@@ -17,9 +17,11 @@
 #include "host/net/net_config.hpp"
 #include "machine/machine.hpp"
 #include "machine/platform_config.hpp"
+#include "prism/version.hpp"
 
 int main(int argc, char** argv) {
   CLI::App app{"prism — Full-system multi-architecture QEMU-inspired JIT emulator", "prism"};
+  app.set_version_flag("-V,--version", fmt::format("prism {}", prism::kVersionString));
 
   prism::MachineConfig cfg;
   std::string arch_name = "riscv64";
@@ -89,7 +91,7 @@ int main(int argc, char** argv) {
   console_opt->default_val("auto")->check(CLI::IsMember({"auto", "uart", "virtio"}));
   auto* net_opt = app.add_option(
       "--net", net_spec,
-      "Networking mode: none, user, or user,hostfwd=tcp:[bind]:<hport>-[gip]:<gport>");
+      "Networking mode: none (default) or user (pass port forwards via repeatable --hostfwd)");
   net_opt->default_val("none");
   app.add_option("--hostfwd", hostfwd_specs,
                  "Host-to-guest TCP port forward (repeatable): "
@@ -207,8 +209,7 @@ int main(int argc, char** argv) {
   }
 
   bool enable_user_net = false;
-  if (const prism::Status net_st =
-          prism::ParseNetOption(net_spec, enable_user_net, cfg.platform.hostfwd_rules);
+  if (const prism::Status net_st = prism::ParseNetOption(net_spec, enable_user_net);
       !net_st.IsOk()) {
     fmt::print(stderr, "Error: {}\n", net_st.Message());
     return 1;

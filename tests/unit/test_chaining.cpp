@@ -352,7 +352,7 @@ TEST(ChainingTest, DirectBlockChainingLoopAndBudgetPreemptionReviewFocus5) {
   EXPECT_EQ(h.cpu.gpr[12], 19'998ULL);
   EXPECT_EQ(h.cpu.gpr[11], 0ULL);
   EXPECT_EQ(h.cpu.instret, 49'998ULL);
-  EXPECT_GT(h.stats.direct_chain_hits, 0ULL);
+  EXPECT_GT(h.stats.direct_chains_installed, 0ULL);
   EXPECT_LT(h.trampoline_entries, 30ULL);
 }
 
@@ -755,7 +755,7 @@ TEST(ChainingTest, SmcAndFenceIInvalidateChainedTbsReviewFocus2) {
   h.RunSlice(50);
   ASSERT_TRUE(h.cpu.trap_pending);
   EXPECT_EQ(h.cpu.gpr[10], 11ULL);
-  EXPECT_GT(h.stats.direct_chain_hits, 0ULL);
+  EXPECT_GT(h.stats.direct_chains_installed, 0ULL);
 
   // Review Focus #2: Overwrite the instruction at `0x8000_1000` via `Mmu::store`
   // (`addi x10, x0, 99`), triggering `on_code_page_write` -> `tb_cache.flush_all()`.

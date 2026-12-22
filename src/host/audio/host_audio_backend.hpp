@@ -32,7 +32,7 @@
 //     true)` is always called outside `ca_mu_` on the `IoEventLoop` thread.
 //
 // HEADER HYGIENE: keeps `<AudioToolbox/AudioToolbox.h>` strictly private inside
-// `src/audio/host_audio_backend.cpp`.
+// `src/host/audio/host_audio_backend.cpp`.
 // =============================================================================
 
 #include <cstdint>

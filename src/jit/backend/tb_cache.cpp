@@ -41,7 +41,7 @@ Status TbCache::Chain(CachedTb& from_tb, uint8_t slot, const CachedTb& to_tb) {
   if (newly_chained) {
     ++chain_count_;
     if (stats_ != nullptr) {
-      ++stats_->direct_chain_hits;
+      ++stats_->direct_chains_installed;
     }
   }
 

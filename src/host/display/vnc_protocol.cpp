@@ -247,7 +247,6 @@ void VncServer::ParseClientRxOnLoop() {
         }
 
         supports_desktop_size_ = false;
-        supports_desktop_size_ = false;
         supports_hextile_ = false;
         for (uint16_t i = 0U; i < count; ++i) {
           const int32_t enc = static_cast<int32_t>(LoadBe32(data + 4U + i * 4U));

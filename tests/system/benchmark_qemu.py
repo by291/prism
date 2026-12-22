@@ -35,7 +35,7 @@ class RunResult:
     mips: Optional[float] = None
     tbs_compiled: Optional[int] = None
     tlb_hit_rate: Optional[float] = None
-    direct_chain_hits: Optional[int] = None
+    direct_chains_installed: Optional[int] = None
     indirect_cache_hits: Optional[int] = None
     code_cache_flushes: Optional[int] = None
     page_invalidations: Optional[int] = None
@@ -128,7 +128,7 @@ def run_prism_compute(
         mips=float(stats["mips"]),
         tbs_compiled=int(stats["tbs_compiled"]),
         tlb_hit_rate=float(stats["tlb_hit_rate"]) if inline_stats else None,
-        direct_chain_hits=int(stats["direct_chain_hits"]),
+        direct_chains_installed=int(stats["direct_chains_installed"]),
         indirect_cache_hits=int(stats["indirect_cache_hits"]) if inline_stats else None,
         code_cache_flushes=int(stats["code_cache_flushes"]),
         page_invalidations=int(stats.get("page_invalidations", 0)),
@@ -238,7 +238,7 @@ def run_prism_xv6(
         mips=float(stats["mips"]),
         tbs_compiled=int(stats["tbs_compiled"]),
         tlb_hit_rate=float(stats["tlb_hit_rate"]) if inline_stats else None,
-        direct_chain_hits=int(stats["direct_chain_hits"]),
+        direct_chains_installed=int(stats["direct_chains_installed"]),
         indirect_cache_hits=int(stats["indirect_cache_hits"]) if inline_stats else None,
         code_cache_flushes=int(stats["code_cache_flushes"]),
         page_invalidations=int(stats.get("page_invalidations", 0)),
@@ -336,7 +336,7 @@ def run_prism_elf(
         mips=float(stats["mips"]),
         tbs_compiled=int(stats["tbs_compiled"]),
         tlb_hit_rate=float(stats["tlb_hit_rate"]) if inline_stats else None,
-        direct_chain_hits=int(stats["direct_chain_hits"]),
+        direct_chains_installed=int(stats["direct_chains_installed"]),
         indirect_cache_hits=int(stats["indirect_cache_hits"]) if inline_stats else None,
         code_cache_flushes=int(stats["code_cache_flushes"]),
         page_invalidations=int(stats.get("page_invalidations", 0)),
@@ -371,8 +371,8 @@ def print_report(workload_label: str, prism: RunResult, qemu: Optional[RunResult
         print(f"{'TBs compiled':<28} | {prism.tbs_compiled:>18,} | {'-':>20}")
     if prism.tlb_hit_rate is not None:
         print(f"{'SoftTLB hit rate':<28} | {prism.tlb_hit_rate * 100:>17.2f}% | {'-':>20}")
-    if prism.direct_chain_hits is not None:
-        print(f"{'Direct chain hits':<28} | {prism.direct_chain_hits:>18,} | {'-':>20}")
+    if prism.direct_chains_installed is not None:
+        print(f"{'Direct chains installed':<28} | {prism.direct_chains_installed:>18,} | {'-':>20}")
     if prism.indirect_cache_hits is not None:
         print(f"{'Indirect cache hits':<28} | {prism.indirect_cache_hits:>18,} | {'-':>20}")
     if prism.code_cache_flushes is not None:

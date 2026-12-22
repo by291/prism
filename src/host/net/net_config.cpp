@@ -132,8 +132,7 @@ Result<HostFwdRule> ParseHostFwdRule(std::string_view spec) {
   return rule;
 }
 
-Status ParseNetOption(std::string_view spec, bool& enable_user_net_out,
-                      std::vector<HostFwdRule>& hostfwds_out) {
+Status ParseNetOption(std::string_view spec, bool& enable_user_net_out) {
   if (spec.empty() || spec == "none") {
     enable_user_net_out = false;
     return Status::Ok();
@@ -144,40 +143,10 @@ Status ParseNetOption(std::string_view spec, bool& enable_user_net_out,
     return Status::Ok();
   }
 
-  constexpr std::string_view kUserPrefix = "user,";
-  if (!spec.starts_with(kUserPrefix)) {
-    return Status::Errorf(
-        ErrorCode::INVALID_ARGUMENT,
-        "Invalid --net value '{}' (expected 'none', 'user', or 'user,hostfwd=...')", spec);
-  }
-
-  enable_user_net_out = true;
-  std::string_view remainder = spec.substr(kUserPrefix.size());
-
-  while (!remainder.empty()) {
-    const size_t comma = remainder.find(',');
-    const std::string_view token =
-        (comma == std::string_view::npos) ? remainder : remainder.substr(0U, comma);
-
-    constexpr std::string_view kHostFwdPrefix = "hostfwd=";
-    if (!token.starts_with(kHostFwdPrefix)) {
-      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                            "Unknown --net user option '{}' (expected 'hostfwd=...')", token);
-    }
-
-    auto rule_res = ParseHostFwdRule(token.substr(kHostFwdPrefix.size()));
-    if (!rule_res.IsOk()) {
-      return rule_res.GetStatus();
-    }
-    hostfwds_out.push_back(std::move(rule_res).Value());
-
-    if (comma == std::string_view::npos) {
-      break;
-    }
-    remainder.remove_prefix(comma + 1U);
-  }
-
-  return Status::Ok();
+  return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                        "Invalid --net value '{}' (expected 'none' or 'user'; pass port forwards "
+                        "via repeatable --hostfwd <spec>)",
+                        spec);
 }
 
 }  // namespace prism

@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Decouples Layer 2 `VirtioSndBackend` from concrete Layer 3 host audio
-// implementations (such as `HostAudioBackend` in `src/audio/` backed by macOS
+// implementations (such as `HostAudioBackend` in `src/host/audio/` backed by macOS
 // CoreAudio `AudioQueue`, `IoEventLoop`-paced `null`, or `.wav` capture).
 //
 // CONCURRENCY & LOCK-ORDER CONTRACT:

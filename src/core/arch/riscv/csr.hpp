@@ -9,7 +9,7 @@
 // target XML generation, and trap transitions.
 //
 // ARCHITECTURAL INVARIANTS:
-// 1. All 62 built-in RV64 CSRs live in a shared process-wide `.rodata`
+// 1. All 72 built-in RV64 CSRs live in a shared process-wide `.rodata`
 //    `constexpr` dispatch table indexed by an O(1) `consteval`-validated
 //    lookup table, incurring zero per-hart heap allocations in production.
 // 2. Every CSR declares explicit minimum privilege (`min_priv`), read-only
@@ -292,7 +292,7 @@ class CsrBank {
   // Custom descriptors take precedence over built-in CSRs at the same address.
   Status RegisterCsr(CsrDescriptor desc);
 
-  // Returns the process-wide static table of all 62 built-in RV64 CSR
+  // Returns the process-wide static table of all 72 built-in RV64 CSR
   // descriptors in `.rodata` (declaration order: unprivileged -> supervisor ->
   // machine).
   static std::span<const CsrMeta> BuiltinCsrs() noexcept;

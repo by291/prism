@@ -78,6 +78,9 @@ bool WavAudioWriter::Open(const std::string& path, const AudioStreamParams& para
   file_.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
   file_.flush();
   if (!file_.good()) {
+    file_.close();
+    data_bytes_ = 0ULL;
+    header_dirty_ = false;
     return false;
   }
 

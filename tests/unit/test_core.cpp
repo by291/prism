@@ -25,6 +25,7 @@
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "debug/disassembler.hpp"
+#include "prism/version.hpp"
 
 namespace {
 
@@ -840,6 +841,13 @@ TEST(CoreTest, PosixSocketOpenTcpListenEphemeralAndInvalidHost) {
   EXPECT_FALSE(prism::SetSocketNonBlocking(-1));
   prism::DisableSocketSigPipe(-1);
   EXPECT_GE(prism::SendFlagsNoSigPipe(), 0);
+}
+
+TEST(CoreTest, VersionMetadataMatchesRelease) {
+  EXPECT_EQ(prism::kVersionString, "0.2.0");
+  EXPECT_EQ(prism::kVersionMajor, 0U);
+  EXPECT_EQ(prism::kVersionMinor, 2U);
+  EXPECT_EQ(prism::kVersionPatch, 0U);
 }
 
 }  // namespace

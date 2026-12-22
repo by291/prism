@@ -480,21 +480,25 @@ TEST(NetTest, HostFwdAndNetOptionParser) {
   EXPECT_FALSE(ParseHostFwdRule("tcp:badip:8080-:80").IsOk());
   EXPECT_FALSE(ParseHostFwdRule("tcp::8080").IsOk());
 
-  // `--net` combined parser.
+  // `--net` parser accepts only `""`, `"none"`, and `"user"`.
   bool enabled = true;
-  std::vector<HostFwdRule> rules;
-  ASSERT_TRUE(ParseNetOption("none", enabled, rules).IsOk());
+  ASSERT_TRUE(ParseNetOption("", enabled).IsOk());
   EXPECT_FALSE(enabled);
-  EXPECT_TRUE(rules.empty());
 
-  ASSERT_TRUE(
-      ParseNetOption("user,hostfwd=tcp::8080-:80,hostfwd=tcp:127.0.0.1:2222-:22", enabled, rules)
-          .IsOk());
+  enabled = true;
+  ASSERT_TRUE(ParseNetOption("none", enabled).IsOk());
+  EXPECT_FALSE(enabled);
+
+  ASSERT_TRUE(ParseNetOption("user", enabled).IsOk());
   EXPECT_TRUE(enabled);
-  ASSERT_EQ(rules.size(), 2U);
-  EXPECT_EQ(rules[0].host_port, 8080U);
-  EXPECT_EQ(rules[1].guest_port, 22U);
-  EXPECT_FALSE(ParseNetOption("tap", enabled, rules).IsOk());
+
+  const auto inline_res = ParseNetOption("user,hostfwd=tcp::8080-:80", enabled);
+  EXPECT_FALSE(inline_res.IsOk());
+  EXPECT_EQ(inline_res.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+
+  const auto tap_res = ParseNetOption("tap", enabled);
+  EXPECT_FALSE(tap_res.IsOk());
+  EXPECT_EQ(tap_res.Code(), prism::ErrorCode::INVALID_ARGUMENT);
 
   // Upfront `UserNetConfig` validation in `UserNetBackend::Create()`.
   UserNetConfig bad_mask{};

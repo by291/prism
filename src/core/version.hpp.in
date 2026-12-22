@@ -1,0 +1,21 @@
+#pragma once
+
+// =============================================================================
+// prism/version.hpp — Generated Release Version Metadata
+// =============================================================================
+//
+// Populated at CMake configure time from `project(prism VERSION ...)` in the
+// top-level `CMakeLists.txt`. Do not edit the generated header directly.
+// =============================================================================
+
+#include <cstdint>
+#include <string_view>
+
+namespace prism {
+
+inline constexpr std::string_view kVersionString = "@PROJECT_VERSION@";
+inline constexpr uint32_t kVersionMajor = @PROJECT_VERSION_MAJOR@U;
+inline constexpr uint32_t kVersionMinor = @PROJECT_VERSION_MINOR@U;
+inline constexpr uint32_t kVersionPatch = @PROJECT_VERSION_PATCH@U;
+
+}  // namespace prism

@@ -653,12 +653,12 @@ void Machine::PrintStatsSummary() const {
              "tbs_compiled={}\n"
              "tlb_hits={}\n"
              "tlb_misses={}\n"
-             "direct_chain_hits={}\n"
+             "direct_chains_installed={}\n"
              "indirect_cache_hits={}\n"
              "code_cache_flushes={}\n"
              "page_invalidations={}\n",
              stats_.guest_insns, wall_seconds_, mips, stats_.tbs_compiled, stats_.tlb_hits,
-             stats_.tlb_misses, stats_.direct_chain_hits, stats_.indirect_cache_hits,
+             stats_.tlb_misses, stats_.direct_chains_installed, stats_.indirect_cache_hits,
              stats_.code_cache_flushes, stats_.page_invalidations);
 }
 
@@ -1026,7 +1026,7 @@ Result<int> Machine::Run() {
     stats_.tbs_compiled += ctx->stats.tbs_compiled;
     stats_.tlb_hits += ctx->stats.tlb_hits;
     stats_.tlb_misses += ctx->stats.tlb_misses;
-    stats_.direct_chain_hits += ctx->stats.direct_chain_hits;
+    stats_.direct_chains_installed += ctx->stats.direct_chains_installed;
     stats_.indirect_cache_hits += ctx->stats.indirect_cache_hits;
     stats_.code_cache_flushes += ctx->stats.code_cache_flushes;
     stats_.page_invalidations += ctx->stats.page_invalidations;
@@ -1037,7 +1037,7 @@ Result<int> Machine::Run() {
     stats_.canceled_exits += ctx->stats.canceled_exits;
   }
   if (shared_tb_store_ != nullptr) {
-    stats_.direct_chain_hits += shared_tb_store_->ChainCount();
+    stats_.direct_chains_installed += shared_tb_store_->ChainCount();
     stats_.code_cache_flushes += shared_tb_store_->FlushCount();
     stats_.page_invalidations += shared_tb_store_->PageInvalidationCount();
   }
