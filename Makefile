@@ -62,12 +62,16 @@ DISPLAY_RES ?=
 AUDIO       ?=
 SHARE       ?=
 HOSTFWD     ?=
-GDB         ?= 1234
-RUNS        ?= 3
-ONLY        ?=
-TEST_FILTER ?=
-PYTEST_ARGS ?=
-EXTRA_ARGS  ?=
+GDB          ?= 1234
+RUNS         ?= 3
+ONLY         ?=
+PRISM_ONLY   ?= 0
+SAVE         ?=
+COMPARE      ?=
+XV6_WORKLOAD ?= usertests-q
+TEST_FILTER  ?=
+PYTEST_ARGS  ?=
+EXTRA_ARGS   ?=
 
 FETCH_FLAGS = \
 	--arch "$(ARCH)" \
@@ -98,7 +102,15 @@ BENCH_FLAGS = \
 	--arch "$(ARCH)" \
 	--exec "$(EXEC)" \
 	--runs "$(RUNS)" \
-	$(if $(ONLY),--only "$(ONLY)",)
+	$(if $(ONLY),--only "$(ONLY)",) \
+	$(if $(filter 1,$(PRISM_ONLY)),--prism-only,) \
+	$(if $(SAVE),--save "$(SAVE)",) \
+	$(if $(COMPARE),--compare "$(COMPARE)",)
+
+BAREMETAL_BENCH_FLAGS = \
+	$(if $(filter 1,$(PRISM_ONLY)),--prism-only,) \
+	$(if $(SAVE),--save "$(SAVE)",) \
+	$(if $(COMPARE),--compare "$(COMPARE)",)
 
 RUN_DEPS := $(if $(filter 1,$(QEMU)),,build)
 
@@ -108,7 +120,7 @@ RUN_DEPS := $(if $(filter 1,$(QEMU)),,build)
 
 .PHONY: help configure build test test-unit test-scripts test-system \
         check check-dag check-codegen check-hygiene check-format check-x86-backend \
-        format fetch run gdb bench bench-compute clean clean-all
+        format fetch run gdb bench bench-compute bench-xv6 clean clean-all
 
 help:
 	@echo "prism build & guest workflow (default ARCH=$(DEFAULT_ARCH) from host $(HOST_UNAME_M), PRESET=$(PRESET), EXEC=$(EXEC))"
@@ -126,8 +138,9 @@ help:
 	@echo "  make fetch              Fetch/update Alpine Linux artifacts for ARCH=$(ARCH)"
 	@echo "  make run                Build prism (unless QEMU=1), ensure artifacts, and boot interactive Linux"
 	@echo "  make gdb                Boot Linux with GDB stub listening on :$(GDB)"
-	@echo "  make bench              Run head-to-head Linux 6.12 benchmarks (prism vs QEMU)"
+	@echo "  make bench              Run Linux 6.12 benchmarks (prism vs QEMU; SAVE/COMPARE supported)"
 	@echo "  make bench-compute      Run freestanding RV64 compute_bench vs QEMU"
+	@echo "  make bench-xv6          Run xv6-riscv benchmark vs QEMU (XV6_WORKLOAD=$(XV6_WORKLOAD))"
 	@echo "  make clean              Remove current preset build directory ($(BUILD_DIR))"
 	@echo "  make clean-all          Remove all preset build directories (build, build-debug, build-asan, build-tsan)"
 	@echo ""
@@ -143,6 +156,7 @@ help:
 	@echo "  SHARE='dir:tag:ro'            Host VirtIO-fs share specs (space-separated for multiple)"
 	@echo "  HOSTFWD='tcp::8080-:80'       Host-to-guest TCP forward specs (space-separated for multiple)"
 	@echo "  QEMU=0|1 / STATS=0|1          Run in upstream QEMU instead of prism / print --stats on exit"
+	@echo "  SAVE=<name> / COMPARE=<name>  Save/compare benchmark JSON baseline under build/bench-baselines/"
 
 configure:
 	@if [ ! -f "$(BUILD_DIR)/CMakeCache.txt" ]; then \
@@ -212,10 +226,14 @@ gdb: $(RUN_DEPS)
 	PRISM_BIN="$(abspath $(PRISM_BIN))" $(PY) scripts/linux.py run $(RUN_FLAGS) --gdb "$(GDB)"
 
 bench: build
-	PRISM_BIN="$(abspath $(PRISM_BIN))" $(PY) scripts/linux.py bench $(BENCH_FLAGS)
+	PRISM_BIN="$(abspath $(PRISM_BIN))" $(PY) scripts/bench.py linux $(BENCH_FLAGS)
 
 bench-compute: build
-	PRISM_BIN="$(abspath $(PRISM_BIN))" $(PY) tests/system/benchmark_qemu.py --workload compute
+	PRISM_BIN="$(abspath $(PRISM_BIN))" $(PY) scripts/bench.py compute $(BAREMETAL_BENCH_FLAGS)
+
+bench-xv6: build
+	PRISM_BIN="$(abspath $(PRISM_BIN))" $(PY) scripts/bench.py xv6 \
+		--workload "$(XV6_WORKLOAD)" --smp "$(SMP)" $(BAREMETAL_BENCH_FLAGS)
 
 clean:
 	rm -rf "$(BUILD_DIR)"

@@ -39,19 +39,6 @@ RISCV_TESTS_SUITES = (
     "rv64si-p-",
 )
 
-_STATS_INT_FIELDS = {
-    "guest_insns",
-    "tbs_compiled",
-    "tlb_hits",
-    "tlb_misses",
-    "direct_chains_installed",
-    "indirect_cache_hits",
-    "code_cache_flushes",
-    "page_invalidations",
-}
-_STATS_FLOAT_FIELDS = {"wall_sec", "mips"}
-_STATS_LINE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)$")
-
 
 def resolve_prism_path() -> Path:
     """Resolve the prism binary path from PRISM_BIN or ./build/prism."""
@@ -112,30 +99,7 @@ def resolve_opensbi_bios(linux_dir: Optional[Path] = None) -> Optional[Path]:
 
 def parse_prism_stats(stderr_text: str) -> dict[str, float | int]:
     """Parse `prism --stats` output from stderr into a typed dictionary."""
-    stats: dict[str, float | int] = {}
-    in_block = False
-    for raw_line in stderr_text.splitlines():
-        line = raw_line.strip()
-        if line == "--- prism stats ---":
-            in_block = True
-            stats.clear()
-            continue
-        if not in_block:
-            continue
-        match = _STATS_LINE_RE.match(line)
-        if not match:
-            continue
-        key, val = match.group(1), match.group(2)
-        if key in _STATS_INT_FIELDS:
-            stats[key] = int(val)
-        elif key in _STATS_FLOAT_FIELDS:
-            stats[key] = float(val)
-
-    tlb_hits = int(stats.get("tlb_hits", 0))
-    tlb_misses = int(stats.get("tlb_misses", 0))
-    total_tlb = tlb_hits + tlb_misses
-    stats["tlb_hit_rate"] = (tlb_hits / total_tlb) if total_tlb > 0 else 0.0
-    return stats
+    return _prism_env.parse_prism_stats(stderr_text)
 
 
 class PtyConsole:

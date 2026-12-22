@@ -13,6 +13,7 @@ import argparse
 import os
 import platform as _host_platform
 import pty
+import re
 import select
 import shutil
 import subprocess
@@ -53,6 +54,7 @@ __all__ = (
     "host_supports_hvf",
     "host_supports_kvm",
     "normalize_arch",
+    "parse_prism_stats",
     "resolve_bios",
     "resolve_exec_mode",
 )
@@ -558,6 +560,51 @@ def build_qemu_cmd(
     return cmd
 
 
+_STATS_INT_FIELDS = frozenset(
+    {
+        "guest_insns",
+        "tbs_compiled",
+        "tlb_hits",
+        "tlb_misses",
+        "direct_chains_installed",
+        "indirect_cache_hits",
+        "code_cache_flushes",
+        "page_invalidations",
+        "vm_exits",
+    }
+)
+_STATS_FLOAT_FIELDS = frozenset({"wall_sec", "mips"})
+_STATS_LINE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)$")
+
+
+def parse_prism_stats(stderr_text: str) -> dict[str, float | int]:
+    """Parse `prism --stats` output from stderr into a typed dictionary."""
+    stats: dict[str, float | int] = {}
+    in_block = False
+    for raw_line in stderr_text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("--- prism stats") and line.endswith("---"):
+            in_block = True
+            stats.clear()
+            continue
+        if not in_block:
+            continue
+        match = _STATS_LINE_RE.match(line)
+        if not match:
+            continue
+        key, val = match.group(1), match.group(2)
+        if key in _STATS_INT_FIELDS:
+            stats[key] = int(val)
+        elif key in _STATS_FLOAT_FIELDS:
+            stats[key] = float(val)
+
+    tlb_hits = int(stats.get("tlb_hits", 0))
+    tlb_misses = int(stats.get("tlb_misses", 0))
+    total_tlb = tlb_hits + tlb_misses
+    stats["tlb_hit_rate"] = (tlb_hits / total_tlb) if total_tlb > 0 else 0.0
+    return stats
+
+
 # ---------------------------------------------------------------------------
 # Lightweight PTY Automation Runner
 # ---------------------------------------------------------------------------
@@ -642,21 +689,20 @@ class PtyRunner:
     def send(self, line: str) -> None:
         os.write(self._mfd, (line + "\n").encode("utf-8"))
 
-    def shutdown(self, *, timeout: float = 10.0) -> int:
-        """Issue `poweroff -f`, drain output until exit, and return exit code."""
-        assert self._proc is not None
-        try:
-            self.send("poweroff -f")
-        except OSError:
-            pass
+    def send_raw(self, data: bytes) -> None:
+        os.write(self._mfd, data)
 
+    def _finish_after_trigger(self, *, timeout: float) -> int:
+        assert self._proc is not None
         deadline = time.monotonic() + timeout
         while self._proc.poll() is None and time.monotonic() < deadline:
             ready, _, _ = select.select([self._mfd], [], [], 0.05)
             if ready:
                 try:
-                    if not os.read(self._mfd, 65536):
+                    chunk = os.read(self._mfd, 65536)
+                    if not chunk:
                         break
+                    self.buf.extend(chunk.replace(b"\r", b""))
                 except OSError:
                     break
 
@@ -667,6 +713,24 @@ class PtyRunner:
         rc = self._proc.wait(timeout=5)
         self._close_mfd()
         return rc
+
+    def shutdown(self, *, timeout: float = 10.0) -> int:
+        """Issue `poweroff -f`, drain output until exit, and return exit code."""
+        assert self._proc is not None
+        try:
+            self.send("poweroff -f")
+        except OSError:
+            pass
+        return self._finish_after_trigger(timeout=timeout)
+
+    def shutdown_ctrl_a_x(self, *, timeout: float = 10.0) -> int:
+        """Send `Ctrl-A x` (interactive TTY escape exit) and return exit code."""
+        assert self._proc is not None
+        try:
+            self.send_raw(b"\x01x")
+        except OSError:
+            pass
+        return self._finish_after_trigger(timeout=timeout)
 
     def _close_mfd(self) -> None:
         if self._mfd >= 0:
