@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from conftest import PtyConsole, parse_prism_stats
+
+pytestmark = [pytest.mark.riscv64, pytest.mark.xv6]
 
 
 def test_xv6_boot_shell_and_usertests(

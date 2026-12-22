@@ -13,6 +13,8 @@ import struct
 import termios
 import time
 
+import pytest
+
 from conftest import PtyConsole, parse_prism_stats
 from helpers import (
     PayloadHttpServer,
@@ -24,6 +26,8 @@ from helpers import (
 )
 
 DEFAULT_X86_64_CMDLINE = "console=ttyS0 earlycon=uart,io,0x3f8"
+
+pytestmark = [pytest.mark.x86_64]
 
 
 def test_x86_64_q35_smp4_boot_virtio_pci_msix_reboot_and_no_reboot(

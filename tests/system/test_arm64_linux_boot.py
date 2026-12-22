@@ -27,6 +27,8 @@ from helpers import (
 
 DEFAULT_ARM64_CMDLINE = "console=ttyAMA0 earlycon=pl011,0x09000000"
 
+pytestmark = [pytest.mark.aarch64]
+
 
 def test_arm64_linux_smp2_pci_its_msix_blk_rng_rtc_hvc0_reboot_and_no_reboot(
     prism_bin: Path,

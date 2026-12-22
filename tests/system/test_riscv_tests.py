@@ -9,6 +9,8 @@ import pytest
 
 from conftest import RISCV_TESTS_SUITES, resolve_riscv_tests_dir
 
+pytestmark = [pytest.mark.riscv64, pytest.mark.riscv_tests]
+
 # Explicit exclusion table for genuinely out-of-scope Phase 1 privilege tests
 # (e.g., tests strictly requiring hardware PMP enforcement, writable misa.C,
 # or hardware debug triggers if not self-skipping). All current upstream
