@@ -15,18 +15,18 @@
 //   - `0xFE0..0xFFC`: PrimeCell PID `{0x31, 0x10, 0x04, 0x00}` and CID
 //     `{0x0D, 0xF0, 0x05, 0xB1}`.
 //
-// CONCURRENCY: follows `GoldfishRtc`'s out-of-lock host timer scheduling and
-// drain barrier so `SetAlarmScheduler({}, {})` and `~Pl031()` never deadlock
-// with `IoEventLoop::RemoveTimer()`.
+// CONCURRENCY: delegates out-of-lock host timer scheduling and drain barrier
+// management to `RtcAlarmTimer` so `SetAlarmScheduler({}, {})` and `~Pl031()`
+// never deadlock with `IoEventLoop::RemoveTimer()`.
 // =============================================================================
 
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 
 #include "core/mmio_device.hpp"
 #include "hw/intc/irq_controller.hpp"
+#include "hw/misc/rtc_alarm_timer.hpp"
 
 namespace prism {
 
@@ -35,7 +35,7 @@ class Pl031 final : public Device {
   static constexpr uint64_t kDefaultBase = 0x0901'0000ULL;
   static constexpr uint64_t kSize = 0x1000ULL;
   static constexpr uint32_t kDefaultIrq = 34U;  // SPI 2 -> GIC INTID 34
-  static constexpr uint64_t kMaxTimerDelayMs = 24ULL * 60ULL * 60ULL * 1000ULL;
+  static constexpr uint64_t kMaxTimerDelayMs = RtcAlarmTimer::kMaxTimerDelayMs;
 
   // PL031 register offsets.
   static constexpr uint64_t kRegDr = 0x000ULL;
@@ -48,8 +48,8 @@ class Pl031 final : public Device {
   static constexpr uint64_t kRegIcr = 0x01CULL;
 
   using NowSecFn = std::function<uint64_t()>;
-  using ScheduleTimerFn = std::function<uint64_t(uint64_t delay_ms, std::function<void()> on_fire)>;
-  using CancelTimerFn = std::function<void(uint64_t timer_id)>;
+  using ScheduleTimerFn = RtcAlarmTimer::ScheduleTimerFn;
+  using CancelTimerFn = RtcAlarmTimer::CancelTimerFn;
 
   explicit Pl031(PlatformIrqController& irq_ctrl, uint32_t irq = kDefaultIrq,
                  NowSecFn now_sec_fn = {});
@@ -67,22 +67,10 @@ class Pl031 final : public Device {
   void Reset() override;
 
  private:
-  struct PendingTimerAction {
-    uint64_t cancel_id = 0ULL;
-    CancelTimerFn cancel_cb;
-    bool schedule = false;
-    uint64_t delay_ms = 0ULL;
-    uint64_t generation = 0ULL;
-    ScheduleTimerFn schedule_cb;
-    CancelTimerFn schedule_cancel_cb;
-  };
-
   uint64_t HostNowSec() const;
   uint32_t GuestNowSecLocked() const;
   void UpdateIrqLocked();
-  PendingTimerAction BuildArmActionLocked();
-  PendingTimerAction BuildCancelActionLocked();
-  void ExecuteTimerAction(PendingTimerAction action);
+  RtcAlarmTimer::PendingAction BuildArmActionLocked(bool track_op = true);
   void OnAlarmTimerFired(uint64_t generation);
 
   PlatformIrqController& irq_ctrl_;
@@ -90,8 +78,7 @@ class Pl031 final : public Device {
   NowSecFn now_sec_fn_;
 
   mutable std::mutex mu_;
-  std::condition_variable timer_op_cv_;
-  uint32_t pending_timer_ops_ = 0U;
+  RtcAlarmTimer alarm_timer_;
 
   int64_t offset_sec_ = 0;
   uint32_t match_reg_ = 0U;
@@ -100,11 +87,6 @@ class Pl031 final : public Device {
   bool imsc_ = false;
   bool ris_ = false;
   bool alarm_armed_ = false;
-
-  ScheduleTimerFn schedule_cb_;
-  CancelTimerFn cancel_cb_;
-  uint64_t active_timer_id_ = 0ULL;
-  uint64_t timer_generation_ = 0ULL;
 };
 
 }  // namespace prism

@@ -5,7 +5,6 @@
 #include "hw/x86/x86_cmos_rtc.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <utility>
@@ -256,38 +255,17 @@ std::optional<uint64_t> X86CmosRtc::ComputeNextAlarmSecLocked(uint64_t min_sec) 
          static_cast<uint64_t>(m) * kSecondsPerMinute + static_cast<uint64_t>(s);
 }
 
-X86CmosRtc::PendingTimerAction X86CmosRtc::BuildCancelActionLocked(bool track_op) {
-  PendingTimerAction act{};
-  if (active_timer_id_ != 0ULL) {
-    act.cancel_id = active_timer_id_;
-    act.cancel_cb = cancel_cb_;
-    active_timer_id_ = 0ULL;
-  }
-  ++timer_generation_;
-  if (track_op && act.HasWork()) {
-    ++pending_timer_ops_;
-  }
-  return act;
-}
-
-X86CmosRtc::PendingTimerAction X86CmosRtc::BuildArmActionLocked(uint64_t min_sec, bool track_op) {
-  PendingTimerAction act = BuildCancelActionLocked(/*track_op=*/false);
+RtcAlarmTimer::PendingAction X86CmosRtc::BuildArmActionLocked(uint64_t min_sec, bool track_op) {
   if ((reg_b_ & kRegBAie) == 0U || (reg_b_ & kRegBSet) != 0U) {
     alarm_armed_ = false;
-    if (track_op && act.HasWork()) {
-      ++pending_timer_ops_;
-    }
-    return act;
+    return alarm_timer_.CancelLocked(track_op);
   }
 
   const uint64_t now = GuestNowSecLocked();
   const std::optional<uint64_t> target = ComputeNextAlarmSecLocked(min_sec);
   if (!target.has_value()) {
     alarm_armed_ = false;
-    if (track_op && act.HasWork()) {
-      ++pending_timer_ops_;
-    }
-    return act;
+    return alarm_timer_.CancelLocked(track_op);
   }
 
   armed_target_sec_ = *target;
@@ -299,97 +277,30 @@ X86CmosRtc::PendingTimerAction X86CmosRtc::BuildArmActionLocked(uint64_t min_sec
     const std::optional<uint64_t> next = ComputeNextAlarmSecLocked(now + 1ULL);
     if (!next.has_value()) {
       alarm_armed_ = false;
-      if (track_op && act.HasWork()) {
-        ++pending_timer_ops_;
-      }
-      return act;
+      return alarm_timer_.CancelLocked(track_op);
     }
     armed_target_sec_ = *next;
   }
 
-  if (schedule_cb_) {
-    // Clamp seconds before scaling by 1000 so large deltas can never overflow uint64_t.
-    constexpr uint64_t kMaxDelaySec = kMaxTimerDelayMs / 1000ULL;
-    const uint64_t delta_sec = std::min<uint64_t>(armed_target_sec_ - now, kMaxDelaySec);
-    const uint64_t delay_ms = std::max<uint64_t>(1ULL, delta_sec * 1000ULL);
-    act.schedule = true;
-    act.delay_ms = delay_ms;
-    act.generation = timer_generation_;
-    act.schedule_cb = schedule_cb_;
-    act.schedule_cancel_cb = cancel_cb_;
+  if (alarm_timer_.HasSchedulerLocked()) {
+    // Clamp seconds before scaling by 1000 so large deltas never overflow `uint64_t`;
+    // `RtcAlarmTimer` enforces `[1, kMaxTimerDelayMs]`.
+    constexpr uint64_t kMaxDelaySec = RtcAlarmTimer::kMaxTimerDelayMs / 1000ULL;
+    const uint64_t delta_sec = std::min<uint64_t>(armed_target_sec_ - now, kMaxDelaySec + 1ULL);
+    return alarm_timer_.ArmAfterMsLocked(
+        delta_sec * 1000ULL, [this](uint64_t gen, bool /*clamped*/) { OnAlarmTimerFired(gen); },
+        track_op);
   }
-  if (track_op && act.HasWork()) {
-    ++pending_timer_ops_;
-  }
-  return act;
-}
-
-void X86CmosRtc::ExecuteTimerAction(PendingTimerAction act) {
-  if (!act.HasWork()) {
-    return;
-  }
-
-  // Match `GoldfishRtc`'s drain barrier: keep `pending_timer_ops_` elevated
-  // until cancel, schedule, AND any orphan-timer cancellation have all finished.
-  struct PendingOpGuard {
-    X86CmosRtc& rtc;
-    ~PendingOpGuard() {
-      std::lock_guard<std::mutex> lock(rtc.mu_);
-      assert(rtc.pending_timer_ops_ > 0U);
-      --rtc.pending_timer_ops_;
-      if (rtc.pending_timer_ops_ == 0U) {
-        rtc.timer_op_cv_.notify_all();
-      }
-    }
-  } guard{*this};
-
-  if (act.cancel_id != 0ULL && act.cancel_cb) {
-    act.cancel_cb(act.cancel_id);
-  }
-  if (act.cancel2_id != 0ULL && act.cancel2_cb) {
-    act.cancel2_cb(act.cancel2_id);
-  }
-  if (!act.schedule || !act.schedule_cb) {
-    return;
-  }
-
-  // Re-check liveness under `mu_` so a retiring scheduler is never invoked
-  // after a concurrent `SetAlarmScheduler({}, {})` bumped `timer_generation_`.
-  const uint64_t gen = act.generation;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (timer_generation_ != gen || !alarm_armed_ || active_timer_id_ != 0ULL || !schedule_cb_) {
-      return;
-    }
-  }
-
-  const uint64_t tid = act.schedule_cb(act.delay_ms, [this, gen]() { OnAlarmTimerFired(gen); });
-  if (tid == 0ULL) {
-    return;
-  }
-
-  bool committed = false;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (timer_generation_ == gen && alarm_armed_ && active_timer_id_ == 0ULL && schedule_cb_) {
-      active_timer_id_ = tid;
-      committed = true;
-    }
-  }
-
-  if (!committed && act.schedule_cancel_cb) {
-    act.schedule_cancel_cb(tid);
-  }
+  return alarm_timer_.CancelLocked(track_op);
 }
 
 void X86CmosRtc::OnAlarmTimerFired(uint64_t generation) {
-  PendingTimerAction next{};
+  RtcAlarmTimer::PendingAction next{};
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (timer_generation_ != generation || !alarm_armed_) {
+    if (!alarm_armed_ || !alarm_timer_.ConsumeFireLocked(generation)) {
       return;
     }
-    active_timer_id_ = 0ULL;
 
     const uint64_t now = GuestNowSecLocked();
     if (now < armed_target_sec_) {
@@ -400,67 +311,17 @@ void X86CmosRtc::OnAlarmTimerFired(uint64_t generation) {
       next = BuildArmActionLocked(now + 1ULL);
     }
   }
-  ExecuteTimerAction(std::move(next));
+  alarm_timer_.ExecuteAction(mu_, std::move(next));
 }
 
 void X86CmosRtc::SetAlarmScheduler(ScheduleTimerFn schedule_cb, CancelTimerFn cancel_cb) {
-  PendingTimerAction act{};
-  {
-    std::unique_lock<std::mutex> lock(mu_);
-    // Capture cancellation and detach existing callbacks BEFORE waiting so no
-    // concurrent `WritePort` or `OnAlarmTimerFired` can arm a new timer across
-    // the drain wait, and without incrementing `pending_timer_ops_` so we
-    // never deadlock on our own pending action.
-    act = BuildCancelActionLocked(/*track_op=*/false);
-    schedule_cb_ = {};
-    cancel_cb_ = {};
-
-    // Drain any in-flight timer callback invocation before installing new
-    // callbacks or returning (e.g., `DetachEventLoop` / `~X86CmosRtc`).
-    timer_op_cv_.wait(lock, [this]() { return pending_timer_ops_ == 0U; });
-
-    // Defensively capture any timer installed by a concurrent
-    // `SetAlarmScheduler` call while we waited before overwriting `cancel_cb_`.
-    if (active_timer_id_ != 0ULL) {
-      if (act.cancel_id == 0ULL) {
-        act.cancel_id = active_timer_id_;
-        act.cancel_cb = cancel_cb_;
-      } else {
-        act.cancel2_id = active_timer_id_;
-        act.cancel2_cb = cancel_cb_;
-      }
-      active_timer_id_ = 0ULL;
+  alarm_timer_.SetScheduler(mu_, std::move(schedule_cb), std::move(cancel_cb), [this]() {
+    if ((reg_b_ & kRegBAie) == 0U || (reg_b_ & kRegBSet) != 0U) {
+      return RtcAlarmTimer::PendingAction{};
     }
-
-    schedule_cb_ = std::move(schedule_cb);
-    cancel_cb_ = std::move(cancel_cb);
-    if (schedule_cb_ && (reg_b_ & kRegBAie) != 0U && (reg_b_ & kRegBSet) == 0U) {
-      const uint64_t min_sec = alarm_armed_ ? armed_target_sec_ : (GuestNowSecLocked() + 1ULL);
-      PendingTimerAction arm = BuildArmActionLocked(min_sec, /*track_op=*/false);
-      if (arm.cancel_id != 0ULL) {
-        if (act.cancel_id == 0ULL) {
-          act.cancel_id = arm.cancel_id;
-          act.cancel_cb = std::move(arm.cancel_cb);
-        } else {
-          act.cancel2_id = arm.cancel_id;
-          act.cancel2_cb = std::move(arm.cancel_cb);
-        }
-      }
-      if (arm.schedule) {
-        act.schedule = arm.schedule;
-        act.delay_ms = arm.delay_ms;
-        act.generation = arm.generation;
-        act.schedule_cb = std::move(arm.schedule_cb);
-        act.schedule_cancel_cb = std::move(arm.schedule_cancel_cb);
-      }
-    }
-    // Track this call's own out-of-lock action AFTER draining prior callers so
-    // concurrent `SetAlarmScheduler` calls also serialize cleanly.
-    if (act.HasWork()) {
-      ++pending_timer_ops_;
-    }
-  }
-  ExecuteTimerAction(std::move(act));
+    const uint64_t min_sec = alarm_armed_ ? armed_target_sec_ : (GuestNowSecLocked() + 1ULL);
+    return BuildArmActionLocked(min_sec, /*track_op=*/false);
+  });
 }
 
 void X86CmosRtc::StageFromCurrentGuestTimeLocked() {
@@ -602,7 +463,7 @@ uint8_t X86CmosRtc::ReadRegisterLocked(uint8_t reg, bool side_effects) {
   }
 }
 
-void X86CmosRtc::WriteRegisterLocked(uint8_t reg, uint8_t val, PendingTimerAction& act) {
+void X86CmosRtc::WriteRegisterLocked(uint8_t reg, uint8_t val, RtcAlarmTimer::PendingAction& act) {
   switch (reg) {
     case kRegSeconds:
     case kRegMinutes:
@@ -613,7 +474,7 @@ void X86CmosRtc::WriteRegisterLocked(uint8_t reg, uint8_t val, PendingTimerActio
     case kRegCentury:
       WriteTimeFieldLocked(reg, val);
       if ((reg_b_ & kRegBSet) == 0U && reg != kRegCentury) {
-        act = BuildArmActionLocked(GuestNowSecLocked() + 1ULL);
+        act = BuildArmActionLocked(GuestNowSecLocked() + 1ULL, /*track_op=*/false);
       }
       return;
     case kRegDayOfWeek:
@@ -624,7 +485,7 @@ void X86CmosRtc::WriteRegisterLocked(uint8_t reg, uint8_t val, PendingTimerActio
     case kRegHoursAlarm:
       cmos_[reg] = val;
       if ((reg_b_ & kRegBAie) != 0U && (reg_b_ & kRegBSet) == 0U) {
-        act = BuildArmActionLocked(GuestNowSecLocked() + 1ULL);
+        act = BuildArmActionLocked(GuestNowSecLocked() + 1ULL, /*track_op=*/false);
       }
       return;
     case kRegA:
@@ -644,7 +505,7 @@ void X86CmosRtc::WriteRegisterLocked(uint8_t reg, uint8_t val, PendingTimerActio
       UpdateIrqLocked();
       const bool arm_changed = ((old_b ^ val) & (kRegBAie | kRegBSet | kRegBDm | kRegB24h)) != 0U;
       if (arm_changed) {
-        act = BuildArmActionLocked(GuestNowSecLocked() + 1ULL);
+        act = BuildArmActionLocked(GuestNowSecLocked() + 1ULL, /*track_op=*/false);
       }
       return;
     }
@@ -690,7 +551,7 @@ void X86CmosRtc::WritePort(uint16_t offset, uint8_t size, uint32_t value) {
     return;
   }
 
-  PendingTimerAction act{};
+  RtcAlarmTimer::PendingAction act{};
   {
     std::lock_guard<std::mutex> lock(mu_);
     for (uint8_t i = 0U; i < size; ++i) {
@@ -700,30 +561,24 @@ void X86CmosRtc::WritePort(uint16_t offset, uint8_t size, uint32_t value) {
         index_ = static_cast<uint8_t>(byte & 0x7FU);
         nmi_disabled_ = (byte & 0x80U) != 0U;
       } else if (lane == 1U) {
-        PendingTimerAction next{};
+        RtcAlarmTimer::PendingAction next{};
         WriteRegisterLocked(index_, byte, next);
-        if (next.cancel_id != 0ULL || next.schedule) {
-          if (act.cancel_id == 0ULL) {
-            act.cancel_id = next.cancel_id;
-            act.cancel_cb = std::move(next.cancel_cb);
-          }
-          act.schedule = next.schedule;
-          act.delay_ms = next.delay_ms;
-          act.generation = next.generation;
-          act.schedule_cb = std::move(next.schedule_cb);
-          act.schedule_cancel_cb = std::move(next.schedule_cancel_cb);
-        }
+        act.Merge(std::move(next));
       }
     }
+    if (act.HasWork()) {
+      alarm_timer_.BeginActionLocked();
+      act.tracked = true;
+    }
   }
-  ExecuteTimerAction(std::move(act));
+  alarm_timer_.ExecuteAction(mu_, std::move(act));
 }
 
 void X86CmosRtc::Reset() {
-  PendingTimerAction act{};
+  RtcAlarmTimer::PendingAction act{};
   {
     std::lock_guard<std::mutex> lock(mu_);
-    act = BuildCancelActionLocked();
+    act = alarm_timer_.ResetLocked();
     offset_sec_ = 0;
     cmos_.fill(0U);
     index_ = 0U;
@@ -737,7 +592,7 @@ void X86CmosRtc::Reset() {
     armed_target_sec_ = 0ULL;
     UpdateIrqLocked();
   }
-  ExecuteTimerAction(std::move(act));
+  alarm_timer_.ExecuteAction(mu_, std::move(act));
 }
 
 }  // namespace prism

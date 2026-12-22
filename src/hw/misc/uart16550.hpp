@@ -28,13 +28,13 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <mutex>
 
 #include "core/mmio_device.hpp"
 #include "hw/intc/irq_controller.hpp"
 #include "hw/misc/console_device.hpp"
+#include "hw/misc/serial_fifo_core.hpp"
 
 namespace prism {
 
@@ -94,16 +94,14 @@ class Uart16550 final : public Device, public ConsoleDevice {
  private:
   uint64_t ReadImpl(uint64_t offset, uint8_t size, bool side_effects);
   bool DlabEnabled() const noexcept { return (lcr_ & kLcrDlab) != 0U; }
-  bool RxIrqPending() const noexcept { return (ier_ & kIerRxEnable) != 0U && !rx_fifo_.empty(); }
+  bool RxIrqPending() const noexcept { return (ier_ & kIerRxEnable) != 0U && !fifo_.RxEmpty(); }
   bool TxIrqPending() const noexcept { return (ier_ & kIerTxEnable) != 0U && thre_ip_; }
   void UpdateIrqLocked();
 
   PlatformIrqController& irq_ctrl_;
   uint32_t irq_ = kDefaultIrq;
   mutable std::mutex mu_;
-  std::function<void(uint8_t)> tx_callback_;
-
-  std::deque<uint8_t> rx_fifo_;
+  SerialFifoCore fifo_{kMaxRxFifoBytes};
   uint8_t ier_ = 0U;
   uint8_t lcr_ = 0U;
   uint8_t mcr_ = 0U;

@@ -6,7 +6,7 @@
 //
 // Self-contained QEMU `virt` ARM64 hardware platform owning:
 //   - Physical `AddressSpace` (`DRAM` at `0x4000'0000` + MMIO apertures).
-//   - Thread-safe `ArmSystemCounter` (`62.5 MHz` wall-clock mode for Linux
+//   - Thread-safe `SystemCounter` (`62.5 MHz` wall-clock mode for Linux
 //     `Image` boot, deterministic tick mode for bare-metal ELF64 tests).
 //   - `Gicv3` (`GICD` at `0x0800'0000`, `GITS` at `0x0808'0000`, `GICR` at
 //     `0x080A'0000`, per-CPU `ICC_*_EL1` sysreg targets & Physical LPIs).
@@ -20,11 +20,9 @@
 //     with `BuildArmVirtFdt` DTB v17 synthesis and warm-reboot DRAM reloading.
 // =============================================================================
 
-#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -34,42 +32,13 @@
 #include "hw/intc/gicv3.hpp"
 #include "hw/misc/pl011.hpp"
 #include "hw/misc/pl031.hpp"
+#include "hw/misc/system_counter.hpp"
 #include "machine/boards/arm_virt/arm_psci.hpp"
 #include "machine/boards/arm_virt/arm_virt_map.hpp"
 #include "machine/boards/virtio_board_host.hpp"
 #include "machine/platform_board.hpp"
 
 namespace prism {
-
-// Thread-safe 64-bit ARM Generic Timer physical counter (`CNTPCT_EL0` /
-// `CNTVCT_EL0`) clocked at `arm_virt_map::kTimerFreqHz` (`62.5 MHz`).
-// Supports real host monotonic wall-clock mode (enabled automatically for
-// Linux `Image` boot) and deterministic tick mode for bare-metal ELF64 tests.
-class ArmSystemCounter {
- public:
-  explicit ArmSystemCounter(uint64_t freq_hz = arm_virt_map::kTimerFreqHz) noexcept;
-
-  void EnableWallClock(uint64_t freq_hz = arm_virt_map::kTimerFreqHz) noexcept;
-  void Reset() noexcept;
-
-  uint64_t Now() const noexcept;
-  uint64_t FreqHz() const noexcept { return freq_hz_.load(std::memory_order_acquire); }
-  bool WallClockEnabled() const noexcept {
-    return wall_clock_enabled_.load(std::memory_order_acquire);
-  }
-
-  void AdvanceTicks(uint64_t ticks) noexcept;
-  void AdvanceTo(uint64_t target) noexcept;
-
- private:
-  uint64_t WallClockTicks() const noexcept;
-
-  mutable std::mutex mu_;
-  std::atomic<uint64_t> ticks_{0ULL};
-  std::atomic<uint64_t> freq_hz_{arm_virt_map::kTimerFreqHz};
-  std::atomic<int64_t> wall_clock_epoch_ns_{0};
-  std::atomic<bool> wall_clock_enabled_{false};
-};
 
 // QEMU `virt`-compatible ARM64 hardware platform board.
 class ArmVirtBoard final : public PlatformBoard {
@@ -106,8 +75,8 @@ class ArmVirtBoard final : public PlatformBoard {
   const Pl031& Rtc() const noexcept { return rtc_; }
   ArmPsciController& Psci() noexcept { return psci_; }
   const ArmPsciController& Psci() const noexcept { return psci_; }
-  ArmSystemCounter& Counter() noexcept { return counter_; }
-  const ArmSystemCounter& Counter() const noexcept { return counter_; }
+  SystemCounter& Counter() noexcept { return counter_; }
+  const SystemCounter& Counter() const noexcept { return counter_; }
   VirtioBoardHost& VirtioHost() noexcept { return *virtio_host_; }
   const VirtioBoardHost& VirtioHost() const noexcept { return *virtio_host_; }
 
@@ -160,7 +129,7 @@ class ArmVirtBoard final : public PlatformBoard {
   Status LoadConfiguredBootImages();
 
   AddressSpace bus_;
-  ArmSystemCounter counter_;
+  SystemCounter counter_;
 
   // Declared BEFORE `rtc_`, `uart_`, and `virtio_host_` so every peripheral
   // holds a valid `PlatformIrqController&` reference across construction and

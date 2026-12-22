@@ -59,6 +59,8 @@ add_library(prism_hw STATIC
   misc/goldfish_rtc.cpp
   misc/pl011.cpp
   misc/pl031.cpp
+  misc/rtc_alarm_timer.cpp
+  misc/system_counter.cpp
   misc/uart16550.cpp
 
   # x86_64 Q35 I/O port peripherals.

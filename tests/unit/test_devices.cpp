@@ -25,6 +25,9 @@
 #include "hw/intc/clint.hpp"
 #include "hw/intc/plic.hpp"
 #include "hw/misc/goldfish_rtc.hpp"
+#include "hw/misc/rtc_alarm_timer.hpp"
+#include "hw/misc/serial_fifo_core.hpp"
+#include "hw/misc/system_counter.hpp"
 #include "hw/misc/uart16550.hpp"
 #include "hw/sifive/sifive_test.hpp"
 #include "hw/virtio/async_io_pool.hpp"
@@ -3550,6 +3553,217 @@ TEST(AsyncIoPoolTest, AsyncTaskInlineSboAndHeapOverflowMoveLifecycle) {
   EXPECT_EQ(sum, 142);
   EXPECT_EQ(live_inline, 0);
   EXPECT_EQ(live_heap, 0);
+}
+
+TEST(HwPrimitivesTest, SystemCounterDeterministicAndWallClockModes) {
+  prism::SystemCounter counter(1'000'000ULL);
+  EXPECT_FALSE(counter.WallClockEnabled());
+  EXPECT_EQ(counter.FreqHz(), 1'000'000ULL);
+  EXPECT_EQ(counter.Now(), 0ULL);
+
+  // Deterministic tick progression, monotonic AdvanceTo, SetTicks, and Reset.
+  counter.AdvanceTicks(250ULL);
+  EXPECT_EQ(counter.Now(), 250ULL);
+  counter.AdvanceTo(100ULL);  // Must not jump backwards.
+  EXPECT_EQ(counter.Now(), 250ULL);
+  counter.AdvanceTo(600ULL);
+  EXPECT_EQ(counter.Now(), 600ULL);
+  counter.SetTicks(42ULL);
+  EXPECT_EQ(counter.Now(), 42ULL);
+  counter.Reset();
+  EXPECT_EQ(counter.Now(), 0ULL);
+
+  // Wall-clock mode tracks steady_clock monotonically, ignores manual advances,
+  // and Reset() rebases cleanly without tearing down wall-clock mode.
+  counter.EnableWallClock(1'000'000ULL);
+  EXPECT_TRUE(counter.WallClockEnabled());
+  EXPECT_EQ(counter.FreqHz(), 1'000'000ULL);
+
+  const uint64_t t0 = counter.Now();
+  counter.AdvanceTicks(5'000'000ULL);
+  counter.AdvanceTo(t0 + 5'000'000ULL);
+  const uint64_t t1 = counter.Now();
+  EXPECT_LT(t1 - t0, 500'000ULL);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  const uint64_t t2 = counter.Now();
+  EXPECT_GT(t2, t1);
+
+  counter.Reset();
+  EXPECT_TRUE(counter.WallClockEnabled());
+  EXPECT_EQ(counter.FreqHz(), 1'000'000ULL);
+  const uint64_t r0 = counter.Now();
+  EXPECT_LT(r0, t2);
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_GT(counter.Now(), r0);
+}
+
+TEST(HwPrimitivesTest, RtcAlarmTimerScheduleCancelGenerationAndDrainBarrier) {
+  static_assert(prism::RtcAlarmTimer::kMaxTimerDelayMs == 24ULL * 60ULL * 60ULL * 1000ULL);
+
+  // 1. Clamping to kMaxTimerDelayMs and stale-generation rejection.
+  {
+    std::mutex mu;
+    prism::RtcAlarmTimer timer;
+    std::vector<uint64_t> delays;
+    std::vector<uint64_t> canceled_ids;
+    std::vector<std::function<void()>> fired_cbs;
+    uint64_t next_id = 1ULL;
+
+    timer.SetScheduler(
+        mu,
+        [&](uint64_t delay_ms, std::function<void()> on_fire) -> uint64_t {
+          delays.push_back(delay_ms);
+          fired_cbs.push_back(std::move(on_fire));
+          return next_id++;
+        },
+        [&](uint64_t tid) { canceled_ids.push_back(tid); });
+
+    int live_fires = 0;
+    bool last_clamped = false;
+    auto on_fire = [&](uint64_t gen, bool clamped) {
+      std::lock_guard<std::mutex> lock(mu);
+      if (!timer.ConsumeFireLocked(gen)) {
+        return;
+      }
+      ++live_fires;
+      last_clamped = clamped;
+    };
+
+    // Oversized delay clamps to kMaxTimerDelayMs and reports clamped=true.
+    prism::RtcAlarmTimer::PendingAction a1;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      a1 = timer.ArmAfterMsLocked(prism::RtcAlarmTimer::kMaxTimerDelayMs + 5'000ULL, on_fire);
+    }
+    timer.ExecuteAction(mu, std::move(a1));
+    ASSERT_EQ(delays.size(), 1U);
+    EXPECT_EQ(delays[0], prism::RtcAlarmTimer::kMaxTimerDelayMs);
+
+    // Superseding with a second arm cancels timer #1 and invalidates its callback.
+    prism::RtcAlarmTimer::PendingAction a2;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      a2 = timer.ArmAfterMsLocked(25ULL, on_fire);
+    }
+    timer.ExecuteAction(mu, std::move(a2));
+    ASSERT_EQ(delays.size(), 2U);
+    EXPECT_EQ(delays[1], 25ULL);
+    EXPECT_EQ(canceled_ids, (std::vector<uint64_t>{1ULL}));
+
+    // Invoking superseded timer #1 callback must be rejected.
+    fired_cbs[0]();
+    EXPECT_EQ(live_fires, 0);
+
+    // Invoking active timer #2 callback succeeds with clamped=false.
+    fired_cbs[1]();
+    EXPECT_EQ(live_fires, 1);
+    EXPECT_FALSE(last_clamped);
+    // Double-firing the consumed callback is ignored.
+    fired_cbs[1]();
+    EXPECT_EQ(live_fires, 1);
+
+    timer.SetScheduler(mu, {}, {});
+  }
+
+  // 2. Concurrent SetScheduler({}, {}) waits for an in-flight out-of-lock
+  //    schedule_cb and cancels the newly returned timer ID without leaking.
+  {
+    std::mutex mu;
+    prism::RtcAlarmTimer timer;
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto entered_fut = entered.get_future();
+    auto release_fut = release.get_future();
+
+    std::mutex cancel_mu;
+    std::vector<uint64_t> canceled_ids;
+
+    timer.SetScheduler(
+        mu,
+        [&](uint64_t /*delay_ms*/, std::function<void()> /*on_fire*/) -> uint64_t {
+          entered.set_value();
+          release_fut.wait();
+          return 99ULL;
+        },
+        [&](uint64_t tid) {
+          std::lock_guard<std::mutex> lock(cancel_mu);
+          canceled_ids.push_back(tid);
+        });
+
+    std::thread arm_thread([&]() {
+      prism::RtcAlarmTimer::PendingAction act;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        act = timer.ArmAfterMsLocked(50ULL, [](uint64_t, bool) {});
+      }
+      timer.ExecuteAction(mu, std::move(act));
+    });
+
+    ASSERT_EQ(entered_fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+    std::atomic<bool> detach_done{false};
+    std::thread detach_thread([&]() {
+      timer.SetScheduler(mu, {}, {});
+      detach_done.store(true, std::memory_order_release);
+    });
+
+    prism::test::SleepMs(20);
+    EXPECT_FALSE(detach_done.load(std::memory_order_acquire));
+
+    release.set_value();
+    arm_thread.join();
+    detach_thread.join();
+
+    EXPECT_TRUE(detach_done.load(std::memory_order_acquire));
+    std::lock_guard<std::mutex> lock(cancel_mu);
+    EXPECT_EQ(canceled_ids, (std::vector<uint64_t>{99ULL}));
+  }
+}
+
+TEST(HwPrimitivesTest, SerialFifoCoreBoundedRxAndTxCopy) {
+  prism::SerialFifoCore fifo(3U);
+  EXPECT_TRUE(fifo.RxEmpty());
+  EXPECT_FALSE(fifo.RxFull());
+  EXPECT_EQ(fifo.RxSize(), 0U);
+  EXPECT_EQ(fifo.Capacity(), 3U);
+
+  uint8_t byte = 0U;
+  EXPECT_FALSE(fifo.PeekRx(byte));
+  EXPECT_FALSE(fifo.PopRx(byte));
+
+  EXPECT_TRUE(fifo.PushRx('A'));
+  EXPECT_TRUE(fifo.PushRx('B'));
+  EXPECT_TRUE(fifo.PushRx('C'));
+  EXPECT_TRUE(fifo.RxFull());
+  EXPECT_FALSE(fifo.PushRx('D'));  // Dropped when full.
+  EXPECT_EQ(fifo.RxSize(), 3U);
+
+  // PeekRx is non-destructive; PopRx drains in FIFO order.
+  EXPECT_TRUE(fifo.PeekRx(byte));
+  EXPECT_EQ(byte, 'A');
+  EXPECT_EQ(fifo.RxSize(), 3U);
+
+  EXPECT_TRUE(fifo.PopRx(byte));
+  EXPECT_EQ(byte, 'A');
+  EXPECT_FALSE(fifo.RxFull());
+  EXPECT_TRUE(fifo.PopRx(byte));
+  EXPECT_EQ(byte, 'B');
+
+  fifo.ClearRx();
+  EXPECT_TRUE(fifo.RxEmpty());
+  EXPECT_EQ(fifo.RxSize(), 0U);
+  EXPECT_FALSE(fifo.PopRx(byte));
+
+  std::string out;
+  EXPECT_FALSE(static_cast<bool>(fifo.CopyTxCallback()));
+  fifo.SetTxCallback([&](uint8_t b) { out.push_back(static_cast<char>(b)); });
+  auto copied_cb = fifo.CopyTxCallback();
+  ASSERT_TRUE(static_cast<bool>(copied_cb));
+  fifo.SetTxCallback({});
+  copied_cb('X');
+  copied_cb('Y');
+  EXPECT_EQ(out, "XY");
 }
 
 }  // namespace

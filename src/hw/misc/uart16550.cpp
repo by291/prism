@@ -16,16 +16,14 @@ Uart16550::Uart16550(PlatformIrqController& irq_ctrl, uint32_t irq)
 
 void Uart16550::SetTxCallback(std::function<void(uint8_t)> cb) {
   std::lock_guard<std::mutex> lock(mu_);
-  tx_callback_ = std::move(cb);
+  fifo_.SetTxCallback(std::move(cb));
 }
 
 void Uart16550::PushRxByte(uint8_t byte) {
   std::lock_guard<std::mutex> lock(mu_);
   // Drop excess incoming bytes once `kMaxRxFifoBytes` is reached so an unread
   // guest cannot grow `rx_fifo_` without bound.
-  if (rx_fifo_.size() < kMaxRxFifoBytes) {
-    rx_fifo_.push_back(byte);
-  }
+  (void)fifo_.PushRx(byte);
   UpdateIrqLocked();
 }
 
@@ -54,13 +52,11 @@ uint64_t Uart16550::ReadImpl(uint64_t offset, uint8_t size, bool side_effects) {
       if (DlabEnabled()) {
         return static_cast<uint64_t>(dll_);
       }
-      if (rx_fifo_.empty()) {
+      uint8_t byte = 0U;
+      if (!(side_effects ? fifo_.PopRx(byte) : fifo_.PeekRx(byte))) {
         return 0ULL;
       }
-
-      const uint8_t byte = rx_fifo_.front();
       if (side_effects) {
-        rx_fifo_.pop_front();
         UpdateIrqLocked();
       }
       return static_cast<uint64_t>(byte);
@@ -93,7 +89,7 @@ uint64_t Uart16550::ReadImpl(uint64_t offset, uint8_t size, bool side_effects) {
       return static_cast<uint64_t>(mcr_);
 
     case kRegLsr: {
-      const uint8_t dr = rx_fifo_.empty() ? 0x00U : kLsrDataReady;
+      const uint8_t dr = fifo_.RxEmpty() ? 0x00U : kLsrDataReady;
       return static_cast<uint64_t>(kLsrThre | kLsrTemt | dr);
     }
 
@@ -147,11 +143,9 @@ void Uart16550::Write(uint64_t offset, uint8_t size, uint64_t value) {
         if ((mcr_ & kMcrLoop) != 0U) {
           // Local loopback routes transmitted bytes directly back to RX FIFO,
           // dropping excess bytes once `kMaxRxFifoBytes` is reached to bound host memory.
-          if (rx_fifo_.size() < kMaxRxFifoBytes) {
-            rx_fifo_.push_back(val);
-          }
+          (void)fifo_.PushRx(val);
         } else {
-          tx_cb = tx_callback_;
+          tx_cb = fifo_.CopyTxCallback();
         }
         // Transmission completes synchronously, so `THR` immediately becomes empty
         // and latches a `THRE` edge for `IER.TX_ENABLE` consumers such as `xv6`.
@@ -178,7 +172,7 @@ void Uart16550::Write(uint64_t offset, uint8_t size, uint64_t value) {
       case kRegIirFcr:
         fifo_enabled_ = (val & kFcrFifoEnable) != 0U;
         if ((val & kFcrClearRx) != 0U) {
-          rx_fifo_.clear();
+          fifo_.ClearRx();
           UpdateIrqLocked();
         }
         return;
@@ -214,7 +208,7 @@ void Uart16550::Write(uint64_t offset, uint8_t size, uint64_t value) {
 void Uart16550::Reset() {
   std::lock_guard<std::mutex> lock(mu_);
 
-  rx_fifo_.clear();
+  fifo_.ClearRx();
   ier_ = 0U;
   lcr_ = 0U;
   mcr_ = 0U;

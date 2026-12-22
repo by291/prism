@@ -17,13 +17,13 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <mutex>
 
 #include "core/mmio_device.hpp"
 #include "hw/intc/irq_controller.hpp"
 #include "hw/misc/console_device.hpp"
+#include "hw/misc/serial_fifo_core.hpp"
 
 namespace prism {
 
@@ -86,8 +86,7 @@ class Pl011 final : public Device, public ConsoleDevice {
   uint32_t irq_;
 
   mutable std::mutex mu_;
-  std::function<void(uint8_t)> tx_cb_;
-  std::deque<uint8_t> rx_fifo_;
+  SerialFifoCore fifo_{kFifoCapacity};
 
   uint32_t ilpr_ = 0U;
   uint32_t ibrd_ = 0U;

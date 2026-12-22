@@ -20,24 +20,22 @@ constexpr std::array<uint32_t, 8> kPl011Ids = {
 }  // namespace
 
 Pl011::Pl011(PlatformIrqController& irq_ctrl, uint32_t irq, std::function<void(uint8_t)> tx_cb)
-    : irq_ctrl_(irq_ctrl), irq_(irq), tx_cb_(std::move(tx_cb)) {}
+    : irq_ctrl_(irq_ctrl), irq_(irq), fifo_(kFifoCapacity, std::move(tx_cb)) {}
 
 void Pl011::SetTxCallback(std::function<void(uint8_t)> cb) {
   std::lock_guard<std::mutex> lock(mu_);
-  tx_cb_ = std::move(cb);
+  fifo_.SetTxCallback(std::move(cb));
 }
 
 void Pl011::PushRxByte(uint8_t byte) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (rx_fifo_.size() < kFifoCapacity) {
-    rx_fifo_.push_back(byte);
-  }
+  (void)fifo_.PushRx(byte);
   UpdateIrqLocked();
 }
 
 uint32_t Pl011::RawIrqStatusLocked() const noexcept {
   uint32_t ris = 0U;
-  if (!rx_fifo_.empty()) {
+  if (!fifo_.RxEmpty()) {
     ris |= kIntRx | kIntRt;
   }
   if (tx_ris_) {
@@ -61,9 +59,7 @@ uint64_t Pl011::Read(uint64_t offset, uint8_t /*size*/) {
   switch (offset) {
     case kRegDr: {
       uint8_t ch = 0U;
-      if (!rx_fifo_.empty()) {
-        ch = rx_fifo_.front();
-        rx_fifo_.pop_front();
+      if (fifo_.PopRx(ch)) {
         UpdateIrqLocked();
       }
       return ch;
@@ -72,9 +68,9 @@ uint64_t Pl011::Read(uint64_t offset, uint8_t /*size*/) {
       return 0ULL;
     case kRegFr: {
       uint32_t fr = kFrTxfe;
-      if (rx_fifo_.empty()) {
+      if (fifo_.RxEmpty()) {
         fr |= kFrRxfe;
-      } else if (rx_fifo_.size() >= 16U) {
+      } else if (fifo_.RxSize() >= 16U) {
         fr |= kFrRxff;
       }
       return fr;
@@ -107,7 +103,8 @@ uint64_t Pl011::Read(uint64_t offset, uint8_t /*size*/) {
 uint64_t Pl011::Peek(uint64_t offset, uint8_t size) {
   if (offset == kRegDr) {
     std::lock_guard<std::mutex> lock(mu_);
-    return rx_fifo_.empty() ? 0ULL : static_cast<uint64_t>(rx_fifo_.front());
+    uint8_t ch = 0U;
+    return fifo_.PeekRx(ch) ? static_cast<uint64_t>(ch) : 0ULL;
   }
   return Read(offset, size);
 }
@@ -124,7 +121,7 @@ void Pl011::Write(uint64_t offset, uint8_t /*size*/, uint64_t value) {
     switch (offset) {
       case kRegDr:
         tx_byte = static_cast<uint8_t>(v & 0xFFU);
-        tx_cb = tx_cb_;
+        tx_cb = fifo_.CopyTxCallback();
         emit_tx = true;
         // Completing a TX byte leaves the FIFO empty, raising `TXRIS`.
         tx_ris_ = true;
@@ -181,7 +178,7 @@ void Pl011::Write(uint64_t offset, uint8_t /*size*/, uint64_t value) {
 
 void Pl011::Reset() {
   std::lock_guard<std::mutex> lock(mu_);
-  rx_fifo_.clear();
+  fifo_.ClearRx();
   ilpr_ = 0U;
   ibrd_ = 0U;
   fbrd_ = 0U;

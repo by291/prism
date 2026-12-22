@@ -24,15 +24,13 @@ SifiveUart::SifiveUart(PlatformIrqController& irq_ctrl, uint32_t irq)
 
 void SifiveUart::SetTxCallback(std::function<void(uint8_t)> cb) {
   std::lock_guard<std::mutex> lock(mu_);
-  tx_callback_ = std::move(cb);
+  fifo_.SetTxCallback(std::move(cb));
 }
 
 void SifiveUart::PushRxByte(uint8_t byte) {
   std::lock_guard<std::mutex> lock(mu_);
 
-  if (rx_fifo_.size() < kMaxRxFifoBytes) {
-    rx_fifo_.push_back(byte);
-  }
+  (void)fifo_.PushRx(byte);
   UpdateIrqLocked();
 }
 
@@ -48,7 +46,7 @@ uint32_t SifiveUart::ComputeIpLocked() const noexcept {
 
   // `RXWM` asserts whenever buffered RX bytes strictly exceed `RXCNT`.
   const uint32_t rxcnt = (rxctrl_ >> 16U) & 0x7U;
-  if (rx_fifo_.size() > rxcnt) {
+  if (fifo_.RxSize() > rxcnt) {
     ip |= kIrqRxWm;
   }
 
@@ -81,12 +79,11 @@ uint64_t SifiveUart::ReadImpl(uint64_t offset, uint8_t size, bool side_effects) 
       return 0ULL;
 
     case kRegRxData: {
-      if (rx_fifo_.empty()) {
+      uint8_t byte = 0U;
+      if (!(side_effects ? fifo_.PopRx(byte) : fifo_.PeekRx(byte))) {
         return static_cast<uint64_t>(kRxDataEmpty);
       }
-      const uint8_t byte = rx_fifo_.front();
       if (side_effects) {
-        rx_fifo_.pop_front();
         UpdateIrqLocked();
       }
       return static_cast<uint64_t>(byte);
@@ -130,7 +127,7 @@ void SifiveUart::Write(uint64_t offset, uint8_t size, uint64_t value) {
         // Matching QEMU `hw/char/sifive_uart.c`, always deliver the written
         // byte so OpenSBI early console prints work even before `txctrl` setup.
         tx_byte = static_cast<uint8_t>(val32 & 0xFFU);
-        tx_cb = tx_callback_;
+        tx_cb = fifo_.CopyTxCallback();
         emit_tx = static_cast<bool>(tx_cb);
         UpdateIrqLocked();
         break;
@@ -167,7 +164,7 @@ void SifiveUart::Write(uint64_t offset, uint8_t size, uint64_t value) {
 
 void SifiveUart::Reset() {
   std::lock_guard<std::mutex> lock(mu_);
-  rx_fifo_.clear();
+  fifo_.ClearRx();
   txctrl_ = 0U;
   rxctrl_ = 0U;
   ie_ = 0U;

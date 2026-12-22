@@ -13,7 +13,7 @@
 //       * `0x03F8..0x03FF`: `X86UartPort` wrapping `Uart16550` (GSI 4, `ttyS0`).
 //       * `0x0600..0x060F`: `X86AcpiPm` (`PM1a_EVT`/`CNT` S5/`PM_TMR`).
 //       * `0x0CF8..0x0CFF`: `X86PciIo` (Type 1 config + ICH9 `0x0CF9` reset).
-//   - Thread-safe `X86SystemCounter` (`1,000 MHz` invariant TSC; wall-clock mode
+//   - Thread-safe `SystemCounter` (`1,000 MHz` invariant TSC; wall-clock mode
 //     for Linux `bzImage` boot, deterministic tick mode for bare-metal ELF64).
 //   - Single-lock `X86ApicController` (`IOAPIC` at `0xFEC0'0000`, per-CPU xAPIC
 //     banks at `0xFEE0'0000` via `CpuApicTarget(cpu_id)`, MSI/MSI-X sink).
@@ -34,7 +34,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -43,6 +42,7 @@
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "hw/intc/x86_apic.hpp"
+#include "hw/misc/system_counter.hpp"
 #include "hw/x86/x86_acpi_pm.hpp"
 #include "hw/x86/x86_cmos_rtc.hpp"
 #include "hw/x86/x86_pci_io.hpp"
@@ -54,35 +54,6 @@
 namespace prism {
 
 class X86Cpu;
-
-// Thread-safe 64-bit invariant TSC counter clocked at `x86_q35_map::kTscFreqHz`
-// (`1,000 MHz`, 1 tick = 1 ns). Uses host monotonic `steady_clock` when booting
-// a Linux `bzImage` and deterministic virtual ticks for bare-metal ELF64 tests.
-class X86SystemCounter {
- public:
-  explicit X86SystemCounter(uint64_t freq_hz = x86_q35_map::kTscFreqHz) noexcept;
-
-  void EnableWallClock(uint64_t freq_hz = x86_q35_map::kTscFreqHz) noexcept;
-  void Reset() noexcept;
-
-  uint64_t Now() const noexcept;
-  uint64_t FreqHz() const noexcept { return freq_hz_.load(std::memory_order_acquire); }
-  bool WallClockEnabled() const noexcept {
-    return wall_clock_enabled_.load(std::memory_order_acquire);
-  }
-
-  void AdvanceTicks(uint64_t ticks) noexcept;
-  void AdvanceTo(uint64_t target) noexcept;
-
- private:
-  uint64_t WallClockTicks() const noexcept;
-
-  mutable std::mutex mu_;
-  std::atomic<uint64_t> ticks_{0ULL};
-  std::atomic<uint64_t> freq_hz_{x86_q35_map::kTscFreqHz};
-  std::atomic<int64_t> wall_clock_epoch_ns_{0};
-  std::atomic<bool> wall_clock_enabled_{false};
-};
 
 // QEMU `q35`-compatible x86_64 hardware platform board.
 class X86Q35Board final : public PlatformBoard {
@@ -113,8 +84,8 @@ class X86Q35Board final : public PlatformBoard {
 
   IoPortSpace& IoPorts() noexcept { return io_ports_; }
   const IoPortSpace& IoPorts() const noexcept { return io_ports_; }
-  X86SystemCounter& Counter() noexcept { return counter_; }
-  const X86SystemCounter& Counter() const noexcept { return counter_; }
+  SystemCounter& Counter() noexcept { return counter_; }
+  const SystemCounter& Counter() const noexcept { return counter_; }
   X86ApicController& Apic() noexcept { return apic_; }
   const X86ApicController& Apic() const noexcept { return apic_; }
   X86UartPort& UartPort() noexcept { return uart_; }
@@ -179,7 +150,7 @@ class X86Q35Board final : public PlatformBoard {
 
   AddressSpace bus_;
   IoPortSpace io_ports_;
-  X86SystemCounter counter_;
+  SystemCounter counter_;
 
   // Declared BEFORE `uart_`, `rtc_`, `acpi_pm_`, `virtio_host_`, and `pci_io_`
   // so every peripheral holds valid references across construction and reverse

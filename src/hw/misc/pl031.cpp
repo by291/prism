@@ -4,7 +4,6 @@
 
 #include "hw/misc/pl031.hpp"
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <utility>
@@ -50,21 +49,9 @@ void Pl031::UpdateIrqLocked() {
   irq_ctrl_.SetIrq(irq_, ris_ && imsc_);
 }
 
-Pl031::PendingTimerAction Pl031::BuildCancelActionLocked() {
-  PendingTimerAction act{};
-  if (active_timer_id_ != 0ULL) {
-    act.cancel_id = active_timer_id_;
-    act.cancel_cb = cancel_cb_;
-    active_timer_id_ = 0ULL;
-  }
-  ++timer_generation_;
-  return act;
-}
-
-Pl031::PendingTimerAction Pl031::BuildArmActionLocked() {
-  PendingTimerAction act = BuildCancelActionLocked();
+RtcAlarmTimer::PendingAction Pl031::BuildArmActionLocked(bool track_op) {
   if (!alarm_armed_ || (cr_ & 1U) == 0U) {
-    return act;
+    return alarm_timer_.CancelLocked(track_op);
   }
 
   const uint32_t now = GuestNowSecLocked();
@@ -72,91 +59,34 @@ Pl031::PendingTimerAction Pl031::BuildArmActionLocked() {
     alarm_armed_ = false;
     ris_ = true;
     UpdateIrqLocked();
-    return act;
+    return alarm_timer_.CancelLocked(track_op);
   }
 
-  if (schedule_cb_) {
+  if (alarm_timer_.HasSchedulerLocked()) {
     const uint64_t delta_sec = static_cast<uint64_t>(match_reg_ - now);
-    const uint64_t delay_ms = std::min<uint64_t>(delta_sec * uint64_t{1000}, kMaxTimerDelayMs);
-    act.schedule = true;
-    act.delay_ms = std::max<uint64_t>(uint64_t{1}, delay_ms);
-    act.generation = timer_generation_;
-    act.schedule_cb = schedule_cb_;
-    act.schedule_cancel_cb = cancel_cb_;
+    return alarm_timer_.ArmAfterMsLocked(
+        delta_sec * uint64_t{1000},
+        [this](uint64_t gen, bool /*clamped*/) { OnAlarmTimerFired(gen); }, track_op);
   }
-  return act;
-}
-
-void Pl031::ExecuteTimerAction(PendingTimerAction act) {
-  if (act.cancel_id != 0ULL && act.cancel_cb) {
-    act.cancel_cb(act.cancel_id);
-  }
-  if (!act.schedule || !act.schedule_cb) {
-    return;
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    ++pending_timer_ops_;
-  }
-
-  const uint64_t gen = act.generation;
-  const uint64_t tid = act.schedule_cb(act.delay_ms, [this, gen]() { OnAlarmTimerFired(gen); });
-
-  uint64_t orphan_tid = 0ULL;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (tid != 0ULL) {
-      if (timer_generation_ == gen && alarm_armed_) {
-        active_timer_id_ = tid;
-      } else {
-        orphan_tid = tid;
-      }
-    }
-    --pending_timer_ops_;
-    if (pending_timer_ops_ == 0U) {
-      timer_op_cv_.notify_all();
-    }
-  }
-
-  if (orphan_tid != 0ULL && act.schedule_cancel_cb) {
-    act.schedule_cancel_cb(orphan_tid);
-  }
+  return alarm_timer_.CancelLocked(track_op);
 }
 
 void Pl031::OnAlarmTimerFired(uint64_t generation) {
-  PendingTimerAction next{};
+  RtcAlarmTimer::PendingAction next{};
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (timer_generation_ != generation || !alarm_armed_) {
+    if (!alarm_armed_ || !alarm_timer_.ConsumeFireLocked(generation)) {
       return;
     }
-    active_timer_id_ = 0ULL;
     next = BuildArmActionLocked();
   }
-  ExecuteTimerAction(std::move(next));
+  alarm_timer_.ExecuteAction(mu_, std::move(next));
 }
 
 void Pl031::SetAlarmScheduler(ScheduleTimerFn schedule_cb, CancelTimerFn cancel_cb) {
-  PendingTimerAction act{};
-  {
-    std::unique_lock<std::mutex> lock(mu_);
-    act = BuildCancelActionLocked();
-    schedule_cb_ = std::move(schedule_cb);
-    cancel_cb_ = std::move(cancel_cb);
-    timer_op_cv_.wait(lock, [this]() { return pending_timer_ops_ == 0U; });
-    if (schedule_cb_ && alarm_armed_) {
-      PendingTimerAction arm = BuildArmActionLocked();
-      if (arm.schedule) {
-        act.schedule = arm.schedule;
-        act.delay_ms = arm.delay_ms;
-        act.generation = arm.generation;
-        act.schedule_cb = std::move(arm.schedule_cb);
-        act.schedule_cancel_cb = std::move(arm.schedule_cancel_cb);
-      }
-    }
-  }
-  ExecuteTimerAction(std::move(act));
+  alarm_timer_.SetScheduler(mu_, std::move(schedule_cb), std::move(cancel_cb), [this]() {
+    return alarm_armed_ ? BuildArmActionLocked(/*track_op=*/false) : RtcAlarmTimer::PendingAction{};
+  });
 }
 
 uint64_t Pl031::Read(uint64_t offset, uint8_t /*size*/) {
@@ -191,7 +121,7 @@ uint64_t Pl031::Peek(uint64_t offset, uint8_t size) {
 }
 
 void Pl031::Write(uint64_t offset, uint8_t /*size*/, uint64_t value) {
-  PendingTimerAction act{};
+  RtcAlarmTimer::PendingAction act{};
   {
     std::lock_guard<std::mutex> lock(mu_);
     const uint32_t v = static_cast<uint32_t>(value);
@@ -229,14 +159,14 @@ void Pl031::Write(uint64_t offset, uint8_t /*size*/, uint64_t value) {
         break;
     }
   }
-  ExecuteTimerAction(std::move(act));
+  alarm_timer_.ExecuteAction(mu_, std::move(act));
 }
 
 void Pl031::Reset() {
-  PendingTimerAction act{};
+  RtcAlarmTimer::PendingAction act{};
   {
     std::lock_guard<std::mutex> lock(mu_);
-    act = BuildCancelActionLocked();
+    act = alarm_timer_.ResetLocked();
     offset_sec_ = 0;
     match_reg_ = 0U;
     load_reg_ = 0U;
@@ -246,7 +176,7 @@ void Pl031::Reset() {
     alarm_armed_ = false;
     UpdateIrqLocked();
   }
-  ExecuteTimerAction(std::move(act));
+  alarm_timer_.ExecuteAction(mu_, std::move(act));
 }
 
 }  // namespace prism

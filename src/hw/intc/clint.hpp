@@ -22,14 +22,13 @@
 //    lock-free atomic loads.
 // 3. Writing `1` to `msip[h]` invokes `on_ipi_wake_(h)` OUTSIDE `mu_` so target
 //    harts sleeping in `WFI` wake immediately without lock inversion.
-// 4. Wall-clock mode keeps `wall_clock_epoch_ns_` immutable once configured and
-//    rebases guest `mtime` on `Reset()` via a single atomic `mtime_` store
-//    (`0ULL - WallClockTicks()`), preventing data races and torn reads.
+// 4. `SystemCounter` keeps wall-clock epoch immutable once enabled and rebases
+//    guest `mtime` on `Reset()` via a single atomic store, preventing data
+//    races and torn reads.
 // =============================================================================
 
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -37,6 +36,7 @@
 
 #include "core/mmio_device.hpp"
 #include "core/types.hpp"
+#include "hw/misc/system_counter.hpp"
 
 namespace prism {
 
@@ -63,10 +63,10 @@ class Clint final : public Device {
   // so Linux `HZ`, `udelay`, and RCU grace periods see accurate wall time).
   // Must be called during machine setup before worker threads start.
   void EnableWallClock(uint64_t freq_hz = kDefaultTimebaseHz) noexcept;
-  bool WallClockEnabled() const noexcept {
-    return wall_clock_enabled_.load(std::memory_order_acquire);
+  bool WallClockEnabled() const noexcept { return counter_.WallClockEnabled(); }
+  uint64_t WallClockHz() const noexcept {
+    return counter_.WallClockEnabled() ? counter_.FreqHz() : 0ULL;
   }
-  uint64_t WallClockHz() const noexcept { return wall_clock_hz_.load(std::memory_order_acquire); }
 
   // Atomically advances the shared `mtime` counter by `ticks` (no-op in wall-clock mode).
   void AdvanceTicks(uint64_t ticks) noexcept;
@@ -111,15 +111,7 @@ class Clint final : public Device {
   std::function<void(uint32_t hart_id)> on_ipi_wake_;
   std::array<std::atomic<uint32_t>, kMaxHarts> msip_{};
   std::array<std::atomic<uint64_t>, kMaxHarts> mtimecmp_{};
-  std::atomic<uint64_t> mtime_{0ULL};
-
-  // Wall-clock configuration is published atomically and `wall_clock_epoch_ns_`
-  // remains immutable once enabled; `Reset()` rebases via `mtime_` alone.
-  std::atomic<bool> wall_clock_enabled_{false};
-  std::atomic<uint64_t> wall_clock_hz_{0ULL};
-  std::atomic<int64_t> wall_clock_epoch_ns_{0LL};
-
-  uint64_t WallClockTicks() const noexcept;
+  SystemCounter counter_{kDefaultTimebaseHz};
 };
 
 }  // namespace prism

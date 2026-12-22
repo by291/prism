@@ -24,14 +24,12 @@
 //
 // CONCURRENCY & LOCK HIERARCHY:
 // 1. Lock order: `X86CmosRtc::mu_` -> `PlatformIrqController::mu_` (leaf).
-// 2. Host alarm timer scheduling/cancellation (`schedule_cb_` / `cancel_cb_`)
-//    ALWAYS executes strictly outside `mu_` using the same `pending_timer_ops_`
-//    drain barrier as `GoldfishRtc` so `SetAlarmScheduler({}, {})` and
-//    destructor teardown never deadlock with `IoEventLoop::RemoveTimer()`.
+// 2. Host alarm timer scheduling/cancellation is delegated to `RtcAlarmTimer`
+//    and ALWAYS executes strictly outside `mu_` so `SetAlarmScheduler({}, {})`
+//    and destructor teardown never deadlock with `IoEventLoop::RemoveTimer()`.
 // =============================================================================
 
 #include <array>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -39,6 +37,7 @@
 
 #include "core/io_port_device.hpp"
 #include "hw/intc/irq_controller.hpp"
+#include "hw/misc/rtc_alarm_timer.hpp"
 
 namespace prism {
 
@@ -48,7 +47,7 @@ class X86CmosRtc final : public IoPortDevice {
   static constexpr uint16_t kBasePort = 0x0070U;
   static constexpr uint32_t kPortCount = 2U;
   static constexpr uint32_t kDefaultIrq = 8U;
-  static constexpr uint64_t kMaxTimerDelayMs = 24ULL * 60ULL * 60ULL * 1000ULL;
+  static constexpr uint64_t kMaxTimerDelayMs = RtcAlarmTimer::kMaxTimerDelayMs;
 
   // MC146818 register indices.
   static constexpr uint8_t kRegSeconds = 0x00U;
@@ -85,8 +84,8 @@ class X86CmosRtc final : public IoPortDevice {
   static constexpr uint8_t kAlarmWildcardMask = 0xC0U;
 
   using NowSecFn = std::function<uint64_t()>;
-  using ScheduleTimerFn = std::function<uint64_t(uint64_t delay_ms, std::function<void()> on_fire)>;
-  using CancelTimerFn = std::function<void(uint64_t timer_id)>;
+  using ScheduleTimerFn = RtcAlarmTimer::ScheduleTimerFn;
+  using CancelTimerFn = RtcAlarmTimer::CancelTimerFn;
 
   explicit X86CmosRtc(PlatformIrqController& irq_ctrl, uint32_t irq = kDefaultIrq,
                       NowSecFn now_sec_fn = {});
@@ -113,26 +112,9 @@ class X86CmosRtc final : public IoPortDevice {
     unsigned second = 0U;
   };
 
-  struct PendingTimerAction {
-    uint64_t cancel_id = 0ULL;
-    CancelTimerFn cancel_cb;
-    uint64_t cancel2_id = 0ULL;
-    CancelTimerFn cancel2_cb;
-    bool schedule = false;
-    uint64_t delay_ms = 0ULL;
-    uint64_t generation = 0ULL;
-    ScheduleTimerFn schedule_cb;
-    CancelTimerFn schedule_cancel_cb;
-
-    bool HasWork() const noexcept {
-      return (cancel_id != 0ULL && cancel_cb) || (cancel2_id != 0ULL && cancel2_cb) ||
-             (schedule && schedule_cb);
-    }
-  };
-
   uint32_t ReadImpl(uint16_t offset, uint8_t size, bool side_effects);
   uint8_t ReadRegisterLocked(uint8_t reg, bool side_effects);
-  void WriteRegisterLocked(uint8_t reg, uint8_t val, PendingTimerAction& act);
+  void WriteRegisterLocked(uint8_t reg, uint8_t val, RtcAlarmTimer::PendingAction& act);
   void WriteTimeFieldLocked(uint8_t reg, uint8_t val);
   void StageFromCurrentGuestTimeLocked();
   void CommitStagedDateLocked();
@@ -143,9 +125,7 @@ class X86CmosRtc final : public IoPortDevice {
   bool IrqAssertedLocked() const noexcept;
   void UpdateIrqLocked();
 
-  PendingTimerAction BuildCancelActionLocked(bool track_op = true);
-  PendingTimerAction BuildArmActionLocked(uint64_t min_sec, bool track_op = true);
-  void ExecuteTimerAction(PendingTimerAction action);
+  RtcAlarmTimer::PendingAction BuildArmActionLocked(uint64_t min_sec, bool track_op = true);
   void OnAlarmTimerFired(uint64_t generation);
 
   PlatformIrqController& irq_ctrl_;
@@ -153,8 +133,7 @@ class X86CmosRtc final : public IoPortDevice {
   NowSecFn now_sec_fn_;
 
   mutable std::mutex mu_;
-  std::condition_variable timer_op_cv_;
-  uint32_t pending_timer_ops_ = 0U;
+  RtcAlarmTimer alarm_timer_;
 
   int64_t offset_sec_ = 0;
   std::array<uint8_t, 128> cmos_{};
@@ -166,12 +145,8 @@ class X86CmosRtc final : public IoPortDevice {
   bool century_overridden_ = false;
   StagedDate staged_{};
 
-  ScheduleTimerFn schedule_cb_;
-  CancelTimerFn cancel_cb_;
   bool alarm_armed_ = false;
   uint64_t armed_target_sec_ = 0ULL;
-  uint64_t active_timer_id_ = 0ULL;
-  uint64_t timer_generation_ = 0ULL;
 };
 
 }  // namespace prism

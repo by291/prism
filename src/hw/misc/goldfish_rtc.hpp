@@ -23,24 +23,22 @@
 //
 // CONCURRENCY & LOCK HIERARCHY:
 // 1. `GoldfishRtc::mu_` -> leaf IRQ controller lock (`Plic::mu_` / `Aplic::mu_`).
-// 2. Host alarm timer scheduling/cancellation callbacks (`schedule_cb_` /
-//    `cancel_cb_`) are ALWAYS invoked strictly OUTSIDE `GoldfishRtc::mu_` so
+// 2. Host alarm timer scheduling/cancellation callbacks are delegated to
+//    `RtcAlarmTimer` and ALWAYS execute strictly OUTSIDE `GoldfishRtc::mu_` so
 //    synchronous `IoEventLoop::RemoveTimer()` barriers can never deadlock with
 //    an in-flight alarm callback acquiring `GoldfishRtc::mu_`.
-// 3. `pending_timer_ops_` + `timer_op_cv_` form a drain barrier for in-flight
-//    out-of-lock timer actions, and each `PendingTimerAction` pairs `schedule_cb`
-//    with its matching `schedule_cancel_cb` so `SetAlarmScheduler` and
-//    `~GoldfishRtc()` wait for in-flight schedules and never leak stale timers.
+// 3. `RtcAlarmTimer` maintains the drain barrier and stale-generation
+//    cancellation so `SetAlarmScheduler` and `~GoldfishRtc()` wait for
+//    in-flight schedules and never leak stale timers.
 // =============================================================================
 
-#include <condition_variable>
-#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 
 #include "core/mmio_device.hpp"
 #include "hw/intc/irq_controller.hpp"
+#include "hw/misc/rtc_alarm_timer.hpp"
 
 namespace prism {
 
@@ -64,11 +62,11 @@ class GoldfishRtc final : public Device {
   // Maximum single host timer delay (1 day) so far-future guest alarms (e.g.
   // `UINT64_MAX`) never overflow host `steady_clock::time_point` calculations;
   // clamped timers re-arm automatically until guest UTC time reaches the target.
-  static constexpr uint64_t kMaxTimerDelayMs = 24ULL * 60ULL * 60ULL * 1000ULL;
+  static constexpr uint64_t kMaxTimerDelayMs = RtcAlarmTimer::kMaxTimerDelayMs;
 
   using NowNsFn = std::function<uint64_t()>;
-  using ScheduleTimerFn = std::function<uint64_t(uint64_t delay_ms, std::function<void()> on_fire)>;
-  using CancelTimerFn = std::function<void(uint64_t timer_id)>;
+  using ScheduleTimerFn = RtcAlarmTimer::ScheduleTimerFn;
+  using CancelTimerFn = RtcAlarmTimer::CancelTimerFn;
 
   explicit GoldfishRtc(PlatformIrqController& irq_ctrl, uint32_t irq = kDefaultIrq,
                        NowNsFn now_ns_fn = {});
@@ -90,26 +88,10 @@ class GoldfishRtc final : public Device {
   void Reset() override;
 
  private:
-  struct PendingTimerAction {
-    CancelTimerFn cancel_cb;
-    uint64_t cancel_id = 0ULL;
-    ScheduleTimerFn schedule_cb;
-    CancelTimerFn schedule_cancel_cb;
-    uint64_t schedule_delay_ms = 0ULL;
-    uint64_t schedule_generation = 0ULL;
-    bool should_schedule = false;
-    bool schedule_clamped = false;
-
-    bool HasWork() const noexcept {
-      return (cancel_cb && cancel_id != 0ULL) || (should_schedule && schedule_cb);
-    }
-  };
-
   uint64_t HostNowNsLocked() const;
   uint64_t CurrentGuestTimeNsLocked() const;
   uint64_t ReadImpl(uint64_t offset, uint8_t size, bool side_effects);
-  void PrepareAlarmRescheduleLocked(PendingTimerAction& action);
-  void ExecuteTimerActionUnlocked(const PendingTimerAction& action);
+  void PrepareAlarmRescheduleLocked(RtcAlarmTimer::PendingAction& action);
   void OnAlarmTimerFired(uint64_t generation, bool clamped);
   void UpdateIrqLocked();
 
@@ -118,8 +100,7 @@ class GoldfishRtc final : public Device {
   NowNsFn now_ns_fn_;
 
   mutable std::mutex mu_;
-  ScheduleTimerFn schedule_cb_;
-  CancelTimerFn cancel_cb_;
+  RtcAlarmTimer alarm_timer_;
 
   int64_t time_offset_ns_ = 0LL;
   uint32_t time_high_latch_ = 0U;
@@ -127,11 +108,6 @@ class GoldfishRtc final : public Device {
   bool alarm_running_ = false;
   bool irq_enabled_ = false;
   bool irq_pending_ = false;
-
-  uint64_t alarm_generation_ = 0ULL;
-  uint64_t active_timer_id_ = 0ULL;
-  size_t pending_timer_ops_ = 0U;
-  std::condition_variable timer_op_cv_;
 };
 
 }  // namespace prism
