@@ -50,6 +50,9 @@
 namespace prism {
 
 class CsrBank;
+namespace csr_detail {
+struct CsrTableAccess;
+}  // namespace csr_detail
 
 // Architectural RISC-V CSR addresses and field bitmasks.
 // Note: PMP (`kPmp*`) and `Sdtrig` (`kTselect`, `kTdata*`, `kTinfo`,
@@ -455,7 +458,7 @@ class CsrBank {
   }
 
  private:
-  friend struct CsrStaticTable;
+  friend struct csr_detail::CsrTableAccess;
   friend void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);
   friend bool ExecMret(CpuState& cpu, CsrBank& csrs);
   friend bool ExecSret(CpuState& cpu, CsrBank& csrs);

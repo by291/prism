@@ -20,6 +20,7 @@ add_library(prism_core STATIC
   # RISC-V architectural CPU state, CSRs, ISA config, PMP, traps, triggers,
   # Sv39/48/57 MMU, and C-ABI slow-path/SoftFloat runtime helpers.
   arch/riscv/csr.cpp
+  arch/riscv/csr_table.cpp
   arch/riscv/fp_helpers.cpp
   arch/riscv/guest_memory_inspector.cpp
   arch/riscv/isa_config.cpp
@@ -37,7 +38,8 @@ add_library(prism_core STATIC
   arch/aarch64/a64_mmu.cpp
   arch/aarch64/a64_page_table_walker.cpp
   arch/aarch64/a64_runtime_helpers.cpp
-  arch/aarch64/a64_simd_helpers.cpp
+  arch/aarch64/a64_simd_fp.cpp
+  arch/aarch64/a64_simd_int.cpp
   arch/aarch64/a64_sysregs.cpp
   arch/aarch64/a64_trap.cpp
 
