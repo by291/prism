@@ -122,10 +122,13 @@ void RtcAlarmTimer::SetScheduler(std::mutex& owner_mu, ScheduleTimerFn schedule_
     timer_op_cv_.wait(lock, [this]() { return pending_timer_ops_ == 0U; });
 
     // Defensively capture any timer committed by a concurrent `SetScheduler`
-    // call while we waited before overwriting `cancel_cb_`.
+    // call while we waited before overwriting `cancel_cb_`, and advance
+    // `generation_` so an already-dispatched callback for it cannot pass
+    // `ConsumeFireLocked(gen)` after detach or replacement.
     if (active_timer_id_ != 0ULL) {
       action.AppendCancel(cancel_cb_, active_timer_id_);
       active_timer_id_ = 0ULL;
+      ++generation_;
     }
 
     schedule_cb_ = std::move(schedule_cb);

@@ -3719,6 +3719,90 @@ TEST(HwPrimitivesTest, RtcAlarmTimerScheduleCancelGenerationAndDrainBarrier) {
     std::lock_guard<std::mutex> lock(cancel_mu);
     EXPECT_EQ(canceled_ids, (std::vector<uint64_t>{99ULL}));
   }
+
+  // 3. Overlapping SetScheduler: a timer committed by a concurrent SetScheduler
+  //    while a detaching SetScheduler({}, {}) is parked in the drain wait must
+  //    be both cancelled and invalidated (`++generation_`) so its callback
+  //    cannot pass ConsumeFireLocked(gen) after detach returns.
+  {
+    bool saw_defensive_capture = false;
+    int live_fires = 0;
+
+    for (int attempt = 0; attempt < 200 && !saw_defensive_capture; ++attempt) {
+      std::mutex mu;
+      prism::RtcAlarmTimer timer;
+      std::function<void()> captured_fire_cb;
+      std::atomic<bool> canceled_by_detach{false};
+      std::atomic<std::thread::id> detach_tid{};
+      std::promise<void> reattach_started;
+      auto reattach_started_fut = reattach_started.get_future();
+
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        timer.BeginActionLocked();
+      }
+
+      std::thread detach_thread([&]() {
+        detach_tid.store(std::this_thread::get_id(), std::memory_order_release);
+        timer.SetScheduler(mu, {}, {});
+      });
+
+      // Let detach_thread park in timer_op_cv_.wait(...) while pending_timer_ops_ == 1.
+      prism::test::SleepMs(5);
+
+      std::thread reattach_thread;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        reattach_thread = std::thread([&]() {
+          reattach_started.set_value();
+          timer.SetScheduler(
+              mu,
+              [&](uint64_t /*delay_ms*/, std::function<void()> on_fire) -> uint64_t {
+                captured_fire_cb = std::move(on_fire);
+                return 77ULL;
+              },
+              [&](uint64_t tid) {
+                if (tid == 77ULL &&
+                    std::this_thread::get_id() == detach_tid.load(std::memory_order_acquire)) {
+                  canceled_by_detach.store(true, std::memory_order_release);
+                }
+              },
+              [&]() {
+                return timer.ArmAfterMsLocked(
+                    50ULL,
+                    [&](uint64_t gen, bool /*clamped*/) {
+                      std::lock_guard<std::mutex> fire_lock(mu);
+                      if (timer.ConsumeFireLocked(gen)) {
+                        ++live_fires;
+                      }
+                    },
+                    /*track_op=*/false);
+              });
+        });
+
+        ASSERT_EQ(reattach_started_fut.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        // Let reattach_thread queue on mu before releasing the drain barrier so
+        // it tends to acquire mu ahead of detach_thread waking from the CV.
+        prism::test::SleepMs(5);
+        timer.FinishActionLocked();
+      }
+
+      reattach_thread.join();
+      detach_thread.join();
+
+      if (canceled_by_detach.load(std::memory_order_acquire)) {
+        saw_defensive_capture = true;
+        ASSERT_TRUE(static_cast<bool>(captured_fire_cb));
+        captured_fire_cb();
+        EXPECT_EQ(live_fires, 0);
+      } else {
+        timer.SetScheduler(mu, {}, {});
+      }
+    }
+
+    EXPECT_TRUE(saw_defensive_capture);
+  }
 }
 
 TEST(HwPrimitivesTest, SerialFifoCoreBoundedRxAndTxCopy) {
