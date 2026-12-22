@@ -39,7 +39,7 @@
 #include "core/mmio_device.hpp"
 #include "core/mmu/address_space.hpp"
 #include "core/types.hpp"
-#include "hw/intc/irq_controller.hpp"
+#include "hw/intc/riscv_irq_controller.hpp"
 
 namespace prism {
 
@@ -50,7 +50,7 @@ enum class PlicContextLayout : uint8_t {
 };
 
 // Multi-hart PLIC driving `MEIP`/`SEIP` for up to `kMaxHarts` harts.
-class Plic final : public Device, public PlatformIrqController {
+class Plic final : public Device, public RiscvIrqController {
  public:
   static constexpr uint64_t kBaseAddr = 0x0C00'0000ULL;
   static constexpr uint64_t kSize = 0x0060'0000ULL;

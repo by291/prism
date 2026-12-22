@@ -45,8 +45,7 @@ Result<size_t> ComputeDramBytes(size_t ram_mb) {
   return ram_mb * kBytesPerMb;
 }
 
-std::unique_ptr<PlatformIrqController> MakeIrqController(virt_map::AiaMode mode,
-                                                         uint32_t num_harts) {
+std::unique_ptr<RiscvIrqController> MakeIrqController(virt_map::AiaMode mode, uint32_t num_harts) {
   if (mode == virt_map::AiaMode::NONE) {
     return std::make_unique<Plic>(num_harts, std::function<void()>{}, virt_map::kPlicNumSources);
   }

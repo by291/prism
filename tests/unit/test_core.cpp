@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <array>
 #include <cstddef>
@@ -19,6 +20,7 @@
 #include "core/cpu/cpu_state.hpp"
 #include "core/cpu/exclusive_reservation.hpp"
 #include "core/endian.hpp"
+#include "core/posix_socket.hpp"
 #include "core/stats.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
@@ -795,6 +797,49 @@ TEST(CoreTest, ExclusiveReservationLifecycleAndFastPathInvalidation) {
   EXPECT_EQ(res.value_hi, 0ULL);
   EXPECT_EQ(res.size, 0U);
   EXPECT_FALSE(res.Matches(cpu, kPa, 16U));
+}
+
+TEST(CoreTest, PosixSocketOpenTcpListenEphemeralAndInvalidHost) {
+  struct ScopedFd {
+    int fd = -1;
+    ~ScopedFd() {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+    }
+  };
+
+  // 1. Ephemeral bind on IPv4 loopback succeeds and assigns a non-zero port.
+  {
+    const auto res = prism::OpenTcpListenSocket("127.0.0.1", 0U, 4, "Test");
+    ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+    ScopedFd guard{res.Value().fd};
+    EXPECT_GE(guard.fd, 0);
+    EXPECT_GT(res.Value().bound_port, 0U);
+  }
+
+  // 2. `"localhost"` resolves to `127.0.0.1` and wildcard `""` / `"0.0.0.0"` resolve to
+  // `INADDR_ANY`.
+  for (const std::string_view host : {"localhost", "", "0.0.0.0"}) {
+    const auto res = prism::OpenTcpListenSocket(host, 0U, 4, "Test");
+    ASSERT_TRUE(res.IsOk()) << "host='" << host << "': " << res.GetStatus().Message();
+    ScopedFd guard{res.Value().fd};
+    EXPECT_GE(guard.fd, 0);
+    EXPECT_GT(res.Value().bound_port, 0U);
+  }
+
+  // 3. Invalid host literal is rejected with `ErrorCode::INVALID_ARGUMENT`.
+  {
+    const auto bad = prism::OpenTcpListenSocket("not-an-ip-address", 0U, 1, "Test");
+    EXPECT_FALSE(bad.IsOk());
+    EXPECT_EQ(bad.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  }
+
+  // 4. Invalid descriptor fails `SetSocketNonBlocking` cleanly and `DisableSocketSigPipe(-1)` is
+  // safe.
+  EXPECT_FALSE(prism::SetSocketNonBlocking(-1));
+  prism::DisableSocketSigPipe(-1);
+  EXPECT_GE(prism::SendFlagsNoSigPipe(), 0);
 }
 
 }  // namespace

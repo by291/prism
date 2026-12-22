@@ -4,7 +4,7 @@
 // hw/intc/aia_controller.hpp — Composite RISC-V AIA Platform Controller
 // =============================================================================
 //
-// Implements `PlatformIrqController` for QEMU `virt` RISC-V AIA configurations:
+// Implements `RiscvIrqController` for QEMU `virt` RISC-V AIA configurations:
 //   - `enable_imsic == false`: `M-APLIC` (`0x0C00_0000`) + `S-APLIC`
 //                              (`0x0D00_0000`) in Direct Delivery mode.
 //   - `enable_imsic == true`:  `M-APLIC` + `S-APLIC` (MSI mode) + per-hart
@@ -21,7 +21,7 @@
 #include "core/status.hpp"
 #include "hw/intc/aplic.hpp"
 #include "hw/intc/imsic.hpp"
-#include "hw/intc/irq_controller.hpp"
+#include "hw/intc/riscv_irq_controller.hpp"
 
 namespace prism {
 
@@ -35,8 +35,8 @@ struct AiaControllerConfig {
   uint64_t imsic_s_base = Imsic::kSBaseAddr;
 };
 
-// Composite dual-domain APLIC + optional IMSIC controller implementing `PlatformIrqController`.
-class AiaController final : public PlatformIrqController {
+// Composite dual-domain APLIC + optional IMSIC controller implementing `RiscvIrqController`.
+class AiaController final : public RiscvIrqController {
  public:
   AiaController(bool enable_imsic, uint32_t num_harts, std::function<void()> on_irq_wake = {},
                 AiaControllerConfig cfg = {});

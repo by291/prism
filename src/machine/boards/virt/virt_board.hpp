@@ -14,7 +14,7 @@
 //   - IRQ Controller: `Plic` (`--aia none`, `0x0C00_0000`) or `AiaController`
 //                     (`--aia aplic` / `--aia aplic-imsic`: M/S APLIC at
 //                     `0x0C00_0000`/`0x0D00_0000` + optional M/S IMSIC at
-//                     `0x2400_0000`/`0x2800_0000`), behind `PlatformIrqController`.
+//                     `0x2400_0000`/`0x2800_0000`), behind `RiscvIrqController`.
 //   - UART0:          `virt_map::kUartBase` (`256 B`, PLIC IRQ 10)
 //   - PCIe Host:      ECAM `0x3000_0000` (256 MiB), MMIO32 `0x4000_0000` (1 GiB),
 //                     MMIO64 `0x4_0000_0000+` (16 GiB), shared INTx PLIC `32..35`
@@ -44,7 +44,7 @@
 #include "core/types.hpp"
 #include "host/fs/share_config.hpp"
 #include "hw/intc/clint.hpp"
-#include "hw/intc/irq_controller.hpp"
+#include "hw/intc/riscv_irq_controller.hpp"
 #include "hw/misc/goldfish_rtc.hpp"
 #include "hw/misc/uart16550.hpp"
 #include "hw/sifive/sifive_test.hpp"
@@ -112,8 +112,8 @@ class VirtBoard final : public PlatformBoard {
   Clint& ClintDev() noexcept { return clint_; }
   const Clint& ClintDev() const noexcept { return clint_; }
 
-  PlatformIrqController& IrqCtrl() noexcept { return *irq_ctrl_; }
-  const PlatformIrqController& IrqCtrl() const noexcept { return *irq_ctrl_; }
+  RiscvIrqController& IrqCtrl() noexcept { return *irq_ctrl_; }
+  const RiscvIrqController& IrqCtrl() const noexcept { return *irq_ctrl_; }
 
   ConsoleDevice* PrimaryConsole() noexcept override { return &uart_; }
   const ConsoleDevice* PrimaryConsole() const noexcept override { return &uart_; }
@@ -232,7 +232,7 @@ class VirtBoard final : public PlatformBoard {
   // Declared BEFORE `rtc_`, `uart_`, and `virtio_host_` so every peripheral
   // holds a valid reference during initialization and reverse member destruction
   // drains all VirtIO backends strictly before `irq_ctrl_` and `bus_` tear down.
-  std::unique_ptr<PlatformIrqController> irq_ctrl_;
+  std::unique_ptr<RiscvIrqController> irq_ctrl_;
   SifiveTest sifive_test_;
   GoldfishRtc rtc_;
   Uart16550 uart_;

@@ -4,8 +4,6 @@
 
 #include "host/display/vnc_server.hpp"
 
-#include <arpa/inet.h>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -21,6 +19,7 @@
 
 #include "core/endian.hpp"
 #include "core/host_entropy.hpp"
+#include "core/posix_socket.hpp"
 #include "host/display/vnc_auth.hpp"
 #include "host/display/vnc_keymap.hpp"
 
@@ -42,24 +41,6 @@ constexpr uint8_t kHextileAnySubrects = 0x08U;
 void IgnoreSigpipeOnce() noexcept {
   static std::once_flag once;
   std::call_once(once, []() { ::signal(SIGPIPE, SIG_IGN); });
-}
-
-bool ConfigureNonBlockingSocket(int fd) noexcept {
-  const int flags = ::fcntl(fd, F_GETFL, 0);
-  if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-    return false;
-  }
-
-  const int fd_flags = ::fcntl(fd, F_GETFD, 0);
-  if (fd_flags >= 0) {
-    (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
-  }
-
-#ifdef SO_NOSIGPIPE
-  const int one = 1;
-  (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-  return true;
 }
 
 DisplayRect UnionRects(const DisplayRect& a, const DisplayRect& b) noexcept {
@@ -89,57 +70,19 @@ Result<std::unique_ptr<VncServer>> VncServer::Create(const VncConfig& cfg) {
                           cfg.height);
   }
 
+  if (cfg.bind_host.empty()) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "VncServer: invalid IPv4 bind address ''");
+  }
+
   const std::string resolved_host = (cfg.bind_host == "localhost") ? "127.0.0.1" : cfg.bind_host;
-  struct sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(cfg.port);
-  if (::inet_pton(AF_INET, resolved_host.c_str(), &addr.sin_addr) != 1) {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "VncServer: invalid IPv4 bind address '{}'",
-                          cfg.bind_host);
+  auto sock_res = OpenTcpListenSocket(resolved_host, cfg.port, /*backlog=*/4, "VncServer");
+  if (!sock_res.IsOk()) {
+    return sock_res.GetStatus();
   }
 
-  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) {
-    return Status::Errorf(ErrorCode::IO_ERROR, "VncServer: socket() failed: {}",
-                          std::strerror(errno));
-  }
-
-  const int reuse = 1;
-  (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-
-  if (!ConfigureNonBlockingSocket(fd)) {
-    const int err = errno;
-    ::close(fd);
-    return Status::Errorf(ErrorCode::IO_ERROR, "VncServer: fcntl(O_NONBLOCK) failed: {}",
-                          std::strerror(err));
-  }
-
-  if (::bind(fd, reinterpret_cast<const struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-    const int err = errno;
-    ::close(fd);
-    return Status::Errorf(ErrorCode::IO_ERROR, "VncServer: failed to bind {}:{}: {}", resolved_host,
-                          cfg.port, std::strerror(err));
-  }
-
-  if (::listen(fd, 4) != 0) {
-    const int err = errno;
-    ::close(fd);
-    return Status::Errorf(ErrorCode::IO_ERROR, "VncServer: listen() failed: {}",
-                          std::strerror(err));
-  }
-
-  struct sockaddr_in bound_addr{};
-  socklen_t bound_len = sizeof(bound_addr);
-  if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&bound_addr), &bound_len) != 0) {
-    const int err = errno;
-    ::close(fd);
-    return Status::Errorf(ErrorCode::IO_ERROR, "VncServer: getsockname() failed: {}",
-                          std::strerror(err));
-  }
-
-  const uint16_t bound_port = ntohs(bound_addr.sin_port);
+  const TcpListenSocket sock = sock_res.Value();
   return std::unique_ptr<VncServer>(
-      new VncServer(fd, resolved_host, bound_port, cfg.width, cfg.height, cfg.password));
+      new VncServer(sock.fd, resolved_host, sock.bound_port, cfg.width, cfg.height, cfg.password));
 }
 
 VncServer::VncServer(int listen_fd, std::string bind_host, uint16_t bound_port, uint32_t width,
@@ -341,10 +284,11 @@ void VncServer::OnListenReadable() {
       return;
     }
 
-    if (!ConfigureNonBlockingSocket(fd)) {
+    if (!SetSocketNonBlocking(fd)) {
       ::close(fd);
       continue;
     }
+    DisableSocketSigPipe(fd);
 
     const int one = 1;
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -437,11 +381,8 @@ void VncServer::QueueTxOnLoop(std::span<const uint8_t> bytes) {
 void VncServer::FlushTxOnLoop() {
   while (client_fd_ >= 0 && tx_offset_ < tx_buf_.size()) {
     const size_t remaining = tx_buf_.size() - tx_offset_;
-    int flags = 0;
-#ifdef MSG_NOSIGNAL
-    flags |= MSG_NOSIGNAL;
-#endif
-    const ssize_t n = ::send(client_fd_, tx_buf_.data() + tx_offset_, remaining, flags);
+    const ssize_t n =
+        ::send(client_fd_, tx_buf_.data() + tx_offset_, remaining, SendFlagsNoSigPipe());
     if (n > 0) {
       tx_offset_ += static_cast<size_t>(n);
       continue;

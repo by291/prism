@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/posix_socket.hpp"
+
 namespace prism {
 namespace {
 
@@ -315,12 +317,9 @@ struct UserNetBackend::Impl {
 
   static void OnRegisterPollSocket(slirp_os_socket fd, void* opaque) noexcept {
     if (fd != SLIRP_INVALID_SOCKET) {
-#ifdef SO_NOSIGPIPE
       // `libslirp` invokes `send()` on its host sockets without `MSG_NOSIGNAL`;
       // disable per-socket `SIGPIPE` on macOS/BSD as soon as a socket registers.
-      const int one = 1;
-      (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
+      DisableSocketSigPipe(fd);
     }
 
     auto* impl = static_cast<Impl*>(opaque);

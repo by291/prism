@@ -4,8 +4,6 @@
 
 #include "debug/gdb_stub.hpp"
 
-#include <arpa/inet.h>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -26,6 +24,8 @@
 
 #include <fmt/format.h>
 #include <spdlog/logger.h>
+
+#include "core/posix_socket.hpp"
 
 namespace prism {
 namespace {
@@ -69,30 +69,11 @@ bool ParseListenSpec(std::string_view spec, std::string& out_host, uint16_t& out
   return true;
 }
 
-// Configures a GDB TCP socket (both listening and accepted client fds) with
-// `FD_CLOEXEC` (so child processes never inherit debugger sockets) and
-// `O_NONBLOCK` (for zero-stall polling on the hart/event loop).
-bool SetNonBlocking(int fd) noexcept {
-  const int fd_flags = ::fcntl(fd, F_GETFD, 0);
-  if (fd_flags >= 0) {
-    (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
-  }
-
-  const int flags = ::fcntl(fd, F_GETFL, 0);
-  if (flags < 0) {
-    return false;
-  }
-
-  return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-
 void ConfigureClientSocket(int fd) noexcept {
   const int one = 1;
   (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#if defined(SO_NOSIGPIPE)
-  (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-  (void)SetNonBlocking(fd);
+  DisableSocketSigPipe(fd);
+  (void)SetSocketNonBlocking(fd);
 }
 
 // Splits `s` on the first occurrence of `delim` into `(left, right)`.
@@ -151,57 +132,17 @@ Result<std::unique_ptr<GdbStub>> GdbStub::Create(const std::string& listen_spec,
                           listen_spec);
   }
 
-  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) {
-    return Status::Errorf(ErrorCode::IO_ERROR, "GdbStub: socket() failed: {}",
-                          std::strerror(errno));
+  auto sock_res = OpenTcpListenSocket(host, port, /*backlog=*/1, "GdbStub");
+  if (!sock_res.IsOk()) {
+    return sock_res.GetStatus();
   }
 
-  const int reuse = 1;
-  (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-
-  struct sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(port);
-  if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
-    ::close(fd);
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "GdbStub: unsupported IPv4 bind address '{}'", host);
-  }
-
-  if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-    const int err = errno;
-    ::close(fd);
-    return Status::Errorf(ErrorCode::IO_ERROR, "GdbStub: bind({}:{}) failed: {}", host, port,
-                          std::strerror(err));
-  }
-
-  if (::listen(fd, 1) != 0) {
-    const int err = errno;
-    ::close(fd);
-    return Status::Errorf(ErrorCode::IO_ERROR, "GdbStub: listen() failed: {}", std::strerror(err));
-  }
-
-  if (!SetNonBlocking(fd)) {
-    const int err = errno;
-    ::close(fd);
-    return Status::Errorf(ErrorCode::IO_ERROR, "GdbStub: fcntl(O_NONBLOCK) failed: {}",
-                          std::strerror(err));
-  }
-
-  // Query the actual assigned port (required when the caller bound to port `0`).
-  struct sockaddr_in bound{};
-  socklen_t bound_len = sizeof(bound);
-  uint16_t actual_port = port;
-  if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&bound), &bound_len) == 0) {
-    actual_port = ntohs(bound.sin_port);
-  }
-
+  const TcpListenSocket sock = sock_res.Value();
   if (logger) {
-    logger->info("GDB stub listening on {}:{}", host, actual_port);
+    logger->info("GDB stub listening on {}:{}", host, sock.bound_port);
   }
 
-  return std::unique_ptr<GdbStub>(new GdbStub(fd, actual_port, target, std::move(logger)));
+  return std::unique_ptr<GdbStub>(new GdbStub(sock.fd, sock.bound_port, target, std::move(logger)));
 }
 
 std::unique_ptr<GdbStub> GdbStub::CreateForTest(GdbTarget& target) {
@@ -346,10 +287,7 @@ bool GdbStub::SendAll(std::string_view data, const std::function<bool()>& should
     return false;
   }
 
-  int send_flags = 0;
-#if defined(MSG_NOSIGNAL)
-  send_flags |= MSG_NOSIGNAL;
-#endif
+  const int send_flags = SendFlagsNoSigPipe();
 
   size_t sent = 0;
   while (sent < data.size()) {
