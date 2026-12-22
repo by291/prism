@@ -18,6 +18,7 @@ from .env import (
     build_prism_cmd,
     build_qemu_cmd,
     default_prism_bin,
+    find_e2fs_tool,
     get_arch_profile,
     resolve_bios,
 )
@@ -39,21 +40,9 @@ DESKTOP_PACKAGES = (
     "alsa-utils",
 )
 
-_HOST_MKE2FS_CANDIDATES = (
-    "mke2fs",
-    "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs",
-    "/usr/local/opt/e2fsprogs/sbin/mke2fs",
-    "/sbin/mke2fs",
-)
-
-
 def find_host_mke2fs() -> str | None:
     """Return path to host `mke2fs` if installed, else `None`."""
-    for candidate in _HOST_MKE2FS_CANDIDATES:
-        resolved = shutil.which(candidate)
-        if resolved:
-            return resolved
-    return None
+    return find_e2fs_tool("mke2fs")
 
 
 def create_zero_image(path: Path, size_mb: int) -> None:

@@ -14,12 +14,16 @@ from pathlib import Path
 from .env import (
     PtyRunner,
     SUPPORTED_ARCHES,
+    SUPPORTED_EXEC_MODES,
     build_prism_cmd,
     build_qemu_cmd,
+    default_host_arch,
     default_linux_dir,
     default_prism_bin,
     get_arch_profile,
+    normalize_arch,
     resolve_bios,
+    resolve_exec_mode,
 )
 
 ALL_CASES = ("boot1", "boot3", "e2fsck", "sha256", "forkexec")
@@ -131,16 +135,23 @@ def add_bench_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     p.add_argument(
         "--arch",
+        type=normalize_arch,
         choices=SUPPORTED_ARCHES,
-        default="riscv64",
-        help="Target guest architecture: riscv64 (default), aarch64, or x86_64.",
+        default=None,
+        help=(
+            "Target guest architecture: riscv64, aarch64 (alias: arm64), or x86_64 "
+            "(alias: amd64; default: host ISA)."
+        ),
     )
     p.add_argument(
         "--exec",
         dest="exec_mode",
-        choices=("jit", "ir-interp", "hvf", "kvm"),
-        default="jit",
-        help="Execution backend: jit (default), ir-interp, hvf, or kvm (compares vs. QEMU -accel hvf/kvm).",
+        choices=SUPPORTED_EXEC_MODES,
+        default="auto",
+        help=(
+            "Execution backend: auto (default: host hvf/kvm when supported, else jit), "
+            "jit, ir-interp, hvf, or kvm (compares vs. QEMU -accel hvf/kvm)."
+        ),
     )
     p.add_argument(
         "--runs", type=int, default=3, help="Timed runs per case (default: 3)."
@@ -176,8 +187,9 @@ def add_bench_parser(subparsers: argparse._SubParsersAction) -> None:
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
-    arch = args.arch
+    arch = normalize_arch(args.arch) if args.arch is not None else default_host_arch()
     profile = get_arch_profile(arch)
+    resolved_exec = resolve_exec_mode(arch, args.exec_mode)
     linux_dir = (
         args.linux_dir
         if args.linux_dir is not None
@@ -195,8 +207,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         return 1
     for name in ("Image", "initramfs.cpio.gz", "disk.ext4"):
         if not (linux_dir / name).is_file():
-            arch_flag = f" --arch {arch}" if arch != "riscv64" else ""
-            fetch_hint = f"./scripts/linux.py fetch{arch_flag}"
+            fetch_hint = f"./scripts/linux.py fetch --arch {arch}"
             print(
                 f"error: missing '{linux_dir / name}' (run {fetch_hint} first)",
                 file=sys.stderr,
@@ -227,11 +238,11 @@ def cmd_bench(args: argparse.Namespace) -> int:
             bios=bios,
             linux_dir=linux_dir,
             arch=arch,
-            exec_mode=args.exec_mode,
+            exec_mode=resolved_exec,
             stats=True,
         )
         print(
-            f"=== prism --stats ({arch}, {args.exec_mode}, {args.stats}): {elapsed:.3f} s ==="
+            f"=== prism --stats ({arch}, {resolved_exec}, {args.stats}): {elapsed:.3f} s ==="
         )
         print(stats_out.strip())
         return 0
@@ -246,9 +257,9 @@ def cmd_bench(args: argparse.Namespace) -> int:
         cases = list(ALL_CASES)
 
     other = "(skipped)" if args.prism_only else (
-        f"{qemu_bin} -accel {args.exec_mode}" if args.exec_mode in ("hvf", "kvm") else qemu_bin
+        f"{qemu_bin} -accel {resolved_exec}" if resolved_exec in ("hvf", "kvm") else qemu_bin
     )
-    print(f"Benchmarking ({arch}, {args.exec_mode}, {args.runs}-run median): prism vs. {other}")
+    print(f"Benchmarking ({arch}, {resolved_exec}, {args.runs}-run median): prism vs. {other}")
     print("-" * 86)
     print(f"{'Workload':<30} | {'prism':>18} | {'QEMU':>18} | {'Ratio':>8}")
     print("-" * 86)
@@ -262,7 +273,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 bios=bios,
                 linux_dir=linux_dir,
                 arch=arch,
-                exec_mode=args.exec_mode,
+                exec_mode=resolved_exec,
             )[0]
             for _ in range(args.runs)
         ]
@@ -284,7 +295,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 bios=bios,
                 linux_dir=linux_dir,
                 arch=arch,
-                exec_mode=args.exec_mode,
+                exec_mode=resolved_exec,
             )[0]
             for _ in range(args.runs)
         ]

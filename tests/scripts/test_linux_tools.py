@@ -280,6 +280,7 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
             extra_args=["--exec", "ir-interp"],
         )
         self.assertEqual(cmd[0], "/bin/prism")
+        self.assertEqual(cmd[cmd.index("--arch") + 1], "riscv64")
         self.assertIn("--smp", cmd)
         self.assertEqual(cmd[cmd.index("--smp") + 1], "3")
         self.assertIn("--drive", cmd)
@@ -479,6 +480,7 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
         )
         self.assertEqual(qemu_cmd[0], "qemu-system-x86_64")
         self.assertEqual(qemu_cmd[qemu_cmd.index("-machine") + 1], "q35")
+        self.assertEqual(qemu_cmd[qemu_cmd.index("-vga") + 1], "none")
         self.assertEqual(qemu_cmd[qemu_cmd.index("-cpu") + 1], "qemu64")
         self.assertEqual(qemu_cmd[qemu_cmd.index("-m") + 1], "512M")
         self.assertEqual(qemu_cmd[qemu_cmd.index("-smp") + 1], "4")
@@ -501,6 +503,48 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
         )
         self.assertEqual(qemu_hvf[qemu_hvf.index("-accel") + 1], "hvf")
         self.assertEqual(qemu_hvf[qemu_hvf.index("-cpu") + 1], "max")
+
+    def test_arch_aliases_host_accel_and_virtio_bus_validation(self) -> None:
+        self.assertEqual(env.normalize_arch("arm64"), "aarch64")
+        self.assertEqual(env.normalize_arch("AMD64"), "x86_64")
+        self.assertEqual(env.get_arch_profile("arm64").elf_machine, 183)
+        self.assertEqual(env.get_arch_profile("amd64").elf_machine, 62)
+        self.assertEqual(env.get_arch_profile("riscv64").elf_machine, 243)
+
+        with (
+            mock.patch.object(env, "host_arch_name", return_value="aarch64"),
+            mock.patch.object(env, "host_supports_hvf", return_value=True),
+            mock.patch.object(env, "host_supports_kvm", return_value=False),
+        ):
+            self.assertEqual(env.default_host_arch(), "aarch64")
+            self.assertEqual(env.resolve_exec_mode("arm64", "auto"), "hvf")
+            self.assertEqual(env.resolve_exec_mode("x86_64", "auto"), "jit")
+            self.assertEqual(env.resolve_exec_mode("riscv64", "auto"), "jit")
+
+        with (
+            mock.patch.object(env, "host_arch_name", return_value="aarch64"),
+            mock.patch.object(env, "host_supports_hvf", return_value=False),
+            mock.patch.object(env, "host_supports_kvm", return_value=True),
+        ):
+            self.assertEqual(env.resolve_exec_mode("aarch64", "auto"), "kvm")
+
+        with self.assertRaises(ValueError):
+            env.build_qemu_cmd(
+                kernel=Path("/x86/Image"),
+                initrd=Path("/x86/initramfs.cpio.gz"),
+                arch="amd64",
+                virtio_bus="mmio",
+            )
+
+        mmio_cmd = env.build_qemu_cmd(
+            kernel=Path("/arm64/Image"),
+            initrd=Path("/arm64/initramfs.cpio.gz"),
+            arch="arm64",
+            disk=Path("/arm64/disk.ext4"),
+            virtio_bus="mmio",
+        )
+        self.assertIn("virtio-blk-device,drive=hd0", mmio_cmd)
+        self.assertIn("virtio-net-device,netdev=net0", mmio_cmd)
 
 
 class TestCliParsing(unittest.TestCase):
@@ -596,24 +640,26 @@ class TestCliParsing(unittest.TestCase):
             ["bench", "--runs", "5", "--only", "boot1,sha256", "--prism-only"]
         )
         self.assertEqual(b_args.command, "bench")
-        self.assertEqual(b_args.arch, "riscv64")
+        self.assertIsNone(b_args.arch)
+        self.assertEqual(b_args.exec_mode, "auto")
         self.assertEqual(b_args.runs, 5)
         self.assertEqual(b_args.only, "boot1,sha256")
         self.assertTrue(b_args.prism_only)
 
-        f_arm = parser.parse_args(["fetch", "--arch", "aarch64"])
+        f_arm = parser.parse_args(["fetch", "--arch", "arm64"])
         self.assertEqual(f_arm.arch, "aarch64")
         self.assertIsNone(f_arm.out_dir)
 
         r_arm = parser.parse_args(["run", "--arch", "aarch64", "--smp", "2"])
         self.assertEqual(r_arm.arch, "aarch64")
+        self.assertEqual(r_arm.exec_mode, "auto")
         self.assertEqual(r_arm.smp, 2)
 
         b_arm = parser.parse_args(["bench", "--arch", "aarch64", "--prism-only"])
         self.assertEqual(b_arm.arch, "aarch64")
         self.assertIsNone(b_arm.linux_dir)
 
-        f_x86 = parser.parse_args(["fetch", "--arch", "x86_64"])
+        f_x86 = parser.parse_args(["fetch", "--arch", "amd64"])
         self.assertEqual(f_x86.arch, "x86_64")
         self.assertIsNone(f_x86.out_dir)
 

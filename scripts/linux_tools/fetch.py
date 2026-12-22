@@ -26,7 +26,14 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .env import ASSETS_DIR, SUPPORTED_ARCHES, default_linux_dir, get_arch_profile
+from .env import (
+    ASSETS_DIR,
+    SUPPORTED_ARCHES,
+    default_host_arch,
+    default_linux_dir,
+    get_arch_profile,
+    normalize_arch,
+)
 from .images import (
     DESKTOP_PACKAGES,
     build_desktop_ext4,
@@ -511,7 +518,7 @@ def _assemble_sifive_kernel_and_initramfs(
 
 def run_fetch(
     *,
-    arch: str = "riscv64",
+    arch: str | None = None,
     out_dir: Path | None = None,
     mirror: str = DEFAULT_MIRROR,
     branch: str = DEFAULT_BRANCH,
@@ -528,7 +535,9 @@ def run_fetch(
     force: bool = False,
 ) -> int:
     """Execute the Linux artifact download & image assembly pipeline."""
-    profile = get_arch_profile(arch)
+    canon_arch = normalize_arch(arch) if arch is not None else default_host_arch()
+    profile = get_arch_profile(canon_arch)
+    arch = profile.name
     if arch != "riscv64" and sifive:
         print("error: --sifive is only supported for --arch riscv64.", file=sys.stderr)
         return 1
@@ -696,9 +705,13 @@ def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     p.add_argument(
         "--arch",
+        type=normalize_arch,
         choices=SUPPORTED_ARCHES,
-        default="riscv64",
-        help="Guest architecture: riscv64 (default), aarch64, or x86_64.",
+        default=None,
+        help=(
+            "Guest architecture: riscv64, aarch64 (alias: arm64), or x86_64 "
+            "(alias: amd64; default: host ISA)."
+        ),
     )
     p.add_argument(
         "--out-dir",
@@ -772,13 +785,14 @@ def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def cmd_fetch(args: argparse.Namespace) -> int:
     try:
+        arch = normalize_arch(args.arch) if args.arch is not None else default_host_arch()
         out_dir = (
             args.out_dir
             if args.out_dir is not None
-            else default_linux_dir(prefer_existing=False, arch=args.arch)
+            else default_linux_dir(prefer_existing=False, arch=arch)
         )
         return run_fetch(
-            arch=args.arch,
+            arch=arch,
             out_dir=out_dir,
             mirror=args.mirror,
             branch=args.branch,

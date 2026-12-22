@@ -16,13 +16,18 @@ from .env import (
     DEFAULT_SIFIVE_U_CMDLINE,
     DEFAULT_X86_64_CMDLINE,
     SUPPORTED_ARCHES,
+    SUPPORTED_EXEC_MODES,
     SUPPORTED_MACHINES,
     build_prism_cmd,
     build_qemu_cmd,
+    default_host_arch,
     default_linux_dir,
     default_prism_bin,
+    detect_host_accel,
     get_arch_profile,
+    normalize_arch,
     resolve_bios,
+    resolve_exec_mode,
 )
 from .fetch import run_fetch
 
@@ -48,9 +53,13 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     p.add_argument(
         "--arch",
+        type=normalize_arch,
         choices=SUPPORTED_ARCHES,
-        default="riscv64",
-        help="Target guest architecture: riscv64 (default), aarch64, or x86_64.",
+        default=None,
+        help=(
+            "Target guest architecture: riscv64, aarch64 (alias: arm64), or x86_64 "
+            "(alias: amd64; default: host ISA)."
+        ),
     )
     p.add_argument(
         "-M",
@@ -80,9 +89,12 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--exec",
         dest="exec_mode",
-        choices=("jit", "ir-interp", "hvf", "kvm"),
-        default=None,
-        help="Execution backend: jit (default), ir-interp, hvf (macOS arm64), or kvm (Linux arm64).",
+        choices=SUPPORTED_EXEC_MODES,
+        default="auto",
+        help=(
+            "Execution backend: auto (default: host hvf/kvm when supported, else jit), "
+            "jit, ir-interp, hvf (macOS arm64), or kvm (Linux arm64)."
+        ),
     )
     p.add_argument(
         "--qemu",
@@ -224,7 +236,7 @@ def add_run_parser(subparsers: argparse._SubParsersAction) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    arch = args.arch
+    arch = normalize_arch(args.arch) if args.arch is not None else default_host_arch()
     profile = get_arch_profile(arch)
     machine = args.machine if args.machine is not None else profile.default_machine
     if machine not in profile.supported_machines:
@@ -259,7 +271,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.linux_dir is not None
         else default_linux_dir(prefer_existing=True, arch=arch)
     )
-    arch_flag = f" --arch {arch}" if arch != "riscv64" else ""
+    arch_flag = f" --arch {arch}"
     is_sifive_u = machine == "sifive_u"
     use_rootfs = args.rootfs is not None
     use_desktop = args.desktop is not None
@@ -387,6 +399,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "warning: --share requires an external virtiofsd daemon under --qemu and is ignored here.",
                     file=sys.stderr,
                 )
+            qemu_accel = (
+                detect_host_accel(arch, machine=machine, for_qemu=True)
+                if args.exec_mode == "auto"
+                else (args.exec_mode if args.exec_mode in ("hvf", "kvm") else None)
+            )
             cmd = build_qemu_cmd(
                 bios=bios,
                 kernel=kernel,
@@ -398,12 +415,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                 smp=smp,
                 disk=active_disk,
                 enable_net=not no_net,
-                accel=args.exec_mode if args.exec_mode in ("hvf", "kvm") else None,
+                accel=qemu_accel,
+                virtio_bus=args.virtio_transport,
                 aia=args.aia,
                 hostfwd=args.hostfwd,
                 extra_args=extra,
             )
             engine = qemu_bin
+            exec_label = qemu_accel or "tcg"
         else:
             cmd = build_prism_cmd(
                 prism_bin=prism_bin,
@@ -432,9 +451,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                 extra_args=extra,
             )
             engine = "prism"
+            exec_label = resolve_exec_mode(arch, args.exec_mode, machine=machine)
 
         print(
-            f"==> Booting Linux with {engine} (arch={arch}, machine={machine}, smp={smp}, ram={ram_mb} MiB, disk={disk_mode})",
+            f"==> Booting Linux with {engine} (arch={arch}, machine={machine}, exec={exec_label}, smp={smp}, ram={ram_mb} MiB, disk={disk_mode})",
             file=sys.stderr,
         )
         if use_desktop:

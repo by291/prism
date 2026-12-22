@@ -9,6 +9,7 @@ import re
 import selectors
 import shutil
 import subprocess
+import sys
 import termios
 import time
 from typing import Optional
@@ -16,6 +17,12 @@ from typing import Optional
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from linux_tools import env as _prism_env  # noqa: E402
+
 DEFAULT_PRISM = REPO_ROOT / "build" / "prism"
 
 RISCV_TESTS_SUITES = (
@@ -48,8 +55,7 @@ _STATS_LINE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)$")
 
 def resolve_prism_path() -> Path:
     """Resolve the prism binary path from PRISM_BIN or ./build/prism."""
-    override = os.environ.get("PRISM_BIN", "").strip()
-    return Path(override).expanduser() if override else DEFAULT_PRISM
+    return _prism_env.default_prism_bin()
 
 
 def resolve_riscv_tests_dir() -> Optional[Path]:
@@ -74,63 +80,34 @@ def resolve_xv6_dir() -> Optional[Path]:
     return Path(raw).expanduser() if raw else None
 
 
+def _resolve_workload_dir_for_arch(arch: str) -> Optional[Path]:
+    """Resolve workload dir via `linux_tools.env`, returning `None` if not populated."""
+    profile = _prism_env.get_arch_profile(arch)
+    env_override = os.environ.get(profile.env_dir_var, "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    candidate = _prism_env.default_linux_dir(prefer_existing=True, arch=profile.name)
+    return candidate if (candidate / "Image").is_file() else None
+
+
 def resolve_linux_workload_dir() -> Optional[Path]:
     """Return configured LINUX_WORKLOAD_DIR (or tmp/linux, then /tmp/prism-workloads/linux)."""
-    raw = os.environ.get("LINUX_WORKLOAD_DIR", "").strip()
-    if raw:
-        return Path(raw).expanduser()
-    for candidate in (REPO_ROOT / "tmp" / "linux", Path("/tmp/prism-workloads/linux")):
-        if (candidate / "Image").is_file():
-            return candidate
-    return None
+    return _resolve_workload_dir_for_arch("riscv64")
 
 
 def resolve_arm64_linux_workload_dir() -> Optional[Path]:
     """Return configured LINUX_ARM64_WORKLOAD_DIR (or tmp/linux-arm64)."""
-    raw = os.environ.get("LINUX_ARM64_WORKLOAD_DIR", "").strip()
-    if raw:
-        return Path(raw).expanduser()
-    candidate = REPO_ROOT / "tmp" / "linux-arm64"
-    if (candidate / "Image").is_file():
-        return candidate
-    return None
+    return _resolve_workload_dir_for_arch("aarch64")
 
 
 def resolve_x86_64_linux_workload_dir() -> Optional[Path]:
     """Return configured LINUX_X86_64_WORKLOAD_DIR (or tmp/linux-x86_64)."""
-    raw = os.environ.get("LINUX_X86_64_WORKLOAD_DIR", "").strip()
-    if raw:
-        return Path(raw).expanduser()
-    candidate = REPO_ROOT / "tmp" / "linux-x86_64"
-    if (candidate / "Image").is_file():
-        return candidate
-    return None
+    return _resolve_workload_dir_for_arch("x86_64")
 
 
 def resolve_opensbi_bios(linux_dir: Optional[Path] = None) -> Optional[Path]:
     """Locate an OpenSBI fw_dynamic/fw_jump binary from OPENSBI_BIOS or standard paths."""
-    raw = os.environ.get("OPENSBI_BIOS", "").strip()
-    if raw:
-        return Path(raw).expanduser()
-
-    candidates = []
-    if linux_dir is not None:
-        candidates.append(linux_dir / "opensbi-riscv64-generic-fw_dynamic.bin")
-        candidates.append(linux_dir / "fw_dynamic.bin")
-        candidates.append(linux_dir / "fw_jump.bin")
-    candidates.extend(
-        [
-            Path("/opt/homebrew/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin"),
-            Path("/usr/local/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin"),
-            Path("/usr/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin"),
-            Path("/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin"),
-            Path("/usr/share/opensbi/lp64/generic/firmware/fw_dynamic.bin"),
-        ]
-    )
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
+    return _prism_env.resolve_bios(None, linux_dir)
 
 
 def parse_prism_stats(stderr_text: str) -> dict[str, float | int]:
