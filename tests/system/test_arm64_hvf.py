@@ -15,6 +15,7 @@ import time
 import pytest
 
 from conftest import PtyConsole
+from helpers import pick_free_tcp_port
 
 DEFAULT_ARM64_CMDLINE = "console=ttyAMA0 earlycon=pl011,0x09000000"
 
@@ -22,12 +23,6 @@ pytestmark = pytest.mark.skipif(
     platform.system() != "Darwin" or platform.machine() != "arm64",
     reason="Apple Silicon HVF tests require arm64 macOS",
 )
-
-
-def _pick_free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _rsp_packet(payload: str) -> bytes:
@@ -271,7 +266,7 @@ def test_arm64_hvf_gdb_initial_pause_step_breakpoint_and_boot(
     """Verify `--exec hvf --smp 2 --gdb` initial entry pause after N-vCPU topology
     finalization, register inspection, hardware single-step, hardware breakpoint,
     and full Linux boot after continue."""
-    gdb_port = _pick_free_tcp_port()
+    gdb_port = pick_free_tcp_port()
     cmd = [
         str(prism_bin),
         "--arch",

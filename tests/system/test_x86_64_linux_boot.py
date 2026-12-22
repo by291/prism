@@ -4,82 +4,26 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
-import socket
 import struct
 import termios
-import threading
 import time
 
 from conftest import PtyConsole, parse_prism_stats
+from helpers import (
+    PayloadHttpServer,
+    parse_linux_input_events,
+    pick_free_tcp_port,
+    rfb38_connect,
+    rfb_fetch_raw_rect,
+    verify_tcp_hostfwd_roundtrip,
+)
 
 DEFAULT_X86_64_CMDLINE = "console=ttyS0 earlycon=uart,io,0x3f8"
-
-
-def _pick_free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            raise EOFError(f"VNC socket closed after {len(buf)}/{n} bytes")
-        buf.extend(chunk)
-    return bytes(buf)
-
-
-def _rfb38_connect(port: int) -> tuple[socket.socket, int, int, str]:
-    sock = socket.create_connection(("127.0.0.1", port), timeout=10.0)
-    banner = _recv_exact(sock, 12)
-    assert banner == b"RFB 003.008\n", f"Unexpected RFB banner: {banner!r}"
-    sock.sendall(b"RFB 003.008\n")
-
-    n_sec = _recv_exact(sock, 1)[0]
-    sec_types = _recv_exact(sock, n_sec)
-    assert 1 in sec_types, f"RFB security type None (1) not offered: {sec_types!r}"
-    sock.sendall(b"\x01")
-    sec_res = struct.unpack("!I", _recv_exact(sock, 4))[0]
-    assert sec_res == 0, f"RFB SecurityResult failed: {sec_res}"
-
-    sock.sendall(b"\x01")  # ClientInit(shared=1)
-    init_hdr = _recv_exact(sock, 24)
-    fb_w, fb_h = struct.unpack("!HH", init_hdr[:4])
-    name_len = struct.unpack("!I", init_hdr[20:24])[0]
-    name = _recv_exact(sock, name_len).decode("utf-8", errors="replace")
-    return sock, fb_w, fb_h, name
-
-
-def _rfb_fetch_raw_rect(
-    sock: socket.socket, x: int, y: int, w: int, h: int
-) -> tuple[int, int, int, int, bytes]:
-    sock.sendall(struct.pack("!BBHHHH", 3, 0, x, y, w, h))  # non-incremental
-    msg_type, _pad, n_rects = struct.unpack("!BBH", _recv_exact(sock, 4))
-    assert msg_type == 0 and n_rects >= 1
-    rx = ry = rw = rh = 0
-    pixels = b""
-    for _ in range(n_rects):
-        rx, ry, rw, rh, enc = struct.unpack("!HHHHi", _recv_exact(sock, 12))
-        if enc == 0:  # Raw 32-bpp BGRX
-            pixels = _recv_exact(sock, rw * rh * 4)
-    return rx, ry, rw, rh, pixels
-
-
-def _parse_linux_input_events(hex_text: str) -> list[tuple[int, int, int]]:
-    raw = bytes.fromhex("".join(hex_text.split()))
-    events: list[tuple[int, int, int]] = []
-    for off in range(0, len(raw) - (len(raw) % 24), 24):
-        _sec, _usec, ev_type, ev_code, ev_val = struct.unpack_from("<qqHHi", raw, off)
-        events.append((ev_type, ev_code, ev_val))
-    return events
 
 
 def test_x86_64_q35_smp4_boot_virtio_pci_msix_reboot_and_no_reboot(
@@ -294,29 +238,7 @@ def test_x86_64_q35_virtio_net_dhcp_http_and_hostfwd(
     """Offline end-to-end x86_64 Q35 VirtIO-net test: DHCP, ping, 68 KiB HTTP fetch,
     inbound TCP hostfwd, warm reboot, and clean poweroff."""
     bulk_payload = bytes(((i * 31 + 17) & 0xFF) for i in range(68 * 1024))
-    expected_sha256 = hashlib.sha256(bulk_payload).hexdigest()
-
-    class _PayloadHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/payload":
-                self.send_response(200)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(len(bulk_payload)))
-                self.end_headers()
-                self.wfile.write(bulk_payload)
-            else:
-                self.send_response(404)
-                self.end_headers()
-
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            pass
-
-    http_server = ThreadingHTTPServer(("127.0.0.1", 0), _PayloadHandler)
-    http_port = int(http_server.server_address[1])
-    http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
-    http_thread.start()
-
-    fwd_port = _pick_free_tcp_port()
+    fwd_port = pick_free_tcp_port()
 
     cmd = [
         str(prism_bin),
@@ -342,7 +264,7 @@ def test_x86_64_q35_virtio_net_dhcp_http_and_hostfwd(
         f"tcp:127.0.0.1:{fwd_port}-:9000",
     ]
 
-    try:
+    with PayloadHttpServer(bulk_payload) as http_server:
         with PtyConsole(cmd) as console:
             linux_pos = console.wait_for("Linux version", timeout=30.0)
             pos = console.wait_for("\n# ", timeout=60.0, start_pos=linux_pos)
@@ -361,41 +283,15 @@ def test_x86_64_q35_virtio_net_dhcp_http_and_hostfwd(
             # 2. Outbound 68 KiB HTTP download via libslirp gateway alias `10.0.2.2`.
             wget_start = pos
             console.send_line(
-                f"wget -qO- http://10.0.2.2:{http_port}/payload | sha256sum"
+                f"wget -qO- http://10.0.2.2:{http_server.port}/payload | sha256sum"
             )
-            pos = console.wait_for(expected_sha256, timeout=25.0, start_pos=wget_start)
+            pos = console.wait_for(http_server.sha256, timeout=25.0, start_pos=wget_start)
             pos = console.wait_for("\n# ", timeout=10.0, start_pos=pos)
 
             # 3. Inbound TCP `hostfwd` (`127.0.0.1:<fwd_port>` -> guest `:9000`).
-            def verify_hostfwd_roundtrip(start_pos: int, tag: str) -> int:
-                console.send_line(
-                    f"nc -l -p 9000 -e /bin/sh -c "
-                    f"\"cat > /tmp/hf_{tag}.txt; printf 'X86_REPLY_{tag}\\n'\" < /dev/null & "
-                    f"echo NC_STARTED''_{tag}"
-                )
-                cur = console.wait_for(f"\nNC_STARTED_{tag}\n", timeout=15.0, start_pos=start_pos)
-                cur = console.wait_for("# ", timeout=10.0, start_pos=cur)
-                time.sleep(0.25)
-
-                with socket.create_connection(("127.0.0.1", fwd_port), timeout=5.0) as sock:
-                    sock.settimeout(5.0)
-                    sock.sendall(f"X86_HOST_{tag}\n".encode())
-                    sock.shutdown(socket.SHUT_WR)
-                    chunks: list[bytes] = []
-                    while True:
-                        data = sock.recv(4096)
-                        if not data:
-                            break
-                        chunks.append(data)
-                reply = b"".join(chunks).decode("utf-8", errors="replace")
-                assert f"X86_REPLY_{tag}\n" in reply, f"Unexpected hostfwd reply: {reply!r}"
-
-                chk_start = cur
-                console.send_line(f"wait; cat /tmp/hf_{tag}.txt")
-                cur = console.wait_for(f"X86_HOST_{tag}\n", timeout=15.0, start_pos=chk_start)
-                return console.wait_for("# ", timeout=10.0, start_pos=cur)
-
-            pos = verify_hostfwd_roundtrip(pos, "boot1")
+            pos = verify_tcp_hostfwd_roundtrip(
+                console, fwd_port, pos, "boot1", reply_prefix="X86_REPLY"
+            )
 
             # 4. Warm reboot must preserve `hostfwd` and restore DHCP + HTTP + hostfwd.
             rb_start = pos
@@ -405,19 +301,17 @@ def test_x86_64_q35_virtio_net_dhcp_http_and_hostfwd(
 
             wget2_start = pos
             console.send_line(
-                f"wget -qO- http://10.0.2.2:{http_port}/payload | sha256sum"
+                f"wget -qO- http://10.0.2.2:{http_server.port}/payload | sha256sum"
             )
-            pos = console.wait_for(expected_sha256, timeout=25.0, start_pos=wget2_start)
+            pos = console.wait_for(http_server.sha256, timeout=25.0, start_pos=wget2_start)
             pos = console.wait_for("\n# ", timeout=10.0, start_pos=pos)
-            pos = verify_hostfwd_roundtrip(pos, "boot2")
+            pos = verify_tcp_hostfwd_roundtrip(
+                console, fwd_port, pos, "boot2", reply_prefix="X86_REPLY"
+            )
 
             console.send_line("poweroff -f")
             exit_code = console.wait_exit(timeout=20.0)
             full_output = console.output
-    finally:
-        http_server.shutdown()
-        http_server.server_close()
-        http_thread.join(timeout=5.0)
 
     assert exit_code == 0, f"prism exited with {exit_code}\nstderr:\n{console.stderr_text}"
     assert "Kernel panic" not in full_output
@@ -579,7 +473,7 @@ def test_x86_64_q35_virtio_gpu_vnc_input_and_snd_wav(
     """Boot x86_64 Linux 6.12 on Q35 with `--vnc --display 640x480 --audio wav:...`:
     verify `/dev/fb0` & `/dev/dri/card0` pixels over RFB 3.8, VNC keyboard/tablet
     evdev injection, ALSA `virtio_snd` card 0 + host RIFF WAV file, and warm reboot."""
-    vnc_port = _pick_free_tcp_port()
+    vnc_port = pick_free_tcp_port()
     wav_path = tmp_path / "x86_64_virtio_snd.wav"
 
     cmd = [
@@ -655,7 +549,7 @@ def test_x86_64_q35_virtio_gpu_vnc_input_and_snd_wav(
         pos = console.wait_for("\nFB_PAINT_OK\n", timeout=20.0, start_pos=paint_start)
         pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
 
-        sock, fb_w, fb_h, vnc_name = _rfb38_connect(vnc_port)
+        sock, fb_w, fb_h, vnc_name = rfb38_connect(vnc_port)
         try:
             assert (fb_w, fb_h) == (640, 480)
             assert vnc_name == "prism"
@@ -664,7 +558,7 @@ def test_x86_64_q35_virtio_gpu_vnc_input_and_snd_wav(
             matched_pixel = False
             last_px = b""
             while time.monotonic() < deadline:
-                rx, ry, rw, rh, pixels = _rfb_fetch_raw_rect(sock, 0, 0, 640, 16)
+                rx, ry, rw, rh, pixels = rfb_fetch_raw_rect(sock, 0, 0, 640, 16)
                 if rx <= 10 < rx + rw and ry <= 4 < ry + rh:
                     off = ((4 - ry) * rw + (10 - rx)) * 4
                     last_px = pixels[off : off + 3]
@@ -702,8 +596,8 @@ def test_x86_64_q35_virtio_gpu_vnc_input_and_snd_wav(
             tab_hex_m = re.search(r"TAB_HEX=([0-9a-fA-F ]+)", ev_out)
             assert kbd_hex_m is not None and tab_hex_m is not None, ev_out
 
-            kbd_evs = _parse_linux_input_events(kbd_hex_m.group(1))
-            tab_evs = _parse_linux_input_events(tab_hex_m.group(1))
+            kbd_evs = parse_linux_input_events(kbd_hex_m.group(1))
+            tab_evs = parse_linux_input_events(tab_hex_m.group(1))
             assert (1, 30, 1) in kbd_evs, f"Expected EV_KEY KEY_A=30 down in {kbd_evs}"
             assert any(t == 3 and c == 0 and 15000 <= v <= 17500 for t, c, v in tab_evs), (
                 f"Expected EV_ABS ABS_X near midpoint in {tab_evs}"
@@ -718,7 +612,7 @@ def test_x86_64_q35_virtio_gpu_vnc_input_and_snd_wav(
         linux2_pos = console.wait_for("Linux version", timeout=30.0, start_pos=rb_start)
         pos = console.wait_for("\n# ", timeout=60.0, start_pos=linux2_pos)
 
-        sock2, fb_w2, fb_h2, _ = _rfb38_connect(vnc_port)
+        sock2, fb_w2, fb_h2, _ = rfb38_connect(vnc_port)
         sock2.close()
         assert (fb_w2, fb_h2) == (640, 480)
 

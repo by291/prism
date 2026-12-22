@@ -16,6 +16,7 @@ import time
 import pytest
 
 from conftest import PtyConsole
+from helpers import pick_free_tcp_port
 
 DEFAULT_ARM64_CMDLINE = "console=ttyAMA0 earlycon=pl011,0x09000000"
 
@@ -25,12 +26,6 @@ pytestmark = pytest.mark.skipif(
     or not os.access("/dev/kvm", os.R_OK | os.W_OK),
     reason="Linux ARM64 KVM tests require aarch64 Linux with rw access to /dev/kvm",
 )
-
-
-def _pick_free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _rsp_packet(payload: str) -> bytes:
@@ -277,7 +272,7 @@ def test_arm64_kvm_gdb_initial_pause_step_breakpoint_and_boot(
     """Verify `--exec kvm --smp 2 --gdb` initial entry pause after N-vCPU topology
     finalization, live `(OFF)` state on CPU 1, register inspection, hardware
     single-step, hardware breakpoint, and full Linux SMP2 boot after detach."""
-    gdb_port = _pick_free_tcp_port()
+    gdb_port = pick_free_tcp_port()
     cmd = [
         str(prism_bin),
         "--arch",

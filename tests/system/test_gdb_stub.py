@@ -7,7 +7,6 @@ import re
 import select
 import shutil
 import signal
-import socket
 import struct
 import subprocess
 import time
@@ -16,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from conftest import PtyConsole
+from helpers import pick_free_tcp_port
 
 
 def _find_riscv_gdb() -> str | None:
@@ -204,12 +204,6 @@ def _build_tiny_aarch64_elf(path: Path, load_addr: int = 0x40000000) -> Path:
     return path
 
 
-def _pick_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _wait_for_gdb_banner(console: PtyConsole, port: int, timeout: float = 5.0) -> None:
     """Wait until `prism` logs its bound GDB listen address on stderr."""
     assert console.proc is not None and console.proc.stderr is not None
@@ -242,7 +236,7 @@ def test_gdb_stub_xv6_breakpoints_backtrace_regs_stepi_and_detach(
         pytest.skip("riscv64-elf-gdb / gdb-multiarch not installed")
 
     kernel = xv6_dir / "kernel" / "kernel"
-    port = _pick_free_port()
+    port = pick_free_tcp_port()
 
     cmd = [
         str(prism_bin),
@@ -346,7 +340,7 @@ def test_gdb_stub_xv6_smp3_threads_breakpoints_stepi_and_detach(
         pytest.skip("riscv64-elf-gdb / gdb-multiarch not installed")
 
     kernel = xv6_dir / "kernel" / "kernel"
-    port = _pick_free_port()
+    port = pick_free_tcp_port()
 
     cmd = [
         str(prism_bin),
@@ -479,7 +473,7 @@ def test_gdb_stub_xv6_smp3_watchpoints_rwatch_and_detach(
         pytest.skip("riscv64-elf-gdb / gdb-multiarch not installed")
 
     kernel = xv6_dir / "kernel" / "kernel"
-    port = _pick_free_port()
+    port = pick_free_tcp_port()
 
     cmd = [
         str(prism_bin),
@@ -568,7 +562,7 @@ def test_gdb_stub_aarch64_breakpoints_sysregs_watchpoints_smp_and_detach(
         pytest.skip("aarch64-elf-gdb / gdb-multiarch not installed")
 
     elf_path = _build_tiny_aarch64_elf(tmp_path / "tiny_a64.elf")
-    port = _pick_free_port()
+    port = pick_free_tcp_port()
 
     cmd = [
         str(prism_bin),
@@ -670,7 +664,7 @@ def test_gdb_stub_aarch64_linux_attach_sysregs_stepi_and_detach(
     if gdb_bin is None:
         pytest.skip("aarch64-elf-gdb / gdb-multiarch not installed")
 
-    port = _pick_free_port()
+    port = pick_free_tcp_port()
     cmd = [
         str(prism_bin),
         "--arch",
@@ -756,7 +750,7 @@ def test_gdb_x86_64_baremetal_regs_xml_bp_watch_and_step(
     watch_addr = load_addr + 0x100
     mem_rw_addr = load_addr + 0x108
     elf_path = _build_tiny_x86_64_elf(tmp_path / "tiny_x86_64.elf", load_addr=load_addr)
-    port = _pick_free_port()
+    port = pick_free_tcp_port()
 
     cmd = [
         str(prism_bin),
@@ -897,7 +891,7 @@ def test_gdb_x86_64_linux_smp_attach_step_break_and_ctrl_c(
     if gdb_bin is None:
         pytest.skip("x86_64-capable gdb not installed")
 
-    port = _pick_free_port()
+    port = pick_free_tcp_port()
     cmd = [
         str(prism_bin),
         "--arch",
