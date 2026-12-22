@@ -192,6 +192,10 @@ Status VirtBoard::ReloadBootImages() {
   return LoadConfiguredBootImages();
 }
 
+bool VirtBoard::PollHostExit(bool enable_htif, int& exit_code_out) const noexcept {
+  return enable_htif && PollRiscvHtifTohost(bus_, boot_info_.tohost_addr, exit_code_out);
+}
+
 Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const PlatformBoardConfig& cfg) {
   if (cfg.num_cpus == 0U || cfg.num_cpus > virt_map::kMaxHarts) {
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,

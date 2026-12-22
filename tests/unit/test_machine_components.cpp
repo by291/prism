@@ -63,6 +63,7 @@
 #include "machine/execution_engine.hpp"
 #include "machine/gdb_adapter.hpp"
 #include "machine/host_console.hpp"
+#include "machine/host_io_session.hpp"
 #include "machine/machine.hpp"
 #include "machine/smp_coordinator.hpp"
 
@@ -3193,6 +3194,29 @@ TEST(MachineComponentsTest, ComputeDramBytesBoundsAndOverflow) {
       prism::ComputeDramBytes(std::numeric_limits<size_t>::max(), ~uint64_t{0}, "TestBoard");
   ASSERT_FALSE(overflow_res.IsOk());
   EXPECT_EQ(overflow_res.GetStatus().Code(), prism::ErrorCode::OVERFLOW_ERROR);
+}
+
+TEST(MachineComponentsTest, HostIoSessionLifecycleAndIdempotentStop) {
+  prism::HostIoSession session(/*enable_stdin=*/false);
+  ASSERT_NE(session.Console(), nullptr);
+  EXPECT_EQ(session.IoLoop(), nullptr);
+  EXPECT_EQ(session.UserNet(), nullptr);
+  EXPECT_EQ(session.Vnc(), nullptr);
+  EXPECT_EQ(session.Audio(), nullptr);
+  EXPECT_TRUE(session.BoundHostFwdPorts().empty());
+  EXPECT_EQ(session.VncBoundPort(), 0U);
+
+  const prism::Status loop_st = session.CreateEventLoop();
+  ASSERT_TRUE(loop_st.IsOk()) << loop_st.Message();
+  ASSERT_NE(session.IoLoop(), nullptr);
+  ASSERT_TRUE(session.IoLoop()->Start().IsOk());
+
+  // Repeated `DetachAndStop()` calls (plus destructor teardown) must be safe
+  // and deadlock-free even without an attached board or GDB controller.
+  session.DetachAndStop(/*board=*/nullptr, /*gdb=*/nullptr, /*drain_async_io=*/false,
+                        /*shutdown_async_io=*/false);
+  session.DetachAndStop(/*board=*/nullptr, /*gdb=*/nullptr, /*drain_async_io=*/true,
+                        /*shutdown_async_io=*/true);
 }
 
 }  // namespace

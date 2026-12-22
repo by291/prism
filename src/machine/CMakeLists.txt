@@ -17,6 +17,7 @@ add_library(prism_machine STATIC
   gdb_adapter.cpp
   gdb_session_controller.cpp
   host_console.cpp
+  host_io_session.cpp
   machine.cpp
   smp_coordinator.cpp
 
@@ -75,6 +76,6 @@ target_link_libraries(prism_machine
 )
 
 # HTIF `tohost` polling uses `std::atomic_ref<uint64_t>` over `uint8_t`-backed DRAM.
-set_source_files_properties(machine.cpp
+set_source_files_properties(arch/riscv/riscv_cpu.cpp
   PROPERTIES COMPILE_OPTIONS "-fno-strict-aliasing"
 )

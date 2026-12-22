@@ -49,7 +49,6 @@ namespace prism {
 class AddressSpace;
 struct CpuBootParams;
 struct CpuContext;
-class CsrBank;
 
 // Arch-neutral runtime callbacks wired from `Machine` and `SmpCoordinator` into
 // a concrete `ArchCpu` implementation.
@@ -172,7 +171,7 @@ class ArchCpu {
   // enabled to wake this CPU from WFI, plus an optional CPU-local timer deadline
   // (`UINT64_MAX` if none, e.g., RV64 `Sstc` `stimecmp` or ARM64 `CNTV_CVAL_EL0`).
   //
-  // CONCURRENCY CONTRACT: Invoked strictly BEFORE entering `WfiSafepointGuard`
+  // CONCURRENCY CONTRACT: Invoked strictly BEFORE entering `IdleSafepointGuard`
   // so `PlatformBoard::HasPendingWfiIrq()` inside `wake_cv_.wait_for()` only
   // reads lock-free board atomics and never races with concurrent GDB safepoints
   // inspecting or mutating `ArchCpu`.
@@ -239,10 +238,5 @@ class ArchCpu {
  protected:
   ArchCpu() = default;
 };
-
-// Bridge helper for RISC-V unit tests inspecting `Machine::Csrs(cpu_id)` while
-// keeping `machine.cpp` strictly free of `core/arch/riscv/*` headers.
-// Implemented in `src/machine/arch/riscv/riscv_cpu.cpp`.
-const CsrBank& RiscvCsrsFromArchCpu(const ArchCpu& arch) noexcept;
 
 }  // namespace prism

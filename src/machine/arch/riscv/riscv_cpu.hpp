@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -139,5 +140,11 @@ class RiscvCpu final : public ArchCpu {
   std::vector<GdbCsrEntry> gdb_csr_list_;
   std::unordered_set<uint16_t> gdb_csr_addrs_;
 };
+
+// Polls an optional RISC-V HTIF `tohost` DRAM cell using acquire semantics
+// (or `memcpy` if unaligned). Returns `true` and sets `exit_code_out` once a
+// non-zero exit command is observed.
+bool PollRiscvHtifTohost(const AddressSpace& bus, std::optional<Addr> tohost_addr,
+                         int& exit_code_out) noexcept;
 
 }  // namespace prism

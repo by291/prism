@@ -120,6 +120,10 @@ class SifiveUBoard final : public PlatformBoard {
 
   void ResetDevices() override;
   Status ReloadBootImages() override;
+  bool HasHostExitHook(bool enable_htif) const noexcept override {
+    return enable_htif && boot_info_.tohost_addr.has_value();
+  }
+  bool PollHostExit(bool enable_htif, int& exit_code_out) const noexcept override;
   const PlatformBootInfo& BootInfo() const noexcept override { return boot_info_; }
 
   // Direct device accessors for unit tests.

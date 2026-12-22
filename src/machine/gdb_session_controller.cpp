@@ -47,6 +47,31 @@ GdbStopReason WatchStopReasonFor(WatchpointType type) noexcept {
   return GdbStopReason::WATCH_WRITE;
 }
 
+// Scoped RAII guard enabling single-instruction watchpoint suppression on
+// `arch` for the enclosing scope and always clearing it on exit.
+class WatchpointSuppressGuard {
+ public:
+  WatchpointSuppressGuard(ArchCpu& arch, bool active = true) noexcept
+      : arch_(arch), active_(active) {
+    if (active_) {
+      arch_.SetSuppressWatchpointsOnce(true);
+    }
+  }
+
+  ~WatchpointSuppressGuard() {
+    if (active_) {
+      arch_.SetSuppressWatchpointsOnce(false);
+    }
+  }
+
+  WatchpointSuppressGuard(const WatchpointSuppressGuard&) = delete;
+  WatchpointSuppressGuard& operator=(const WatchpointSuppressGuard&) = delete;
+
+ private:
+  ArchCpu& arch_;
+  bool active_;
+};
+
 }  // namespace
 
 GdbSessionController::GdbSessionController(std::shared_ptr<spdlog::logger> logger,
@@ -313,10 +338,12 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
     reported_watch_pc[cid].reset();
     reported_bp_cpus[cid] = false;
     target.arch->ClearWfiRequested();
-    target.arch->SetSuppressWatchpointsOnce(true);
     bool step_hit_watch = false;
-    const bool exited = run_step_on_owner(target, step_hit_watch);
-    target.arch->SetSuppressWatchpointsOnce(false);
+    bool exited = false;
+    {
+      WatchpointSuppressGuard suppress_guard(*target.arch);
+      exited = run_step_on_owner(target, step_hit_watch);
+    }
     if (exited) {
       notify_exit_once(exit_code);
       return true;
@@ -348,10 +375,12 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
       reported_watch_pc[cid].reset();
       reported_bp_cpus[cid] = false;
       target.arch->ClearWfiRequested();
-      target.arch->SetSuppressWatchpointsOnce(true);
       bool step_hit_watch = false;
-      const bool exited = run_step_on_owner(target, step_hit_watch);
-      target.arch->SetSuppressWatchpointsOnce(false);
+      bool exited = false;
+      {
+        WatchpointSuppressGuard suppress_guard(*target.arch);
+        exited = run_step_on_owner(target, step_hit_watch);
+      }
       if (exited) {
         notify_exit_once(exit_code);
         return true;
@@ -423,10 +452,12 @@ void GdbSessionController::ServeSession(uint32_t initial_stop_cpu, GdbStopReason
       }
 
       target.arch->ClearWfiRequested();
-      target.arch->SetSuppressWatchpointsOnce(stepping_reported_watch);
       bool step_hit_watch = false;
-      const bool exited = run_step_on_owner(target, step_hit_watch);
-      target.arch->SetSuppressWatchpointsOnce(false);
+      bool exited = false;
+      {
+        WatchpointSuppressGuard suppress_guard(*target.arch, stepping_reported_watch);
+        exited = run_step_on_owner(target, step_hit_watch);
+      }
 
       if (step_hit_watch) {
         const WatchpointHit hit = target.arch->LastWatchpointHit();

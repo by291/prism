@@ -166,6 +166,10 @@ class VirtBoard final : public PlatformBoard {
   // Zeroes guest DRAM and reloads the configured ELF64 or OpenSBI + Linux +
   // initrd + freshly generated DTB boot images for a clean warm reboot.
   Status ReloadBootImages() override;
+  bool HasHostExitHook(bool enable_htif) const noexcept override {
+    return enable_htif && boot_info_.tohost_addr.has_value();
+  }
+  bool PollHostExit(bool enable_htif, int& exit_code_out) const noexcept override;
 
   VirtioMmioDevice* VirtioSlot(uint32_t slot) noexcept { return virtio_host_->VirtioSlot(slot); }
   const VirtioMmioDevice* VirtioSlot(uint32_t slot) const noexcept {

@@ -316,6 +316,17 @@ void SmpCoordinator::CheckSafepoint() {
   --parked_cpus_;
 }
 
+// RAII guard counting an idle (powered-off or WFI-sleeping) CPU as parked for
+// global safepoints strictly before locking `wake_mu_` and unmarking it after
+// unlocking `wake_mu_`, keeping `safepoint_mu_` and `wake_mu_` disjoint.
+struct SmpCoordinator::IdleSafepointGuard {
+  SmpCoordinator& self;
+  explicit IdleSafepointGuard(SmpCoordinator& s) : self(s) { self.EnterWfiSafepoint(); }
+  ~IdleSafepointGuard() { self.LeaveWfiSafepoint(); }
+  IdleSafepointGuard(const IdleSafepointGuard&) = delete;
+  IdleSafepointGuard& operator=(const IdleSafepointGuard&) = delete;
+};
+
 void SmpCoordinator::EnterWfiSafepoint() {
   std::lock_guard<std::mutex> lock(safepoint_mu_);
   ++parked_cpus_;
@@ -455,17 +466,11 @@ bool SmpCoordinator::WaitWhilePoweredOff(CpuContext& ctx) {
     return true;
   }
 
-  // Park inside `EnterWfiSafepoint()` BEFORE acquiring `wake_mu_` so global
+  // Park inside `IdleSafepointGuard` BEFORE acquiring `wake_mu_` so global
   // safepoints (GDB all-stop, shared CodeCache flush, `TLBI *IS`) never stall
   // waiting for a powered-off secondary CPU.
-  struct PoweredOffSafepointGuard {
-    SmpCoordinator& self;
-    explicit PoweredOffSafepointGuard(SmpCoordinator& s) : self(s) { self.EnterWfiSafepoint(); }
-    ~PoweredOffSafepointGuard() { self.LeaveWfiSafepoint(); }
-  };
-
   {
-    PoweredOffSafepointGuard guard(*this);
+    IdleSafepointGuard guard(*this);
     std::unique_lock<std::mutex> lock(wake_mu_);
     cpu_next_timer_[ctx.cpu_id] = std::numeric_limits<uint64_t>::max();
     cpu_wfi_wake_mask_[ctx.cpu_id] = 0ULL;
@@ -524,7 +529,7 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(CpuContext& ctx,
   }
 
   // Snapshot enabled WFI wake lines and any CPU-local timer deadline strictly
-  // BEFORE entering `WfiSafepointGuard` so `has_enabled_wake()` inside the
+  // BEFORE entering `IdleSafepointGuard` so `has_enabled_wake()` inside the
   // condition-variable wait only touches lock-free board atomics and never
   // races with concurrent GDB safepoints inspecting `ctx.arch`.
   uint64_t cpu_timer_deadline = std::numeric_limits<uint64_t>::max();
@@ -555,14 +560,8 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(CpuContext& ctx,
   // Count this CPU as parked for global safepoints BEFORE acquiring `wake_mu_`
   // and leave the safepoint AFTER releasing `wake_mu_`, keeping `safepoint_mu_`
   // and `wake_mu_` 100% disjoint (mathematically deadlock-free).
-  struct WfiSafepointGuard {
-    SmpCoordinator& self;
-    explicit WfiSafepointGuard(SmpCoordinator& s) : self(s) { self.EnterWfiSafepoint(); }
-    ~WfiSafepointGuard() { self.LeaveWfiSafepoint(); }
-  };
-
   {
-    WfiSafepointGuard safepoint_guard(*this);
+    IdleSafepointGuard safepoint_guard(*this);
     std::unique_lock<std::mutex> lock(wake_mu_);
     cpu_next_timer_[ctx.cpu_id] = next_timer;
     cpu_wfi_wake_mask_[ctx.cpu_id] = wake_mask;

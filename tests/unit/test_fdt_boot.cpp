@@ -29,6 +29,7 @@
 #include "jit/backend/jit_target.hpp"
 #include "machine/boards/sifive_u/sifive_u_fdt.hpp"
 #include "machine/boards/virt/virt_fdt.hpp"
+#include "machine/boards/virt/virt_map.hpp"
 #include "machine/boot/boot_loader.hpp"
 #include "machine/boot/fdt_builder.hpp"
 #include "machine/machine.hpp"
@@ -629,7 +630,7 @@ TEST(FdtBootTest, MachineFirmwareBootHandsOffA0A1A2AndExecutesKernel) {
     ASSERT_TRUE(mach_res.IsOk()) << mach_res.GetStatus().Message();
     auto machine = std::move(mach_res).Value();
 
-    EXPECT_EQ(machine->Cpu(0U).pc, prism::Machine::kDramBase);
+    EXPECT_EQ(machine->Cpu(0U).pc, prism::virt_map::kDramBase);
     EXPECT_EQ(machine->Cpu(0U).gpr[10], 0ULL);
     EXPECT_NE(machine->Cpu(0U).gpr[11], 0ULL);
     EXPECT_NE(machine->Cpu(0U).gpr[12], 0ULL);

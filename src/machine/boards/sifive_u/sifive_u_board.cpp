@@ -214,6 +214,10 @@ Status SifiveUBoard::ReloadBootImages() {
   return LoadConfiguredBootImages();
 }
 
+bool SifiveUBoard::PollHostExit(bool enable_htif, int& exit_code_out) const noexcept {
+  return enable_htif && PollRiscvHtifTohost(bus_, boot_info_.tohost_addr, exit_code_out);
+}
+
 Result<std::unique_ptr<SifiveUBoard>> SifiveUBoard::Create(const PlatformBoardConfig& cfg) {
   namespace sm = sifive_u_map;
 

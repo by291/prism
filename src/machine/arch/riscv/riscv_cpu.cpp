@@ -5,8 +5,9 @@
 #include "machine/arch/riscv/riscv_cpu.hpp"
 
 #include <algorithm>
-#include <cassert>
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -493,9 +494,36 @@ std::string RiscvCpu::FormatThreadExtraInfo(const CpuContext& ctx) const {
                      env_.wfi_requested ? ", WFI" : "");
 }
 
-const CsrBank& RiscvCsrsFromArchCpu(const ArchCpu& arch) noexcept {
-  assert(arch.Arch() == GuestArch::RISCV64);
-  return static_cast<const RiscvCpu&>(arch).Csrs();
+bool PollRiscvHtifTohost(const AddressSpace& bus, std::optional<Addr> tohost_addr,
+                         int& exit_code_out) noexcept {
+  if (!tohost_addr.has_value()) {
+    return false;
+  }
+
+  uint8_t* const ptr = bus.DramHostPtr(*tohost_addr, sizeof(uint64_t));
+  if (ptr == nullptr) {
+    return false;
+  }
+
+  uint64_t tohost = 0ULL;
+  if ((reinterpret_cast<uintptr_t>(ptr) & 7ULL) == 0ULL) {
+    tohost = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ptr))
+                 .load(std::memory_order_acquire);
+  } else {
+    std::memcpy(&tohost, ptr, sizeof(tohost));
+  }
+
+  if (tohost == 0ULL) {
+    return false;
+  }
+
+  if (tohost == 1ULL) {
+    exit_code_out = 0;
+  } else {
+    const int raw_code = static_cast<int>(tohost >> 1);
+    exit_code_out = (raw_code != 0) ? raw_code : 1;
+  }
+  return true;
 }
 
 }  // namespace prism

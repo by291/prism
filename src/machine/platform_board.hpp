@@ -166,7 +166,7 @@ class PlatformBoard {
   // `mtimecmp`), or returns `false` when timers are CPU-local (e.g., AArch64).
   virtual bool CpuTimerCompare(uint32_t cpu_id, uint64_t& cmp_out) const noexcept = 0;
   // Strictly lock-free WFI wake check invoked inside `SmpCoordinator`'s
-  // `WfiSafepointGuard` / `wake_cv_.wait_for()` predicate using the opaque
+  // `IdleSafepointGuard` / `wake_cv_.wait_for()` predicate using the opaque
   // `wake_mask` and `cpu_timer_deadline` captured before entering the safepoint.
   virtual bool HasPendingWfiIrq(uint32_t cpu_id, uint64_t wake_mask,
                                 uint64_t cpu_timer_deadline) const noexcept = 0;
@@ -186,6 +186,13 @@ class PlatformBoard {
   virtual const VirtioTransport* VirtioConsoleDev() const noexcept { return nullptr; }
   virtual VirtioConsoleBackend* VirtioConsole() noexcept { return nullptr; }
   virtual const VirtioConsoleBackend* VirtioConsole() const noexcept { return nullptr; }
+
+  // Optional arch-neutral host-exit polling hooks (e.g., RV64 HTIF `tohost`
+  // when `--htif` is enabled; no-op on boards without a host exit channel).
+  virtual bool HasHostExitHook(bool /*enable_htif*/) const noexcept { return false; }
+  virtual bool PollHostExit(bool /*enable_htif*/, int& /*exit_code_out*/) const noexcept {
+    return false;
+  }
 
   // Peripheral reset, async I/O drainage, warm-reboot reloading, and boot info.
   virtual void ResetDevices() = 0;

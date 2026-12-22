@@ -9,7 +9,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -22,9 +21,7 @@
 
 #include "core/mmu/address_space.hpp"
 #include "debug/gdb_target.hpp"
-#include "host/audio/audio_config.hpp"
 #include "host/audio/host_audio_backend.hpp"
-#include "host/display/vnc_config.hpp"
 #include "host/display/vnc_server.hpp"
 #include "host/io/io_event_loop.hpp"
 #include "host/net/user_net_backend.hpp"
@@ -47,7 +44,7 @@ namespace prism {
 namespace {
 
 constexpr uint64_t kDefaultSliceBudget = 4096ULL;
-constexpr uint64_t kHtifSliceBudget = 256ULL;
+constexpr uint64_t kHostExitSliceBudget = 256ULL;
 
 constexpr bool IsAccelExecMode(MachineConfig::ExecMode mode) noexcept {
   return mode == MachineConfig::ExecMode::HVF || mode == MachineConfig::ExecMode::KVM;
@@ -149,44 +146,16 @@ Machine::Machine(const MachineConfig& cfg)
     : cfg_(cfg),
       logger_(std::make_shared<spdlog::logger>(
           "prism", std::make_shared<spdlog::sinks::stderr_color_sink_mt>())),
-      console_(std::make_unique<HostConsole>(cfg.runtime.enable_stdin)),
+      host_io_(cfg.runtime.enable_stdin),
       insns_per_tick_(std::max<uint64_t>(1ULL, cfg.runtime.insns_per_tick)) {}
 
 Machine::~Machine() {
-  // 1. Shut down the board's async VirtIO worker pool strictly BEFORE `smp_`,
-  //    `cpus_`, and `shared_tb_store_` are destroyed so background workers
-  //    cannot invoke `on_dma_code_page_write` or `on_irq_wake` on destroyed
-  //    members, and clear board timers so no live callback fires during teardown.
-  if (board_ != nullptr) {
-    board_->ShutdownAsyncIo();
-    board_->DetachEventLoop();
-  }
-
-  // 2. Detach all active watchers (`gdb_`, `console_`, `user_net_`,
-  //    `vnc_server_`, `audio_backend_`) from `io_loop_` before stopping the
-  //    host I/O thread so abnormal exits or never-run machines unwind cleanly.
-  if (gdb_ != nullptr) {
-    gdb_->SyncWatch(false);
-  }
-  if (console_ != nullptr) {
-    console_->DetachFromEventLoop();
-  }
-  if (user_net_ != nullptr) {
-    user_net_->DetachFromEventLoop();
-  }
-  if (vnc_server_ != nullptr) {
-    vnc_server_->DetachFromEventLoop();
-  }
-  if (audio_backend_ != nullptr) {
-    audio_backend_->DetachFromEventLoop();
-  }
-
-  // 3. Join the host I/O loop thread before reverse member destruction tears
-  //    down `gdb_` -> `smp_` -> `cpus_` -> `shared_tb_store_` -> `board_` ->
-  //    `audio_backend_` -> `vnc_server_` -> `user_net_` -> `console_` -> `io_loop_`.
-  if (io_loop_ != nullptr) {
-    io_loop_->Stop();
-  }
+  // Shut down async VirtIO worker pools strictly BEFORE clearing board timers
+  // or destroying `gdb_` -> `smp_` -> `cpus_` -> `shared_tb_store_` -> `board_`
+  // -> `hv_*` -> `host_io_` (`audio_` -> `vnc_` -> `user_net_` -> `console_` ->
+  // `io_loop_`).
+  host_io_.DetachAndStop(board_.get(), gdb_.get(), /*drain_async_io=*/false,
+                         /*shutdown_async_io=*/true);
 }
 
 Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
@@ -227,45 +196,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
 }
 
 Status Machine::InitHostBackends() {
-  // 1. Optionally initialize user-mode networking (`libslirp` NAT + eager `hostfwd` bind).
-  if (cfg_.platform.net_mode == MachineConfig::NetMode::USER) {
-    UserNetConfig net_cfg{};
-    net_cfg.hostfwd_rules = cfg_.platform.hostfwd_rules;
-    auto net_res = UserNetBackend::Create(net_cfg);
-    if (!net_res.IsOk()) {
-      return net_res.GetStatus();
-    }
-    user_net_ = std::move(net_res).Value();
-  }
-
-  // 2. Optionally initialize the RFB 3.8 VNC display server (`--vnc`).
-  if (cfg_.platform.vnc.has_value()) {
-    const VncConfig& vnc_cfg = *cfg_.platform.vnc;
-    auto vnc_res = VncServer::Create(vnc_cfg);
-    if (!vnc_res.IsOk()) {
-      return vnc_res.GetStatus();
-    }
-    vnc_server_ = std::move(vnc_res).Value();
-    logger_->info("[vnc] listening on {}:{} ({}x{})", vnc_server_->BoundHost(),
-                  vnc_server_->BoundPort(), vnc_cfg.width, vnc_cfg.height);
-  }
-
-  // 3. Optionally initialize the host audio backend (`--audio`).
-  if (cfg_.platform.audio.kind != AudioBackendKind::NONE) {
-    auto audio_res = HostAudioBackend::Create(cfg_.platform.audio);
-    if (!audio_res.IsOk()) {
-      return audio_res.GetStatus();
-    }
-    audio_backend_ = std::move(audio_res).Value();
-    if (cfg_.platform.audio.kind == AudioBackendKind::WAV) {
-      logger_->info("[audio] VirtIO-snd enabled (wav -> {})", cfg_.platform.audio.wav_path);
-    } else {
-      logger_->info("[audio] VirtIO-snd enabled (backend={})",
-                    AudioBackendKindName(audio_backend_->EffectiveKind()));
-    }
-  }
-
-  return Status::Ok();
+  return host_io_.InitBackends(cfg_.platform, logger_.get());
 }
 
 Status Machine::InitPlatform() {
@@ -305,9 +236,9 @@ Status Machine::InitPlatform() {
   board_cfg.enable_virtio_rng = cfg_.platform.enable_virtio_rng;
   board_cfg.enable_virtio_console =
       (cfg_.platform.console_mode != MachineConfig::ConsoleMode::UART);
-  board_cfg.net_backend = user_net_.get();
-  board_cfg.display_sink = vnc_server_.get();
-  board_cfg.audio_sink = audio_backend_.get();
+  board_cfg.net_backend = host_io_.UserNet();
+  board_cfg.display_sink = host_io_.Vnc();
+  board_cfg.audio_sink = host_io_.Audio();
   board_cfg.shares = cfg_.platform.shares;
   board_cfg.virtio_fs_queues = cfg_.platform.virtio_fs_queues;
   board_cfg.virtio_fs_dax_mb = cfg_.platform.EffectiveVirtioFsDaxMb();
@@ -348,7 +279,7 @@ Status Machine::InitPlatform() {
     return board_res.GetStatus();
   }
   board_ = std::move(board_res).Value();
-  board_->BindHostBackends(user_net_.get(), vnc_server_.get());
+  board_->BindHostBackends(host_io_.UserNet(), host_io_.Vnc());
 
   // 3. Map every guest DRAM segment zero-copy into the hardware VM
   //    (`AlignedDramBuffer` guarantees host-page / 2 MiB THP alignment).
@@ -366,7 +297,7 @@ Status Machine::InitPlatform() {
   }
 
   // 4. Create the SMP coordinator and portable host async I/O event loop.
-  smp_ = std::make_unique<SmpCoordinator>(*board_, cpus_, *console_, logger_);
+  smp_ = std::make_unique<SmpCoordinator>(*board_, cpus_, *host_io_.Console(), logger_);
   if (hv_vm_ != nullptr) {
     smp_->SetKickCpusCallback([this]() {
       if (hv_vm_ != nullptr) {
@@ -375,12 +306,7 @@ Status Machine::InitPlatform() {
     });
   }
 
-  auto io_loop_res = IoEventLoop::Create();
-  if (!io_loop_res.IsOk()) {
-    return io_loop_res.GetStatus();
-  }
-  io_loop_ = std::move(io_loop_res).Value();
-  return Status::Ok();
+  return host_io_.CreateEventLoop();
 }
 
 Status Machine::InitCpuEngines() {
@@ -538,7 +464,7 @@ Status Machine::InitGdb() {
     board_->SyncCpuIrqLines(ctx.cpu_id, *ctx.arch);
     return DeliverPendingIrq(ctx);
   };
-  gdb_hooks.sigint_received = [this]() { return console_->SigintReceived(); };
+  gdb_hooks.sigint_received = [this]() { return host_io_.Console()->SigintReceived(); };
   gdb_hooks.flush_all_jit = [this]() {
     // Always invoked while all CPUs are parked at GDB's all-stop safepoint
     // (or before worker threads spawn), so flush `shared_tb_store_` directly
@@ -555,7 +481,7 @@ Status Machine::InitGdb() {
   const uint32_t max_hw_bps = (hv_vm_ != nullptr) ? hv_vm_->Capabilities().hw_breakpoints : 0U;
   const uint32_t max_hw_wps = (hv_vm_ != nullptr) ? hv_vm_->Capabilities().hw_watchpoints : 0U;
   auto gdb_res = GdbSessionController::Create(
-      logger_, cpus_, *smp_, *io_loop_, cfg_.debug.gdb_listen, cfg_.debug.gdb_wait,
+      logger_, cpus_, *smp_, *host_io_.IoLoop(), cfg_.debug.gdb_listen, cfg_.debug.gdb_wait,
       cfg_.platform.no_reboot, cfg_.runtime.max_insns, std::move(gdb_hooks), primary_app_cpu,
       max_hw_bps, max_hw_wps);
   if (!gdb_res.IsOk()) {
@@ -570,11 +496,11 @@ uint16_t Machine::GdbBoundPort() const noexcept {
 }
 
 std::vector<uint16_t> Machine::BoundHostFwdPorts() const {
-  return user_net_ ? user_net_->BoundHostFwdPorts() : std::vector<uint16_t>{};
+  return host_io_.BoundHostFwdPorts();
 }
 
 uint16_t Machine::VncBoundPort() const noexcept {
-  return vnc_server_ ? vnc_server_->BoundPort() : 0U;
+  return host_io_.VncBoundPort();
 }
 
 ConsoleDevice* Machine::PrimaryConsole() noexcept {
@@ -589,8 +515,8 @@ const CpuState& Machine::Cpu(uint32_t cpu_id) const noexcept {
   return cpus_[cpu_id]->cpu;
 }
 
-const CsrBank& Machine::Csrs(uint32_t cpu_id) const noexcept {
-  return RiscvCsrsFromArchCpu(*cpus_[cpu_id]->arch);
+const ArchCpu& Machine::ArchCpuAt(uint32_t cpu_id) const noexcept {
+  return *cpus_[cpu_id]->arch;
 }
 
 const AddressSpace& Machine::Bus() const noexcept {
@@ -684,28 +610,11 @@ bool Machine::SyncAfterSlice(CpuContext& ctx, uint64_t max_expected_delta, int& 
     return true;
   }
 
-  const auto& tohost_addr = board_->BootInfo().tohost_addr;
-  if (cfg_.runtime.enable_htif && tohost_addr.has_value()) {
-    if (uint8_t* ptr = board_->Bus().DramHostPtr(*tohost_addr, sizeof(uint64_t))) {
-      uint64_t tohost = 0;
-      if ((reinterpret_cast<uintptr_t>(ptr) & 7ULL) == 0ULL) {
-        tohost = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ptr))
-                     .load(std::memory_order_acquire);
-      } else {
-        std::memcpy(&tohost, ptr, sizeof(tohost));
-      }
-
-      if (tohost != 0ULL) {
-        int code = 0;
-        if (tohost != 1ULL) {
-          const int raw_code = static_cast<int>(tohost >> 1);
-          code = (raw_code != 0) ? raw_code : 1;
-        }
-        smp_->RequestStop(code);
-        exit_code = smp_->FinalExitCode();
-        return true;
-      }
-    }
+  int host_exit_code = 0;
+  if (board_->PollHostExit(cfg_.runtime.enable_htif, host_exit_code)) {
+    smp_->RequestStop(host_exit_code);
+    exit_code = smp_->FinalExitCode();
+    return true;
   }
 
   if (cfg_.runtime.max_insns > 0ULL && smp_->TotalGuestInsns() >= cfg_.runtime.max_insns) {
@@ -765,15 +674,7 @@ Status Machine::PerformWarmReboot() {
   }
 
   board_->ResetDevices();
-  if (user_net_ != nullptr) {
-    user_net_->Reset();
-  }
-  if (vnc_server_ != nullptr) {
-    vnc_server_->Reset();
-  }
-  if (audio_backend_ != nullptr) {
-    audio_backend_->Reset();
-  }
+  host_io_.ResetBackends();
 
   if (const Status reload_st = board_->ReloadBootImages(); !reload_st.IsOk()) {
     return reload_st;
@@ -844,10 +745,9 @@ Status Machine::RunCpuLoop(CpuContext& ctx, bool is_primary, bool enter_initial_
   }
 
   int exit_code = 0;
-  const uint64_t base_slice_budget =
-      (cfg_.runtime.enable_htif && board_->BootInfo().tohost_addr.has_value())
-          ? kHtifSliceBudget
-          : kDefaultSliceBudget;
+  const uint64_t base_slice_budget = board_->HasHostExitHook(cfg_.runtime.enable_htif)
+                                         ? kHostExitSliceBudget
+                                         : kDefaultSliceBudget;
 
   // `ActiveBreakpoints()` is mutated strictly while all CPUs are parked at
   // GDB's all-stop safepoint, so every CPU can probe it lock-free while running.
@@ -857,16 +757,16 @@ Status Machine::RunCpuLoop(CpuContext& ctx, bool is_primary, bool enter_initial_
     // Keep GDB, active audio playback, and in-flight async VirtIO disk/fs I/O
     // counted as live external wake sources so headless guests parked in `WFI`
     // while waiting for an async completion IRQ never halt prematurely.
-    return (io_loop_ != nullptr && io_loop_->HasActiveFdWatches()) ||
+    return (host_io_.IoLoop() != nullptr && host_io_.IoLoop()->HasActiveFdWatches()) ||
            (gdb_ != nullptr && gdb_->HasPollFd()) || board_->HasInFlightAsyncIo() ||
-           (audio_backend_ != nullptr && audio_backend_->HasActiveStream());
+           (host_io_.Audio() != nullptr && host_io_.Audio()->HasActiveStream());
   };
   auto extra_wake_ready = [this, is_primary]() -> bool {
     return is_primary && gdb_ != nullptr && gdb_->IsWakeRequested();
   };
 
   for (;;) {
-    if (console_->SigintReceived()) {
+    if (host_io_.Console()->SigintReceived()) {
       smp_->RequestStop(0);
       break;
     }
@@ -987,7 +887,7 @@ Result<int> Machine::Run() {
   // Activate raw TTY mode (if interactive) and `SIGINT`/`SIGWINCH` capture for
   // this run, seed initial VirtIO-console dimensions, wire board timers, attach
   // stdin/resize watches to `IoEventLoop`, and start the host I/O thread.
-  auto console_session = console_->BeginSession();
+  auto console_session = host_io_.Console()->BeginSession();
 
   auto sync_console_size = [this](uint16_t cols, uint16_t rows, bool notify_guest) {
     VirtioTransport* vcon_dev = board_->VirtioConsoleDev();
@@ -1000,16 +900,15 @@ Result<int> Machine::Run() {
     });
   };
 
-  auto attach_io_and_start = [&]() -> Status {
+  auto start_host_io = [&]() -> Status {
     uint16_t init_cols = 0U;
     uint16_t init_rows = 0U;
-    if (console_->QueryTerminalSize(init_cols, init_rows)) {
+    if (host_io_.Console()->QueryTerminalSize(init_cols, init_rows)) {
       sync_console_size(init_cols, init_rows, /*notify_guest=*/false);
     }
 
-    board_->AttachEventLoop(*io_loop_);
-
-    auto route_rx_byte = [this](uint8_t b) {
+    HostIoConsoleCallbacks console_cbs{};
+    console_cbs.on_rx_byte = [this](uint8_t b) {
       VirtioTransport* vcon_dev = board_->VirtioConsoleDev();
       VirtioConsoleBackend* vcon = board_->VirtioConsole();
       const bool use_virtio = (vcon_dev != nullptr && vcon != nullptr) &&
@@ -1023,70 +922,21 @@ Result<int> Machine::Run() {
         console->PushRxByte(b);
       }
     };
-
-    console_->AttachToEventLoop(
-        *io_loop_, std::move(route_rx_byte), [this]() { smp_->RequestStop(0); },
-        [this]() {
-          smp_->NotifyWakeAll();
-          if (console_->SigintReceived()) {
-            smp_->KickRunningCpus();
-          }
-        },
-        [&](uint16_t cols, uint16_t rows) {
-          sync_console_size(cols, rows, /*notify_guest=*/true);
-        });
-
-    if (user_net_ != nullptr) {
-      user_net_->AttachToEventLoop(*io_loop_);
-    }
-    if (vnc_server_ != nullptr) {
-      vnc_server_->AttachToEventLoop(*io_loop_);
-    }
-    if (audio_backend_ != nullptr) {
-      audio_backend_->AttachToEventLoop(*io_loop_);
-    }
-
-    const Status io_st = io_loop_->Start();
-    if (!io_st.IsOk()) {
-      if (audio_backend_ != nullptr) {
-        audio_backend_->DetachFromEventLoop();
+    console_cbs.on_exit_requested = [this]() { smp_->RequestStop(0); };
+    console_cbs.on_eof_notify = [this]() {
+      smp_->NotifyWakeAll();
+      if (host_io_.Console()->SigintReceived()) {
+        smp_->KickRunningCpus();
       }
-      if (vnc_server_ != nullptr) {
-        vnc_server_->DetachFromEventLoop();
-      }
-      if (user_net_ != nullptr) {
-        user_net_->DetachFromEventLoop();
-      }
-      board_->DetachEventLoop();
-      console_->DetachFromEventLoop();
-    }
-    return io_st;
+    };
+    console_cbs.on_resize = [&](uint16_t cols, uint16_t rows) {
+      sync_console_size(cols, rows, /*notify_guest=*/true);
+    };
+
+    return host_io_.AttachAndStart(*board_, std::move(console_cbs));
   };
 
-  auto detach_io_and_stop = [&]() {
-    // Tear down all host I/O watches, networking, VNC, audio, and board timers,
-    // join the I/O thread, and drain any in-flight async VirtIO requests
-    // strictly BEFORE `PerformWarmReboot()`, `console_session` teardown, or
-    // returning.
-    if (gdb_ != nullptr) {
-      gdb_->SyncWatch(false);
-    }
-    if (audio_backend_ != nullptr) {
-      audio_backend_->DetachFromEventLoop();
-    }
-    if (vnc_server_ != nullptr) {
-      vnc_server_->DetachFromEventLoop();
-    }
-    if (user_net_ != nullptr) {
-      user_net_->DetachFromEventLoop();
-    }
-    board_->DetachEventLoop();
-    console_->DetachFromEventLoop();
-    io_loop_->Stop();
-    board_->DrainAsyncIo();
-  };
-
-  if (const Status io_st = attach_io_and_start(); !io_st.IsOk()) {
+  if (const Status io_st = start_host_io(); !io_st.IsOk()) {
     return io_st;
   }
 
@@ -1140,12 +990,13 @@ Result<int> Machine::Run() {
       }
     }
 
-    detach_io_and_stop();
+    host_io_.DetachAndStop(board_.get(), gdb_.get(), /*drain_async_io=*/true,
+                           /*shutdown_async_io=*/false);
 
     const bool reached_insn_limit =
         (cfg_.runtime.max_insns > 0ULL && smp_->TotalGuestInsns() >= cfg_.runtime.max_insns);
     const bool should_reboot = primary_st.IsOk() && !smp_->HasWorkerError() &&
-                               !console_->SigintReceived() && !reached_insn_limit &&
+                               !host_io_.Console()->SigintReceived() && !reached_insn_limit &&
                                smp_->RebootRequested() && !cfg_.platform.no_reboot;
     if (!should_reboot) {
       if (gdb_ != nullptr) {
@@ -1159,7 +1010,7 @@ Result<int> Machine::Run() {
       break;
     }
 
-    if (const Status io_st = attach_io_and_start(); !io_st.IsOk()) {
+    if (const Status io_st = start_host_io(); !io_st.IsOk()) {
       primary_st = io_st;
       break;
     }

@@ -459,7 +459,8 @@ TEST(MachineElfTest, SupervisorSstcTimerInterruptViaWfiInIrInterpAndJit) {
     ASSERT_TRUE(exit_res.IsOk()) << exit_res.GetStatus().Message();
     EXPECT_EQ(exit_res.Value(), 0);
     EXPECT_EQ(uart_out, "TD");
-    EXPECT_EQ(machine.Csrs().Priv(), PrivMode::SUPERVISOR);
+    EXPECT_EQ(static_cast<const prism::RiscvCpu&>(machine.ArchCpuAt()).Csrs().Priv(),
+              PrivMode::SUPERVISOR);
     EXPECT_GT(machine.Stats().guest_insns, 0ULL);
   }
 }
@@ -955,8 +956,9 @@ TEST(MachineElfTest, DirectUnchainedAtMaxInsnsDoesNotSpeculativelyFaultNextPc) {
     EXPECT_EQ(machine.Stats().guest_insns, 2ULL);
     EXPECT_EQ(machine.Cpu().gpr[10], 42ULL);
     EXPECT_EQ(machine.Cpu().pc, kDramBase - 4ULL);
-    EXPECT_EQ(machine.Csrs().Mepc(), 0ULL);
-    const auto mcause = machine.Csrs().Read(prism::csr::kMcause, machine.Cpu());
+    const auto& csrs = static_cast<const prism::RiscvCpu&>(machine.ArchCpuAt()).Csrs();
+    EXPECT_EQ(csrs.Mepc(), 0ULL);
+    const auto mcause = csrs.Read(prism::csr::kMcause, machine.Cpu());
     ASSERT_TRUE(mcause.ok);
     EXPECT_EQ(mcause.value, 0ULL);
   }
@@ -1127,8 +1129,9 @@ TEST(MachineElfTest, DefaultIsaRv64gcExecutesFpAndDynamicFrmAndFsTbCacheInvalida
     EXPECT_EQ(machine.Cpu().gpr[9], 2ULL);   // `s1`: exact 2 traps (`frm=5` and `FS=Off`)
     EXPECT_EQ(machine.Cpu().gpr[11],
               static_cast<uint64_t>(prism::ExceptionCode::ILLEGAL_INSTRUCTION));
-    EXPECT_EQ(machine.Csrs().FsState(), 2U);
-    EXPECT_NE(machine.Csrs().Mstatus() & prism::csr::kMstatusSd, 0ULL);
+    const auto& csrs = static_cast<const prism::RiscvCpu&>(machine.ArchCpuAt()).Csrs();
+    EXPECT_EQ(csrs.FsState(), 2U);
+    EXPECT_NE(csrs.Mstatus() & prism::csr::kMstatusSd, 0ULL);
   }
 }
 

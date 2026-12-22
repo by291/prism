@@ -166,6 +166,8 @@ class SmpCoordinator {
                            const std::function<bool()>& extra_wake_ready = {});
 
  private:
+  struct IdleSafepointGuard;
+
   // Computes the earliest enabled timer deadline for `ctx`.
   // Returns `true` if a deadline is already `<= TimerNow()` (immediate wake).
   bool ComputeNextTimerDeadline(CpuContext& ctx, uint64_t& next_timer_out) const noexcept;
