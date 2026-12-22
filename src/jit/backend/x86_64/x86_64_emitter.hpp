@@ -4,9 +4,9 @@
 // jit/backend/x86_64/x86_64_emitter.hpp — Internal Shared Types for `X86_64Backend`
 // =============================================================================
 //
-// Backend-private header shared exclusively among the four `X86_64Backend`
-// compilation units (`x86_64_folding.cpp`, `x86_64_lower.cpp`,
-// `x86_64_stubs.cpp`, `x86_64_backend.cpp`):
+// Backend-private header shared exclusively among the five `X86_64Backend`
+// compilation units (`x86_64_folding.cpp`, `x86_64_lower_alu.cpp`,
+// `x86_64_lower.cpp`, `x86_64_stubs.cpp`, `x86_64_backend.cpp`):
 //   - Verified `CpuState`, `SoftTlbEntry`, and `JumpCacheEntry` byte offsets.
 //   - `FoldingPlan` (`X86_64FoldingPlan`), `LiveFlags`, `MemSlowStub`, and `EmitCtx`.
 //   - Internal folding, lowering, and stub-emission helper declarations.
@@ -227,7 +227,11 @@ void EmitHelperCallAndTrapCheck(EmitCtx& ctx, uint64_t fn_addr);
 asmjit::x86::Gpq EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_store,
                                      const asmjit::Label& slow_label);
 
-// Per-instruction lowering (`x86_64_lower.cpp`) and out-of-line stubs (`x86_64_stubs.cpp`).
+// ALU/bitmanip lowering (`x86_64_lower_alu.cpp`), per-instruction dispatch
+// (`x86_64_lower.cpp`), and out-of-line stubs (`x86_64_stubs.cpp`).
+void EmitCmpImm64(EmitCtx& ctx, const asmjit::x86::Gpq& reg, uint64_t imm_val);
+void EmitAluAndShiftInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSlot fold);
+void EmitBitmanipAndExtInst(EmitCtx& ctx, const IrInst& inst);
 void EmitInst(EmitCtx& ctx, size_t idx);
 void EmitOutOfLineStubs(EmitCtx& ctx);
 

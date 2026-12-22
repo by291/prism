@@ -4,9 +4,9 @@
 // jit/backend/arm64/arm64_emitter.hpp — Internal Shared Types for `Arm64Backend`
 // =============================================================================
 //
-// Backend-private header shared exclusively among the four `Arm64Backend`
-// compilation units (`arm64_folding.cpp`, `arm64_lower.cpp`, `arm64_stubs.cpp`,
-// `arm64_backend.cpp`):
+// Backend-private header shared exclusively among the five `Arm64Backend`
+// compilation units (`arm64_folding.cpp`, `arm64_lower_alu.cpp`,
+// `arm64_lower.cpp`, `arm64_stubs.cpp`, `arm64_backend.cpp`):
 //   - Verified `CpuState` and `SoftTlbEntry` byte offsets + `static_assert`s.
 //   - `FoldingPlan` (`Arm64FoldingPlan`), `LiveNzcv`, `MemSlowStub`, and `EmitCtx`.
 //   - Internal lowering, folding, and stub-emission helper declarations.
@@ -217,9 +217,12 @@ bool IsArm64LogicalImm64(uint64_t val) noexcept;
 bool CanFoldCmp64(uint64_t val) noexcept;
 void AnalyzeArm64Folding(const IrBlock& block, Arm64FoldingPlan& plan);
 
-// Shared ALU/materialization & stub helpers (`arm64_lower.cpp` / `arm64_stubs.cpp`).
+// Shared ALU/materialization & stub helpers (`arm64_lower_alu.cpp` / `arm64_stubs.cpp`).
 void EmitAddSubImm64(EmitCtx& ctx, const asmjit::a64::GpX& d, const asmjit::a64::GpX& a1,
                      bool is_sub, uint64_t val);
+void EmitCmpImm64(EmitCtx& ctx, const asmjit::a64::GpX& reg, uint64_t val);
+void EmitAluAndShiftInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSlot fold);
+void EmitBitmanipAndExtInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSlot fold);
 void EmitMovU64(EmitCtx& ctx, const asmjit::a64::GpX& rd, uint64_t val);
 void EmitLoadPcRelAddr(EmitCtx& ctx, const asmjit::a64::GpX& rd, const asmjit::a64::GpX& scratch,
                        uint64_t delta);

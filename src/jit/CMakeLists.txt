@@ -111,6 +111,7 @@ if(_prism_host_arch MATCHES "^(arm64|aarch64)$")
     backend/arm64/arm64_backend.cpp
     backend/arm64/arm64_folding.cpp
     backend/arm64/arm64_lower.cpp
+    backend/arm64/arm64_lower_alu.cpp
     backend/arm64/arm64_stubs.cpp
     backend/arm64/trampoline.cpp
   )
@@ -121,6 +122,7 @@ elseif(_prism_host_arch MATCHES "^(x86_64|amd64)$")
     backend/x86_64/x86_64_backend.cpp
     backend/x86_64/x86_64_folding.cpp
     backend/x86_64/x86_64_lower.cpp
+    backend/x86_64/x86_64_lower_alu.cpp
     backend/x86_64/x86_64_stubs.cpp
   )
 else()
@@ -165,8 +167,11 @@ add_library(prism_jit STATIC
   # x86_64 frontend: table-driven variable-length decoder and translators.
   frontend/x86_64/trans_x86_alu.cpp
   frontend/x86_64/trans_x86_ctrl.cpp
-  frontend/x86_64/trans_x86_fp_simd.cpp
+  frontend/x86_64/trans_x86_simd.cpp
   frontend/x86_64/trans_x86_sys.cpp
+  frontend/x86_64/trans_x86_x87.cpp
+  frontend/x86_64/x86_decode_tables.cpp
+  frontend/x86_64/x86_decode_x87.cpp
   frontend/x86_64/x86_decoder.cpp
   frontend/x86_64/x86_flag_liveness.cpp
   frontend/x86_64/x86_translator.cpp

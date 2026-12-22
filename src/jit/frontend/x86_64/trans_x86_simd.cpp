@@ -1,219 +1,31 @@
 // =============================================================================
-// jit/frontend/x86_64/trans_x86_fp_simd.cpp — x86_64 FP, SIMD, MMX & x87
+// jit/frontend/x86_64/trans_x86_simd.cpp — x86_64 SSE..SSE4.2 & MMX Translator
 // =============================================================================
 //
-// Lowers x86_64 floating-point, MMX, SSE..SSE4.2, FXSAVE/FXRSTOR, LDMXCSR/
-// STMXCSR, MOVNTI, PREFETCH, CRC32C, FWAIT, and 80-bit x87 instructions onto
-// Prism's flat SSA IR.
+// Lowers x86_64 MMX, SSE..SSE4.2, FXSAVE/FXRSTOR, LDMXCSR/STMXCSR, MOVNTI,
+// PREFETCH, and CRC32C onto Prism's flat SSA IR, delegating x87 escape opcodes
+// and `FWAIT` to `x86_fp_detail::TranslateX86X87`.
 //
 // Key invariants:
 //   - Compile-time CR0/CR4 trap gating (Intel SDM Vol. 3A Table 2-2) is driven
-//     directly by `ctx.spec`:
-//       * `X87_*`: `fp_em || fp_ts` -> `#NM`.
-//       * `FWAIT`: `fp_mp && fp_ts` -> `#NM`, then deferred `#MF` check.
-//       * Pure MMX: `fp_em` -> `#UD`; else `fp_ts` -> `#NM`.
-//       * Hybrid MMX+SSE, SSE..SSE4.2, `LDMXCSR`/`STMXCSR`: `!sse_en` -> `#UD`;
-//         else `fp_ts` -> `#NM`.
-//       * `FXSAVE`/`FXRSTOR`: `!osfxsr` -> `#UD`; else `fp_ts` -> `#NM`
-//         (`CR0.EM == 1` alone does not fault `FXSAVE`/`FXRSTOR`).
-//       * `CRC32`, `MOVNTI`, `PREFETCH`: unaffected by CR0/CR4 FP gates.
+//     directly by `ctx.spec` via helpers in `trans_x86_fp_internal.hpp`.
 //   - Hot reg-reg XMM moves, 128-bit bitwise ops, and 4/8-byte scalar XMM loads
 //     and stores lower purely inline without helper calls.
-//   - Every FP/SIMD/MMX/x87/FX* instruction calls `ctx.builder.SetUsesFp(true)`
-//     so `on_flush_spec_vaddr(/*user_only=*/false, /*fp_only=*/true)` flushes
-//     affected TBs on `CR0.TS`/`CR0.EM`/`CLTS` transitions.
+//   - Every FP/SIMD/MMX/FX* instruction calls `ctx.builder.SetUsesFp(true)` so
+//     FP-only TB flushes invalidate affected TBs on `CR0.TS`/`CR0.EM`/`CLTS`.
 //   - All `CALL_HELPER` sites use `CallHelperEffect::CLOBBER_ALL`, flush live
-//     lazy CC beforehand when trapping or reading `RFLAGS` (`FCMOVcc`), and
-//     call `ctx.ResetLazyCc()` after every `RFLAGS`-writing helper (`COMI*`,
-//     `UCOMI*`, `PTEST`, `PCMP*STR*`, `FCOMI*`, `FUCOMI*`).
+//     lazy CC beforehand, and call `ctx.ResetLazyCc()` after `RFLAGS`-writing
+//     helpers (`COMI*`, `UCOMI*`, `PTEST`, `PCMP*STR*`).
 // =============================================================================
 
-#include "jit/frontend/x86_64/x86_translator_internal.hpp"
+#include "jit/frontend/x86_64/trans_x86_fp_internal.hpp"
 
 #include <cstdint>
-
-#include "core/arch/x86_64/x86_fp_helpers.hpp"
-#include "core/arch/x86_64/x86_simd_helpers.hpp"
 
 namespace prism {
 namespace {
 
-// -----------------------------------------------------------------------------
-// Compile-Time CR0 / CR4 FP & SIMD Trap Gates (Intel SDM Vol. 3A Table 2-2)
-// -----------------------------------------------------------------------------
-
-void EmitNm(X86TransCtx& ctx) {
-  ctx.EmitTrap(PackX86TrapCode(static_cast<uint8_t>(X86Exception::NM), false, 0U));
-}
-
-bool CheckX87Gate(X86TransCtx& ctx) {
-  ctx.builder.SetUsesFp(true);
-  if (ctx.spec.fp_em || ctx.spec.fp_ts) {
-    EmitNm(ctx);
-    return false;
-  }
-  return true;
-}
-
-bool CheckFwaitGate(X86TransCtx& ctx) {
-  ctx.builder.SetUsesFp(true);
-  if (ctx.spec.fp_mp && ctx.spec.fp_ts) {
-    EmitNm(ctx);
-    return false;
-  }
-  return true;
-}
-
-bool CheckMmxGate(X86TransCtx& ctx) {
-  ctx.builder.SetUsesFp(true);
-  if (ctx.spec.fp_em) {
-    ctx.EmitUd();
-    return false;
-  }
-  if (ctx.spec.fp_ts) {
-    EmitNm(ctx);
-    return false;
-  }
-  return true;
-}
-
-bool CheckSseGate(X86TransCtx& ctx) {
-  ctx.builder.SetUsesFp(true);
-  if (!ctx.spec.sse_en) {
-    ctx.EmitUd();
-    return false;
-  }
-  if (ctx.spec.fp_ts) {
-    EmitNm(ctx);
-    return false;
-  }
-  return true;
-}
-
-bool CheckFxStateGate(X86TransCtx& ctx) {
-  ctx.builder.SetUsesFp(true);
-  if (!ctx.spec.osfxsr) {
-    ctx.EmitUd();
-    return false;
-  }
-  if (ctx.spec.fp_ts) {
-    EmitNm(ctx);
-    return false;
-  }
-  return true;
-}
-
-bool CheckSimdGate(X86TransCtx& ctx, bool is_mmx) {
-  return is_mmx ? CheckMmxGate(ctx) : CheckSseGate(ctx);
-}
-
-// -----------------------------------------------------------------------------
-// Structured `CALL_HELPER` Emission Utilities (all `CLOBBER_ALL`)
-// -----------------------------------------------------------------------------
-
-void EmitXmmMemHelper(X86TransCtx& ctx, const X86DecodedInsn& insn, X86XmmMemOp op, uint8_t reg,
-                      bool is_store, bool align16) {
-  bool is_ss = false;
-  const IrTemp ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss);
-  ctx.FlushLazyCc();
-  const IrTemp args[4] = {
-      ea,
-      ctx.builder.EmitConst(PackX86XmmMemArg(op, reg, align16, is_ss, ctx.insns_so_far)),
-      ctx.EmitPcAddr(0),
-      ctx.builder.EmitConst(0ULL),
-  };
-  void* fn = reinterpret_cast<void*>(is_store ? ctx.helpers.store_xmm : ctx.helpers.load_xmm);
-  ctx.builder.EmitCallHelper(fn, args, 4U, /*has_ret=*/false, CallHelperEffect::CLOBBER_ALL);
-}
-
-void EmitSseFpHelper(X86TransCtx& ctx, const X86DecodedInsn& insn, X86SseFpOp op, uint8_t dst,
-                     uint8_t src, bool writes_rflags = false) {
-  IrTemp ea = ctx.builder.EmitConst(0ULL);
-  bool is_ss = false;
-  if (insn.is_mem) {
-    ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss);
-  }
-  ctx.FlushLazyCc();
-  const uint8_t imm8 = insn.has_imm ? static_cast<uint8_t>(insn.imm) : 0U;
-  const IrTemp args[4] = {
-      ctx.builder.EmitConst(
-          PackX86SseFpArg(op, dst, src, imm8, insn.is_mem, is_ss, insn.prefixes.rex_w)),
-      ea,
-      ctx.EmitPcAddr(0),
-      ctx.builder.EmitConst(ctx.insns_so_far),
-  };
-  ctx.builder.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.sse_fp_exec), args, 4U,
-                             /*has_ret=*/false, CallHelperEffect::CLOBBER_ALL);
-  if (writes_rflags) {
-    ctx.ResetLazyCc();
-  }
-}
-
-void EmitSimdIntHelper(X86TransCtx& ctx, X86SimdIntOp op, uint8_t dst, uint8_t src, uint8_t imm8,
-                       bool is_mmx, bool is_mem, bool is_ss, bool is_64_gpr, IrTemp ea,
-                       bool writes_rflags = false) {
-  ctx.FlushLazyCc();
-  const IrTemp args[4] = {
-      ctx.builder.EmitConst(
-          PackX86SimdIntArg(op, dst, src, imm8, is_mmx, is_mem, is_ss, is_64_gpr)),
-      ea,
-      ctx.EmitPcAddr(0),
-      ctx.builder.EmitConst(ctx.insns_so_far),
-  };
-  ctx.builder.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.simd_int_exec), args, 4U,
-                             /*has_ret=*/false, CallHelperEffect::CLOBBER_ALL);
-  if (writes_rflags) {
-    ctx.ResetLazyCc();
-  }
-}
-
-void EmitSimdIntRegRm(X86TransCtx& ctx, const X86DecodedInsn& insn, X86SimdIntOp op, bool is_mmx,
-                      bool writes_rflags = false) {
-  IrTemp ea = ctx.builder.EmitConst(0ULL);
-  bool is_ss = false;
-  if (insn.is_mem) {
-    ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss);
-  }
-  const uint8_t imm8 = insn.has_imm ? static_cast<uint8_t>(insn.imm) : 0U;
-  EmitSimdIntHelper(ctx, op, insn.reg, insn.rm, imm8, is_mmx, insn.is_mem, is_ss,
-                    insn.prefixes.rex_w, ea, writes_rflags);
-}
-
-void EmitX87Helper(X86TransCtx& ctx, const X86DecodedInsn& insn, X86X87Op op, uint8_t subop_or_reg,
-                   uint8_t mem_size, bool check_pending_mf, bool writes_rflags = false) {
-  IrTemp ea = ctx.builder.EmitConst(0ULL);
-  bool is_ss = false;
-  if (insn.is_mem) {
-    ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss);
-  }
-  ctx.FlushLazyCc();
-  const IrTemp args[4] = {
-      ctx.builder.EmitConst(
-          PackX86X87Arg(op, subop_or_reg, mem_size, is_ss, check_pending_mf, insn.x87_fop)),
-      ea,
-      ctx.EmitPcAddr(0),
-      ctx.builder.EmitConst(ctx.insns_so_far),
-  };
-  ctx.builder.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.x87_exec), args, 4U,
-                             /*has_ret=*/false, CallHelperEffect::CLOBBER_ALL);
-  if (writes_rflags) {
-    ctx.ResetLazyCc();
-  }
-}
-
-void EmitFxStateHelper(X86TransCtx& ctx, const X86DecodedInsn& insn, X86FxStateOp op, bool is_64) {
-  bool is_ss = false;
-  const IrTemp ea = ctx.ComputeEa(insn, ctx.next_rip, is_ss);
-  ctx.FlushLazyCc();
-  const IrTemp args[4] = {
-      ctx.builder.EmitConst(PackX86FxStateArg(op, is_64, is_ss)),
-      ea,
-      ctx.EmitPcAddr(0),
-      ctx.builder.EmitConst(ctx.insns_so_far),
-  };
-  ctx.builder.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.fxsave_fxrstor), args, 4U,
-                             /*has_ret=*/false, CallHelperEffect::CLOBBER_ALL);
-}
+using namespace x86_fp_detail;
 
 // -----------------------------------------------------------------------------
 // Inline Zero-Helper Fast Paths (Moves & 128-Bit Bitwise Ops)
@@ -379,7 +191,7 @@ void TranslateBitwiseOp(X86TransCtx& ctx, const X86DecodedInsn& insn, X86SimdInt
 }
 
 // -----------------------------------------------------------------------------
-// Grouped Dispatch Helpers (Shifts, Extracts, `MASKMOV*`, `CRC32`, `x87`)
+// Grouped Dispatch Helpers (Shifts, Extracts, `MASKMOV*`, `CRC32`)
 // -----------------------------------------------------------------------------
 
 void TranslatePackedShift(X86TransCtx& ctx, const X86DecodedInsn& insn, X86SimdIntOp reg_op,
@@ -462,31 +274,6 @@ void TranslateCrc32(X86TransCtx& ctx, const X86DecodedInsn& insn) {
   ctx.WriteGpr(insn.reg, res, 4U, insn.prefixes.has_rex);
 }
 
-void EmitX87Arith(X86TransCtx& ctx, const X86DecodedInsn& insn, X87ArithOp aop, bool pop) {
-  if (!CheckX87Gate(ctx)) {
-    return;
-  }
-  if (insn.is_mem) {
-    EmitX87Helper(ctx, insn, X86X87Op::ARITH_MEM, static_cast<uint8_t>(aop), insn.op_size,
-                  /*check_pending_mf=*/true);
-  } else if (insn.operand_form == X86OperandForm::REG_RM) {
-    EmitX87Helper(ctx, insn, X86X87Op::ARITH_REG, static_cast<uint8_t>(aop),
-                  PackX87RegArithSub(/*dst_st=*/0U, insn.rm, pop), /*check_pending_mf=*/true);
-  } else {
-    EmitX87Helper(ctx, insn, X86X87Op::ARITH_REG, static_cast<uint8_t>(aop),
-                  PackX87RegArithSub(/*dst_st=*/insn.rm, /*src_st=*/0U, pop),
-                  /*check_pending_mf=*/true);
-  }
-}
-
-void EmitX87ArithInt(X86TransCtx& ctx, const X86DecodedInsn& insn, X87ArithOp aop) {
-  if (!CheckX87Gate(ctx)) {
-    return;
-  }
-  EmitX87Helper(ctx, insn, X86X87Op::ARITH_INT, static_cast<uint8_t>(aop), insn.op_size,
-                /*check_pending_mf=*/true);
-}
-
 }  // namespace
 
 bool TranslateX86FpSimd(X86TransCtx& ctx, const X86DecodedInsn& insn) {
@@ -516,14 +303,8 @@ bool TranslateX86FpSimd(X86TransCtx& ctx, const X86DecodedInsn& insn) {
       return true;
 
     // -------------------------------------------------------------------------
-    // FPU / SSE State Save/Restore, MXCSR, `EMMS`, and `FWAIT`
+    // FPU / SSE State Save/Restore, MXCSR, and `EMMS`
     // -------------------------------------------------------------------------
-    case X86OpKind::FWAIT:
-      if (CheckFwaitGate(ctx)) {
-        EmitX87Helper(ctx, insn, X86X87Op::FWAIT, 0U, 0U, /*check_pending_mf=*/true);
-      }
-      return true;
-
     case X86OpKind::EMMS:
       if (CheckMmxGate(ctx)) {
         EmitX87Helper(ctx, insn, X86X87Op::EMMS, 0U, 0U, /*check_pending_mf=*/false);
@@ -1290,349 +1071,8 @@ bool TranslateX86FpSimd(X86TransCtx& ctx, const X86DecodedInsn& insn) {
       }
       return true;
 
-    // -------------------------------------------------------------------------
-    // x87 Floating-Point Instructions (`D8..DF`)
-    // -------------------------------------------------------------------------
-    case X86OpKind::X87_FLD:
-      if (CheckX87Gate(ctx)) {
-        if (insn.is_mem) {
-          EmitX87Helper(ctx, insn, X86X87Op::FLD_MEM, 0U, insn.op_size, true);
-        } else {
-          EmitX87Helper(ctx, insn, X86X87Op::FLD_REG, insn.rm, 0U, true);
-        }
-      }
-      return true;
-    case X86OpKind::X87_FST:
-      if (CheckX87Gate(ctx)) {
-        if (insn.is_mem) {
-          EmitX87Helper(ctx, insn, X86X87Op::FST_MEM, 0U, insn.op_size, true);
-        } else {
-          EmitX87Helper(ctx, insn, X86X87Op::FST_REG, insn.rm, 0U, true);
-        }
-      }
-      return true;
-    case X86OpKind::X87_FSTP:
-      if (CheckX87Gate(ctx)) {
-        if (insn.is_mem) {
-          EmitX87Helper(ctx, insn, X86X87Op::FSTP_MEM, 0U, insn.op_size, true);
-        } else {
-          EmitX87Helper(ctx, insn, X86X87Op::FSTP_REG, insn.rm, 0U, true);
-        }
-      }
-      return true;
-    case X86OpKind::X87_FILD:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FILD_MEM, 0U, insn.op_size, true);
-      return true;
-    case X86OpKind::X87_FIST:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FIST_MEM, 0U, insn.op_size, true);
-      return true;
-    case X86OpKind::X87_FISTP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FISTP_MEM, 0U, insn.op_size, true);
-      return true;
-    case X86OpKind::X87_FISTTP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FISTTP_MEM, 0U, insn.op_size, true);
-      return true;
-    case X86OpKind::X87_FBLD:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FBLD_MEM, 0U, 10U, true);
-      return true;
-    case X86OpKind::X87_FBSTP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FBSTP_MEM, 0U, 10U, true);
-      return true;
-    case X86OpKind::X87_FXCH:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FXCH, insn.rm, 0U, true);
-      return true;
-
-    case X86OpKind::X87_FADD:
-      EmitX87Arith(ctx, insn, X87ArithOp::ADD, false);
-      return true;
-    case X86OpKind::X87_FMUL:
-      EmitX87Arith(ctx, insn, X87ArithOp::MUL, false);
-      return true;
-    case X86OpKind::X87_FSUB:
-      EmitX87Arith(ctx, insn, X87ArithOp::SUB, false);
-      return true;
-    case X86OpKind::X87_FSUBR:
-      EmitX87Arith(ctx, insn, X87ArithOp::SUBR, false);
-      return true;
-    case X86OpKind::X87_FDIV:
-      EmitX87Arith(ctx, insn, X87ArithOp::DIV, false);
-      return true;
-    case X86OpKind::X87_FDIVR:
-      EmitX87Arith(ctx, insn, X87ArithOp::DIVR, false);
-      return true;
-    case X86OpKind::X87_FADDP:
-      EmitX87Arith(ctx, insn, X87ArithOp::ADD, true);
-      return true;
-    case X86OpKind::X87_FMULP:
-      EmitX87Arith(ctx, insn, X87ArithOp::MUL, true);
-      return true;
-    case X86OpKind::X87_FSUBP:
-      EmitX87Arith(ctx, insn, X87ArithOp::SUB, true);
-      return true;
-    case X86OpKind::X87_FSUBRP:
-      EmitX87Arith(ctx, insn, X87ArithOp::SUBR, true);
-      return true;
-    case X86OpKind::X87_FDIVP:
-      EmitX87Arith(ctx, insn, X87ArithOp::DIV, true);
-      return true;
-    case X86OpKind::X87_FDIVRP:
-      EmitX87Arith(ctx, insn, X87ArithOp::DIVR, true);
-      return true;
-    case X86OpKind::X87_FIADD:
-      EmitX87ArithInt(ctx, insn, X87ArithOp::ADD);
-      return true;
-    case X86OpKind::X87_FIMUL:
-      EmitX87ArithInt(ctx, insn, X87ArithOp::MUL);
-      return true;
-    case X86OpKind::X87_FISUB:
-      EmitX87ArithInt(ctx, insn, X87ArithOp::SUB);
-      return true;
-    case X86OpKind::X87_FISUBR:
-      EmitX87ArithInt(ctx, insn, X87ArithOp::SUBR);
-      return true;
-    case X86OpKind::X87_FIDIV:
-      EmitX87ArithInt(ctx, insn, X87ArithOp::DIV);
-      return true;
-    case X86OpKind::X87_FIDIVR:
-      EmitX87ArithInt(ctx, insn, X87ArithOp::DIVR);
-      return true;
-
-    case X86OpKind::X87_FCOM:
-    case X86OpKind::X87_FCOMP:
-      if (CheckX87Gate(ctx)) {
-        const uint8_t pops = (insn.op == X86OpKind::X87_FCOMP) ? 1U : 0U;
-        if (insn.is_mem) {
-          EmitX87Helper(ctx, insn, X86X87Op::FCOM_MEM, pops, insn.op_size, true);
-        } else {
-          EmitX87Helper(ctx, insn, X86X87Op::FCOM_REG, insn.rm, pops, true);
-        }
-      }
-      return true;
-    case X86OpKind::X87_FCOMPP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FCOM_REG, 1U, 2U, true);
-      return true;
-    case X86OpKind::X87_FUCOM:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FUCOM_REG, insn.rm, 0U, true);
-      return true;
-    case X86OpKind::X87_FUCOMP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FUCOM_REG, insn.rm, 1U, true);
-      return true;
-    case X86OpKind::X87_FUCOMPP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FUCOM_REG, 1U, 2U, true);
-      return true;
-    case X86OpKind::X87_FICOM:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FICOM_MEM, 0U, insn.op_size, true);
-      return true;
-    case X86OpKind::X87_FICOMP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FICOM_MEM, 1U, insn.op_size, true);
-      return true;
-    case X86OpKind::X87_FCOMI:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FCOMI_REG, insn.rm, 0U, true, /*writes_rflags=*/true);
-      return true;
-    case X86OpKind::X87_FCOMIP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FCOMI_REG, insn.rm, 1U, true, /*writes_rflags=*/true);
-      return true;
-    case X86OpKind::X87_FUCOMI:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FUCOMI_REG, insn.rm, 0U, true, /*writes_rflags=*/true);
-      return true;
-    case X86OpKind::X87_FUCOMIP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FUCOMI_REG, insn.rm, 1U, true, /*writes_rflags=*/true);
-      return true;
-    case X86OpKind::X87_FTST:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FTST, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FXAM:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FXAM, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FCMOV:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FCMOV, insn.rm, insn.cc, true);
-      return true;
-
-    case X86OpKind::X87_FSQRT:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FSQRT, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FCHS:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FCHS, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FABS:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FABS, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FRNDINT:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FRNDINT, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FPREM:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FPREM, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FPREM1:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FPREM1, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FSCALE:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FSCALE, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FXTRACT:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FXTRACT, 0U, 0U, true);
-      return true;
-
-    case X86OpKind::X87_FSIN:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FSIN, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FCOS:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FCOS, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FSINCOS:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FSINCOS, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FPTAN:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FPTAN, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FPATAN:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FPATAN, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FYL2X:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FYL2X, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FYL2XP1:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FYL2XP1, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_F2XM1:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::F2XM1, 0U, 0U, true);
-      return true;
-
-    case X86OpKind::X87_FLD1:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FLD_CONST, static_cast<uint8_t>(X87Const::ONE), 0U,
-                      true);
-      return true;
-    case X86OpKind::X87_FLDL2T:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FLD_CONST, static_cast<uint8_t>(X87Const::L2T), 0U,
-                      true);
-      return true;
-    case X86OpKind::X87_FLDL2E:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FLD_CONST, static_cast<uint8_t>(X87Const::L2E), 0U,
-                      true);
-      return true;
-    case X86OpKind::X87_FLDPI:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FLD_CONST, static_cast<uint8_t>(X87Const::PI), 0U, true);
-      return true;
-    case X86OpKind::X87_FLDLG2:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FLD_CONST, static_cast<uint8_t>(X87Const::LG2), 0U,
-                      true);
-      return true;
-    case X86OpKind::X87_FLDLN2:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FLD_CONST, static_cast<uint8_t>(X87Const::LN2), 0U,
-                      true);
-      return true;
-    case X86OpKind::X87_FLDZ:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FLD_CONST, static_cast<uint8_t>(X87Const::ZERO), 0U,
-                      true);
-      return true;
-
-    case X86OpKind::X87_FNINIT:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FNINIT, 0U, 0U, /*check_pending_mf=*/false);
-      return true;
-    case X86OpKind::X87_FLDCW:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FLDCW, 0U, 2U, true);
-      return true;
-    case X86OpKind::X87_FNSTCW:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FNSTCW, 0U, 2U, /*check_pending_mf=*/false);
-      return true;
-    case X86OpKind::X87_FNSTSW:
-      if (CheckX87Gate(ctx)) {
-        if (insn.is_mem) {
-          EmitX87Helper(ctx, insn, X86X87Op::FNSTSW_MEM, 0U, 2U, /*check_pending_mf=*/false);
-        } else {
-          EmitX87Helper(ctx, insn, X86X87Op::FNSTSW_AX, 0U, 0U, /*check_pending_mf=*/false);
-        }
-      }
-      return true;
-    case X86OpKind::X87_FNCLEX:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FNCLEX, 0U, 0U, /*check_pending_mf=*/false);
-      return true;
-    case X86OpKind::X87_FFREE:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FFREE, insn.rm, 0U, true);
-      return true;
-    case X86OpKind::X87_FFREEP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FFREE, insn.rm, 1U, true);
-      return true;
-    case X86OpKind::X87_FNOP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FWAIT, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FDECSTP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FDECSTP, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FINCSTP:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FINCSTP, 0U, 0U, true);
-      return true;
-    case X86OpKind::X87_FNSAVE:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FNSAVE, 0U, 108U, /*check_pending_mf=*/false);
-      return true;
-    case X86OpKind::X87_FRSTOR:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FRSTOR, 0U, 108U, true);
-      return true;
-    case X86OpKind::X87_FNSTENV:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FNSTENV, 0U, 28U, /*check_pending_mf=*/false);
-      return true;
-    case X86OpKind::X87_FLDENV:
-      if (CheckX87Gate(ctx))
-        EmitX87Helper(ctx, insn, X86X87Op::FLDENV, 0U, 28U, true);
-      return true;
-
     default:
-      return false;
+      return TranslateX86X87(ctx, insn);
   }
 }
 
