@@ -28,7 +28,7 @@ flowchart TD
 
 - **Zero external SoftFloat dependency:** `prism_core` has no dependency on `berkeley-softfloat-riscv`, custom vcpkg overlay ports, compiler `__int128` extensions (portable C++20 `U128` keeps `-Wpedantic` clean on both AppleClang and Linux GCC 15), or host `<cfenv>` (`fesetround` / `fetestexcept`).
 - **Zero `thread_local` mutable state:** Every `prism::softfp` operation returns its raised exception mask exclusively through an explicit stack-local `uint32_t& flags` out-parameter. All FP paths are structurally re-entrant and TSan-clean.
-- **Strict Layer 0 DAG containment:** `src/core/cpu/softfp.{hpp,cpp}` sits in `core/cpu/` (`cpu -> {""}`), below both `core/arch/riscv/` and `core/arch/aarch64/` (`arch -> {"", "cpu", "mmu"}`), preserving zero cross-arch coupling under `scripts/check_include_dag.py`.
+- **Strict Layer 0 DAG containment:** `src/core/cpu/softfp.{hpp,cpp}` sits in `core/cpu/` (`cpu -> {""}`), below `core/arch/riscv/`, `core/arch/aarch64/`, and `core/arch/x86_64/` (`arch -> {"", "cpu", "mmu"}`), preserving zero cross-arch coupling under `scripts/check_include_dag.py`.
 
 ---
 

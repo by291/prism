@@ -62,7 +62,7 @@ Shared bounded FIFO worker pool (`clamp(hardware_concurrency, 2, 4)` workers, `k
 
 ### `VirtioAsyncDispatcher` (`src/hw/virtio/virtio_async_dispatcher.{hpp,cpp}`)
 
-Shared async queue dispatcher (`kMaxQueues = 17` supporting VirtIO-blk 1 queue and VirtIO-fs hiprio + up to 16 request queues):
+Shared async queue dispatcher (`kMaxQueues = 64`, matching `VirtioTransport`'s 64-bit `dirty_queue_mask` and covering VirtIO-blk's 1 queue and VirtIO-fs's hiprio + up to 16 request queues):
 - **Zero-alloc hot path:** Reuses `VirtqChain scratch_chain_` and a templated single-wrap `DrainQueue` loop (`TryReserve → PopAvail → prepare_fn`).
 - **Dekker wakeup recheck & reset-epoch safety:** When `TryReserve()` fails under backpressure, `DrainQueue` publishes `pending_redrain_[queue_idx]` with `seq_cst` before probing `TryReserve()` a second time against `AsyncIoPool::WorkerLoop()` / `CancelReservation()`, eliminating lost wakeups. The capacity watcher captures `reset_gen_` before scanning `pending_redrain_` and re-checks it under `VirtioTransport::mu_` so stale pre-reset wakeups are dropped cleanly. Wraps submitted jobs in RAII `InFlightGuard` (task captures destroy strictly before `in_flight_` drops to zero); pre-reset jobs abort early when `reset_gen_ != gen`; `CompleteOnTransport` re-checks `reset_gen_` under `VirtioTransport::mu_` before writeback, raises IRQ only when `PushUsed` succeeds, and re-drains queues flagged `pending_redrain_`.
 - **Destruction invariant:** Declared as the **last** data member of owning backends, calling `dispatcher_.Detach(on_drained)` at the top of the backend destructor.
