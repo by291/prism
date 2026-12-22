@@ -45,13 +45,19 @@ add_library(prism_core STATIC
   # bank, FP/x87/SIMD/CRC32 helpers, MMU, traps, and C-ABI runtime helpers.
   arch/x86_64/x86_debug_unit.cpp
   arch/x86_64/x86_flags.cpp
-  arch/x86_64/x86_fp_helpers.cpp
+  arch/x86_64/x86_mem_helpers.cpp
   arch/x86_64/x86_mmu.cpp
+  arch/x86_64/x86_mmu_atomic.cpp
   arch/x86_64/x86_page_table_walker.cpp
   arch/x86_64/x86_runtime_helpers.cpp
-  arch/x86_64/x86_simd_helpers.cpp
+  arch/x86_64/x86_simd_fp.cpp
+  arch/x86_64/x86_simd_int.cpp
+  arch/x86_64/x86_simd_sse4.cpp
+  arch/x86_64/x86_sse_fp_helpers.cpp
+  arch/x86_64/x86_sys_helpers.cpp
   arch/x86_64/x86_sysregs.cpp
   arch/x86_64/x86_trap.cpp
+  arch/x86_64/x86_x87_helpers.cpp
 )
 
 target_include_directories(prism_core PUBLIC
